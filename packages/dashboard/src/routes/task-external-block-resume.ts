@@ -65,9 +65,21 @@ export async function resumeExternallyBlockedTask(params: {
     const externalBlock = task.externalBlock;
     if (!externalBlock) throw conflict("External-block Retry requires durable obstacle metadata");
     const ir = await resolveWorkflowIrForTask(store, task.id);
-    const resumeNode = externalBlock.resume.nodeId
+    /*
+    FNXC:ResumeNodeFallback 2026-12-10-11:48 (RUFU-1140):
+    A frozen resume.nodeId is not guaranteed to be a workflow IR node id: fn_task_park_for_operator
+    copies task.effectiveNodeId into resume.nodeId, and on a card task-overridden to a MESH node that
+    value is a mesh node id (node_xxx) present in no IR. The find()-miss used to be a hard 409
+    ("cannot resolve a workflow node"), which made the operator's Blocked-panel Retry permanently
+    unusable for exactly those cards - measured on RUFU-1140, where every Retry died on the frozen
+    mesh id and the only surviving door was a human lane move. The column-based resolver below is
+    the honest fallback: resume.column is always recorded at park time, and it is the same resolver
+    used when nodeId is absent. A named node that exists in the IR still wins; only a dead
+    reference falls through, so valid FN-209 and dependency-readiness resumes are unchanged.
+    */
+    const resumeNode = (externalBlock.resume.nodeId
       ? ir.nodes.find((node) => node.id === externalBlock.resume.nodeId)
-      : resolveColumnResumeNode(ir, externalBlock.resume.column);
+      : undefined) ?? resolveColumnResumeNode(ir, externalBlock.resume.column);
     if (!resumeNode) {
       throw conflict(`External-block Retry cannot resolve a workflow node for column ${externalBlock.resume.column}`);
     }

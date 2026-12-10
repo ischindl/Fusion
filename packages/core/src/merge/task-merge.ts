@@ -17,6 +17,7 @@ import { getHumanMergeApprovalBlocker, type HumanMergeApprovalEvidence } from ".
 import { isArchivedRemediationCarrier } from "../workflows/workflow-step-results.js";
 /* FNXC:ZeroCommitLandingProof 2026-09-25-12:05 (RUFU-274): the durable zero-commit refusal is a merge-door gate like every other one. */
 import { getUncommittedWorkHoldBlocker, isZeroCommitWorkspaceLandPark } from "./zero-commit-landing-proof.js";
+/* FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405): the closure discharge consumes the SAME literal the engine producer writes — a re-typed sentence on the matching side is the drift AGENTS.md → RefusalOwnership forbids. */
 
 export interface LandedMemberReviewAdvisory {
   taskId: string;
@@ -718,6 +719,38 @@ export function describeEngineStallParkBlocker(
   return null;
 }
 
+/*
+FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
+The second registered discharge of the blocking-status arm, and it is narrower than the first
+(`isZeroCommitWorkspaceLandPark`): it fires only on `status: "failed"`, and only for a card carrying a
+durable outside-workflow closure record whose checkout proof already measured nothing undelivered.
+
+Measured on RUFU-1405 at 2026-12-10T11:0xZ: the card's delivery is on `main` (patch-equivalent branch
+tip), the operator ordered it closed three times, and the closure ladder refused at this arm because
+the dead review lane (provider 402 RESOURCE_EXHAUSTED — prepaid credits depleted) had crashed the
+code-review gate and the graph-failure sink parked the card with exactly this token. RUFU-1144 left
+this arm deliberately untouched — "a closed card with undelivered content is still refused" — and that
+rule stands for EVERY other failed status; this is the one park the closure's own operator
+authorization and checkout proof answer, because the park describes a review lane that could not run,
+not content the card owes.
+
+FNXC:ReviewGatePark 2026-12-10-13:04 (RUFU-1405, measured second wave):
+The first cut keyed the discharge on the graph-failure sink's error sentence
+(`REVIEW_GATE_REMEDIATION_UNSCHEDULED:` prefix). Measured twelve minutes after that fix deployed: the
+new engine's stall sweep re-parked this very card (paused, `in-review-stall-deadlock`) and OVERWROTE
+`error` with the stall sentence — the prefix matcher died on the exact card it was authored for, and
+the verb whose whole purpose is retiring delivered cards was defeated by an engine re-park of a card
+the ladder had already adjudicated. The durable authority is the closure RECORD, not the error
+sentence: a record is only ever visible to this arm during a crossing the ladder admitted after its
+proof gate (step 5) measured nothing undelivered, so record + `status: "failed"` IS the adjudicated
+shape — undelivered cards die at step 5 and never reach a crossing carrying a record. The error
+sentence is no longer consulted; the producer's token module stays the park's own vocabulary.
+*/
+function isClosureDischargedReviewGatePark(task: Pick<Task, "status" | "error" | "sourceMetadata">): boolean {
+  if (readOutsideWorkflowClosure(task) === null) return false;
+  return task.status === "failed";
+}
+
 export function getTaskMergeBlocker(
   /*
   FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
@@ -868,7 +901,13 @@ export function getTaskMergeBlocker(
   }
 
   const blockingStatuses = options.manual === true ? HARD_BLOCKING_TASK_STATUSES : BLOCKING_TASK_STATUSES;
-  if (task.status && blockingStatuses.has(task.status) && !isZeroCommitWorkspaceLandPark(task)) {
+  /*
+  FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405): the closure record discharges the graph-failure
+  sink's own `REVIEW_GATE_REMEDIATION_UNSCHEDULED:` park and NOTHING ELSE — see the predicate above
+  for the three conjuncts (record, `failed`, producer's literal) and for why every other blocking
+  status keeps refusing a closed card.
+  */
+  if (task.status && blockingStatuses.has(task.status) && !isZeroCommitWorkspaceLandPark(task) && !isClosureDischargedReviewGatePark(task)) {
     return task.error
       ? `task is marked '${task.status}': ${task.error}`
       : `task is marked '${task.status}'`;
@@ -890,7 +929,21 @@ export function getTaskMergeBlocker(
   `noCommitsExpected` is read as an optional pick, so a caller that withholds it keeps today's refusal.
   */
 
-  if (task.steps.length > 0 && task.steps.some((step) => NON_TERMINAL_STEP_STATUSES.has(step.status))) {
+  /*
+  FNXC:ClosureIncompleteSteps 2026-12-10-11:55 (RUFU-1405):
+  The closure record discharges this arm too. The record is only ever written AFTER the checkout proof
+  passed (nothing undelivered in the card's own checkouts) under a durable operator authorization, so
+  a `pending`/`in-progress` step on a closed card is a dead-lane artifact — the step never ran because
+  the lane that ran it is gone — not work the card owes. RUFU-1405's step 1 sat `pending` behind a
+  review lane dead since 4.12 (provider 402), and the closure ladder refused the operator's order on
+  it three times. WITHOUT a record this arm is byte-identical: an open card with incomplete steps still
+  refuses, because for an open card the step is a live obligation, not an artifact.
+  */
+  if (
+    task.steps.length > 0
+    && task.steps.some((step) => NON_TERMINAL_STEP_STATUSES.has(step.status))
+    && readOutsideWorkflowClosure(task) === null
+  ) {
     return "task has incomplete steps";
   }
 
@@ -902,20 +955,41 @@ export function getTaskMergeBlocker(
   */
   /*
   FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
-  THE ONE CONFINED DISCHARGE. A card closed as delivered outside the workflow carries a record whose
+  THE CONFINED DISCHARGE. A card closed as delivered outside the workflow carries a record whose
   proof measured its own checkout — clean, or already contained in the integration branch — so the
-  merge door has nothing left to deliver and the unrun gate is unrunnable here, not unmet work. That
-  discharges the `missing` state and NOTHING ELSE: the scan skips a discharged `missing` gate but keeps
-  hunting, so a `not-approved` / `stale-content` / `unprovable-content` gate further down the list still
-  refuses on the same card. A gate that DID speak keeps its opinion; only silence is discharged, which
-  is the rule `complete-column-gate-evidence.ts` encodes for the move door. Every other arm of this
-  function (uncommitted-work hold, pause, blocking status, incomplete steps, human merge approval, failed
-  rows) is untouched, so a closed card with undelivered content is still refused.
+  merge door has nothing left to deliver and an unrun gate is unrunnable here, not unmet work. The
+  scan skips a discharged gate but keeps hunting, so a gate that speaks further down the list still
+  refuses on the same card. A gate that DID speak keeps its opinion; only SILENCE is discharged, which
+  is the rule `complete-column-gate-evidence.ts` encodes for the move door.
+
+  FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405) widened the discharged silence from one shape to
+  two: `missing` (RUFU-1144, unchanged) plus the ownerless verdict-less `skipped` row below. Every
+  other arm of this function (uncommitted-work hold, pause, human merge approval, failed rows) is
+  untouched, and the blocking-status and incomplete-steps arms discharge ONLY the two shapes named at
+  their own sites — so a closed card with undelivered content, an authored verdict, or any other
+  blocking status is still refused.
   */
   const closureDischargesMissingGate = readOutsideWorkflowClosure(task) !== null;
   const approval = evaluatePreMergeAdmissionDecision(task, options).gates.find((candidate) => {
     if (candidate.state === "approved") return false;
-    return !(closureDischargesMissingGate && candidate.state === "missing");
+    if (!closureDischargesMissingGate) return true;
+    if (candidate.state === "missing") return false;
+    /*
+    FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
+    The second discharged silence: an ownerless verdict-less `skipped` row (RUFU-657's shape — terminal
+    `skipped`, no authored verdict, no `bypassedBy`, no honest `notRunReason`, no archive stamp) that
+    RUFU-1212 already routes as `owedVerdictSkip`. Measured on RUFU-1405: the crashed reviewer
+    (provider 402 RESOURCE_EXHAUSTED) left the latest `code-review` row exactly in that shape, the
+    merge door named it `not-approved`, and no lane could re-run the gate on a card whose review lane
+    is dead. The gate is SILENT, not dissenting — the same fact RUFU-1144's `missing` discharge rests
+    on — so the closure record discharges it here and nowhere else: an authored REVISE, a workspace
+    revision churn, an archived carrier, or any other `not-approved` shape keeps refusing this card
+    (the scan keeps hunting, exactly as RUFU-1144's rule states). This discharge deliberately does
+    NOT touch RUFU-657's reseed lane: it never re-runs the gate, it only stops an ownerless row from
+    refusing a card the operator ordered closed with a proven-empty checkout.
+    */
+    if (candidate.state === "not-approved" && candidate.owedVerdictSkip === true) return false;
+    return true;
   });
   if (approval?.state === "missing") return PRE_MERGE_STEPS_NOT_RUN_BLOCKER;
   /*

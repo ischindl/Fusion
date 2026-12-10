@@ -1674,6 +1674,16 @@ export {
   type WorkflowDriftParkClearEpisode,
 } from "./tasks/workflow-drift-park.js";
 /*
+FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
+Mirrored from the main barrel on purpose: the gate lane builds `@fusion/core` from `index.gate.ts`, so an
+export that exists only in the main barrel resolves to `undefined` here. The engine producer and the
+core closure-discharge matcher must resolve the SAME literal.
+*/
+export {
+  REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX,
+  isReviewGateRemediationUnscheduledParkError,
+} from "./tasks/review-gate-park.js";
+/*
 FNXC:ApprovalDestroyingRetry 2026-11-14-01:35 (RUFU-599 reproduction 4):
 Mirrored from the main barrel on purpose: the gate lane builds `@fusion/core` from `index.gate.ts`, so an
 export that exists only in the main barrel resolves to `undefined` there (the U3 `classifyReviewLease`
@@ -1996,6 +2006,7 @@ export {
   evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
+  evaluateWorkspaceCarrierVerdict,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
 } from "./merge/pre-merge-approval.js";
 /*
@@ -2030,7 +2041,7 @@ export {
   clearPostMergeEvidenceRefusalPatch,
 } from "./merge/post-merge-evidence-refusal-episode.js";
 export type { PostMergeEvidenceRefusalEpisode, PostMergeEvidenceRefusalObservation, PostMergeEvidenceRefusalDecision } from "./merge/post-merge-evidence-refusal-episode.js";
-export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject } from "./merge/pre-merge-approval.js";
+export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject, WorkspaceCarrierVerdict } from "./merge/pre-merge-approval.js";
 
 export {
   MERGE_LANE_DECLINE_METADATA_KEY,

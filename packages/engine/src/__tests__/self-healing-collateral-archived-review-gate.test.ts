@@ -235,6 +235,31 @@ describe("reconcileCollateralArchivedReviewGates", () => {
   });
 
   /*
+  FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677) — DELIBERATE NON-CHANGE PIN.
+  RUFU-677 removed the blanket workspace veto from the FN-279 unproven-approval repair
+  (reconcileUnprovenReviewApprovals) and replaced it with the per-row carrier verdict. It did NOT
+  touch this sweep: the collateral-restore lane keeps its `workspaceWorktrees !== undefined` skip,
+  because an archived collateral carrier is another gate's remediation ledger and this card's
+  mission names the FN-279 repair only. If a future change removes this skip, this test fails and
+  forces the removal to be an explicit, reviewed decision rather than a silent side effect of
+  widening the FN-279 lane.
+  */
+  it("keeps the workspace skip deliberately (out of scope for RUFU-677)", async () => {
+    const row = task("FN-COLLATERAL-WORKSPACE", {
+      workspaceWorktrees: { "repo-a": { worktreePath: "/tmp/repo-a" } },
+      workflowStepResults: [archivedPlanReview()],
+    });
+    const before = structuredClone(row.workflowStepResults);
+    const { manager, store, auditEvents } = harness([row]);
+
+    await expect(manager.reconcileCollateralArchivedReviewGates()).resolves.toBe(0);
+
+    expect(row.workflowStepResults).toEqual(before);
+    expect(store.logEntry).not.toHaveBeenCalled();
+    expect(auditEvents).toEqual([]);
+  });
+
+  /*
   FNXC:ReviewGateArchiveOwnership 2026-11-12-20:45 (RUFU-657):
   (a) THE MEASURED SHAPE. `remediationGateIdsFor` built its set from any step carrying a `gateStepId`, and
   remediation steps are never removed from `task.steps`, so a gate remediated once was excluded forever —

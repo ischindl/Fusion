@@ -91,6 +91,8 @@ pnpm typecheck         # workspace typechecks
 pnpm check:changed-test-types # typecheck the test files your change touches (blocking in CI)
 ```
 
+`pnpm lint` also covers engine test files - they joined the linted set when the global ignore globs were narrowed (RUFU-831) - and the Gate job re-proves that coverage on every PR via `scripts/check-engine-test-lint-coverage.mjs`.
+
 <!--
 FNXC:PortPromise 2026-11-24-14:56 (RUFU-1166):
 `pnpm local` used to walk up from the port you named and print one warning line, so a developer starting a

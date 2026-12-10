@@ -6,7 +6,7 @@ This guide consolidates the detailed testing guidance moved from `AGENTS.md`.
 
 ## The merge gate
 
-CI blocks PRs on exactly four checks (`.github/workflows/pr-checks.yml`): **Lint, Typecheck, Build, Gate**. The Gate job runs the boot smoke (`scripts/boot-smoke.mjs`: independent CLI `--help` and real `fn init` preflights run concurrently, the latter proving a durable `.fusion/project.json` marker, then a real `fn serve` answers `GET /api/health`, all against one isolated home) and `pnpm test:gate`: 27 static policy validators, 24 curated `engine-core` files, two PostgreSQL canaries, six core unit files, then the CI-shape test.
+CI blocks PRs on exactly four checks (`.github/workflows/pr-checks.yml`): **Lint, Typecheck, Build, Gate**. The Gate job runs the boot smoke (`scripts/boot-smoke.mjs`: independent CLI `--help` and real `fn init` preflights run concurrently, the latter proving a durable `.fusion/project.json` marker, then a real `fn serve` answers `GET /api/health`, all against one isolated home) and `pnpm test:gate`: 30 static policy validators, 24 curated `engine-core` files, two PostgreSQL canaries, six core unit files, then the CI-shape test.
 
 Set `BOOT_SMOKE_TIMINGS=1` when invoking `pnpm smoke:boot` to print per-attempt help, init, health, and SIGTERM phase timings for diagnosis; the flag is off by default so normal gate output stays concise. Everything else — the 4-way shards, the engine slow tier, the dashboard inventory guard — runs NON-BLOCKING in `.github/workflows/full-suite.yml` on push to main.
 
@@ -534,6 +534,91 @@ Behavioural coverage is `scripts/__tests__/check-changed-test-types.test.mjs` - 
 spawn the real compiler over a throwaway fixture package (clean file green, planted error blocks, an
 untouched red file never compiled, a red imported helper held as context), and the CI wiring is pinned by
 `packages/cli/src/__tests__/ci-workflow.test.ts`.
+
+<!-- FNXC:EngineTestLintCoverage 2026-12-08-19:38 (RUFU-831):
+Engine test files joined the linted set when the global ignore globs were narrowed to
+packages/!(dashboard|engine). The two required lanes below are the contract. The typecheck half is
+deliberately NOT claimed here: packages/engine/tsconfig.json still excludes src/__tests__/**/* and
+the whole-tree test-file typecheck program is RUFU-825's.
+-->
+
+### Engine test files are inside the lint surface, and the Gate job re-proves it (RUFU-831)
+
+Engine test files (1775 of them) were covered by neither lane before this card: the global ESLint
+ignore globs excluded every engine `__tests__` tree and `*.test.ts` form, so a rule that catches a
+real defect in a test never ran there, and `pnpm typecheck` never opened test files at all. This
+card owns the **lint** half. The whole-tree test-file *typecheck* program is RUFU-825's (the
+section above) - "typecheck clean" still does **not** cover engine tests, and no sentence here may
+be read as claiming it.
+
+**The two required lanes.** Two CI-required lanes cover engine test files, and neither may be
+dropped for the other:
+
+- **`Lint`** - `pnpm lint` lints the engine test files themselves. The narrowing moved the global
+  ignore globs to `packages/!(dashboard|engine)/**` test forms (engine joined dashboard in the
+  extglob), so the engine test forms are inside the command. The residual was driven to **0 errors**
+  (44 warnings, left as warnings - silencing rules to prettify output is forbidden) by fixing every
+  finding at its site: four corrupt `@ts-nocheck` headers deleted, one ASI hazard joined, three
+  `require-yield` sites given an explicit `yield* [];`, and eight `?.[k]!` assertions
+  re-parenthesized.
+- **`Gate`** - `pnpm test:gate:static` ends with `node
+  scripts/check-engine-test-lint-coverage.mjs`, which re-proves the coverage itself on every PR:
+  three engine test forms (an `__tests__` file, a `__tests__` helper, and a test living beside
+  production code) are not ignored; an anti-vacuity witness - a core `__tests__` file that must
+  still be ignored - proves the probe notices an ignore pattern when one matches; defect-shaped
+  rules (`no-case-declarations`, `no-fallthrough`) still report at an engine test path; the
+  relaxed rules have not leaked into engine production paths; and the file-wide-disable census has
+  not grown. Measured runtime: 0.738 s standalone; the chain runs 30 validators.
+
+**Refusal codes.** The validator fails closed with exactly five codes:
+
+| Code | Meaning |
+| --- | --- |
+| `engine-test-files-re-ignored` | An engine test form is ignored again - the global ignore globs were widened back over engine. |
+| `probe-defect-not-reported` | A defect-shaped rule no longer reports at an engine test path - the relaxed block swallowed defect detection. |
+| `relaxation-leaked-into-production` | The relaxed block's `files` patterns grew past test files: a `: any` probe at an engine production path no longer errors. |
+| `file-wide-disable-grown` | An `eslint-disable` directive that applies beyond one line (bare or rule-scoped) appeared - baseline 0, growth-only ratchet; a file-wide disable is the `@ts-nocheck` equivalent for this surface. |
+| `engine-lint-measurement-unknown` | A probe could not be measured (throw, non-boolean answer, witness no longer ignored, zero-file census). An unmeasurable probe never reports success. |
+
+**The relaxed-rules contract.** The `ENGINE TEST FILES — relaxed rules` block in `eslint.config.mjs`
+is the only relaxation surface for engine tests. It mirrors the dashboard relaxed block with two
+deliberate differences: it does **not** turn off `no-restricted-syntax` (that would delete the
+`nohup` ban and `fusion/no-unsafe-detached-spawn` for engine tests), and it is guarded by the gate
+validator above. Each relaxed rule, with the finding count measured 2026-12-08 by flipping the rule
+back to `error` over the 1775-file engine test surface:
+
+| Rule | Findings if armed | Why it is relaxed |
+| --- | --- | --- |
+| `@typescript-eslint/no-explicit-any` | 9732 | Tests use `any` for mock types and spy return values. |
+| `no-unused-vars` | 2793 | Intentionally unused vars (destructured results, stub bindings). |
+| `@typescript-eslint/no-unused-vars` | 529 | Same idiom, TS dialect. |
+| `prefer-const` | 28 | Mutable bindings for reassigning mocks. |
+| `no-useless-escape` | 22 | Regex-heavy string matching with escapes. |
+| `@typescript-eslint/no-require-imports` | 4 | `require()` for dynamic fixture loading. |
+| `@typescript-eslint/no-unused-expressions` | 3 | Expression-only statements for side-effect verification. |
+| `@typescript-eslint/no-unsafe-function-type` | 2 | Function types for mock signatures. |
+
+13,113 findings in total - structural to test idiom, and fixing them would be busywork, which is
+the bar a relaxation must clear before a rule is turned off. The companion census is the
+anti-laundering half: **zero** engine test file may carry an `eslint-disable` directive that
+applies beyond one line; measured baseline 0 across 1775 files (~130 ms), and any growth refuses
+with `file-wide-disable-grown`.
+
+**Why the pin sits in `test:gate:static` - and nowhere else.**
+
+- *Mirror cost.* `pretest`/`pretest:full`, the `pretest-validators:start/end` block in this file,
+  and `PRETEST_CHECKS` in `verify-fast.test.mjs` are mirrors that move together (plus the CI
+  workflow mirror). Adding the validator to any of them means touching all of them; this card
+  deliberately leaves all four alone - the validator is gate-only.
+- *Gate-admission cost.* The curated `engine-core` allow-list in `packages/engine/vitest.config.ts`
+  admits tests by measured evidence of value. This pin is a configuration-coverage check, not a
+  test-lane test, and admitting it there would mean adding an `eslint` dependency to
+  `packages/engine/package.json`.
+- *Root-only `eslint` dependency.* `eslint` is a root devDependency; the pin belongs at the root,
+  where `test:gate:static` runs and where the import resolves.
+- *A non-blocking lane never fires.* A `scripts/__tests__/*.test.mjs` file alone is not the fix -
+  `pr-checks.yml:140` is the living proof that a ratchet parked in a reported (non-required) suite
+  never blocks. `test:gate:static` is required by the Gate job.
 
 ## Bounded run evidence lives outside every working tree
 

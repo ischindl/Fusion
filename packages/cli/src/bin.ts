@@ -202,7 +202,7 @@ async function loadCommandHandlers() {
   so the two names are live here. The original objection — destructuring `undefined` into a dead dispatch — is the
   exact failure mode to avoid: a table entry that resolves to undefined fails only when an operator types the command.
   */
-  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskBoost, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskArchive, runTaskUnarchive, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
+  const {runTaskCreate, runTaskList, runTaskLockCensus, runTaskUntitled, runTaskStaleVerdictCensus, runTaskMove, runTaskCloseOutside, runTaskRename, runTaskMerge, runTaskReconcile, parseTaskReconcileArgs, runTaskWorkspaceRestore, runTaskUpdate, runTaskDeps, runTaskLog, runTaskLogs, runTaskShow, runTaskAttach, runTaskPause, runTaskUnpause, runTaskBoost, runTaskImportFromGitHub, runTaskImportFromGitLab, runTaskDuplicate, runTaskArchive, runTaskUnarchive, runTaskRefine, runTaskPlan, runTaskDelete, runTaskRetry, runTaskComment, runTaskComments, runTaskSteer, runTaskSetNode, runTaskClearNode} = await import("./commands/task.js");
   const { runPrCreate, runPrShow, runPrList, runPrRespond, runPrApprove, runPrRetry, runPrMerge, runPrClose, runPrAutomerge, runPrAutomergeCleanup, runPrMergeability } = await import("./commands/pr.js");
   const { runSettingsShow, runSettingsSet } = await import("./commands/settings.js");
   const { runSettingsExport } = await import("./commands/settings-export.js");
@@ -261,6 +261,7 @@ async function loadCommandHandlers() {
     runTaskMerge,
     runTaskReconcile,
     parseTaskReconcileArgs,
+    runTaskWorkspaceRestore,
     runTaskUpdate,
     runTaskDeps,
     runTaskLog,
@@ -447,6 +448,7 @@ Usage:
   fn task log <id> <message>          Add a log entry
   fn task merge <id>                  Merge an in-review task and close it
   fn task reconcile <id> [--reopen]   Reconcile a proven already-landed review task; --reopen reopens exactly this one card when its own default branch refuses its recorded delivery
+  fn task workspace-restore <id>      Restore a workspace card's reclaimed member checkouts, attaching the existing fusion/<id> branch unchanged; prints one verdict per member
   fn task duplicate <id>              Duplicate a task (creates copy in triage)
   fn task refine <id> [opts]          Create a refinement task from done/in-review
   fn task archive <id> [--force]      Archive a task; --force permits live-worktree removal
@@ -1251,6 +1253,7 @@ export async function main() {
     runTaskMerge,
     runTaskReconcile,
     parseTaskReconcileArgs,
+    runTaskWorkspaceRestore,
     runTaskUpdate,
     runTaskDeps,
     runTaskLog,
@@ -2107,6 +2110,18 @@ export async function main() {
             as it did before.
             */
             await runTaskReconcile(id, projectName, { reopen });
+            break;
+          }
+          /*
+          FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+          The named operator verb for the member-restore fence. It re-supplies reclaimed member
+          checkouts by ATTACHING the card's existing fusion/<id> branch; it never creates a fresh
+          branch, never moves the card, and exits non-zero when any member was refused.
+          */
+          case "workspace-restore": {
+            const id = args[2];
+            if (!id) { console.error("Usage: fn task workspace-restore <id>"); process.exit(1); }
+            await runTaskWorkspaceRestore(id, projectName);
             break;
           }
           case "duplicate": {

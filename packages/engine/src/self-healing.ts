@@ -49,9 +49,9 @@ import { attemptExecutionRearm, resolveStrandedStepExecuteNode } from "./executo
  * - `reclaimStaleActiveBranches`: remains native (branch-level)
  */
 
-import { execSync } from "node:child_process";
+import { execSync, execFile } from "node:child_process";
 import { setImmediate as setImmediateCb } from "node:timers";
-import { existsSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -73,7 +73,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   isStaleContentApprovalBlocker, isPreMergeStepsNotRunBlocker, isPreMergeGateFailedBlocker,
   /* FNXC:ReviewRevisionWait 2026-09-29-14:12 (RUFU-280): the stall ladder and the bounded park repair
      both consume the authored-REVISE-with-pending-remediation predicate from its single core seam. */
-  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatSession, type ChatInFlightGenerationState,
+  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatSession, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
   resolveNearDuplicateCanonicalFlags,
   LEGACY_COLUMN_IDS_BY_ROLE,
   TERMINAL_ROLES,
@@ -356,7 +356,18 @@ The recovery leg re-creates a missing worktree through the SAME acquisition seam
 apart from this one: acquisition owns the registry, the persistence of `task.worktree`/`branch`
 provenance, and the reclaim semantics a stale registration needs.
 */
-import { acquireTaskWorktree } from "./worktree/worktree-acquisition.js";
+import { acquireTaskWorktree, isRememberedWorkspaceWorktreeLive } from "./worktree/worktree-acquisition.js";
+/*
+FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+Path equality and async git plumbing for the restore fence. `isSamePath` is the SAME realpath rule
+RUFU-425 lifted into lane-legs, so a symlinked workspace root can never make the fence declare a
+healthy member checkout dead (or the reverse). `execFile` (async) is used instead of the file's
+existing `execSync`: `git worktree add` is bounded plumbing but must not block the engine turn.
+*/
+import { isSamePath } from "./worktree/lane-legs.js";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 // FNXC:WorktreePreservation 2026-11-08-15:15 (RUFU-278): the classifier comes from the preservation leaf, not the
 // pool barrel this file already imports removeWorktree from, so a test doubling the barrel cannot erase the
 // distinction between a protection and a failure here.
@@ -2183,6 +2194,55 @@ type PlanningLifecycleReclaimOutcome =
 
 const MAX_STARVATION_DROPS = 3;
 /*
+FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2):
+Every member the partial-land sweep does NOT credit as landed carries a FIXED reason code into the
+audit row and the card's History line. The motivating failure was a repeating re-enqueue with no
+stated missing member: SANE-532 was re-enqueued every 11-23 minutes while its branch was contained
+in all three members, and the operator could not tell which member the sweep considered unlanded or
+why. The vocabulary is closed: a member is either credited (arm A0/A1/C) or named with exactly one
+of these codes. `member-worktree-missing` is declared here and wired by Step 3's restore fence —
+a member whose acquired checkout is gone is a recovery condition, not an unlanded premise.
+*/
+export const WORKSPACE_PARTIAL_LAND_MEMBER_REASONS = [
+  "unlanded-branch-ahead",
+  "unlanded-base-unresolvable",
+  "unlanded-branch-absent",
+  "unproven-git-unreadable",
+  "unproven-no-base-commit",
+  "member-worktree-missing",
+] as const;
+export type WorkspacePartialLandMemberReason = (typeof WORKSPACE_PARTIAL_LAND_MEMBER_REASONS)[number];
+/** Bounded per-member reason projection for audit metadata; ids/enums only, never prose, paths, or SHAs. */
+const WORKSPACE_PARTIAL_LAND_MEMBER_REASON_CAP = 8;
+/*
+FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+Closed refusal vocabulary of the member-restore fence. A refusal is a NAMED condition an operator or
+a later sweep can act on — `fn task workspace-restore <id>` prints one verdict line per member and
+exits non-zero on any refusal. The motivating failure (SANE-399/SANE-484) was a reclaimed member
+checkout with no recovery owner: merge refused `workspace-member-worktree-missing:<member>`
+forever and no verb could supply it. `worktree-live` is a SKIP (the entry is healthy; the fence
+never touches it), the rest are refusals.
+*/
+export const WORKSPACE_MEMBER_RESTORE_REFUSAL_CODES = [
+  "task-not-workspace",
+  "no-member-entries",
+  "entry-missing",
+  "user-paused",
+  "acquire-lease-held",
+  "member-branch-absent",
+  "unsafe-worktree-path",
+  "worktree-live",
+  "git-failed",
+] as const;
+export type WorkspaceMemberRestoreRefusalCode = (typeof WORKSPACE_MEMBER_RESTORE_REFUSAL_CODES)[number];
+export interface WorkspaceMemberRestoreVerdict {
+  repoRelPath: string;
+  outcome: "restored" | "refused" | "skipped";
+  refusalCode?: WorkspaceMemberRestoreRefusalCode;
+  /** Present only on a restored verdict; the derived member path, for the operator's terminal output — never audit metadata. */
+  worktreePath?: string;
+}
+/*
 FNXC:VerdictlessFailedGate 2026-09-14-14:47 (RUFU-217, Step 5 / AC1):
 Terminal parks re-persist the merge-door refusal they hit: the stall-deadlock disposition writes
 `In-review stall deadlock: <code> — N identical in-review stall observations in one unchanged episode. <blocker>` and merge-retry
@@ -2907,6 +2967,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   */
   private workspacePartialLandDrops: Map<string, number> = new Map();
   private workspacePartialLandEvidenceDefers: Map<string, number> = new Map();
+  /*
+  FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2):
+  The named-refusal History sentence is written once per (card, reason signature) episode, not once
+  per sweep pass: a five-minute pass restating an unchanged classification is noise that buries the
+  fact the sentence exists to carry. The signature is the sorted member:code projection, so a member
+  whose reason CHANGES announces itself again; the map is candidate-scoped and cleared when a task
+  leaves the candidate set, mirroring the drop/defer counters above.
+  */
+  private workspacePartialLandNamedRefusals: Map<string, string> = new Map();
   /*
   FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451):
   A card authorized to deliver zero commits is permanently exempt from the partial-land parks, so the
@@ -4458,6 +4527,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       liveness, pending-owner, branch-evidence, and bounded-queue rules remain authoritative.
       */
       { name: "reconcile-workspace-partial-lands", fn: () => this.reconcileWorkspacePartialLands().then(() => undefined) },
+      /*
+      FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+      Startup twin of the member-restore pass. A reclaimed member checkout does not wait for the
+      maintenance cadence: the merge door refuses the card on it and the partial-land sweep names it
+      `member-worktree-missing`, so the restoration owner runs at boot beside the other workspace
+      reconcilers.
+      */
+      { name: "reconcile-workspace-member-worktree-restorations", fn: () => this.reconcileWorkspaceMemberWorktreeRestorations().then(() => undefined) },
       { name: "interrupted-merging", fn: () => this.recoverInterruptedMergingTasks().then(() => undefined) },
       { name: "wedged-active-merge", fn: () => this.recoverWedgedActiveMerge().then(() => undefined) },
       { name: "transient-merge-failures", fn: () => this.recoverTransientMergeFailures().then(() => undefined) },
@@ -6766,6 +6843,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "reconcile-workspace-partial-lands", fn: () => this.reconcileWorkspacePartialLands() },
           { name: "reclaim-phantom-workspace-land-leases", fn: () => this.reclaimPhantomWorkspaceLandLeases() },
           { name: "reconcile-orphaned-workspace-worktrees", fn: () => this.reconcileOrphanedWorkspaceWorktrees() },
+          /*
+          FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+          Steady-state twin beside the reclaim sweep it complements: reclaim retires orphaned member
+          checkouts, restore re-supplies the ones a review-lane card still needs. Same guards, same
+          fence as the operator verb `fn task workspace-restore <id>`.
+          */
+          { name: "reconcile-workspace-member-worktree-restorations", fn: () => this.reconcileWorkspaceMemberWorktreeRestorations() },
           // FNXC:PlanningEvacuation 2026-07-25-23:00: reclaim worktrees acquired at planning time by cards that never executed.
           { name: "reconcile-pre-execution-worktrees", fn: () => this.reconcilePreExecutionWorktrees() },
           { name: "recover-merged-review", fn: () => this.recoverMergedReviewTasks() },
@@ -20795,8 +20879,17 @@ durable record of "the automatic revival was spent here" stays distinguishable f
   FNXC:ReviewInputProof 2026-09-01-11:57:
   Reconciliation must recompute from the lock-held task inside `updateTaskAtomic`; a graph writer can
   publish a proof-bound approval or another gate after the preliminary read, and a stale array write
-  would discard that valid result. Re-check lane, user pause, workspace ownership, and session liveness
+  would discard that valid result. Re-check lane, user pause, and session liveness
   in the callback, then log and audit only a repair whose atomic mutation actually applied.
+
+  FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+  The blanket workspace veto (`workspaceWorktrees !== undefined` at all three sites) is GONE. A
+  workspace row is now judged per row by `evaluateWorkspaceCarrierVerdict` from durable row data:
+  a row bound to the current scope generation with full per-repository evidence is `proven` and is
+  never downgraded; an unbound, stale-bound, or evidence-less row is repaired exactly like a
+  singular proofless row, and the History reason names the repositories whose evidence is absent
+  instead of the sweep passing over the card in silence. The merge door keeps its descriptor-side
+  checks; this sweep and the graph's persistence seam consume the same predicate.
   */
   /*
   FNXC:WorkflowMergeRecovery 2026-09-20-19:38:
@@ -20894,14 +20987,15 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       };
 
       for (const candidate of candidates.values()) {
-        if (candidate.userPaused === true || candidate.workspaceWorktrees !== undefined || isSessionLive(candidate.id)) continue;
-        if (!candidate.workflowStepResults?.some((result) => resolveUnprovenReviewApproval(result, { workspace: false }))) continue;
+        if (candidate.userPaused === true || isSessionLive(candidate.id)) continue;
+        if (!candidate.workflowStepResults?.some((result) => resolveUnprovenReviewApproval(result, {
+          carrierVerdict: evaluateWorkspaceCarrierVerdict(candidate, result),
+        }))) continue;
 
         const fresh = await this.store.getTask(candidate.id);
         if (!fresh
           || !reviewColumns.has(fresh.column)
           || fresh.userPaused === true
-          || fresh.workspaceWorktrees !== undefined
           || isSessionLive(fresh.id)) continue;
 
         let repair: {
@@ -20916,16 +21010,33 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             repair = undefined;
             if (!reviewColumns.has(live.column)
               || live.userPaused === true
-              || live.workspaceWorktrees !== undefined
               || isSessionLive(live.id)) return null;
+
+            /*
+            FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+            The repair reason names the repositories whose durable review evidence is absent when the
+            card carries a scope carrier that cannot prove this row — the operator-facing refusal says
+            what is missing instead of the sweep resting on the bare word "workspace".
+            */
+            const repairReasonFor = (base: string): string => {
+              const scope = live.repositoryScope;
+              if (!scope) return base;
+              const evidence = scope.reviewEvidence ?? {};
+              const missing = (scope.repositories ?? []).filter((repository) => !evidence[repository]);
+              return missing.length
+                ? `${base} Workspace content proof absent for: ${missing.join(", ")}.`
+                : base;
+            };
 
             const repairedStepIds: string[] = [];
             let repairReason: string | undefined;
             const results = (live.workflowStepResults ?? []).map((result) => {
-              const resolution = resolveUnprovenReviewApproval(result, { workspace: false });
+              const resolution = resolveUnprovenReviewApproval(result, {
+                carrierVerdict: evaluateWorkspaceCarrierVerdict(live, result),
+              });
               if (!resolution) return result;
               repairedStepIds.push(result.workflowStepId);
-              repairReason ??= resolution.reason;
+              repairReason ??= repairReasonFor(resolution.reason);
               return resolution.downgraded;
             });
             if (repairedStepIds.length === 0 || !repairReason) return null;
@@ -25771,6 +25882,9 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       for (const taskId of [...this.zeroCommitLandParkNoticed]) {
         if (!candidateIds.has(taskId)) this.zeroCommitLandParkNoticed.delete(taskId);
       }
+      for (const taskId of [...this.workspacePartialLandNamedRefusals.keys()]) {
+        if (!candidateIds.has(taskId)) this.workspacePartialLandNamedRefusals.delete(taskId);
+      }
 
       if (candidates.length === 0) return 0;
 
@@ -25891,9 +26005,32 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           const unlandedRepos: string[] = [];
           const unrecoverableRepos: string[] = [];
           const evidenceUnavailableRepos: string[] = [];
+          /*
+          FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2):
+          Every member NOT credited by a proof arm gets exactly one fixed reason code here. The codes
+          ride the audit rows (bounded projection below) and one deduped History sentence per episode;
+          they never ride a park sentence prefix, so `isWorkspacePartialLandParkError` and the
+          zero-commit waiver keep matching byte-identically.
+          */
+          const memberReasons: Array<{ repo: string; code: WorkspacePartialLandMemberReason }> = [];
+          const nameMember = (repo: string, code: WorkspacePartialLandMemberReason): void => {
+            memberReasons.push({ repo, code });
+          };
           for (const repoRel of repoKeys) {
             const entry = workspaceWorktrees[repoRel];
             const repoRootDir = join(this.options.rootDir, repoRel);
+            /*
+            FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2, wired by Step 3):
+            A member whose acquired checkout is gone is a RECOVERY condition owned by the restore
+            fence (`fn task workspace-restore <id>` / reconcileWorkspaceMemberWorktreeRestorations),
+            not an unlanded premise. Naming it here is what lets the merge refusal
+            `workspace-member-worktree-missing:<member>` have an owner lane on the card itself.
+            The classification below stays independent: a missing checkout never blocks a landing
+            proof, it only adds the named recovery condition.
+            */
+            if (!entry.worktreePath || !existsSync(entry.worktreePath)) {
+              nameMember(repoRel, "member-worktree-missing");
+            }
             let integrationBranch: string;
             try {
               const baseResolution = await resolveWorkspaceRepoBaseBranch({
@@ -25922,6 +26059,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
               // Cannot resolve the sub-repo's integration branch → treat as retryable (re-enqueue
               // re-runs the same resolution and surfaces the real error there).
               unlandedRepos.push(repoRel);
+              nameMember(repoRel, "unlanded-base-unresolvable");
               continue;
             }
             /*
@@ -25930,7 +26068,8 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             branch-present retry path; FORK-A remains fail-closed when its branch is absent.
             */
             /* FNXC:Workspace 2026-08-15-07:05: Creation time bounds branch-gone trailer recovery against recycled task ids. */
-            if (await isRepoLanded(repoRootDir, integrationBranch, entry.landedSha, task.id, entry.branch, entry.revertBoundarySha, task.createdAt, this.projectNamespace())) {
+            /* FNXC:WorkspacePartialLandProof 2026-12-09-18:41 (RUFU-677 Step 1): the recorded base unlocks arm C, so a fast-forward-landed member is credited instead of re-enqueued. */
+            if (await isRepoLanded(repoRootDir, integrationBranch, entry.landedSha, task.id, entry.branch, entry.revertBoundarySha, task.createdAt, this.projectNamespace(), entry.baseCommitSha)) {
               landedRepos.push(repoRel);
               continue;
             }
@@ -25946,10 +26085,39 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
               : "absent";
             if (branchEvidence === "absent") {
               unrecoverableRepos.push(repoRel);
+              nameMember(repoRel, "unlanded-branch-absent");
             } else if (branchEvidence === "unknown") {
               evidenceUnavailableRepos.push(repoRel);
+              nameMember(repoRel, "unproven-git-unreadable");
             } else {
               unlandedRepos.push(repoRel);
+              /*
+              FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2):
+              A present-but-uncredited branch is the classic ahead shape; when the entry carries NO
+              recorded base, arm C is inert by design and the member can never be credited by
+              containment — that is the legacy-entry shape (SANE-532) and gets its own code so the
+              operator can tell "still to land" from "cannot be proven landed".
+              */
+              nameMember(repoRel, entry.baseCommitSha ? "unlanded-branch-ahead" : "unproven-no-base-commit");
+            }
+          }
+
+          /*
+          FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2):
+          One History sentence per (card, reason signature) episode. The sentence names each member
+          the sweep does not credit and its fixed code, so a repeating recovery decision is never
+          built on a premise the operator cannot read. A card whose every member is credited writes
+          nothing here.
+          */
+          if (memberReasons.length > 0) {
+            const signature = memberReasons.map((entry) => `${entry.repo}:${entry.code}`).sort().join(",");
+            if (this.workspacePartialLandNamedRefusals.get(task.id) !== signature) {
+              this.workspacePartialLandNamedRefusals.set(task.id, signature);
+              const clause = memberReasons.map((entry) => `${entry.repo} (${entry.code})`).join("; ");
+              await this.store.logEntry(
+                task.id,
+                `[workspace partial-land] members not credited: ${clause}. Each code is a fixed classification — the sweep credits a member only on recorded landing proof or guarded containment, and names every member it cannot credit.`,
+              ).catch(() => undefined);
             }
           }
 
@@ -26010,7 +26178,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
               await auditor.database({
                 type: "task:reconcile-workspace-partial-land",
                 target: task.id,
-                metadata: { taskId: task.id, landedRepos, unlandedRepos, failedRepos: unrecoverableRepos, evidenceUnavailableRepos, action: "park-failed", reason: "evidence-unavailable-exhausted" },
+                metadata: { taskId: task.id, landedRepos, unlandedRepos, failedRepos: unrecoverableRepos, evidenceUnavailableRepos, action: "park-failed", reason: "evidence-unavailable-exhausted", memberReasons: memberReasons.slice(0, WORKSPACE_PARTIAL_LAND_MEMBER_REASON_CAP) },
               }).catch(() => undefined);
               log.warn(`reconcileWorkspacePartialLands: parked ${task.id} failed after unavailable evidence (${evidenceUnavailableRepos.join(", ")})`);
               recovered++;
@@ -26046,7 +26214,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             await auditor.database({
               type: "task:reconcile-workspace-partial-land",
               target: task.id,
-              metadata: { taskId: task.id, landedRepos, unlandedRepos, failedRepos: unrecoverableRepos, action: "park-failed", reason: "branch-gone-and-unlanded" },
+              metadata: { taskId: task.id, landedRepos, unlandedRepos, failedRepos: unrecoverableRepos, action: "park-failed", reason: "branch-gone-and-unlanded", memberReasons: memberReasons.slice(0, WORKSPACE_PARTIAL_LAND_MEMBER_REASON_CAP) },
             }).catch(() => undefined);
             log.warn(`reconcileWorkspacePartialLands: parked ${task.id} failed (unrecoverable repos: ${unrecoverableRepos.join(", ")})`);
             recovered++;
@@ -26056,6 +26224,9 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           if (unlandedRepos.length === 0) {
             // Every acquired repo is already landed but the task was never finalized (the finalize
             // enqueue was dropped). Re-enqueue: landWorkspaceTask skips all repos and finalizes once.
+            // FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2): this is a STATED
+            // hand-off (reason "all-landed-not-finalized"), not a re-enqueue premised on unlanded
+            // work; memberReasons is empty on this path by construction.
             await this.enqueueWorkspaceMergeBounded(task, auditor, {
               landedRepos,
               unlandedRepos: [],
@@ -26072,6 +26243,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             landedRepos,
             unlandedRepos,
             reason: landedRepos.length > 0 ? "partial-land" : "zero-land",
+            memberReasons,
             recoverStallPark,
             successLog: `Workspace merge recovery scheduled: ${landedRepos.length} landed, ${unlandedRepos.length} pending`,
           });
@@ -26124,9 +26296,18 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   private async enqueueWorkspaceMergeBounded(
     task: Task,
     auditor: RunAuditor,
-    input: { landedRepos: string[]; unlandedRepos: string[]; reason: string; successLog: string; recoverStallPark?: boolean },
+    input: { landedRepos: string[]; unlandedRepos: string[]; reason: string; successLog: string; recoverStallPark?: boolean; memberReasons?: Array<{ repo: string; code: WorkspacePartialLandMemberReason }> },
   ): Promise<boolean> {
     const enqueueMerge = this.options.enqueueMerge;
+    /*
+    FNXC:WorkspacePartialLandProof 2026-12-09-19:05 (RUFU-677 Step 2): the bounded per-member reason
+    projection rides every scheduling row so a re-enqueue can never again be built on an unstated
+    premise. Metadata stays ids/fixed enums only; the ceiling/counter/charge arms below are untouched
+    (RUFU-770 owns them).
+    */
+    const memberReasonClause = input.memberReasons && input.memberReasons.length > 0
+      ? { memberReasons: input.memberReasons.slice(0, WORKSPACE_PARTIAL_LAND_MEMBER_REASON_CAP) }
+      : {};
     if (!enqueueMerge) {
       // Option not wired (standalone/tests with no queue) → graceful no-op; rely on next sweep.
       this.workspacePartialLandDrops.delete(task.id);
@@ -26134,7 +26315,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       await auditor.database({
         type: "task:reconcile-workspace-partial-land",
         target: task.id,
-        metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "re-enqueue-noop", reason: input.reason },
+        metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "re-enqueue-noop", reason: input.reason, ...memberReasonClause },
       }).catch(() => undefined);
       return false;
     }
@@ -26168,7 +26349,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       await auditor.database({
         type: "task:reconcile-workspace-partial-land",
         target: task.id,
-        metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "re-enqueue", reason: input.reason, parkCleared },
+        metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "re-enqueue", reason: input.reason, parkCleared, ...memberReasonClause },
       }).catch(() => undefined);
       return false;
     }
@@ -26191,14 +26372,14 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       await auditor.database({
         type: "task:reconcile-workspace-partial-land",
         target: task.id,
-        metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "park-failed", reason: "enqueue-starvation" },
+        metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "park-failed", reason: "enqueue-starvation", ...memberReasonClause },
       }).catch(() => undefined);
       return true;
     }
     await auditor.database({
       type: "task:reconcile-workspace-partial-land",
       target: task.id,
-      metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "re-enqueue-dropped", reason: input.reason, drops },
+      metadata: { taskId: task.id, landedRepos: input.landedRepos, unlandedRepos: input.unlandedRepos, failedRepos: [], action: "re-enqueue-dropped", reason: input.reason, drops, ...memberReasonClause },
     }).catch(() => undefined);
     return false;
   }
@@ -27121,7 +27302,8 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
                       resolution: baseResolution,
                       stage: "self-heal",
                     });
-                    safe = await isRepoLanded(repoRootDir, baseResolution.branch, entry.landedSha, task.id, branch, entry.revertBoundarySha, task.createdAt, this.projectNamespace());
+                    /* FNXC:WorkspacePartialLandProof 2026-12-09-18:41 (RUFU-677 Step 1): recorded base unlocks arm C here too; the count below stays as the explicit zero-diff fallback for entries without a resolvable branch. */
+                    safe = await isRepoLanded(repoRootDir, baseResolution.branch, entry.landedSha, task.id, branch, entry.revertBoundarySha, task.createdAt, this.projectNamespace(), entry.baseCommitSha);
                   }
                   if (!safe && entry.baseCommitSha) {
                     const count = await this.execWorkspaceTeardownGit(`git rev-list --count ${shellQuote(entry.baseCommitSha)}..${shellQuote(branch)}`, { cwd: repoRootDir, timeout: 120_000 });
@@ -27278,6 +27460,214 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       }
       return cleaned;
     } catch (err: unknown) { log.error(`reconcileOrphanedWorkspaceWorktrees sweep failed: ${err instanceof Error ? err.message : String(err)}`); return 0; }
+  }
+
+  /*
+  FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+  The owned restoration of a reclaimed member checkout. Measured motivation: SANE-399/SANE-484's
+  member worktree directories were gone, merge refused `workspace-member-worktree-missing:<member>`
+  forever, and no verb could supply the member — `reconcileOrphanedWorkspaceWorktrees` reclaims but
+  never restores, and the executor's re-acquire path is only reachable from executor preparation.
+
+  Contract:
+  - The existing `refs/heads/fusion/<id>` branch is ATTACHED, never recreated: the fence runs
+    `git worktree add <derived> <branch>` against the recorded branch ref and refuses
+    `member-branch-absent` when that ref cannot resolve. The card keeps the branch its work lives on.
+  - "Dead" is proved with `isRememberedWorkspaceWorktreeLive`, the SAME predicate acquisition uses;
+    a live member is skipped (`worktree-live`), never touched.
+  - Refusals are named (closed vocabulary above) and every refusal writes one bounded audit row;
+    the restored path and branch never enter audit metadata — they live on the task row and History.
+  - The durable workspace acquire lease (`repo:<repoRel>`) is claimed for the critical section and a
+    lease held by another owner refuses `acquire-lease-held` — the fence never races acquisition.
+  - Git and record work ONLY: no dependency bootstrap, no init commands, no column or status moves.
+  */
+  async restoreWorkspaceMemberWorktrees(
+    taskId: string,
+    opts: { source?: "sweep" | "manual" } = {},
+  ): Promise<WorkspaceMemberRestoreVerdict[]> {
+    const source = opts.source ?? "manual";
+    const emitRestoreAudit = async (
+      repoRelPath: string,
+      outcome: "restored" | "refused" | "skipped",
+      refusalCode?: WorkspaceMemberRestoreRefusalCode,
+    ): Promise<void> => {
+      await emitBoundedRunAudit(this.store, {
+        taskId,
+        agentId: source === "manual" ? "workspace-restore" : "self-healing",
+        runId: generateSyntheticRunId("workspace-member-restore", taskId),
+        domain: "git",
+        mutationType: "worktree:workspace-member-worktree-restored",
+        target: taskId,
+        metadata: {
+          taskId,
+          repoRelPath,
+          outcome,
+          ...(refusalCode ? { refusalCode } : {}),
+        },
+      }).catch(() => undefined);
+    };
+    const settings = await this.store.getSettings();
+    const task = await this.store.getTask(taskId).catch(() => undefined);
+    if (!task || !isWorkspaceTask(task)) {
+      await emitRestoreAudit("*", "refused", "task-not-workspace");
+      return [{ repoRelPath: "*", outcome: "refused", refusalCode: "task-not-workspace" }];
+    }
+    const entries = Object.entries(task.workspaceWorktrees ?? {}).sort(([left], [right]) => left.localeCompare(right));
+    if (entries.length === 0) {
+      await emitRestoreAudit("*", "refused", "no-member-entries");
+      return [{ repoRelPath: "*", outcome: "refused", refusalCode: "no-member-entries" }];
+    }
+    if (task.userPaused || task.paused) {
+      const verdicts = entries.map(([repoRel]) => ({ repoRelPath: repoRel, outcome: "refused" as const, refusalCode: "user-paused" as const }));
+      for (const verdict of verdicts) await emitRestoreAudit(verdict.repoRelPath, "refused", "user-paused");
+      return verdicts;
+    }
+    const canonical = (value: string): string => {
+      try { return realpathSync(value); } catch { return resolve(value); }
+    };
+    const taskWorktreeDir = resolveWorkspaceTaskWorktreeDir(this.options.rootDir, settings, task.id);
+    const canonicalRoot = canonical(this.options.rootDir);
+    const canonicalTaskDir = canonical(taskWorktreeDir);
+    const verdicts: WorkspaceMemberRestoreVerdict[] = [];
+    for (const [repoRel, entry] of entries) {
+      const refuse = async (code: WorkspaceMemberRestoreRefusalCode): Promise<void> => {
+        verdicts.push({ repoRelPath: repoRel, outcome: "refused", refusalCode: code });
+        await emitRestoreAudit(repoRel, "refused", code);
+        log.warn(`restoreWorkspaceMemberWorktrees: ${task.id}/${repoRel} refused (${code})`);
+      };
+      try {
+        if (!entry || !entry.worktreePath) { await refuse("entry-missing"); continue; }
+        const repoAbs = join(this.options.rootDir, repoRel);
+        /*
+        FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+        A live member is skipped with its named code — the fence restores dead checkouts only and
+        never disturbs a healthy one (the "live entry → don't touch" acceptance leg).
+        */
+        if (await isRememberedWorkspaceWorktreeLive(repoAbs, entry.worktreePath)) {
+          verdicts.push({ repoRelPath: repoRel, outcome: "skipped", refusalCode: "worktree-live" });
+          await emitRestoreAudit(repoRel, "skipped", "worktree-live");
+          continue;
+        }
+        /*
+        FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+        The derived path must be the same spelling worktree-acquisition writes and must NEVER resolve
+        to the enclosing root worktree or a member's source checkout (RUFU-537's rule, applied at the
+        creation seam instead of the deletion seam): a restore aimed at a shared repository would
+        attach the task branch inside somebody else's checkout.
+        */
+        const derived = resolveWorkspaceRepoWorktreePath(taskWorktreeDir, repoRel);
+        const canonicalDerived = canonical(derived);
+        if (canonicalDerived === canonical(repoAbs) || canonicalDerived === canonicalRoot || canonicalDerived === canonicalTaskDir) {
+          await refuse("unsafe-worktree-path");
+          continue;
+        }
+        /*
+        FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+        The branch ref is proved BEFORE the lease is claimed: `member-branch-absent` is the one
+        refusal whose remedy is the operator's (the branch is gone; nothing may recreate it).
+        */
+        if (!entry.branch) { await refuse("member-branch-absent"); continue; }
+        const refResolves = await execFileAsync("git", ["-C", repoAbs, "rev-parse", "--verify", `refs/heads/${entry.branch}`], { timeout: 30_000 })
+          .then(() => true)
+          .catch(() => false);
+        if (!refResolves) { await refuse("member-branch-absent"); continue; }
+        let lease: WorkspaceLeaseHandle | undefined;
+        const acquire = (this.store as Partial<TaskStore>).acquireWorkspaceLease;
+        if (typeof acquire === "function") {
+          try {
+            const claim = await acquire.call(this.store, {
+              leaseKey: `repo:${repoRel}`,
+              kind: "acquire",
+              owner: { taskId: task.id, nodeId: resolveEngineNodeId(), incarnationId: resolveEngineIncarnationId() },
+              leaseMs: 5 * 60_000,
+            });
+            if (claim.outcome === "conflict") { await refuse("acquire-lease-held"); continue; }
+            lease = claim.handle;
+          } catch {
+            // The database is authoritative; an unreadable lease never degrades to "no holder".
+            await refuse("acquire-lease-held");
+            continue;
+          }
+        }
+        try {
+          // `git worktree add` creates the leaf directory; the derived member path's parents
+          // (the task worktree dir) are created here, the same way acquisition pre-creates them.
+          mkdirSync(dirname(derived), { recursive: true });
+          await execFileAsync("git", ["-C", repoAbs, "worktree", "add", derived, entry.branch], { timeout: 120_000 });
+          /*
+          FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+          Post-creation identity proof: the new checkout must be its OWN top-level. If git answered
+          with the enclosing repository, the worktree just created is removed again (it was created by
+          this fence, so removal destroys nothing of anybody's) and the member refuses.
+          */
+          const toplevel = (await execFileAsync("git", ["-C", derived, "rev-parse", "--show-toplevel"], { timeout: 30_000 })).stdout.trim();
+          if (!await isSamePath(toplevel, derived)) {
+            await execFileAsync("git", ["-C", repoAbs, "worktree", "remove", "--force", derived], { timeout: 30_000 }).catch(() => undefined);
+            await refuse("unsafe-worktree-path");
+            continue;
+          }
+          await this.store.mergeWorkspaceWorktreeEntry(task.id, repoRel, { worktreePath: derived }, { requireExistingEntry: true });
+          verdicts.push({ repoRelPath: repoRel, outcome: "restored", worktreePath: derived });
+          await emitRestoreAudit(repoRel, "restored");
+          await this.store.logEntry(
+            task.id,
+            `[workspace member restore] ${repoRel}: member checkout restored at the derived member path; branch ${entry.branch} attached unchanged (no fresh branch, no new base).`,
+          ).catch(() => undefined);
+        } catch (err) {
+          log.warn(`restoreWorkspaceMemberWorktrees: ${task.id}/${repoRel} worktree add failed: ${err instanceof Error ? err.message : String(err)}`);
+          await refuse("git-failed");
+        } finally {
+          if (lease) {
+            const release = (this.store as Partial<TaskStore>).releaseWorkspaceLease;
+            if (typeof release === "function") await release.call(this.store, lease).catch(() => undefined);
+          }
+        }
+      } catch (err) {
+        log.warn(`restoreWorkspaceMemberWorktrees: ${task.id}/${repoRel} unexpected failure: ${err instanceof Error ? err.message : String(err)}`);
+        verdicts.push({ repoRelPath: repoRel, outcome: "refused", refusalCode: "git-failed" });
+      }
+    }
+    return verdicts;
+  }
+
+  /*
+  FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+  The owned sweep pass: review-lane workspace cards with at least one dead member checkout are
+  restored through the SAME fence the operator verb calls. Guards mirror the neighbouring workspace
+  sweeps (global/engine pause, pauses, task liveness, pending/active merge); every refusal is already
+  named by the fence itself, so this wrapper adds no second vocabulary.
+  */
+  async reconcileWorkspaceMemberWorktreeRestorations(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return 0;
+      const reviewColumns = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
+      const candidates = new Map<string, Task>();
+      for (const column of reviewColumns) {
+        for (const entry of await this.store.listTasks({ column, slim: true, excludeLog: true })) candidates.set(entry.id, entry);
+      }
+      let restored = 0;
+      for (const task of candidates.values()) {
+        try {
+          if (!isWorkspaceTask(task)) continue;
+          if (task.paused || task.userPaused) continue;
+          if (this.isWorkspaceTaskLive(task).live) continue;
+          if (await this.options.isMergePending?.(task.id) === true) continue;
+          if (this.options.getActiveMergeTaskId?.() === task.id) continue;
+          const hasDeadMember = Object.values(task.workspaceWorktrees ?? {})
+            .some((member) => !member.worktreePath || !existsSync(member.worktreePath));
+          if (!hasDeadMember) continue;
+          const verdicts = await this.restoreWorkspaceMemberWorktrees(task.id, { source: "sweep" });
+          restored += verdicts.filter((verdict) => verdict.outcome === "restored").length;
+        } catch (err) {
+          log.warn(`reconcileWorkspaceMemberWorktreeRestorations: ${task.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      return restored;
+    } catch (err: unknown) {
+      log.error(`reconcileWorkspaceMemberWorktreeRestorations sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+      return 0;
+    }
   }
 
 

@@ -100,7 +100,7 @@ describe("isVerdictLessFailedGateRow", () => {
       verdict: "APPROVE" as const,
       reviewKind: "code" as const,
     };
-    const downgraded = resolveUnprovenReviewApproval(approval, { workspace: false })!.downgraded;
+    const downgraded = resolveUnprovenReviewApproval(approval, { carrierVerdict: "not-workspace" })!.downgraded;
     expect(isVerdictLessFailedGateRow(downgraded)).toBe(true);
   });
 });

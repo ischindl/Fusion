@@ -2160,6 +2160,17 @@ export {
   type WorkflowDriftParkClearEpisode,
 } from "./tasks/workflow-drift-park.js";
 /*
+FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
+Mirrored from the main barrel on purpose: the gate lane builds `@fusion/core` from `index.gate.ts`, so an
+export that exists only in the main barrel resolves to `undefined` here. The engine producer
+(`executor/handle-graph-failure.ts`) and the core closure-discharge matcher must resolve the SAME
+literal, and the engine lane is gate-covered.
+*/
+export {
+  REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX,
+  isReviewGateRemediationUnscheduledParkError,
+} from "./tasks/review-gate-park.js";
+/*
 FNXC:ApprovalDestroyingRetry 2026-11-14-01:35 (RUFU-599 reproduction 4):
 Exported from both barrels: the gate lane builds `@fusion/core` from `index.gate.ts`, and an export that only
 exists in the main barrel resolves to `undefined` there (the U3 `classifyReviewLease` shape). The refusal is
@@ -2531,6 +2542,7 @@ export {
   evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
+  evaluateWorkspaceCarrierVerdict,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
 } from "./merge/pre-merge-approval.js";
 /*
@@ -2620,7 +2632,7 @@ export {
 export type { PostMergeCiRepositoryResolution, PostMergeCiRepositorySettings, PostMergePublishTargetFacts } from "./workflows/post-merge-ci-repository.js";
 export type { WorkflowNodeCiRepositoryConfig } from "./workflows/workflow-ir-types.js";
 export type { PostMergeEvidenceProvider, PostMergeEvidenceSource, PostMergeEvidenceReason, PostMergeEvidenceContract, PostMergeRepoFacts, DeclaredPostMergeEvidence } from "./merge/post-merge-evidence-contract.js";
-export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject } from "./merge/pre-merge-approval.js";
+export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject, WorkspaceCarrierVerdict } from "./merge/pre-merge-approval.js";
 
 /*
 FNXC:MergeLaneDecline 2026-11-24-19:41 (RUFU-604):

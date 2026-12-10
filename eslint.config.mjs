@@ -285,18 +285,26 @@ export default tseslint.config(
       ".git/**",
       // Logs
       "*.log",
-      // Test files — ignored for all packages EXCEPT dashboard.
-      // Dashboard test files are intentionally NOT ignored so that the
-      // no-restricted-syntax rule further down can lint them. The
-      // "DASHBOARD TEST FILES — relaxed rules" block compensates by turning off
-      // the strict production rules that legitimately fire in test code.
+      // Test files — ignored for all packages EXCEPT dashboard and engine.
+      // Dashboard and engine test files are intentionally NOT ignored so that
+      // the no-restricted-syntax rule further down can lint them. The
+      // "DASHBOARD TEST FILES — relaxed rules" and "ENGINE TEST FILES — relaxed
+      // rules" blocks compensate by turning off the strict production rules
+      // that legitimately fire in test code.
       //
-      // Extglob "!(dashboard)" requires ESLint ≥ 9 / minimatch ≥ 9 (both in use).
-      "packages/!(dashboard)/**/*.test.ts",
-      "packages/!(dashboard)/**/*.test.tsx",
-      "packages/!(dashboard)/**/*.spec.ts",
-      "packages/!(dashboard)/**/*.spec.tsx",
-      "packages/!(dashboard)/**/__tests__/**",
+      // RUFU-831: engine joined dashboard here. Before this narrowing every
+      // engine test file answered "File ignored because of a matching ignore
+      // pattern" to the blocking Lint check, so a lint rule that would catch a
+      // real defect in a test never ran there. The whole-tree test-file
+      // TYPECHECK program is owned by RUFU-825 and is deliberately not
+      // duplicated in this file; this card owns the ESLint surface only.
+      //
+      // Extglob "!(dashboard|engine)" requires ESLint ≥ 9 / minimatch ≥ 9 (both in use).
+      "packages/!(dashboard|engine)/**/*.test.ts",
+      "packages/!(dashboard|engine)/**/*.test.tsx",
+      "packages/!(dashboard|engine)/**/*.spec.ts",
+      "packages/!(dashboard|engine)/**/*.spec.tsx",
+      "packages/!(dashboard|engine)/**/__tests__/**",
       "plugins/**/*.test.ts",
       "plugins/**/*.test.tsx",
       "plugins/**/*.spec.ts",
@@ -695,6 +703,56 @@ export default tseslint.config(
             "and direct reads silently miss them.",
         },
       ],
+    },
+  },
+
+  /*
+  FNXC:EngineTestLintCoverage 2026-12-08-17:46 (RUFU-831):
+  Engine test files joined the linted set (the global ignore globs above were narrowed to
+  packages/!(dashboard|engine)). This block mirrors the DASHBOARD TEST FILES relaxed block so the
+  strict production rules do not fire on ordinary test idiom. Two deliberate differences:
+  1. It does NOT turn off `no-restricted-syntax` - the PROCESS SUPERVISION block further down
+     must keep the `nohup` ban and `fusion/no-unsafe-detached-spawn` armed for engine tests
+     (copying the dashboard block verbatim would delete that ban here).
+  2. It is the only relaxation surface for engine tests: the blocking gate validator
+     scripts/check-engine-test-lint-coverage.mjs proves engine test paths are not ignored and
+     that defect-shaped rules (no-case-declarations, no-fallthrough) still report there.
+  */
+  {
+    files: [
+      "packages/engine/**/*.test.ts",
+      "packages/engine/**/*.test.tsx",
+      "packages/engine/**/*.spec.ts",
+      "packages/engine/**/*.spec.tsx",
+      "packages/engine/**/__tests__/**/*.ts",
+      "packages/engine/**/__tests__/**/*.tsx",
+    ],
+    plugins: {
+      "@typescript-eslint": tseslint.plugin,
+    },
+    languageOptions: {
+      parser: tseslint.parser,
+      parserOptions: {
+        ecmaVersion: "latest",
+        sourceType: "module",
+      },
+    },
+    rules: {
+      // Tests commonly use `any` for mock types, spy return values, etc.
+      "@typescript-eslint/no-explicit-any": "off",
+      // Tests commonly have intentionally unused vars (destructured render results, etc.)
+      "@typescript-eslint/no-unused-vars": "off",
+      "no-unused-vars": "off",
+      // Tests sometimes need mutable bindings for reassigning mocks
+      "prefer-const": "off",
+      // Tests commonly have regex-heavy string matching with escapes
+      "no-useless-escape": "off",
+      // Tests may use function types for mock signatures
+      "@typescript-eslint/no-unsafe-function-type": "off",
+      // Tests sometimes use require() for dynamic fixture loading
+      "@typescript-eslint/no-require-imports": "off",
+      // Tests sometimes use expression-only statements for side-effect verification
+      "@typescript-eslint/no-unused-expressions": "off",
     },
   },
 

@@ -29,6 +29,8 @@ import {
   TransitionRejectionError,
   WORKFLOW_DRIFT_PARK_MESSAGE,
   isWorkflowDriftParkError,
+  /* FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405): the producer writes the core-owned literal; the closure-discharge matcher in `merge/task-merge.ts` consumes the same export, so neither side can re-type the sentence into drift. */
+  REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX,
 } from "@fusion/core";
 import {
   BRANCH_WRITE_PROVENANCE_FAILURE_VALUE,
@@ -2223,7 +2225,7 @@ export async function handleGraphFailure(
             retainedRefusal: failedPreMergeStep.remediationRefusedReason,
             producerInvoked: remediationProducerInvoked,
           });
-          const blockedMessage = `REVIEW_GATE_REMEDIATION_UNSCHEDULED: Workflow graph run ended in '${live.column}' with failed pre-merge step '${stepName}' still blocking merge — ${decline.clause}`;
+          const blockedMessage = `${REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX} Workflow graph run ended in '${live.column}' with failed pre-merge step '${stepName}' still blocking merge — ${decline.clause}`;
           executorLog.warn(`${task.id}: ${blockedMessage} (cause=${decline.cause})`);
           const remedy = isWorktreeAcquisitionFailure(failedPreMergeStep)
             ? await worktreeAcquisitionRemedy(deps, live)

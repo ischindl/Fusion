@@ -167,3 +167,45 @@ describe("refusal sentences name a remedy that is not 'close it again'", () => {
     expect(describeOutsideWorkflowClosureRefusal(code, { taskId: "RUFU-1144" })).toContain(fragment);
   });
 });
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-10-11:55 (RUFU-1405, measured refusal):
+An absent recorded directory used to be the end of the measurement. On this deployment every card
+executed on a slave node records a worktree path that never existed on THIS host, so every such card
+was born uncloseable — `leg-absent` refused the operator's closure order with no probe able to answer.
+The caller may now prove the leg's delivery from the branch ref the shared repository still carries;
+these cases pin the classifier's half: a proven absence reads `already-landed`, an unproven absence
+keeps refusing byte-for-byte.
+*/
+describe("classifyClosureLeg — an absent leg proven from the branch ref (RUFU-1405)", () => {
+  it("proves already-landed when the caller proved containment", () => {
+    expect(classifyClosureLeg(leg({ directoryPresent: false, branchRefProof: "contained", basis: "refs/heads/main" }))).toBe("already-landed");
+  });
+
+  it("proves already-landed for bounded patch-equivalence", () => {
+    expect(classifyClosureLeg(leg({ directoryPresent: false, branchRefProof: "patch-equivalent", basis: "refs/heads/main" }))).toBe("already-landed");
+  });
+
+  it("refuses leg-absent when the branch proof could not be made", () => {
+    expect(classifyClosureLeg(leg({ directoryPresent: false, branchRefProof: null }))).toBe("leg-absent");
+  });
+
+  it("refuses leg-absent when no branch proof was attempted", () => {
+    expect(classifyClosureLeg(leg({ directoryPresent: false }))).toBe("leg-absent");
+  });
+
+  it("records the proving verdict and basis through the full proof evaluation", () => {
+    const result = evaluateOutsideWorkflowClosureProof({
+      legs: [leg({ directoryPresent: false, branchRefProof: "patch-equivalent", basis: "refs/heads/main" })],
+    });
+    expect(result.refuse).toBe(false);
+    expect(result.refuse === false && result.proof[0]).toEqual({ surface: "worktree", verdict: "already-landed", basis: "refs/heads/main" });
+  });
+
+  it("lets a proving absence never outrank a real refusal elsewhere in the proof", () => {
+    const result = evaluateOutsideWorkflowClosureProof({
+      legs: [leg({ directoryPresent: false, branchRefProof: "contained", basis: "refs/heads/main" }), leg({ content: { state: "deliverable", modifiedCount: 1, untrackedCount: 0 } })],
+    });
+    expect(result.refuse && result.code).toBe("checkout-dirty");
+  });
+});

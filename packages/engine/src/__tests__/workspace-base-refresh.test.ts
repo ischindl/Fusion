@@ -127,7 +127,7 @@ describeIfGit("workspace base refresh", { timeout: 60_000 }, () => {
     fixture = await createWorkspaceFixture(["repo-a", "repo-b"]);
     const { store, current, logs } = makeStore(makeTask("FN-273-dirty"));
     const initial = await acquire(fixture, store, current());
-    const initialRepoA = initial.task.workspaceWorktrees?.["repo-a"]!;
+    const initialRepoA = initial.task.workspaceWorktrees!["repo-a"];
     const advancedRepoB = advanceIntegrationTip(fixture, "repo-b", "# repo-b C1\n");
     advanceIntegrationTip(fixture, "repo-a", "# repo-a C1\n");
     writeFileSync(join(initialRepoA.worktreePath, "dirty.txt"), "keep local edits\n", "utf8");
@@ -157,14 +157,14 @@ describeIfGit("workspace base refresh", { timeout: 60_000 }, () => {
     fixture = await createWorkspaceFixture(["repo-a"]);
     const { store, current } = makeStore(makeTask("FN-273-own-commit"));
     const initial = await acquire(fixture, store, current());
-    const entry = initial.task.workspaceWorktrees?.["repo-a"]!;
+    const entry = initial.task.workspaceWorktrees!["repo-a"];
     writeFileSync(join(entry.worktreePath, "implementation.ts"), "export const taskCommit = true;\n", "utf8");
     git(entry.worktreePath, "add implementation.ts && git commit -m task-commit");
     const taskCommit = git(entry.worktreePath, "rev-parse HEAD");
     const base = advanceIntegrationTip(fixture, "repo-a", "# repo-a C1\n");
 
     const refreshed = await acquire(fixture, store, current(), true);
-    const refreshedEntry = refreshed.task.workspaceWorktrees?.["repo-a"]!;
+    const refreshedEntry = refreshed.task.workspaceWorktrees!["repo-a"];
     const rebasedHead = git(refreshedEntry.worktreePath, "rev-parse HEAD");
 
     expect(rebasedHead).not.toBe(taskCommit);
@@ -177,7 +177,7 @@ describeIfGit("workspace base refresh", { timeout: 60_000 }, () => {
     fixture = await createWorkspaceFixture(["repo-a"]);
     const { store, current, logs } = makeStore(makeTask("FN-273-conflict"));
     const initial = await acquire(fixture, store, current());
-    const entry = initial.task.workspaceWorktrees?.["repo-a"]!;
+    const entry = initial.task.workspaceWorktrees!["repo-a"];
     const originalBase = entry.baseCommitSha;
     writeFileSync(join(entry.worktreePath, "README.md"), "# task-side\n", "utf8");
     git(entry.worktreePath, "add README.md && git commit -m task-side");
@@ -223,14 +223,14 @@ describeIfGit("workspace base refresh", { timeout: 60_000 }, () => {
     fixture = await createWorkspaceFixture(["repo-a", "repo-b"]);
     const { store, current } = makeStore(makeTask("FN-273-landed"));
     const initial = await acquire(fixture, store, current());
-    const landedSha = initial.task.workspaceWorktrees?.["repo-a"]?.baseCommitSha!;
+    const landedSha = initial.task.workspaceWorktrees!["repo-a"]!.baseCommitSha!;
     await store.mergeWorkspaceWorktreeEntry("FN-273-landed", "repo-a", { landedSha }, { requireExistingEntry: true });
     const bases = Object.fromEntries(fixture.repos.map((repo) => [repo, advanceIntegrationTip(fixture, repo, `# ${repo} C1\n`)]));
 
     const refreshed = await acquire(fixture, store, current(), true);
 
     for (const repo of fixture.repos) {
-      const entry = refreshed.task.workspaceWorktrees?.[repo]!;
+      const entry = refreshed.task.workspaceWorktrees![repo];
       expect(git(entry.worktreePath, "rev-parse HEAD")).toBe(bases[repo]);
       expect(entry.baseCommitSha).toBe(bases[repo]);
     }
@@ -241,7 +241,7 @@ describeIfGit("workspace base refresh", { timeout: 60_000 }, () => {
     fixture = await createWorkspaceFixture(["repo-a"]);
     const { store, current } = makeStore(makeTask("FN-273-recorded-base"));
     const initial = await acquire(fixture, store, current());
-    const c0 = initial.task.workspaceWorktrees?.["repo-a"]?.baseCommitSha!;
+    const c0 = initial.task.workspaceWorktrees!["repo-a"]!.baseCommitSha!;
     const c1 = advanceIntegrationTip(fixture, "repo-a", "# repo-a C1\n");
     fixture.git("repo-a", `git branch release-base ${c0}`);
     await store.mergeWorkspaceWorktreeEntry("FN-273-recorded-base", "repo-a", { baseBranch: "release-base" }, { requireExistingEntry: true });
@@ -282,7 +282,7 @@ describeIfGit("workspace base refresh", { timeout: 60_000 }, () => {
     fixture = await createWorkspaceFixture(["repo-a"]);
     const { store, current } = makeStore(makeTask("FN-273-worktrunk"));
     const initial = await acquire(fixture, store, current());
-    const entry = initial.task.workspaceWorktrees?.["repo-a"]!;
+    const entry = initial.task.workspaceWorktrees!["repo-a"];
     const c0 = entry.baseCommitSha!;
     advanceIntegrationTip(fixture, "repo-a", "# repo-a C1\n");
     await persistWorktreeBackendKind(entry.worktreePath, "worktrunk");

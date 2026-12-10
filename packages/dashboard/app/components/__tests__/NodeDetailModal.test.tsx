@@ -1,9 +1,31 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { NodeDetailModal } from "../NodeDetailModal";
 import { assertModalGeometryRecoveryAndSheetContracts, assertRenderedModalTouchGeometry } from "./floatingWindowMigration.test-helpers";
 import { expectStableTyping } from "./typingStability.test-helpers";
-import type { DockerNodeConfig, ManagedDockerNodeInfo, NodeInfo, ProjectInfo } from "../../api";
+import { fetchRemoteNodeMetrics, fetchRemoteNodeAgents } from "../../api-node";
+import type { Agent, DockerNodeConfig, ManagedDockerNodeInfo, NodeInfo, ProjectInfo } from "../../api";
+
+/*
+FNXC:NodeRuntimePanel 2026-12-10-10:05:
+The runtime section fetches through api-node on open; every pre-existing test in this
+file renders a remote node, so the module is mocked with resolved defaults for the whole
+file. The dedicated describe below overrides them per case.
+*/
+vi.mock("../../api-node", () => ({
+  fetchRemoteNodeMetrics: vi.fn(),
+  fetchRemoteNodeAgents: vi.fn(),
+}));
+
+const mockFetchMetrics = vi.mocked(fetchRemoteNodeMetrics);
+const mockFetchAgents = vi.mocked(fetchRemoteNodeAgents);
+
+beforeEach(() => {
+  mockFetchMetrics.mockReset();
+  mockFetchAgents.mockReset();
+  mockFetchMetrics.mockResolvedValue({ inFlightTasks: 0, activeAgents: 0, lastActivityAt: "2026-12-10T09:00:00.000Z" });
+  mockFetchAgents.mockResolvedValue([]);
+});
 
 vi.mock("lucide-react", () => ({
   Activity: () => <span>activity</span>,
@@ -53,6 +75,21 @@ function makeDockerNode(overrides: Partial<ManagedDockerNodeInfo> = {}): Managed
     resourceSizing: { cpuLimit: "2", memoryLimit: "4GB" },
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeAgent(overrides: Partial<Agent> = {}): Agent {
+  return {
+    id: "agent-worker",
+    name: "Worker Agent",
+    roles: ["executor"],
+    role: "executor",
+    state: "running",
+    taskId: "RUFU-1140",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    metadata: {},
     ...overrides,
   };
 }
@@ -228,5 +265,65 @@ describe("NodeDetailModal floating geometry", () => {
     render(<NodeDetailModal {...baseProps} />);
     assertRenderedModalTouchGeometry("node-detail", screen.getByText("Node Details").closest(".modal-header") as HTMLElement);
     assertModalGeometryRecoveryAndSheetContracts("node-detail", () => render(<NodeDetailModal {...baseProps} />));
+  });
+});
+
+/*
+FNXC:NodeRuntimePanel 2026-12-10-10:05:
+The panel's contract: (1) a remote node fetches metrics + roster on open through
+api-node with the assigned project id; (2) one half's failure never erases the
+other (allSettled); (3) a local node renders no section and fetches nothing (the
+wildcard proxy refuses local nodes); (4) the refresh button re-fetches on demand.
+*/
+describe("NodeDetailModal node runtime section", () => {
+  const runtimeProject = {
+    id: "proj-1",
+    name: "Fusion",
+    nodeMappings: [{ nodeId: "node-1", path: "/workspace", available: true }],
+  } as unknown as ProjectInfo;
+
+  it("fetches metrics and roster on open and renders node-local values", async () => {
+    mockFetchMetrics.mockResolvedValue({ inFlightTasks: 2, activeAgents: 1, lastActivityAt: "2026-12-10T09:00:00.000Z", memoryBytes: 1048576 });
+    mockFetchAgents.mockResolvedValue([makeAgent(), makeAgent({ id: "agent-idle", name: "Idle Agent", state: "idle", taskId: undefined })]);
+
+    render(<NodeDetailModal {...baseProps} projects={[runtimeProject]} />);
+
+    await waitFor(() => expect(mockFetchMetrics).toHaveBeenCalledWith("node-1", "proj-1"));
+    expect(mockFetchAgents).toHaveBeenCalledWith("node-1", "proj-1");
+    expect(screen.getByText("Node Runtime (live)")).toBeInTheDocument();
+    expect(screen.getByTestId("node-runtime-inflight")).toHaveTextContent("2");
+    expect(screen.getByTestId("node-runtime-active")).toHaveTextContent("1");
+    expect(screen.getByTestId("node-runtime-state-agent-worker")).toHaveTextContent("running");
+    expect(screen.getByText("RUFU-1140")).toBeInTheDocument();
+    // idle agents are not roster noise: only running/paused/error are listed
+    expect(screen.queryByText("Idle Agent")).not.toBeInTheDocument();
+  });
+
+  it("shows the metrics error but still renders the roster when metrics fail", async () => {
+    mockFetchMetrics.mockRejectedValue(new Error("No engine is running for this project"));
+    mockFetchAgents.mockResolvedValue([makeAgent()]);
+
+    render(<NodeDetailModal {...baseProps} />);
+
+    expect(await screen.findByText("No engine is running for this project")).toBeInTheDocument();
+    // roster row identity: the name span concatenates role/state/task, so assert the state cell
+    expect(screen.getByTestId("node-runtime-state-agent-worker")).toBeInTheDocument();
+    expect(screen.queryByTestId("node-runtime-inflight")).not.toBeInTheDocument();
+  });
+
+  it("renders no runtime section and fetches nothing for a local node", async () => {
+    render(<NodeDetailModal {...baseProps} node={makeNode({ type: "local", url: undefined })} />);
+
+    expect(screen.queryByText("Node Runtime (live)")).not.toBeInTheDocument();
+    expect(mockFetchMetrics).not.toHaveBeenCalled();
+    expect(mockFetchAgents).not.toHaveBeenCalled();
+  });
+
+  it("refetches on demand from the refresh button", async () => {
+    render(<NodeDetailModal {...baseProps} />);
+
+    await waitFor(() => expect(mockFetchMetrics).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: /refresh node runtime/i }));
+    await waitFor(() => expect(mockFetchMetrics).toHaveBeenCalledTimes(2));
   });
 });

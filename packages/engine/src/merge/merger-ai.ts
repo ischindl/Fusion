@@ -4133,6 +4133,8 @@ export async function landWorkspaceTask(
     FNXC:Workspace 2026-08-15-07:05:
     Supply task creation time so a missing workspace branch cannot let a recycled historical
     trailer prove this repo landed and skip its current work.
+    FNXC:WorkspacePartialLandProof 2026-12-09-18:41 (RUFU-677 Step 1): pass the recorded base so
+    arm C can credit a fast-forward-landed member (contained tip with its own commits over base).
     */
     const provenLandedSha = await findProvenLandedCommit(
       repoRootDir,
@@ -4143,6 +4145,7 @@ export async function landWorkspaceTask(
       entry.revertBoundarySha,
       task.createdAt,
       resolveProjectNamespace(store),
+      entry.baseCommitSha,
     );
     if (provenLandedSha) {
       /*

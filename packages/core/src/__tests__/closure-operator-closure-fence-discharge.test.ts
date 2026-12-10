@@ -66,6 +66,8 @@ interface Script {
   humanMergeApprovalEnabled?: boolean;
   /** A fence whose code is NOT OPERATOR_CLOSE_REQUIRED is not this arm's disposition. */
   fence?: false | "other-code";
+  /** Column override: the RUFU-1405 shape parks the card in a review lane, where the crossing runs the merge blocker. */
+  column?: string;
 }
 
 function buildTask(script: Script = {}): Task {
@@ -73,7 +75,7 @@ function buildTask(script: Script = {}): Task {
   return {
     id: CARD,
     title: "Stale-content merge park loses its recovery lane",
-    column: "in-progress",
+    column: script.column ?? "in-progress",
     dependencies: [],
     steps: [],
     currentStep: 12,
@@ -98,7 +100,14 @@ function buildStore(script: Script = {}, disposition: AgentPermissionPolicyDispo
     move?: { toColumn: string; options?: Record<string, unknown> };
     updates: Array<Record<string, unknown>>;
     history: string[];
-  } = { updates: [], history: [] };
+    /**
+     * FNXC:OutsideWorkflowClosure 2026-12-10-11:04 (RUFU-1405):
+     * Operation order, so a test can assert the fence pre-clear lands BEFORE the crossing — the
+     * production ordering rule (RUFU-1139): a freeze cleared after the move is a freeze the move
+     * never saw.
+     */
+    ops: string[];
+  } = { updates: [], history: [], ops: [] };
   let current = buildTask(script);
   const store = {
     asyncLayer: { db: {}, projectId: "proj_runfusion" },
@@ -106,7 +115,22 @@ function buildStore(script: Script = {}, disposition: AgentPermissionPolicyDispo
       return current;
     },
     async moveTask(_id: string, toColumn: string, options?: Record<string, unknown>) {
+      writes.ops.push("move");
       writes.move = { toColumn, options };
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-10-11:04 (RUFU-1405):
+      The move's refusal is read from the ROW IT IS ABOUT TO MUTATE — production enforces this on
+      review→done transitions through `getTaskMergeBlocker`, which reads `paused` first
+      (task-merge.ts:867 `return "task is paused"`). The stub enforces the same read at every shape,
+      because the invariant under test is "a discharged fence is off the row BEFORE the move seam
+      reads it", not "the merge blocker happens to run". Measured failure this pins: RUFU-1405
+      (in-review, operator-closure park, resolved carry) crossed into `Cannot move RUFU-1405 to
+      'done': task is paused` while RUFU-899 (todo→done, same park) crossed fine — the check is
+      confined to review→done, which is why the ordering bug survived two prior landings.
+      */
+      if (current.paused === true) {
+        throw new Error(`Cannot move ${_id} to '${toColumn}': task is paused`);
+      }
       current = {
         ...current,
         column: toColumn,
@@ -115,9 +139,22 @@ function buildStore(script: Script = {}, disposition: AgentPermissionPolicyDispo
       return current;
     },
     async updateTask(_id: string, updates: Record<string, unknown>) {
+      writes.ops.push("update");
       writes.updates.push(updates);
       const patch = (updates as { sourceMetadataPatch?: Record<string, unknown> }).sourceMetadataPatch ?? {};
       current = { ...current, sourceMetadata: { ...(current.sourceMetadata ?? {}), ...patch } };
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-10-11:04 (RUFU-1405):
+      A faithful store simulation applies the SCALAR fields too, not just the sourceMetadata patch:
+      the clear patches (`paused: false`, `externalBlock: null`, `status: null`, ...) are exactly what
+      the strict moveTask stub above reads back. Merging only the metadata patch would let a test
+      pass while the row the move sees is still parked — the half-simulation that hid this bug.
+      */
+      for (const key of ["externalBlock", "paused", "pausedReason", "pausedByAgentId", "status", "error"] as const) {
+        if (key in updates) {
+          current = { ...current, [key]: updates[key] ?? undefined } as Task;
+        }
+      }
       return current;
     },
     async logEntryOnce(_id: string, input: { action: string }) {
@@ -209,6 +246,41 @@ describe("closeTaskOutsideWorkflow - an operator-closure park answers a human de
     expect(result.closed).toBe(true);
     expect(writes.history.join("\n")).toContain(`authorization: operator chat message ${CHAT_MESSAGE_ID}`);
     expect(writes.updates.some((patch) => patch.externalBlock === null)).toBe(true);
+  });
+
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-10-11:04 (RUFU-1405):
+  The measured failure, pinned as the regression. The card parks in a REVIEW lane (the shape
+  `fn_task_park_for_operator` writes from an in-review card): the crossing runs the merge blocker,
+  which reads `paused` first, and the fence clears used to run only AFTER the move — so the carry
+  resolved, the pause gate discharged, and moveTask still threw `task is paused` with no audit row.
+  The fix pre-clears the fence before the crossing; this test asserts the ORDER, not just the
+  outcome: the clearing update is recorded before the move, and the move sees an unparked row.
+  */
+  it("pre-clears the operator-closure fence before crossing from a review lane (RUFU-1405 shape)", async () => {
+    approvalGetter.mockReset().mockResolvedValue(null);
+    carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
+    const { store, writes } = buildStore({ column: "in-review" });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorChatMessageId: CHAT_MESSAGE_ID }));
+
+    expect(result.closed).toBe(true);
+    expect(writes.move?.toColumn).toBe("done");
+    // Ordering is the contract: the fence comes off the row BEFORE the move seam reads it.
+    const clearOp = writes.ops.indexOf("update");
+    const moveOp = writes.ops.indexOf("move");
+    expect(clearOp).toBeGreaterThanOrEqual(0);
+    expect(moveOp).toBeGreaterThan(clearOp);
+    // The pre-clear is the operator-closure patch itself, wholly (RUFU-648: fence plus every mirror).
+    expect(writes.updates[clearOp]).toMatchObject({
+      externalBlock: null,
+      paused: false,
+      pausedReason: null,
+      pausedByAgentId: null,
+      status: null,
+      error: null,
+    });
+    expect(writes.history.join("\n")).toContain("discharged this card's own OPERATOR_CLOSE_REQUIRED park");
   });
 
   it("refuses when the only human proof is a comment: authorship is not an order", async () => {

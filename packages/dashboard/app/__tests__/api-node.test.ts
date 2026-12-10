@@ -11,6 +11,8 @@ import {
   syncNodeAuth,
   fetchNodeProjectPathMappings,
   persistNodeProjectPathMappings,
+  fetchRemoteNodeMetrics,
+  fetchRemoteNodeAgents,
 } from "../api-node";
 import * as apiModule from "../api";
 
@@ -471,5 +473,52 @@ describe("api-node", () => {
 
       await expect(syncNodeAuth("node_abc")).rejects.toThrow("Auth sync failed");
     });
+  });
+});
+
+/*
+FNXC:NodeRuntimePanel 2026-12-10-10:05:
+The runtime fetchers must go through `api()` on the WILDCARD proxy path, not
+`proxyApi`: withNodeId strips a leading /api, which would ask the remote node
+for /metrics instead of /api/metrics. These tests pin the exact wire path.
+*/
+describe("api-node runtime fetchers", () => {
+  beforeEach(() => {
+    mockApi.mockReset();
+  });
+
+  it("fetchRemoteNodeMetrics calls api on the wildcard proxy path with the remote /api prefix", async () => {
+    const metrics = { inFlightTasks: 2, activeAgents: 3, lastActivityAt: "2026-12-10T09:00:00.000Z", memoryBytes: 1048576 };
+    mockApi.mockResolvedValueOnce(metrics);
+
+    const result = await fetchRemoteNodeMetrics("node_abc");
+
+    expect(mockApi).toHaveBeenCalledTimes(1);
+    expect(mockApi).toHaveBeenCalledWith("/proxy/node_abc/api/metrics");
+    expect(result).toEqual(metrics);
+  });
+
+  it("fetchRemoteNodeMetrics passes projectId as a query parameter", async () => {
+    mockApi.mockResolvedValueOnce({ inFlightTasks: 0, activeAgents: 0, lastActivityAt: "2026-12-10T09:00:00.000Z" });
+
+    await fetchRemoteNodeMetrics("node_abc", "proj_1");
+
+    expect(mockApi).toHaveBeenCalledWith("/proxy/node_abc/api/metrics?projectId=proj_1");
+  });
+
+  it("fetchRemoteNodeAgents calls api on the wildcard proxy path and returns the roster", async () => {
+    const agents = [{ id: "agent-1", name: "Worker", state: "running" }];
+    mockApi.mockResolvedValueOnce(agents);
+
+    const result = await fetchRemoteNodeAgents("node_abc", "proj_1");
+
+    expect(mockApi).toHaveBeenCalledWith("/proxy/node_abc/api/agents?projectId=proj_1");
+    expect(result).toEqual(agents);
+  });
+
+  it("surfaces a remote 503 engine-not-running rejection instead of fabricating data", async () => {
+    mockApi.mockRejectedValueOnce(new Error("No engine is running for this project; runtime metrics are unavailable"));
+
+    await expect(fetchRemoteNodeMetrics("node_abc")).rejects.toThrow("No engine is running");
   });
 });

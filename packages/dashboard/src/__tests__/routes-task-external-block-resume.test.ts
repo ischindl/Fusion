@@ -219,6 +219,27 @@ describe("external-block Retry", () => {
     expect(items[0]).toMatchObject({ nodeId: "implement" });
   });
 
+  /*
+  FNXC:ResumeNodeFallback 2026-12-10-11:48 (RUFU-1140):
+  The operator-closure park freezes task.effectiveNodeId into resume.nodeId. On a card
+  task-overridden to a mesh node that value is a mesh node id present in no IR, and the
+  Blocked-panel Retry must still resolve via the recorded column instead of refusing forever.
+  */
+  it("falls back to the recorded column entry when the frozen resume nodeId is a mesh node id absent from the IR", async () => {
+    const row = blockedTask({
+      externalBlock: {
+        ...blockedTask().externalBlock!,
+        resume: { column: "building", currentStep: 2, worktree: "/worktrees/fn-209", branch: "fusion/fn-209", nodeId: "node_0eba864d6fc74d38" },
+      },
+    });
+    const { store, items } = createStore(row);
+
+    const result = await resumeExternallyBlockedTask({ store: store as never, taskId: row.id });
+
+    expect(result).toMatchObject({ kind: "resumed", nodeId: "implement" });
+    expect(items[0]).toMatchObject({ nodeId: "implement" });
+  });
+
   it("refuses a duplicate Retry while the external-block continuation is still pending", async () => {
     const row = blockedTask();
     const { store, items } = createStore(row);

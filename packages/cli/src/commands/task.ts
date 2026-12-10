@@ -2615,6 +2615,45 @@ export async function runTaskReconcile(id: string, projectName?: string, options
 }
 
 /*
+FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+`fn task workspace-restore <id>` — the named operator verb for the member-restore fence. Measured
+motivation: SANE-399/SANE-484's member worktree directories were reclaimed, the merge door refused
+`workspace-member-worktree-missing:<member>` forever, and `fn task reconcile` answered only
+`Cannot reconcile <id>: workspace` — no verb could supply the member. This command calls the SAME
+fence the automatic sweep calls (SelfHealingManager.restoreWorkspaceMemberWorktrees), prints ONE
+verdict line per member, and exits non-zero when any member was refused. It attaches the card's
+existing `fusion/<id>` branch; it never creates a fresh branch and never moves the card.
+*/
+export async function runTaskWorkspaceRestore(id: string, projectName?: string) {
+  const context = await resolveBoardContext(projectName, id, "resolve project");
+  console.error(reportCardRouting(context));
+  console.error(`Workspace-restore target backend: ${describeBackendForLog(resolveBackend())}`);
+  try {
+    const manager = new SelfHealingManager(context.store, { rootDir: context.projectPath });
+    const verdicts = await manager.restoreWorkspaceMemberWorktrees(id, { source: "manual" });
+    let refused = false;
+    for (const verdict of verdicts) {
+      if (verdict.outcome === "restored") {
+        console.log(`${verdict.repoRelPath}: restored — branch attached unchanged at ${verdict.worktreePath}.`);
+      } else if (verdict.outcome === "skipped") {
+        console.log(`${verdict.repoRelPath}: skipped (${verdict.refusalCode ?? "worktree-live"}) — the member checkout is live; nothing was touched.`);
+      } else {
+        refused = true;
+        console.error(`${verdict.repoRelPath}: refused (${verdict.refusalCode}).`);
+      }
+    }
+    if (refused) {
+      console.error(`Cannot restore ${id}: at least one member was refused; each line above names its fixed code. The remedy for \`member-branch-absent\` is the operator's — the branch is gone and nothing recreates it. No branch was created, no card was moved.`);
+      await closeBoardContextAndExit(context, 1);
+      return;
+    }
+    await closeBoardContextAndExit(context, 0);
+  } finally {
+    await closeProjectStore(context).catch(() => undefined);
+  }
+}
+
+/*
 FNXC:LandedTruthReopen 2026-11-06-10:20 (RUFU-702):
 Reports `fn task reconcile <id> --reopen`, which reopens exactly one card whose recorded delivery its own
 default branch refuses. Every arm states what the repository measured, because the operator's judgement is

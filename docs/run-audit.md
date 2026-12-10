@@ -4490,3 +4490,76 @@ WHERE mutation_type = 'agent:heartbeat-dispatch-contention'
 GROUP BY 1, 2, 3
 ORDER BY 4 DESC;
 ```
+
+## The member checkout a reclaimed workspace lost (RUFU-677)
+
+`worktree:workspace-member-worktree-restored` records each verdict of the workspace member-restore fence
+(`SelfHealingManager.restoreWorkspaceMemberWorktrees`), the single recovery owner shared by the
+`reconcileWorkspaceMemberWorktreeRestorations` sweep and the operator verb
+`fn task workspace-restore <id>`. Before this fence a reclaimed member worktree had no recovery owner at
+all: the merge door named `workspace-member-worktree-missing:<member>` and nothing could supply it.
+
+Metadata is ids and fixed enums only — `{ taskId, repoRelPath, outcome, refusalCode? }`, where
+`repoRelPath` names the member repository (the same identifier class `worktree:workspace-repo-acquire-reclaimed`
+and `worktree:workspace-root-member-reused` already carry; `"*"` for a card-level refusal), `outcome` is
+`restored` | `refused` | `skipped`, and `refusalCode` is one of the closed nine (`task-not-workspace`,
+`no-member-entries`, `entry-missing`, `user-paused`, `acquire-lease-held`, `member-branch-absent`,
+`unsafe-worktree-path`, `worktree-live`, `git-failed`). The derived member path rides the operator's
+terminal output and the card's History line, never the row; refusal sentences and error text never enter
+the metadata. One row per member per verdict.
+
+The fence performs git + record work only and preserves the branch: it attaches the card's existing
+`fusion/<id>` ref at the derived member path and refuses with `member-branch-absent` rather than
+re-deriving a branch from base when that ref is gone. Emission is the FN-9175 bounded seam under the
+synthetic `workspace-restore` (manual verb) or `self-healing` (sweep) agent id, so an absent, throwing,
+hanging, or late-settling sink cannot alter, delay, or fail the restore.
+
+Like RUFU-595's isolation refusal and RUFU-485's deterministic-spec park, this event is deliberately
+**outside** the curated delivery-pipeline catalogue: it records a recovery of board state, not a
+delivery-pipeline step, so `run-audit-catalogue.test.ts` has no table row to lock against it and no row
+was added. This is prose on purpose.
+
+```sql
+-- Which members were refused restoration, and why?
+SELECT metadata->>'repoRelPath', metadata->>'refusalCode', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'worktree:workspace-member-worktree-restored'
+  AND metadata->>'outcome' = 'refused'
+GROUP BY 1, 2
+ORDER BY count(*) DESC;
+```
+
+### The review a gate never dispatched (RUFU-905)
+
+A pre-merge content-review node (Code Review, `reviewKind: "code"`) is withheld before dispatch whenever
+the card's own step-execute ledger still carries a non-terminal expected instance (`pending`,
+`in-progress`, or `rework`). The admission asks the merge door's own proof helper
+(`evaluatePreMergeReviewGateImplementationAdmission` over `evaluateForeachMergeProof`), so the gate and
+the boundary answer from one computation and can never disagree. On refusal the executor writes one
+terminal `skipped` gate row carrying `notRunReason: "step-execution-incomplete"`, names the missing
+instance ids on the card's History line, and traverses the success edge — the merge boundary still
+refuses the merge over the same ledger with the same sentence.
+
+`task:review-gate-withheld` records exactly one withheld dispatch. Metadata is ids/counts/fixed outcome
+only: `taskId`, `workflowStepId`, `missingInstanceCount`, `missingInstanceIds` (capped at eight;
+structural identifiers, never prose), and `outcome: "withheld"`. The refusal sentence and the gate row
+carry the detail; review content, step titles, and error text never enter the row. Emission is the
+FN-9175 bounded seam (`emitBoundedRunAudit` from `packages/engine/src/executor/execute-workflow-graph.ts`,
+agentId `executor`): an absent, throwing, rejecting, or hanging sink cannot alter the withhold, the
+History line, or the traversal.
+
+Like the RUFU-898 sweep-failure family, this event is **outside** the curated delivery-pipeline
+catalogue: a withheld dispatch is a refusal that produced no review, not a delivery-pipeline step, and
+`run-audit-catalogue.test.ts` locks the catalogue table-for-table against this document's table rows.
+This is prose on purpose.
+
+```sql
+-- Which cards keep getting their pre-merge Code Review withheld, and by how much ledger?
+SELECT target, metadata->>'workflowStepId' AS step,
+       (metadata->>'missingInstanceCount')::int AS missing,
+       metadata->>'missingInstanceIds', count(*), max(created_at) AS last
+FROM run_audit_events
+WHERE mutation_type = 'task:review-gate-withheld'
+GROUP BY target, step, missing, metadata->>'missingInstanceIds'
+ORDER BY count(*) DESC;
+```

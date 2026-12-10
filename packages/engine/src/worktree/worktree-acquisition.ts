@@ -1904,8 +1904,13 @@ FNXC:WorkspaceWorktree 2026-08-20-07:02:
 Both the caller snapshot and the task-locked re-read must apply the same remembered-worktree
 liveness contract. Path existence alone is insufficient because a pruned or interrupted checkout
 can leave a directory that is no longer a registered, usable git worktree.
+
+FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+Exported so the restoration fence (SelfHealingManager.restoreWorkspaceMemberWorktrees) proves
+"dead" with the SAME predicate acquisition uses to decide "re-acquiring". A second copy of this
+rule is how a restore lane would start calling a live checkout dead — or the reverse.
 */
-async function isRememberedWorkspaceWorktreeLive(repoRootDir: string, worktreePath: string): Promise<boolean> {
+export async function isRememberedWorkspaceWorktreeLive(repoRootDir: string, worktreePath: string): Promise<boolean> {
   if (!existsSync(worktreePath)) return false;
   try {
     return (await classifyTaskWorktree(repoRootDir, worktreePath)).ok;

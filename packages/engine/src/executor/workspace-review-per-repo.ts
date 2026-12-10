@@ -25,7 +25,7 @@ import { existsSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import type { Settings, Task, WorkflowRepositoryReviewOutcome, WorkflowReviewFinding } from "@fusion/core";
 import type { ReviewResult } from "../execution/reviewer.js";
-import { captureWorkspaceReviewEvidence } from "../worktree/workspace-review-evidence.js";
+import { captureWorkspaceReviewEvidence, WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX } from "../worktree/workspace-review-evidence.js";
 import { isFastForwardAdvance } from "../worktree/review-inline-fix-recapture.js";
 import { classifyWorkspaceZeroAcquire, type WorkspaceZeroAcquireOptions } from "./workspace-zero-acquire.js";
 import { captureModifiedFiles } from "./worktree-capture-modified-files.js";
@@ -107,6 +107,39 @@ export async function reviewWorkspacePerRepo(
   per-repository because workspace roots are not Git worktrees.
   */
   const repositoryDiffFingerprints: Record<string, string> = {};
+  /*
+  FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+  The silent `existsSync` skip is gone. A member checkout that does not exist under a REAL workspace
+  root used to fall through to the per-repo `captureModifiedFiles` loop, which then probed a dead path
+  and produced an unnamed failure — the executor lane's half of SANE-538's ownerless refusal (the
+  SANE-399/SANE-484 shape: root present, member directories reclaimed). A missing member is now a
+  NAMED skip: the review refuses UNAVAILABLE with the SAME classification literal the evidence capture
+  and the merge door emit, so every surface reads one cause. `retryable: true` because the restore
+  fence (`fn task workspace-restore <id>` / reconcileWorkspaceMemberWorktreeRestorations) owns the
+  remedy.
+
+  Admission requires the root itself to exist: a workspace whose ROOT directory is gone is a different
+  condition (the whole workspace is gone; the teardown sweeps and the merge door own that diagnosis,
+  and the legacy per-repo path already ends in its own named "no sub-repo worktree acquired" refusal).
+  Firing the member-level refusal there would name a member as the cause when the root is, so the
+  guard stays scoped to the reclaim shape it was written for. The custom-capture caller keeps its own
+  authority and is deliberately untouched.
+  */
+  const missingMemberRepos = !options.captureModifiedFiles && options.workspaceRootDir && existsSync(options.workspaceRootDir)
+    ? Object.entries(workspaceWorktrees)
+      .filter(([, entry]) => !entry.worktreePath || !existsSync(entry.worktreePath))
+      .map(([repoRel]) => repoRel)
+      .sort()
+    : [];
+  if (missingMemberRepos.length > 0) {
+    return {
+      verdict: "UNAVAILABLE",
+      retryable: true,
+      review: `Workspace Code Review cannot measure member(s) whose worktree checkout is gone: ${missingMemberRepos.map((repoRel) => `${WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX}${repoRel}`).join(", ")}. Restore the member checkouts (fn task workspace-restore <id>) before review can run.`,
+      summary: `Unavailable: member worktree missing: ${missingMemberRepos.join(", ")}`,
+      repositoryScopeRevision,
+    };
+  }
   const evidence = !options.captureModifiedFiles && options.workspaceRootDir
     && Object.values(workspaceWorktrees).every((entry) => existsSync(entry.worktreePath))
     ? await captureWorkspaceReviewEvidence({ task, workspaceRootDir: options.workspaceRootDir, settings: options.settings ?? {} })

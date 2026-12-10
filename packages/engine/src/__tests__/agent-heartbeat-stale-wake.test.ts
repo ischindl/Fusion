@@ -302,8 +302,7 @@ describe("heartbeat acquisition awaits the task disposal barrier", () => {
     await monitor.executeHeartbeat({ agentId: "agent-a", source: "assignment", taskId: "FN-1" });
 
     expect(acquireSpy).toHaveBeenCalledTimes(1);
-    const sessionParams = sessionFactory.createResolvedAgentSession.mock.calls[0]
-      [0] as { cwd?: string };
+    const sessionParams = sessionFactory.createResolvedAgentSession.mock.calls[0][0] as { cwd?: string };
     expect(sessionParams.cwd).toBe("/wt/FN-1");
     const promptText = sessionFactory.promptWithFallback.mock.calls[0][1] as string;
     expect(promptText).toContain("FN-1");

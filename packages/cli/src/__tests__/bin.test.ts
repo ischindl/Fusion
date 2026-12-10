@@ -36,6 +36,14 @@ const commandMocks = vi.hoisted(() => ({
   runTaskRename: vi.fn(),
   runTaskMerge: vi.fn(),
   runTaskReconcile: vi.fn(),
+  /*
+  FNXC:CliTests 2026-12-10-12:15 (RUFU-677 merge reconciliation):
+  The task branch's `bin.ts` destructures `runTaskWorkspaceRestore` (the `fn task workspace-restore` verb);
+  squashing it onto this branch left the mock table one name short, so `loadCommandHandlers` would throw
+  "No export is defined on the mock" and every routing case in the file would die. Same invariant as the
+  notes above: the mock must name every symbol `bin.ts` destructures.
+  */
+  runTaskWorkspaceRestore: vi.fn(),
   // runTaskLockCensus is declared once above (the RUFU-564 note); a second bare key here was a dead duplicate.
   runTaskUntitled: vi.fn(),
   runTaskStaleVerdictCensus: vi.fn(),
@@ -268,6 +276,8 @@ vi.mock("../commands/task.js", () => ({
   runTaskRename: commandMocks.runTaskRename,
   runTaskMerge: commandMocks.runTaskMerge,
   runTaskReconcile: commandMocks.runTaskReconcile,
+  // FNXC:CliTests 2026-12-10-12:15 (RUFU-677): named here because `bin.ts` destructures it (see the mock-table note).
+  runTaskWorkspaceRestore: commandMocks.runTaskWorkspaceRestore,
   /*
   FNXC:CliTests 2026-11-23-03:55 (RUFU-821):
   `bin.ts` reached `runTaskLockCensus` and `parseTaskReconcileArgs` (and, on the agent lane, `runAgentShow`

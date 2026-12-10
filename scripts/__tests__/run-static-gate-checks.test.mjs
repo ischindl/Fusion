@@ -203,6 +203,23 @@ const EXPECTED_GATE_CHECKS = [
   266/324 pinned theirs.
   */
   check("tool-result-authority-drift"),
+  /*
+  FNXC:EngineTestLintCoverage 2026-12-08-18:45 (RUFU-831):
+  Appends the 30th validator, check-engine-test-lint-coverage, at the end of the blocking chain.
+  Engine test files were invisible to every blocking check: the global ESLint ignores covered
+  every engine test path, so a lint rule that would catch a real defect in a test never ran
+  there, and nothing in the chain asked whether that was still true. The validator proves the
+  narrowed ignore globs stayed narrowed (through the real ESLint API, with a core __tests__ file
+  as the anti-vacuity witness), that defect-shaped rules still report at engine test paths, that
+  the test relaxation never leaked into engine production paths, and that file-wide
+  eslint-disable directives (the @ts-nocheck equivalent for this surface, invisible to ESLint
+  itself) do not grow past their measured baseline. Measured in-chain cost: ~0.7 s (one ESLint
+  instance shared by four assertions plus a bounded 1775-file census). It appends (never inserts)
+  so the contiguous validator prefix keeps the order package.json declares, which the deep-equal
+  mirror below compares positionally, and it is pinned on its own below for the reason
+  RUFU-257/265/266/324 pinned theirs.
+  */
+  check("engine-test-lint-coverage"),
 ];
 
 function createFixture() {
@@ -456,4 +473,20 @@ test("runStaticGateChecks reports every violating fixture validator before faili
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/*
+FNXC:EngineTestLintCoverage 2026-12-08-18:45 (RUFU-831):
+Explicit membership pin for the engine test lint coverage census, mirroring the RUFU-265
+precedent: the deep-equal mirror above is updated in the same edit that would remove a
+validator, so only a named assertion catches the chain losing the guard that keeps engine
+test files inside the linted surface. With zero violations the validator prints one ok line,
+so the cheapest way to make a future chain reshuffle quiet is to drop it.
+*/
+test("blocking gate chain enforces engine test lint coverage", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("engine-test-lint-coverage")),
+    "scripts/check-engine-test-lint-coverage.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
 });

@@ -17,9 +17,11 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { ContainerStatusInfo, DockerNodeConfigInfo, ManagedDockerNodeInfo, NodeInfo, NodeUpdateInput, ProjectInfo } from "../api";
+import type { Agent, ContainerStatusInfo, DockerNodeConfigInfo, ManagedDockerNodeInfo, NodeInfo, NodeUpdateInput, ProjectInfo } from "../api";
 import type { ToastType } from "../hooks/useToast";
 import { getProjectsForNode } from "../utils/nodeProjectAssignment";
+import { formatBytes } from "../utils/formatBytes";
+import { fetchRemoteNodeAgents, fetchRemoteNodeMetrics, type RemoteNodeMetrics } from "../api-node";
 import type { ComputedNodeSyncStatus } from "../hooks/useNodeSettingsSync";
 import { formatRelativeTime } from "../hooks/useNodeSettingsSync";
 import { SettingsSyncLog } from "./SettingsSyncLog";
@@ -34,6 +36,18 @@ const DOCKER_MOUNT_LABELS = {
   volume: "volume",
   bind: "bind",
 } as const;
+
+/*
+FNXC:NodeRuntimePanel 2026-12-10-10:05:
+The remote node's runtime is node-local truth that no master-board surface rendered:
+AgentsView shows the SHARED agent roster (the `agents` table has no node column), and
+Command Center → Nodes shows membership/health/Docker/settings-sync only. This panel
+polls the remote node's own engine through the master wildcard proxy while its modal is
+open. 15 s is the refresh floor: long enough that a human-readable panel never hammers
+the node, short enough that "is workhorse executing anything right now?" stays current.
+The interval exists ONLY while the modal is open and is torn down on close/unmount.
+*/
+const NODE_RUNTIME_REFRESH_MS = 15_000;
 
 import { FloatingWindow } from "./FloatingWindow";
 interface NodeDetailModalProps {
@@ -173,6 +187,11 @@ export function NodeDetailModal({
   const [dockerConfigSaving, setDockerConfigSaving] = useState(false);
   const [dockerConfigNeedsRecreate, setDockerConfigNeedsRecreate] = useState(false);
 
+  const [runtimeMetrics, setRuntimeMetrics] = useState<RemoteNodeMetrics | null>(null);
+  const [runtimeAgents, setRuntimeAgents] = useState<Agent[] | null>(null);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [runtimeLoading, setRuntimeLoading] = useState(false);
+
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
@@ -220,6 +239,70 @@ export function NodeDetailModal({
     if (!node) return [];
     return getProjectsForNode(projects, node);
   }, [node, projects]);
+
+  const runtimeProjectId = assignedProjects[0]?.id;
+
+  /*
+  FNXC:NodeRuntimePanel 2026-12-10-10:05:
+  Promise.allSettled on purpose: the two halves have independent failure modes
+  (metrics answers 503 `engine-not-running` while the agents route can still serve
+  the shared roster), and one half's refusal must not erase the other's data.
+  A rejection is rendered verbatim as the error line - never swallowed, never
+  replaced by a fabricated zero-load snapshot.
+  */
+  const refreshNodeRuntime = useCallback(async () => {
+    if (!node || node.type === "local") return;
+    setRuntimeLoading(true);
+    setRuntimeError(null);
+    try {
+      const [metricsResult, agentsResult] = await Promise.allSettled([
+        fetchRemoteNodeMetrics(node.id, runtimeProjectId),
+        fetchRemoteNodeAgents(node.id, runtimeProjectId),
+      ]);
+      if (!isMountedRef.current) return;
+      setRuntimeMetrics(metricsResult.status === "fulfilled" ? metricsResult.value : null);
+      setRuntimeAgents(agentsResult.status === "fulfilled" ? agentsResult.value : null);
+      const failures = [metricsResult, agentsResult]
+        .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+        .map((result) => (result.reason instanceof Error ? result.reason.message : String(result.reason)));
+      setRuntimeError(failures.length > 0 ? failures.join("; ") : null);
+    } finally {
+      if (isMountedRef.current) setRuntimeLoading(false);
+    }
+  }, [node, runtimeProjectId]);
+
+  useEffect(() => {
+    if (!isOpen || !node || node.type === "local") return;
+    void refreshNodeRuntime();
+    const timer = setInterval(() => {
+      void refreshNodeRuntime();
+    }, NODE_RUNTIME_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [isOpen, node, refreshNodeRuntime]);
+
+  useEffect(() => {
+    if (isOpen) return;
+    // Clear on close so a later open never flashes the previous node's runtime.
+    setRuntimeMetrics(null);
+    setRuntimeAgents(null);
+    setRuntimeError(null);
+  }, [isOpen]);
+
+  /*
+  FNXC:NodeRuntimePanel 2026-12-10-10:05:
+  The roster list shows the agents that are NOT idle on that node (running first,
+  then paused, then errored) with their current task. "active" is the registered-and-
+  heartbeat-alive state, not "working now", so listing it would render hundreds of
+  rows that say nothing about the node; the metrics tile above carries the node's
+  own active-agent COUNT.
+  */
+  const runtimeRoster = useMemo(() => {
+    if (!runtimeAgents) return [];
+    const stateOrder: Record<string, number> = { running: 0, paused: 1, error: 2 };
+    return runtimeAgents
+      .filter((agent) => agent.state === "running" || agent.state === "paused" || agent.state === "error")
+      .sort((a, b) => (stateOrder[a.state] ?? 9) - (stateOrder[b.state] ?? 9) || a.name.localeCompare(b.name));
+  }, [runtimeAgents]);
 
   const dockerHost = useMemo(() => {
     if (!managedDockerNode) return "—";
@@ -575,6 +658,90 @@ export function NodeDetailModal({
               </ul>
             )}
           </section>
+
+          {/* FNXC:NodeRuntimePanel 2026-12-10-10:05: Node-local runtime, rendered only for remote nodes — the wildcard proxy refuses `type: "local"` ("Cannot proxy to local node"), so a local section would be a permanent error line. */}
+          {node.type !== "local" && (
+            <section className="node-detail-modal__section node-detail-modal__runtime">
+              <div className="node-detail-modal__section-header">
+                <h4>{t("nodes.sectionRuntime", "Node Runtime (live)")}</h4>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    void refreshNodeRuntime();
+                  }}
+                  disabled={runtimeLoading}
+                  aria-label={t("nodes.runtimeRefresh", "Refresh node runtime")}
+                >
+                  <RotateCcw size={14} />
+                  {t("nodes.runtimeRefreshLabel", "Refresh")}
+                </button>
+              </div>
+
+              {runtimeError && (
+                <p className="node-detail-modal__runtime-error" role="alert">
+                  {runtimeError}
+                </p>
+              )}
+
+              {!runtimeError && !runtimeMetrics && !runtimeAgents && runtimeLoading && (
+                <p className="node-detail-modal__empty">{t("nodes.runtimeLoading", "Loading node runtime…")}</p>
+              )}
+
+              {runtimeMetrics && (
+                <div className="node-detail-modal__grid">
+                  <div className="node-detail-modal__field">
+                    <span>{t("nodes.runtimeInFlight", "In-flight tasks")}</span>
+                    <strong data-testid="node-runtime-inflight">{runtimeMetrics.inFlightTasks}</strong>
+                  </div>
+                  <div className="node-detail-modal__field">
+                    <span>{t("nodes.runtimeActiveAgents", "Active agents")}</span>
+                    <strong data-testid="node-runtime-active">{runtimeMetrics.activeAgents}</strong>
+                  </div>
+                  <div className="node-detail-modal__field">
+                    <span>{t("nodes.runtimeLastActivity", "Last activity")}</span>
+                    <strong>{formatTimestamp(runtimeMetrics.lastActivityAt)}</strong>
+                  </div>
+                  <div className="node-detail-modal__field">
+                    <span>{t("nodes.runtimeMemory", "Memory")}</span>
+                    <strong>{runtimeMetrics.memoryBytes != null ? formatBytes(runtimeMetrics.memoryBytes) : "—"}</strong>
+                  </div>
+                </div>
+              )}
+
+              {runtimeAgents && (
+                <>
+                  <h5 className="node-detail-modal__runtime-roster-title">
+                    {t("nodes.runtimeRoster", "Agents on this node (shared roster)")}
+                  </h5>
+                  {runtimeRoster.length === 0 ? (
+                    <p className="node-detail-modal__empty">
+                      {t("nodes.runtimeNoActive", "No agents are running, paused, or errored on this node right now.")}
+                    </p>
+                  ) : (
+                    <ul className="node-detail-modal__project-list">
+                      {runtimeRoster.map((agent) => (
+                        <li key={agent.id} className="node-detail-modal__project-item">
+                          <span>
+                            {agent.name}
+                            {" · "}
+                            {agent.roles.length > 0 ? agent.roles.join(", ") : agent.role}
+                            {" · "}
+                            <strong data-testid={`node-runtime-state-${agent.id}`}>{agent.state}</strong>
+                            {agent.taskId && (
+                              <>
+                                {" · "}
+                                <code>{agent.taskId}</code>
+                              </>
+                            )}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              )}
+            </section>
+          )}
 
           <section className="node-detail-modal__section">
             <h4>{t("nodes.sectionHealth", "Health")}</h4>

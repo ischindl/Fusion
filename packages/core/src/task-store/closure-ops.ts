@@ -203,6 +203,72 @@ async function resolveIntegrationBase(
   return null;
 }
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-10-11:55 (RUFU-1405):
+The bound on the patch-equivalence probe, shared with the bounded 200-commit scan the vanished-work
+provenance uses: a branch carrying more commits than this above the integration base is not a squash
+landing story, it is a body of work, and `leg-absent` must stand for it.
+*/
+const ABSENT_LEG_PROOF_COMMIT_BOUND = 200;
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-10-11:55 (RUFU-1405, measured refusal on RUFU-1405 itself):
+Prove an ABSENT recorded worktree from the branch ref, in the repository this deployment lands into.
+
+The leg's own directory is gone (or never existed on this host — the slave-executed shape), but the
+task's branch ref lives in the SHARED repository database and is visible from the main checkout
+(`store.rootDir`, which is also `runGitCommand`'s cwd). Two proofs, strongest first:
+1. CONTAINMENT — `merge-base --is-ancestor <branchRef> <integrationBase>`: the branch tip is already
+   carried by the integration ref. Exit 1 is a real "not contained" answer and falls through; every
+   other exit (128 bad ref, timeout) is unknown and refuses.
+2. BOUNDED PATCH-EQUIVALENCE — `git cherry <integrationBase> <branchRef>`: this project lands by
+   SQUASH, so per-commit ancestry can never fall to zero for a landed branch (RUFU-1170's measured
+   lesson); a squash landing reads `-` here where ancestry reads nothing. Every commit the branch
+   carries above the base must carry a patch-equivalent on the base side, within
+   ABSENT_LEG_PROOF_COMMIT_BOUND commits.
+
+The base resolves through the SAME `resolveIntegrationBase` the present-leg path uses — local
+integration ref first (RUFU-1327 arm 2: a frozen remote made a landed branch read as undelivered),
+recorded creation bases below it, remotes only as fallback. Fail-open to `null` everywhere: `null`
+keeps the `leg-absent` refusal standing, because a probe that cannot answer may not manufacture a
+delivery claim (RUFU-476). The resolving ref rides back as `basis` and reaches the durable record, so
+"which ref proved it" survives the closure (RUFU-396's precedent: a ref NAME, never its tip).
+*/
+async function proveAbsentLegFromBranchRef(
+  store: TaskStore,
+  task: Task,
+  leg: { baseCommitSha?: string | null; baseBranch?: string | null },
+): Promise<{ proof: "contained" | "patch-equivalent"; basis: string } | null> {
+  const branch = typeof task.branch === "string" ? task.branch : "";
+  if (!branch) return null;
+  const branchRef = `refs/heads/${branch}`;
+  const root = store.rootDir;
+  const integrationBase = await resolveIntegrationBase(store, root, leg, task);
+  if (!integrationBase) return null;
+
+  // 1. Containment in the integration ref.
+  const contained = await store.runGitCommand(`git -C ${quoteGitPath(root)} merge-base --is-ancestor ${quoteGitPath(branchRef)} ${quoteGitPath(integrationBase.sha)}`, 5_000);
+  if (contained.exitCode === 0 && !contained.timedOut && !contained.bufferExceeded) {
+    return { proof: "contained", basis: integrationBase.basis };
+  }
+  if (contained.exitCode !== 1 || contained.timedOut || contained.bufferExceeded) return null;
+
+  // 2. Bounded patch-equivalence (the squash-landing proof).
+  const count = await store.runGitCommand(`git -C ${quoteGitPath(root)} rev-list --count ${quoteGitPath(integrationBase.sha)}..${quoteGitPath(branchRef)}`, 5_000);
+  const countText = count.stdout.trim();
+  if (count.exitCode !== 0 || count.timedOut || count.bufferExceeded || !/^\d+$/.test(countText)) return null;
+  const ahead = Number.parseInt(countText, 10);
+  // After a failed containment, a zero-distance count is a git anomaly, never a delivery proof.
+  if (ahead < 1 || ahead > ABSENT_LEG_PROOF_COMMIT_BOUND) return null;
+  const cherry = await store.runGitCommand(`git -C ${quoteGitPath(root)} cherry ${quoteGitPath(integrationBase.sha)} ${quoteGitPath(branchRef)}`, 5_000);
+  if (cherry.exitCode !== 0 || cherry.timedOut || cherry.bufferExceeded) return null;
+  const lines = cherry.stdout.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  if (lines.length === 0) return null;
+  return lines.every((line) => line.startsWith("-"))
+    ? { proof: "patch-equivalent", basis: integrationBase.basis }
+    : null;
+}
+
 /** Measure one recorded checkout leg, in the ordering existence → ownership → HEAD → dirt. */
 async function observeLeg(
   store: TaskStore,
@@ -211,7 +277,27 @@ async function observeLeg(
 ): Promise<ClosureLegObservation> {
   const base = { surface: leg.surface, ...(leg.repo ? { repo: leg.repo } : {}), path: leg.path };
   if (!leg.path) return base;
-  if (!existsSync(leg.path)) return { ...base, directoryPresent: false };
+  if (!existsSync(leg.path)) {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-10-11:55 (RUFU-1405, measured refusal):
+    An absent recorded directory used to end the measurement here with `directoryPresent: false`, which
+    the classifier refuses as `leg-absent` — so every card executed on a slave node (its worktree path
+    never existed on THIS host) was born uncloseable, and the operator's closure order met a wall no
+    probe could answer. The branch ref the shared repository still carries CAN prove the delivery:
+    containment in, or bounded patch-equivalence against, the integration ref — measured from the main
+    checkout, where the refs live. Restricted to the card's OWN worktree leg: a workspace member's
+    absent path is a per-repo fact this task-branch probe could not honestly answer for, so members
+    keep refusing `leg-absent`. Every unprovable shape fails open to the old refusal.
+    */
+    const branchRefProof = leg.surface === "worktree"
+      ? await proveAbsentLegFromBranchRef(store, task, leg)
+      : null;
+    return {
+      ...base,
+      directoryPresent: false,
+      ...(branchRefProof ? { branchRefProof: branchRefProof.proof, basis: branchRefProof.basis } : {}),
+    };
+  }
 
   // Ownership first, always. A path that is not its own toplevel makes every later read a fact about
   // some OTHER repository, which is the false-green this ordering exists to make impossible.
@@ -741,6 +827,47 @@ export async function closeTaskOutsideWorkflowImpl(
         // of the fence that just came off, and the row no longer carries either.
       } catch (error) {
         closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its engine freeze still standing: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-10-11:04 (RUFU-1405):
+    RUFU-1139's ordering rule applies to the operator-closure family too. A review→done move runs
+    `getTaskMergeBlocker`, which reads `paused` FIRST (task-merge.ts), and BOTH operator-closure fence
+    clears run strictly after the move: moves.ts's human-lane-move clear (RUFU-648) and the post-crossing
+    follow-up below. Measured on RUFU-1405 at 2026-12-10T11:0xZ: the carry resolved, the pause gate
+    discharged, the crossing was attempted from `in-review`, and moveTask threw
+    `Cannot move RUFU-1405 to 'done': task is paused` — no audit row, board recorded nothing, card
+    uncloseable by the very verb whose fence names closing as its remedy. The same park crossed fine
+    three minutes earlier on RUFU-899 (todo→done) only because the merge-blocker check is confined to
+    review→done transitions, which is why the bug survived RUFU-1327's and RUFU-1139's landings.
+    A freeze cleared after the move is a freeze the move never saw: the pre-clear lands before the
+    crossing. A pre-clear that throws warns and the move is attempted anyway, degrading to the exact
+    prior refusal rather than inventing a second failure mode.
+    */
+    if (operatorClosureDischarged) {
+      try {
+        await store.updateTask(input.taskId, operatorClosureClear, input.runContext);
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its operator-closure park still standing: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-10-13:04 (RUFU-1405, measured second wave):
+    RUFU-1139's ordering rule has a third variant no earlier fix covered: the fence-less ENGINE PARK.
+    The new engine's stall sweep re-parked this very card at 2026-12-10T12:57:10Z (paused,
+    `in-review-stall-deadlock`, `error` overwritten with the stall sentence), the ladder ADMITTED it
+    (`buildAutoPauseClearPatch` names the reason), but the park's clear was a post-crossing follow-up
+    only — and `moveTask` reads `paused` FIRST, so it threw `Cannot move RUFU-1405 to 'done': task is
+    paused`, the follow-up never ran, and the board recorded nothing. A freeze cleared after the move
+    is a freeze the move never saw; the same is true of a park. The pre-clear lands before the crossing;
+    a pre-clear that throws warns and the move is attempted anyway, degrading to the exact prior refusal
+    rather than inventing a second failure mode (same contract as the freeze arm above).
+    */
+    if (engineAuthoredPark) {
+      try {
+        await store.updateTask(input.taskId, engineParkClear, input.runContext);
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its engine park still standing: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     await store.moveTask(input.taskId, completeColumn, {

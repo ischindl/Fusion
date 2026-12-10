@@ -43,8 +43,15 @@ their member worktrees, the root branch existed, only the member base probe thre
 
 So probe-repository identity is asserted before any measurement, and a mismatch is a named condition a
 recovery lane can act on rather than a git error string.
+
+FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+Recorded-base identity joins member identity in the vocabulary. `member-base-unrecorded` names the
+one failure whose premise is an entry that carries NO recorded base and whose derived fallback also
+could not resolve: "the checkout is fine, the base fact was never recorded". It is additive — the two
+original codes and their classification bytes are unchanged, and the recovery matcher (RUFU-466) only
+consumes the missing-member prefix.
 */
-export type WorkspaceMemberEvidenceFailure = "member-worktree-missing" | "member-base-unresolvable";
+export type WorkspaceMemberEvidenceFailure = "member-worktree-missing" | "member-base-unresolvable" | "member-base-unrecorded";
 
 /*
 FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
@@ -71,7 +78,9 @@ export class WorkspaceMemberEvidenceError extends Error {
   constructor(repository: string, worktreePath: string, reasonCode: WorkspaceMemberEvidenceFailure) {
     super(reasonCode === "member-worktree-missing"
       ? `Workspace repository "${repository}" has no worktree at ${worktreePath}; the path resolves to an enclosing repository, so its evidence cannot be measured there.`
-      : `Workspace repository "${repository}" has no recorded base reachable from ${worktreePath}.`);
+      : reasonCode === "member-base-unrecorded"
+        ? `Workspace repository "${repository}" has no recorded base, and the base derived from ${worktreePath} is unresolvable.`
+        : `Workspace repository "${repository}" has no recorded base reachable from ${worktreePath}.`);
     this.name = "WorkspaceMemberEvidenceError";
     this.repository = repository;
     this.worktreePath = worktreePath;
@@ -89,8 +98,7 @@ export class WorkspaceMemberEvidenceError extends Error {
     return this.reasonCode === "member-worktree-missing"
       ? `${WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX}${this.repository}`
       : `workspace-${this.reasonCode}:${this.repository}`;
-  }
-}
+  }}
 
 async function git(args: string[], cwd: string): Promise<string> {
   const { stdout } = await execFileAsync("git", args, {
@@ -120,17 +128,23 @@ when realpath cannot answer.
 
 /**
  * Name why a member could not be measured. An unresolvable path or an enclosing top-level is a missing
- * member worktree; a repository that is its own top-level but cannot reach the recorded base is a
- * genuinely unresolvable base. Both fail closed; only the wording and the classification differ.
+ * member worktree; a repository that is its own top-level but cannot reach a RECORDED base is a
+ * genuinely unresolvable base; a repository that is its own top-level with NO recorded base and a
+ * failing derived fallback never had the base fact to lose (RUFU-677 Step 3's recorded-base arm).
+ * All three fail closed; only the wording and the classification differ.
  */
 async function classifyMemberEvidenceFailure(
   repository: string,
   worktreePath: string,
+  recordedBase: string | undefined,
 ): Promise<WorkspaceMemberEvidenceError> {
   const toplevel = await git(["rev-parse", "--show-toplevel"], worktreePath).catch(() => "");
-  return toplevel && await isSamePath(toplevel, worktreePath)
+  if (!toplevel || !await isSamePath(toplevel, worktreePath)) {
+    return new WorkspaceMemberEvidenceError(repository, worktreePath, "member-worktree-missing");
+  }
+  return recordedBase
     ? new WorkspaceMemberEvidenceError(repository, worktreePath, "member-base-unresolvable")
-    : new WorkspaceMemberEvidenceError(repository, worktreePath, "member-worktree-missing");
+    : new WorkspaceMemberEvidenceError(repository, worktreePath, "member-base-unrecorded");
 }
 
 /**
@@ -198,7 +212,7 @@ export async function captureWorkspaceReviewEvidence(options: {
       the checkout stays readable, an unmeasurable base means no diff can be computed at all. Report it
       as the named condition so the merge door, the sweep, and the operator read the same cause.
       */
-      throw await classifyMemberEvidenceFailure(repository, entry.worktreePath);
+      throw await classifyMemberEvidenceFailure(repository, entry.worktreePath, entry.baseCommitSha);
     }
     const range = `${baseCommitSha}..${branch}`;
     const names = await git(["diff", "--name-only", range], entry.worktreePath);
