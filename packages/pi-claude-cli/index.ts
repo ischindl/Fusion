@@ -15,7 +15,21 @@
  * version and the ExtensionAPI stream types stay compatible.
  */
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+/*
+FNXC:PiExtensionLoaderAlias 2026-12-10-08:33:
+The pi-coding-agent extension loader (dist/core/extensions/loader.js) resolves extension
+imports through a FIXED alias map: exact specifiers only (`@earendil-works/pi-ai`,
+`/compat`, `/oauth`, `/providers/all`). An unlisted subpath such as
+`@earendil-works/pi-ai/utils/transcript` falls through to a prefix join onto the compat
+entry, producing `<pi-ai>/dist/compat.js/utils/transcript`, which does not exist — the
+whole extension then fails to load (measured: ~1,200-2,000 engine log lines/day since
+Nov 29 on the prod engine). `getCurrentSystemPrompt`/`getCurrentTools` are re-exported
+by the compat entry at runtime and in its types (`export * from "./index.ts"` ->
+`export * from "./utils/transcript.ts"`), so importing them from the aliased
+`/compat` specifier is the loader-safe form. Do not reintroduce bare pi-ai subpath
+imports in extension entry points; add the specifier to the alias question first.
+*/
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { streamViaCli } from "./src/provider.js";
 import { streamViaAcp } from "./src/acp-driver.js";

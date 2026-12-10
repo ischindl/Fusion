@@ -1,5 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
+/*
+FNXC:PiExtensionLoaderAlias 2026-12-10-08:33:
+Same loader constraint as pi-claude-cli: the extension loader aliases only exact
+pi-ai specifiers; an unlisted subpath (`/utils/transcript`) prefix-joins onto
+`dist/compat.js` and the extension fails to load. The compat entry re-exports both
+symbols, so `/compat` is the loader-safe specifier. See the FNXC:PiExtensionLoaderAlias
+block in packages/pi-claude-cli/index.ts for the full mechanism.
+*/
+import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/compat";
 import {
   streamViaCli,
   discoverDroidModels,
