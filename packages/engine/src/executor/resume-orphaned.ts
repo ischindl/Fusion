@@ -14,6 +14,7 @@ import { setImmediate as setImmediateCb } from "node:timers";
 import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { executorLog } from "../logger.js";
+import { isTaskRoutedToThisNode } from "../node-task-scope.js";
 import { getResumeOrphanDelayMs } from "./resume-orphan-delay.js";
 import { isNoProgressNoTaskDoneFailure, isTaskWorkComplete } from "./task-predicates.js";
 
@@ -51,8 +52,17 @@ export async function resumeOrphaned(deps: ResumeOrphanedDeps): Promise<void> {
 
   const wipColumns = await resolveProjectColumnsForRoles(deps.store, ["countsTowardWip"]);
   const tasks = await deps.listWipLaneTasks();
+  /*
+  FNXC:SlaveLaneScope 2026-12-10-02:05 (RUFU-1412):
+  The fourth scheduler-bypassing lane measured on the shared database 2026-12-10: the slave's
+  orphan-resume scan found an UNROUTED in-progress card (RUFU-905, nodeId null) and resumed its
+  execution ("Resuming RUFU-905: ..."); the Workflow Executor agent was actively working that
+  card for the central board. The ownership screen sits at the candidate filter so EVERY
+  downstream action (completed fast-path, deferred-park intent handling, resume, execute)
+  inherits it. A master keeps every orphan exactly as before.
+  */
   const inProgress = tasks.filter(
-    (t) => wipColumns.has(t.column) && !t.deletedAt && !deps.executing.has(t.id) && !t.paused,
+    (t) => wipColumns.has(t.column) && !t.deletedAt && !deps.executing.has(t.id) && !t.paused && isTaskRoutedToThisNode(t),
   );
 
   if (inProgress.length === 0) return;
