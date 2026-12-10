@@ -916,8 +916,13 @@ export function classifyFileScopeLease(
   A review-trait column holds NO file-scope lease. A file-scope lease is a claim on files a card is
   about to WRITE, and a card parked in review writes nothing: implementation and pre-merge remediation
   both run in a WIP-trait column (the built-in coding IR keeps its review/merge nodes in `in-review`
-  and `codeReviewRemediationNode` in `in-progress`), and the merge door re-proves the declared scope at
-  squash time (`FileScopeViolationError`), so the claim was never the thing protecting the work.
+  and `codeReviewRemediationNode` in `in-progress`), so the claim was never the thing protecting the work.
+  The squash-time guard does run — `enforceAiMergeSquashGates` re-proves the LANDING card's own declared
+  File Scope (`FileScopeViolationError`) — but it proves the landing card stayed inside its own scope;
+  it never refuses a landing because an overlapping peer still holds unmerged commits. The only machinery
+  that was ever serialized against an unmerged peer is this dispatch-time lease family and its consumers
+  (`blockOuterDispatchWhenFileScopeLeaseHeld`, `synchronizeOverlapWaitBeforeExecution`), all pre-execution
+  admission; merge-time overlap is resolved by side preference, never by refusal.
   Keeping it made the review lane the only lane that granted the strongest lease with no release owner
   at all — `in-review` is terminal-until-merged, and FN-6292's `reconcileDependencyBlockingLeases`
   rebounds WIP holders only (it calls this classifier with a hard-coded `isWipColumn: true`), so a
@@ -939,6 +944,15 @@ export function classifyFileScopeLease(
   + `handoffAccepted`) no longer changes the lease answer — `none` subsumes the exception it used to
   carve out — so a later task can retire those per-pass `getCompletionHandoffAcceptedMarker` reads. The
   reads and the fields stay here untouched so this card changes one decision, not its callers.
+
+  FNXC:FileScopeLeaseHonesty 2026-12-10-16:49:
+  Corrects the reassurance in the note above. The squash-time guard re-proves the landing card's own
+  declared File Scope; it does not refuse a landing over an overlapping peer's unmerged commits, and the
+  only serialization against an unmerged peer this function family ever provided was the dispatch-time
+  lease itself. Merge-time overlap is resolved by side preference, never by refusal. The phantom
+  merge-door identifier the superseded architecture sentence cited is recorded only in the scan constant
+  of `packages/engine/src/__tests__/file-scope-lease-doc-accuracy.test.ts`; this comment family never
+  restates it. Comment lines only — every classifier decision RUFU-832 shipped is byte-identical.
   */
   if (isReviewColumn) {
     return { kind: "none", waivedForTaskIds: [] };
