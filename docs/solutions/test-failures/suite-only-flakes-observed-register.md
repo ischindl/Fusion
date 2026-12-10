@@ -19,7 +19,7 @@ tags:
 
 # Observed suite-only flakes register
 
-This register has **9 active observation records** (entries 2, 13, 20, 21, 22, 23, 24, and 25, plus the RUFU-076 runtime pause-gate observation appended 2026-11-22 by RUFU-564), plus the separately maintained active CLI dispatcher timeout below; all are **active first sightings**. Entries 1, 15, 18, and 25 closed after structural fixes with recorded verification, and stay in place below for campaign and first-sighting evidence. Entries 7 and 14 below are closed and retained for cross-reference only. It also has **1 merge-gate eviction record** (entry 6) and **12 archived closed records**. Only the active section drives quarantine and escalation decisions; the other sections preserve historical evidence.
+This register has **9 active observation records** (entries 2, 13, 20, 21, 22, 23, 24, 25, and 26), plus the separately maintained active CLI dispatcher timeout below; all are **active first sightings**. Entries 1, 15, 18, and 25 closed after structural fixes with recorded verification, and stay in place below for campaign and first-sighting evidence. Entries 7 and 14 below are closed and retained for cross-reference only. It also has **1 merge-gate eviction record** (entry 6) and **12 archived closed records**. Only the active section drives quarantine and escalation decisions; the other sections preserve historical evidence.
 
 <!--
 FNXC:TestFlakeRegister 2026-08-19-11:14:
@@ -411,6 +411,27 @@ committed content (`1 failed | 20 passed (21)`, same assertion), so the RUFU-129
 change neither caused nor widened it. Quarantine is file-level and would evict 20 passing tests including
 the branch-reclaim coverage this file is the only owner of, so the sighting is recorded, not quarantined.
 A second sighting is an ordinary on-sight quarantine under AGENTS.md.
+
+### 26. RUFU-076 runtime pause gate — order-dependent I1 failure in a multi-file engine batch
+
+<!--
+FNXC:TestFlakeRegister 2026-12-10-10:25 (RUFU-1140):
+RUFU-564 (0017a0738d) appended this first sighting as a trailing `## Entry:` and raised the stated count to 9
+in the same commit, but the active-count parser only reads `### N.` records inside the Active observation
+records section — so the stated count and the parsed count disagreed and the register guard
+(scripts/__tests__/observed-flake-register.test.mjs) went red on main. The entry moves into the active
+section as record 26 unchanged in content, which is what makes the stated count true; the pinned inventory in
+the guard test gains its element in this same commit, per that file's own append-last rule.
+-->
+
+- **Status:** Active first sighting — recorded 2026-11-22 by RUFU-564; no quarantine.
+- **File:** `packages/engine/src/__tests__/in-process-runtime-076-pause-gate.test.ts`
+- **Exact case:** `RUFU-076 runtime pause-gate seam (InProcessRuntime lifecycle) > I1: a project that starts paused stays git-silent across many maintenance windows`
+- **Observed tree/SHA:** `fusion/rufu-564` at `f18dc5cc08` (+ uncommitted RUFU-564 worktree edits restoring the archive subsystem), observed 2026-11-22 ~02:30 UTC, inside a 6-file batch (`reconcile-archived-into-done`, `ghost-bug-archive-visibility`, `archived-lane-branch-reclaim`, `archived-review-failure-merge-wedge`, `worktree-reclaim-placement.real-git`, this file). The other 4 tests in the file passed in the same run.
+- **Observed symptom:** `I1` fails its "stays git-silent" assertion once, and never again: the identical 6-file invocation reran green three times in a row immediately afterwards, and the file passes when run alone and in a 2-file batch with `ghost-bug-archive-visibility` twice each.
+- **Provenance proof that RUFU-564 did not cause it:** the only RUFU-564 source reachable from this case is the `task:moved` listener in `packages/engine/src/runtimes/in-process-runtime.ts`, whose new branch is entered only when the move's resolved archive lane (or the legacy `archived` id) is the destination. `I1` moves no task into any lane — it asserts that a paused project issues zero git calls — and the assertion that fails is a call-count claim about git, not about lanes or sessions.
+- **Why recorded rather than quarantined:** quarantine in this package is file-level and would evict the four sibling cases that pin the pause/unpause timer re-arm, the global-pause mirror, and `stop()` idempotency — the whole seam RUFU-076 exists to protect — over a single non-reproducing observation. No timeout was widened, no retry added, no assertion relaxed or deleted, and no `.skip` was added.
+- **What a second sighting should do:** capture the batch composition and worker count, then reproduce with `--no-file-parallelism` to separate shared-temp-directory/state leakage from a real timer race in `InProcessRuntime`'s maintenance-window scheduling; only then decide between a file-level quarantine entry in `scripts/lib/test-quarantine.json` plus its matching vitest `exclude`, and a product fix.
 
 ### Common shape and investigated result
 
@@ -1088,6 +1109,7 @@ discretion, per the standing rule in AGENTS.md.
 
 ## Entry: executor-wip-admission-deferral `executeCore` group — fixture-pinned wall clock (first sighting)
 
+- **Status:** Closed 2026-12-10 — the fixture clock decay was fixed by RUFU-558 (`const NOW = Date.now()` anchor with in-file FNXC history); this record is closed by RUFU-1140, which adds the in-file fixture-freshness guard (re-pinning the anchor to a calendar date reddens the suite on its own), swept `packages/engine` for the same decay class (every `Date.parse("20` site classified clock-injected, `vi.setSystemTime`, or data-only — table in the card's `notes` document), and lands this closure. No quarantine, no assertion relaxed; the file's full suite green on the post-fix tree.
 - **File:** `packages/engine/src/__tests__/executor-wip-admission-deferral.test.ts`
 - **Exact cases (3):**
   - `executeCore — the outer dispatch surface honors the marker > defers dispatch without claiming graph routing`
@@ -1197,21 +1219,20 @@ revert experiment, not by confidence. It did not: the file is red on main with t
 - **Why recorded rather than quarantined:** the four cases pin the FN-329 fan-out and durable-drain contract end to end, and quarantining the file would evict the seven green cases with it. No timeout widened, no retry added, no assertion relaxed, no `.skip`.
 - **What a second sighting should do:** open the continuation row the chain leaves `held` (its `blockedReason` and owning node) rather than re-running the file — the failure is deterministic, so the answer is in the row, not in a repeat.
 
-
-## Entry: RUFU-076 runtime pause gate — order-dependent I1 failure in a multi-file engine batch (first sighting)
-
-- **File:** `packages/engine/src/__tests__/in-process-runtime-076-pause-gate.test.ts`
-- **Exact case:** `RUFU-076 runtime pause-gate seam (InProcessRuntime lifecycle) > I1: a project that starts paused stays git-silent across many maintenance windows`
-- **Observed tree/SHA:** `fusion/rufu-564` at `f18dc5cc08` (+ uncommitted RUFU-564 worktree edits restoring the archive subsystem), observed 2026-11-22 ~02:30 UTC, inside a 6-file batch (`reconcile-archived-into-done`, `ghost-bug-archive-visibility`, `archived-lane-branch-reclaim`, `archived-review-failure-merge-wedge`, `worktree-reclaim-placement.real-git`, this file). The other 4 tests in the file passed in the same run.
-- **Observed symptom:** `I1` fails its "stays git-silent" assertion once, and never again: the identical 6-file invocation reran green three times in a row immediately afterwards, and the file passes when run alone and in a 2-file batch with `ghost-bug-archive-visibility` twice each.
-- **Provenance proof that RUFU-564 did not cause it:** the only RUFU-564 source reachable from this case is the `task:moved` listener in `packages/engine/src/runtimes/in-process-runtime.ts`, whose new branch is entered only when the move's resolved archive lane (or the legacy `archived` id) is the destination. `I1` moves no task into any lane — it asserts that a paused project issues zero git calls — and the assertion that fails is a call-count claim about git, not about lanes or sessions.
-- **Why recorded rather than quarantined:** quarantine in this package is file-level and would evict the four sibling cases that pin the pause/unpause timer re-arm, the global-pause mirror, and `stop()` idempotency — the whole seam RUFU-076 exists to protect — over a single non-reproducing observation. No timeout was widened, no retry added, no assertion relaxed or deleted, and no `.skip` was added.
-- **What a second sighting should do:** capture the batch composition and worker count, then reproduce with `--no-file-parallelism` to separate shared-temp-directory/state leakage from a real timer race in `InProcessRuntime`'s maintenance-window scheduling; only then decide between a file-level quarantine entry in `scripts/lib/test-quarantine.json` plus its matching vitest `exclude`, and a product fix.
-
 <!--
 FNXC:FlakeRegister 2026-12-07-21:30 (RUFU-313):
 First sighting recorded during RUFU-313 landing verification. The red landed in an area the card
 never touched, and the pre-existence proof is a revert experiment (base commit red too), not argument.
+-->
+
+## Entry: self-healing-maintenance-essential-segment essential-step budget race (first sighting)
+
+<!--
+FNXC:TestFlakeRegister 2026-12-10-10:25 (RUFU-1140):
+This record was appended headingless: its bullets sat under the preceding `## Entry:` heading, so the register
+parser attributed its File bullet to that other record and a future Status line written for that record could
+leak into this one via the parser's pendingStatus arm. The heading restores the record's own identity; the
+bullets are unchanged.
 -->
 
 - **File:** `packages/engine/src/__tests__/self-healing-maintenance-essential-segment.test.ts` (3 cases; 1 red, 2 green)

@@ -409,6 +409,17 @@ test("observed-flake register active count, escalation state, and owners stay sy
       heading: "25. Worktree-pool idle scan asserts a listTasks call shape that depends on file order",
       status: "Active first sighting — recorded 2026-12-01 by RUFU-1298; no quarantine.",
     },
+    /*
+    FNXC:TestFlakeRegister 2026-12-10-10:25 (RUFU-1140):
+    RUFU-564 recorded the RUFU-076 pause-gate first sighting but appended it as a trailing `## Entry:` while
+    raising the stated count to 9, so the stated count and the parsed count disagreed and this guard went red
+    on main. RUFU-1140 moves the record into the active section as 26 (content unchanged) and pins it here in
+    the same commit, which is what makes the stated 9 true.
+    */
+    {
+      heading: "26. RUFU-076 runtime pause gate — order-dependent I1 failure in a multi-file engine batch",
+      status: "Active first sighting — recorded 2026-11-22 by RUFU-564; no quarantine.",
+    },
   ]);
 });
 
