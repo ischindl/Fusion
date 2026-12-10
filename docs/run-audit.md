@@ -1186,6 +1186,23 @@ The row exists because the park is the whole point of the fix: without it a stop
 curated delivery-pipeline catalogue, following the same precedent as `task:planning-admission-stalled`,
 which is why it is documented here as prose rather than as a catalogue table row.
 
+## Stuck-kill budget charge (RUFU-901)
+
+RUFU-901: `task:stuck-kill-charged` records one stuck-detector kill charging the shared
+`stuckKillCount` budget, on every lane. Before this event the executor lane's kills were invisible
+in durable state — card GEDA-1092 burned 138 killed sessions over six days with a counter that
+stayed 0, because the only writers were the planning-lane increments inside `triage.ts`. Metadata is
+ids/counts/fixed enums only (`taskId`, `lane` from `planning`/`execution`, `count`, `limit`,
+`source: "stuck-detector"`, `reason` from the detector classification `inactivity`/`loop`/
+`no-progress-churn`, `outcome` from `charged`/`charged-and-parked`/`charge-failed`). Error prose,
+model identifiers, and step-session keys never enter the row. Emission goes through the FN-9175
+bounded seam, so an absent, throwing, or hanging sink cannot alter or delay the kill. The event is
+deliberately outside the curated delivery-pipeline catalogue, following the same precedent as
+`task:execution-rearmed` and `task:planning-reseed-cycle`, which is why it is documented here as
+prose rather than as a catalogue table row. The operator-facing records are the card's History line
+(count over limit) and the in-place exhaustion park (`STUCK_LOOP_EXHAUSTED:` error plus the shared
+`stuck-loop-exhausted-manual-intervention-required` pause reason, released by any operator Retry).
+
 ## The queued marker that named nobody (RUFU-892)
 
 `task:reconcile-unowned-queued-marker` and `task:reconcile-unowned-queued-marker-no-action` record one pass of `reconcileUnownedQueuedMarkers` over the cards stranded on `status: "queued"`: the first row per marker it cleared, the second per card it examined and deliberately left standing. Metadata is a closed set — `taskId`, `column`, `code`, `outcome`, `ageMs`, `thresholdMs` — where `outcome` is `cleared`/`no-action` and `code` answers the one question the row exists to answer, *who owns this card right now*:

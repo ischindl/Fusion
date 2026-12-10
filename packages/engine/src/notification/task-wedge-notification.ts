@@ -342,8 +342,14 @@ export function describeTaskWedge(task: Task): TaskWedgeDescriptor | null {
     zeroed `stuckKillCount` and left the engine pause standing, and a paused card is inadmissible to planning.
     "Reset to todo" is dropped from the primary clause because Retry is now sufficient on every surface and is
     what the board button does.
+
+    FNXC:StuckKillBudget 2026-12-10-00:40 (RUFU-901):
+    The reason sentence no longer claims the planning lane is the only writer. Since RUFU-901 every
+    detector kill on every lane charges the shared stuck-kill budget, so the park can be authored by the
+    stuck-session watchdog on the execution lane too. The reason key stays `stuck-loop-exhausted` so
+    existing episodes do not re-open.
     */
-    [STUCK_LOOP_EXHAUSTED_PAUSE_REASON]: { reasonKey: "stuck-loop-exhausted", reason: "The planning watchdog exhausted its kill budget without completing a plan.", action: "Retry the task: it clears the stuck-kill budget, lifts this park, and re-seeds planning." },
+    [STUCK_LOOP_EXHAUSTED_PAUSE_REASON]: { reasonKey: "stuck-loop-exhausted", reason: "The stuck-session watchdog exhausted its kill budget without forward progress.", action: "Retry the task: it clears the stuck-kill budget, lifts this park, and re-seeds planning." },
     "non-retryable-provider-error": { reasonKey: "non-retryable-provider-error", reason: "A non-retryable provider error stopped the task.", action: "Repair provider access or configuration, then retry the task." },
     "in-review-stall-deadlock": { reasonKey: "in-review-stall-deadlock", reason: "Review stalled in a deadlock that needs operator intervention.", action: "Inspect review ownership and retry or reset to todo." },
   };
