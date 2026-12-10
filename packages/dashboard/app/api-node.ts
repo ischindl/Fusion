@@ -4,7 +4,7 @@
  */
 
 import type { NodeProjectMappingInput, ProjectInfo } from "./api";
-import type { ProjectHealth, ProjectNodePathMapping, Task } from "@fusion/core";
+import type { Agent, ProjectHealth, ProjectNodePathMapping, Task } from "@fusion/core";
 import { api, proxyApi, upsertProjectPathMapping } from "./api";
 
 /** Health information for a remote node */
@@ -49,6 +49,60 @@ export async function fetchRemoteNodeProjectHealth(
   return proxyApi<ProjectHealth>(`/project-health?projectId=${encodeURIComponent(projectId)}`, {
     nodeId,
   });
+}
+
+// ── Node Runtime (live, node-local) ─────────────────────────────────────────────
+
+/**
+ * RuntimeMetrics snapshot of the project engine running on a remote node
+ * (the RUFU-1328 wire). Every key is node-local: it counts what THAT node's
+ * engine is running right now, never the shared-DB state.
+ */
+export interface RemoteNodeMetrics {
+  inFlightTasks: number;
+  activeAgents: number;
+  lastActivityAt: string;
+  memoryBytes?: number;
+}
+
+/*
+FNXC:NodeRuntimePanel 2026-12-10-10:05:
+These two fetchers go through the master's GENERIC wildcard proxy
+(`register-proxy-routes.ts` → `/api/proxy/:nodeId/{*splat}`, which forwards
+`<node.url>/<splat>` with the registered node API key attached). The wildcard
+builds its target WITHOUT an `/api` prefix, so the remote path must carry its
+own — and that is exactly why they are built on `api()` instead of `proxyApi()`:
+`proxyApi`'s `withNodeId` strips a leading `/api`, which would turn
+`/api/metrics` into the remote `/metrics` (a 404). The specific
+`/proxy/:nodeId/*` routes (health/projects/tasks/project-health/events) keep
+precedence over the wildcard; none of them claims `metrics` or `agents`.
+*/
+function runtimeProxyPath(nodeId: string, remotePath: string, projectId?: string): string {
+  const params = new URLSearchParams();
+  if (projectId) {
+    params.set("projectId", projectId);
+  }
+  const query = params.toString();
+  return `/proxy/${encodeURIComponent(nodeId)}/api${remotePath}${query ? `?${query}` : ""}`;
+}
+
+/**
+ * Live runtime metrics of a remote node's engine. A node whose engine is not
+ * running answers 503 `engine-not-running` — that rejection is the honest
+ * signal and must not be rendered as a fabricated zero-load snapshot.
+ */
+export async function fetchRemoteNodeMetrics(nodeId: string, projectId?: string): Promise<RemoteNodeMetrics> {
+  return api<RemoteNodeMetrics>(runtimeProxyPath(nodeId, "/metrics", projectId));
+}
+
+/**
+ * The agent roster as seen from a remote node. The rows are the SHARED
+ * `project.agents` records (both engines drive one roster); `state`/`taskId`
+ * reflect the latest writer, so this list is a roster view, while the metrics
+ * above are the node's own truth.
+ */
+export async function fetchRemoteNodeAgents(nodeId: string, projectId?: string): Promise<Agent[]> {
+  return api<Agent[]>(runtimeProxyPath(nodeId, "/agents", projectId));
 }
 
 // ── Node Settings Sync API ──────────────────────────────────────────────────────
