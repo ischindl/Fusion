@@ -89,4 +89,36 @@ describe("materializedTemplateNodeId", () => {
     expect(materializedTemplateNodeId(node, {})).toBe("step-execute");
     expect(materializedTemplateNodeId(node, { "workflow:node-instance-id": "step-execute" })).toBe("step-execute");
   });
+
+  /*
+   * FNXC:WorkflowAgentRouting 2026-12-10-18:33 (RUFU-1421):
+   * The multi-segment accretion shape the August 2026 episode persisted (up to 191,129 chars, 31,989
+   * workflow_work_items rows, ~3.6 GB) and that reloaded on every pass until the engine hit the V8
+   * heap ceiling. The 2026-08-10 single-pass peel held those seeds at EQUILIBRIUM - junk width
+   * forever - because it removed one segment and the foreach branch appended one back. The iterative
+   * peel converges to the bare container on the FIRST dispatch, so a junk-width seed self-heals.
+   */
+  it("converges a multi-segment accreted seed to the bare container instead of holding junk width", () => {
+    const accreted = Array.from({ length: 6 }, () => "#0:step-execute").join("");
+    const seeded = `steps${accreted}`;
+    expect(seeded.length).toBeGreaterThan(80);
+    expect(materializedTemplateNodeId(node, foreachContext(0, seeded))).toBe("steps#0:step-execute");
+    // And the converged id is the fixed point the 08-10 suite already pinned.
+    let id = materializedTemplateNodeId(node, foreachContext(0, seeded));
+    for (let dispatch = 0; dispatch < 5; dispatch += 1) {
+      id = materializedTemplateNodeId(node, foreachContext(0, id));
+    }
+    expect(id).toBe("steps#0:step-execute");
+  });
+
+  it("still peels a single instance correctly when a longer accretion follows a genuine container", () => {
+    // `outer#1:steps#0:step-execute#0:step-execute` - a genuine container chain that then accreted:
+    // convergence stops at the first non-matching remainder, keeping the genuine prefix intact.
+    const inner = { id: "leaf", kind: "prompt", config: {} } as never;
+    const nested = {
+      "foreach:active": { foreachNodeId: "inner", stepIndex: 2 },
+      "workflow:node-instance-id": "outer#1:inner#2:leaf#2:leaf",
+    };
+    expect(materializedTemplateNodeId(inner, nested)).toBe("outer#1:inner#2:leaf");
+  });
 });

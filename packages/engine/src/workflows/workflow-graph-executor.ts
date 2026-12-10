@@ -141,13 +141,30 @@ function enclosingContainerInstanceId(parent: string | undefined, nodeId: string
     const container = parent.slice(0, -(nodeId.length + 2));
     return container.length > 0 ? container : undefined;
   }
-  // `<container>#<iteration>:<nodeId>` — peel the iteration marker together with the node id it wraps.
-  if (!parent.endsWith(`:${nodeId}`)) return parent;
-  const head = parent.slice(0, -(nodeId.length + 1));
-  const marker = head.lastIndexOf("#");
-  if (marker < 0 || !/^\d+$/.test(head.slice(marker + 1))) return parent;
-  const container = head.slice(0, marker);
-  return container.length > 0 ? container : undefined;
+  /*
+   * FNXC:WorkflowAgentRouting 2026-12-10-18:33 (RUFU-1421):
+   * Peel EVERY trailing `#<iteration>:<nodeId>` repetition, not just the outermost one. The 2026-08-10
+   * single-pass peel reached EQUILIBRIUM on an already-accreted seed (it removed one segment and the
+   * foreach/loop branch appended one back), so growth stopped - but the junk WIDTH persisted: the
+   * August 2026 FN-8869 episode left 31,989 workflow_work_items rows whose run_id/node_instance_id
+   * reached 191,129 chars (~3.6 GB), and unbounded readers reloaded them until the engine hit the V8
+   * heap ceiling (crash churn measured 2026-12-10, ~hourly ABRT). Iterating to a fixed point makes
+   * materialization SELF-HEALING: a junk-width seed (restored backup, old persisted continuation)
+   * converges to the bare container on the next dispatch instead of being held at junk width forever.
+   * A genuine nested container never ends with `:<nodeId>` and is returned unchanged, so
+   * `outer#1:inner` for a leaf inside a nested foreach keeps its prefix; `outer#1:inner#2:leaf`
+   * peels to `outer#1:inner` and stops there because the next remainder no longer matches.
+   */
+  const escaped = nodeId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const repetition = new RegExp(`^(.*)#\\d+:${escaped}$`);
+  let current = parent;
+  for (;;) {
+    const match = current.match(repetition);
+    if (!match) break;
+    current = match[1];
+    if (current.length === 0) return undefined;
+  }
+  return current;
 }
 
 export function materializedTemplateNodeId(node: WorkflowIrNode, context: Record<string, unknown>): string {
