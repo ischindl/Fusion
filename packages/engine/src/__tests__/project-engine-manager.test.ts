@@ -81,7 +81,7 @@ import {
   EngineAlreadyRunningError,
 } from "../project/engine-singleton-lock.js";
 import { runtimeLog } from "../logger.js";
-import type { RegisteredProject, CentralCore } from "@fusion/core";
+import type { RegisteredProject, CentralCore, RegistryNodeIdentity } from "@fusion/core";
 import { ScopedAgentSemaphore } from "../concurrency/concurrency.js";
 
 function createMockCentralCore(projects: RegisteredProject[]): CentralCore {
@@ -322,6 +322,87 @@ describe("ProjectEngineManager", () => {
           skipNotifier: true,
         }),
       );
+    });
+
+    /*
+    FNXC:FullEngineOwnership 2026-12-10-22:18 (RUFU-1412):
+    Measured live 2026-12-10T22:14Z: the list-level filter logged its skip line for
+    proj_9326d74a133b421a and the runtime for that project started in the same second, because
+    serve's primary-engine resolution, resumeProject, and the lazy onProjectAccessed path all
+    call ensureEngine directly. These cases pin the chokepoint gate itself - the one door every
+    boot path converges on - and its three fail-safe edges.
+    */
+    describe("ownership gate (chokepoint)", () => {
+      const LOCAL_ROW: RegistryNodeIdentity = { id: "node_local", name: "central", type: "local" };
+      const REMOTE_ROW: RegistryNodeIdentity = { id: "node_remote_1", name: "local-2", type: "remote" };
+
+      function withNodeEnv(fn: () => Promise<void>): Promise<void> {
+        const prevName = process.env.FUSION_NODE_NAME;
+        const prevId = process.env.FUSION_NODE_ID;
+        delete process.env.FUSION_NODE_NAME;
+        delete process.env.FUSION_NODE_ID;
+        return fn().finally(() => {
+          if (prevName === undefined) delete process.env.FUSION_NODE_NAME;
+          else process.env.FUSION_NODE_NAME = prevName;
+          if (prevId === undefined) delete process.env.FUSION_NODE_ID;
+          else process.env.FUSION_NODE_ID = prevId;
+        });
+      }
+
+      it("refuses to boot a project assigned to another registered node", async () => {
+        await withNodeEnv(async () => {
+          const assigned = { ...makeProject("proj_aaa", "Project A", "/tmp/a"), nodeId: "node_remote_1" };
+          centralCore = createMockCentralCore([assigned]);
+          (centralCore.listNodes as unknown as ReturnType<typeof vi.fn>).mockResolvedValue([LOCAL_ROW, REMOTE_ROW]);
+          const manager = new ProjectEngineManager(centralCore);
+
+          await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow(
+            /assigned to another registered node/,
+          );
+          expect(ProjectEngine).not.toHaveBeenCalled();
+        });
+      });
+
+      it("boots when the assignment points at an UNREGISTERED node id (orphan fails safe)", async () => {
+        await withNodeEnv(async () => {
+          const orphan = { ...makeProject("proj_aaa", "Project A", "/tmp/a"), nodeId: "node_ghost" };
+          centralCore = createMockCentralCore([orphan]);
+          (centralCore.listNodes as unknown as ReturnType<typeof vi.fn>).mockResolvedValue([LOCAL_ROW]);
+          const manager = new ProjectEngineManager(centralCore);
+
+          const engine = await manager.ensureEngine("proj_aaa");
+          expect(engine).toBeDefined();
+        });
+      });
+
+      it("fails safe to booting when the registry read breaks", async () => {
+        await withNodeEnv(async () => {
+          const assigned = { ...makeProject("proj_aaa", "Project A", "/tmp/a"), nodeId: "node_remote_1" };
+          centralCore = createMockCentralCore([assigned]);
+          (centralCore.listNodes as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("registry down"));
+          const manager = new ProjectEngineManager(centralCore);
+
+          const engine = await manager.ensureEngine("proj_aaa");
+          expect(engine).toBeDefined();
+        });
+      });
+
+      it("never refuses on a remote node - the run-mode filter owns that decision", async () => {
+        const prevName = process.env.FUSION_NODE_NAME;
+        process.env.FUSION_NODE_NAME = "local-2";
+        try {
+          const assigned = { ...makeProject("proj_aaa", "Project A", "/tmp/a"), nodeId: "node_local" };
+          centralCore = createMockCentralCore([assigned]);
+          (centralCore.listNodes as unknown as ReturnType<typeof vi.fn>).mockResolvedValue([LOCAL_ROW, REMOTE_ROW]);
+          const manager = new ProjectEngineManager(centralCore);
+
+          const engine = await manager.ensureEngine("proj_aaa");
+          expect(engine).toBeDefined();
+        } finally {
+          if (prevName === undefined) delete process.env.FUSION_NODE_NAME;
+          else process.env.FUSION_NODE_NAME = prevName;
+        }
+      });
     });
   });
 

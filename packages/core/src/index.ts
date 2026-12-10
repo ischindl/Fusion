@@ -25,6 +25,7 @@ export {
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
   resolveNodeRunMode,
+  isProjectOwnedElsewhere,
   type RegistryNodeIdentity,
   type NodeRunMode,
 } from "./engine-node-identity.js";

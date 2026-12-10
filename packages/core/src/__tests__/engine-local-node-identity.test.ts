@@ -14,6 +14,7 @@ import {
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
   resolveNodeRunMode,
+  isProjectOwnedElsewhere,
   type RegistryNodeIdentity,
 } from "../engine-node-identity.js";
 
@@ -168,5 +169,61 @@ describe("resolveNodeRunMode", () => {
   it("fails safe to slave when the assignment read failed (undefined), never to full", () => {
     // A broken read must not widen a node to full-board access - the measured bk3 leak class.
     expect(resolveNodeRunMode({ ownNode: REMOTE, assignedProjectIds: undefined })).toBe("slave");
+  });
+});
+
+/*
+FNXC:FullEngineOwnership 2026-12-10-22:18 (RUFU-1412):
+Measured live 2026-12-10T22:14Z: the central engine logged its filter's skip line for
+proj_9326d74a133b421a and started that project's runtime in the same second, because three
+boot paths (serve primary resolution, resumeProject, lazy onProjectAccessed) reach
+ensureEngine without consulting the list filter. These cases pin the ONE predicate both the
+filter and the ensureEngine chokepoint gate consume.
+*/
+describe("isProjectOwnedElsewhere", () => {
+  const REMOTE: RegistryNodeIdentity = { id: "node_local2", name: "local-2", type: "remote" };
+  const LOCAL: RegistryNodeIdentity = { id: "node_local", name: "local", type: "local" };
+  const NODES: RegistryNodeIdentity[] = [LOCAL, REMOTE];
+
+  it("refuses on the central branch when the project is assigned to another registered node", () => {
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: "node_local2", registeredNodes: NODES, ownNodeId: "node_local", ownNode: LOCAL }),
+    ).toBe(true);
+  });
+
+  it("allows an unassigned project (null / undefined node_id)", () => {
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: null, registeredNodes: NODES, ownNodeId: "node_local", ownNode: LOCAL }),
+    ).toBe(false);
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: undefined, registeredNodes: NODES, ownNodeId: "node_local", ownNode: LOCAL }),
+    ).toBe(false);
+  });
+
+  it("allows a project assigned to this node's own id", () => {
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: "node_local", registeredNodes: NODES, ownNodeId: "node_local", ownNode: LOCAL }),
+    ).toBe(false);
+  });
+
+  it("allows an orphan assignment pointing at an UNREGISTERED node id (fails safe to booting)", () => {
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: "node_ghost", registeredNodes: NODES, ownNodeId: "node_local", ownNode: LOCAL }),
+    ).toBe(false);
+  });
+
+  it("keeps the central branch when the own row is unresolvable (undefined ownNode)", () => {
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: "node_local2", registeredNodes: NODES, ownNodeId: undefined, ownNode: undefined }),
+    ).toBe(true);
+  });
+
+  it("never refuses on a remote node - the run-mode filter owns that decision", () => {
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: "node_local", registeredNodes: NODES, ownNodeId: "node_local2", ownNode: REMOTE }),
+    ).toBe(false);
+    expect(
+      isProjectOwnedElsewhere({ projectNodeId: "node_other", registeredNodes: [LOCAL, REMOTE, { id: "node_other", name: "x", type: "remote" }], ownNodeId: "node_local2", ownNode: REMOTE }),
+    ).toBe(false);
   });
 });

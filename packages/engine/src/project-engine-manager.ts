@@ -21,6 +21,9 @@ import {
   // FNXC:DelegationNodeIdentity 2026-12-10-01:16: boot-scope filter for remote nodes (see filterBootableProjects).
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
+  // FNXC:FullEngineOwnership 2026-12-10-22:18 (RUFU-1412): the ONE ownership predicate shared by the
+  // list-level filter and the ensureEngine chokepoint gate, so a skip line can never contradict a boot.
+  isProjectOwnedElsewhere,
   // FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595): the refusal sentence is core-owned and pure, so this
   // manager and the CLI/route quote one copy. See the note at its definition in central/isolation-refusal.ts.
   ISOLATION_REFUSAL_REASON,
@@ -538,6 +541,39 @@ export class ProjectEngineManager {
     const existing = this.engines.get(projectId);
     if (existing) return existing;
 
+    /*
+    FNXC:FullEngineOwnership 2026-12-10-22:18 (RUFU-1412):
+    The ownership gate at the CHOKEPOINT, not only at the list-level filter. Measured live
+    2026-12-10T22:14Z: the filter logged its skip line for proj_9326d74a133b421a and the runtime
+    for that project started in the same second, because serve's primary-engine resolution and
+    the lazy onProjectAccessed path call ensureEngine directly. Every boot path converges here,
+    so this is the one door that cannot be bypassed. Central/master branch only (the predicate
+    itself returns false on a remote node); a broken registry read fails safe to booting, the
+    same contract as the filter. Callers that catch rejections (onProjectAccessed, serve's
+    selection arms, resumeProject) turn the refusal into a warn-and-fall-through, never a crash.
+    */
+    if (project?.nodeId) {
+      let ownedElsewhere = false;
+      try {
+        const nodes = await this.centralCore.listNodes();
+        const ownNodeId = resolveLocalRegistryNodeId(nodes, resolveConfiguredNodeName());
+        const ownNode = nodes.find((n) => n.id === ownNodeId);
+        ownedElsewhere = isProjectOwnedElsewhere({
+          projectNodeId: project.nodeId,
+          registeredNodes: nodes,
+          ownNodeId,
+          ownNode,
+        });
+      } catch {
+        // Fail-safe: a broken registry read must never refuse a boot (filter contract, mirrored).
+      }
+      if (ownedElsewhere) {
+        const message = `Project ${projectId} is assigned to another registered node (${project.nodeId}); refusing to boot it on the central engine - the owning node's engine serves it`;
+        runtimeLog.warn(message);
+        throw new Error(message);
+      }
+    }
+
     // Deduplicate concurrent start requests
     const pending = this.starting.get(projectId);
     if (pending) return pending.promise;
@@ -733,7 +769,12 @@ export class ProjectEngineManager {
       if (!ownNode || ownNode.type !== "remote") {
         // Central/master: never boot a project owned (assigned) by another registered node.
         const isOwnedElsewhere = (p: RegisteredProject): boolean =>
-          !!p.nodeId && p.nodeId !== ownNodeId && nodes.some((n) => n.id === p.nodeId);
+          isProjectOwnedElsewhere({
+            projectNodeId: p.nodeId,
+            registeredNodes: nodes,
+            ownNodeId,
+            ownNode,
+          });
         const ownedElsewhere = projects.filter(isOwnedElsewhere);
         if (ownedElsewhere.length > 0) {
           runtimeLog.log(

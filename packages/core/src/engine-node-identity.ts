@@ -125,3 +125,46 @@ export function resolveNodeRunMode(input: {
   if (input.assignedProjectIds === undefined) return "slave";
   return input.assignedProjectIds.length > 0 ? "full" : "slave";
 }
+
+/*
+FNXC:FullEngineOwnership 2026-12-10-22:18 (RUFU-1412):
+Measured live 2026-12-10T22:14Z, minutes after c61503556f was deployed: the central engine logged
+"Engine skipping 1 project(s) assigned to another registered node: proj_9326d74a133b421a" and in
+the SAME second created and started a runtime for that very project. The list-level filter in
+startAll/reconcile is NOT the boot chokepoint: serve's primary-engine resolution, resumeProject,
+and the lazy onProjectAccessed path all call ensureEngine directly, and only the two list-level
+callers consulted the filter. A skip line that a sibling path can contradict is worse than no
+skip line - it reports a guard that does not exist (the exact defect class RUFU-1147 just fixed
+in docs). This predicate is the single anti-drift seam: filterBootableProjects AND the
+ensureEngine gate consume the SAME function, so the refusal sentence and the boot decision
+cannot disagree about what "owned elsewhere" means.
+
+Scope of the decision: CENTRAL/MASTER branch only. A remote node's own boot decisions belong
+to the run-mode filter (FULL = assigned projects only, SLAVE = mapped projects only), so this
+predicate never refuses on a remote node. An assignment pointing at an UNREGISTERED node id is
+an orphan and fails safe (boot proceeds), and an unresolvable own row keeps the central branch
+(the central fails safe to booting, never to idling).
+*/
+
+/**
+ * True when a central/master process must NOT boot `projectNodeId`: the project is assigned
+ * (central.projects.node_id) to a DIFFERENT, REGISTERED node. The owning node's engine serves
+ * it; booting it here is double ownership.
+ */
+export function isProjectOwnedElsewhere(input: {
+  /** The project's central.projects.node_id; null/undefined = unassigned. */
+  projectNodeId: string | null | undefined;
+  registeredNodes: ReadonlyArray<RegistryNodeIdentity>;
+  /** This process's resolved registry id (resolveLocalRegistryNodeId); undefined = unresolved. */
+  ownNodeId: string | undefined;
+  /** This process's registry row; undefined = unresolved (central branch, fail safe to booting). */
+  ownNode: RegistryNodeIdentity | undefined;
+}): boolean {
+  // Remote nodes decide their own boot scope in the run-mode filter, never here.
+  if (input.ownNode && input.ownNode.type === "remote") return false;
+  return (
+    !!input.projectNodeId &&
+    input.projectNodeId !== input.ownNodeId &&
+    input.registeredNodes.some((n) => n.id === input.projectNodeId)
+  );
+}
