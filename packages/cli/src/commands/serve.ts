@@ -636,6 +636,30 @@ export async function runServe(
 
   const projects = sharedCentralCore ? await sharedCentralCore.listProjects() : [];
 
+  /*
+   FNXC:ServeFallbackOwnership 2026-12-10-23:17:
+   The fallback arm below must not select a project this node is forbidden to boot. Asking the
+   engine manager for its own bootable set keeps the selection and the boot guard on ONE predicate,
+   so they cannot disagree; measuring them apart is what took production down on 2026-12-10 (a
+   project assigned to another registered node was both the cwd project and projects[0], both arms
+   fell through, and serve exited 1 into systemd start-limit-hit).
+   A failing filter never withholds the raw list: refusing to answer is not a reason to idle the
+   host, and the manager's own fail-safe (orphan assignment boots, broken registry read boots
+   everything) already covers the degraded cases.
+   */
+  let bootableProjects = projects;
+  if (engineManager && projects.length > 0) {
+    try {
+      bootableProjects = await engineManager.listBootableProjects(projects);
+    } catch (err) {
+      console.warn(
+        `[serve] bootable-project filter unavailable, falling back to the raw registry list: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
   const resolvePrimaryEngine = async (): Promise<{
     engine: import("@fusion/engine").ProjectEngine;
     source: "cli-flag" | "default-setting" | "cwd" | "fallback";
@@ -690,7 +714,10 @@ export async function runServe(
       }
     }
 
-    const fallbackProject = projects[0];
+    // FNXC:ServeFallbackOwnership 2026-12-10-23:17: the raw list can lead with a project owned by
+    // another registered node, which ensureEngine refuses; that refusal used to be the only thing
+    // standing between this arm and a healthy servable project, so the arm must offer bootable ones.
+    const fallbackProject = bootableProjects[0];
     if (!fallbackProject) {
       return null;
     }

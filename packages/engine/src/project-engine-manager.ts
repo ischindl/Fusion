@@ -735,6 +735,25 @@ export class ProjectEngineManager {
   }
 
   /**
+   * FNXC:ServeFallbackOwnership 2026-12-10-23:17:
+   * `filterBootableProjects` is private, and `fn serve` chose its fallback project from the RAW
+   * registry list (`projects[0]`). The selection and the boot guard therefore asked two different
+   * questions: serve could pick a project this node is forbidden to boot, and `ensureEngine` then
+   * refused it, so one foreign-owned project zeroed the whole selection. Measured 2026-12-10 on
+   * production: RunFusion (`central.projects.node_id = node_4af60b18b5d4458c`, a second `fn serve`
+   * on :4042) was both the cwd project and `projects[0]`, both serve arms fell through, and the
+   * host exited 1 into `start-limit-hit` while production was down.
+   *
+   * This exposes the manager's OWN predicate instead of restating it in the caller, so selection
+   * and guard cannot drift: whatever `ensureEngine` would refuse, this list never offers. The
+   * fail-safe semantics stay the manager's — an orphan assignment still boots, and a broken
+   * registry read keeps boot-everything (never idle a master).
+   */
+  async listBootableProjects(projects: RegisteredProject[]): Promise<RegisteredProject[]> {
+    return this.filterBootableProjects(projects);
+  }
+
+  /**
    * FNXC:DelegationNodeIdentity 2026-12-10-01:16:
    * A node whose OWN registry row is type="remote" owns engines only for the projects it has a
    * path mapping for. On a shared database every machine sees every registered project, and
