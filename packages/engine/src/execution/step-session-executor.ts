@@ -1846,11 +1846,23 @@ export class StepSessionExecutor {
               onText: (delta) => {
                 const telemetry = reusePrimarySession ? this.selectReusableTelemetry(localTelemetry) : localTelemetry;
                 telemetry.agentLogger.onText(delta);
-                stuckTaskDetector?.recordActivity(telemetry.trackingKey);
+                /*
+                FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+                Text deltas are `producing`: the model is emitting, so any open in-flight bracket
+                closes and liveness refreshes exactly as before.
+                */
+                stuckTaskDetector?.recordActivity(telemetry.trackingKey, { phase: "producing" });
               },
               onThinking: (delta) => {
                 const telemetry = reusePrimarySession ? this.selectReusableTelemetry(localTelemetry) : localTelemetry;
                 telemetry.agentLogger.onThinking(delta);
+                /*
+                FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+                Thinking deltas used not to refresh liveness at all, so a model that reasoned for
+                longer than the stuck timeout looked silent to the detector. A thinking delta is
+                `producing` evidence: it closes an open bracket and refreshes liveness.
+                */
+                stuckTaskDetector?.recordActivity(telemetry.trackingKey, { phase: "producing" });
               },
               onToolStart: (name, args) => {
                 const telemetry = reusePrimarySession ? this.selectReusableTelemetry(localTelemetry) : localTelemetry;
@@ -1859,8 +1871,13 @@ export class StepSessionExecutor {
                 FNXC:StuckDetector 2026-07-22-18:05:
                 Fingerprint step-session tool starts for loop novelty. Detail comes from the same
                 summarizeToolArgs path AgentLogger uses so detector and logs stay aligned.
+
+                FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+                A tool start is `producing`: the model chose a tool, so any open in-flight
+                bracket closes and thrash fingerprinting is unchanged.
                 */
                 stuckTaskDetector?.recordActivity(telemetry.trackingKey, {
+                  phase: "producing",
                   toolName: name,
                   toolDetail: summarizeToolArgs(name, args),
                 });
@@ -1868,7 +1885,15 @@ export class StepSessionExecutor {
               onToolEnd: (name, isError, result) => {
                 const telemetry = reusePrimarySession ? this.selectReusableTelemetry(localTelemetry) : localTelemetry;
                 telemetry.agentLogger.onToolEnd(name, isError, result);
-                stuckTaskDetector?.recordActivity(telemetry.trackingKey);
+                /*
+                FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+                Tool end opens the in-flight bracket (`awaiting-model`): the tool_result has been
+                handed to the model and the next turn is generation latency, which is the exact
+                post-`tool_result` gap the 138-kill GEDA-1092 incident measured at 5-10 minutes.
+                While the bracket stays open the inactivity leg measures against the caller's
+                in-flight ceiling, never the plain stuck timeout.
+                */
+                stuckTaskDetector?.recordActivity(telemetry.trackingKey, { phase: "awaiting-model" });
               },
               /*
                * FNXC:CredentialInstanceRotation 2026-08-01-09:58:
@@ -1940,6 +1965,13 @@ export class StepSessionExecutor {
           );
 
           // Send prompt
+          /*
+          FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+          Prompt start opens the in-flight bracket (`awaiting-model`): the turn's request is with
+          the model and silence is generation latency, not a stuck agent. The first text or
+          thinking delta closes it.
+          */
+          stuckTaskDetector?.recordActivity(trackingKey, { phase: "awaiting-model" });
           await promptWithAutoRetry(session, stepPromptWithRecall);
 
           // Re-raise errors that pi-coding-agent swallowed after exhausting retries.
@@ -1980,7 +2012,12 @@ export class StepSessionExecutor {
 
             recoveryAttempts++;
             try {
-              stuckTaskDetector?.recordActivity(trackingKey);
+              /*
+              FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+              The recovery prompt is a fresh request to the model: open the in-flight bracket
+              exactly like the first attempt's prompt start.
+              */
+              stuckTaskDetector?.recordActivity(trackingKey, { phase: "awaiting-model" });
               await promptWithAutoRetry(session, reducedStepPrompt);
               checkSessionError(session);
               await acknowledgeOverlapResumeContext(this.store, taskDetail.id, overlapResumeDelivery);

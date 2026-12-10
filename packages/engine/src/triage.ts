@@ -4164,13 +4164,22 @@ export class TriageProcessor {
           // Triage runs in a task-scoped ephemeral worker session.
           persistAgentThinkingLog: resolvePersistAgentThinkingLog(settings, { ephemeral: true }),
           onAgentText: (id, delta) => {
-            stuckDetector?.recordActivity(task.id);
+            /*
+            FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+            Text deltas are `producing` evidence: they close any open in-flight bracket and
+            refresh liveness exactly as before.
+            */
+            stuckDetector?.recordActivity(task.id, { phase: "producing" });
             this.options.onAgentText?.(id, delta);
           },
           onAgentTool: (_id, _name) => {
-            stuckDetector?.recordActivity(task.id);
-            // Tool events are persisted via AgentLogger (tool/tool_result/tool_error)
-            // for fn task logs and agent log history — no stdout spam
+            /*
+            FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+            A tool start is `producing`: the model chose a tool, so any open in-flight bracket
+            closes. Planning tool events are persisted via AgentLogger (tool/tool_result/
+            tool_error) for fn task logs and agent log history — no stdout spam.
+            */
+            stuckDetector?.recordActivity(task.id, { phase: "producing" });
           },
         });
     { attachAgentUsageTelemetry(agentLogger, { store: this.store, agentId: task.assignedAgentId ?? "triage", taskId: task.id, nodeId: task.effectiveNodeId ?? task.nodeId ?? null, lane: "triage" }); }
@@ -5038,6 +5047,13 @@ export class TriageProcessor {
             planningTimeoutHandle = setTimeout(() => resolveTimeout("timeout"), planningTimeoutMs);
           });
           try {
+            /*
+            FNXC:StuckKillBudget 2026-12-09-23:21 (RUFU-901):
+            Prompt start opens the in-flight bracket (`awaiting-model`): the planning request is
+            with the model and silence is generation latency, not a stuck agent. The first text
+            or tool delta closes it.
+            */
+            stuckDetector?.recordActivity(task.id, { phase: "awaiting-model" });
             const planningOutcome = await Promise.race([
               promptWithFallback(
                 session,
