@@ -15,6 +15,14 @@ previous dispatch never produced work, so a database row that merely looks activ
 dead process) must never swallow it. An idle/no-task wake has no goal at all and must never be
 swallowed either. And a deduped wake must not be mistaken for a disposal-barrier release — the two
 waits are orthogonal mechanisms over the same card.
+
+FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+The goal dedup above is unchanged — same-goal wakes still hand back the in-flight run before any
+session opens. What RUFU-941 adds is the per-agent single-dispatch guard BELOW it: a wake with a
+different goal (or no goal) arriving while the agent's session is still live is refused per agent
+and handed the live run's identity, because an agent may not be awake twice at once unless its
+named per-agent ceiling (`runtimeConfig.maxConcurrentRuns`) admits the overlap. The two tests below
+that used to encode concurrent sessions for different goals were rewritten to that new truth.
 */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Agent, AgentHeartbeatRun, AgentStore, TaskStore, WorkflowIr } from "@fusion/core";
@@ -262,7 +270,17 @@ describe("one in-flight heartbeat session per (agent, goal)", () => {
     expect((store as any).endHeartbeatRun).toHaveBeenCalledTimes(1);
   });
 
-  it("does not swallow a second wake bound to a different card", async () => {
+  /*
+  FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+  This test used to assert that a second wake bound to a DIFFERENT card opens its own session even
+  while the first session is live. That is exactly the concurrent-dispatch shape RUFU-941 removes:
+  one agent has at most one live dispatch unless its named per-agent ceiling says otherwise. The
+  goal dedup itself is untouched — same-goal wakes still hand back the in-flight run (the test
+  above). What changed: a different-goal wake arriving while the session is live is refused at the
+  per-agent guard and handed the live run's identity instead of opening a second session, and the
+  refusal is recorded as a dispatch-contention episode, not as a goal-dedup row.
+  */
+  it("refuses a second wake bound to a different card while the first session is live", async () => {
     const { prompt, release } = gatedPrompt();
     armSession(prompt);
     taskStore.getTask = vi.fn(async (id: string) =>
@@ -286,15 +304,26 @@ describe("one in-flight heartbeat session per (agent, goal)", () => {
     release();
     const [firstRun, secondRun] = await Promise.all([first, second]);
 
-    expect(sessionFactory.createResolvedAgentSession).toHaveBeenCalledTimes(2);
-    expect(secondRun.id).not.toBe(firstRun.id);
+    // One session, one run row: the different-goal wake was refused per agent and handed back.
+    expect(sessionFactory.createResolvedAgentSession).toHaveBeenCalledTimes(1);
+    expect(secondRun.id).toBe(firstRun.id);
+    expect((store as any).startHeartbeatRun).toHaveBeenCalledTimes(1);
+    // The refusal is NOT a goal-dedup row: RUFU-260 semantics are unchanged.
     expect(dedupAuditRows(taskStore)).toHaveLength(0);
   });
 
-  it("does not swallow an idle no-task wake while a task-bound wake is in flight", async () => {
+  /*
+  FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+  Rewritten with this change, same reason as the test above: an idle/no-task wake arriving while a
+  task-bound session is live used to open its own run. Under the per-agent single-dispatch guard it
+  is refused and handed the live run's identity — it still is NOT swallowed by goal dedup (that
+  contract is unchanged and this test still proves the two mechanisms stay orthogonal), but the
+  refusal is the dispatch guard's, recorded as a contention episode.
+  */
+  it("refuses an idle no-task wake while a task-bound session is live", async () => {
     const { prompt, release } = gatedPrompt();
     armSession(prompt);
-    // An idle agent has no bound goal, so the guard has nothing to dedupe against.
+    // An idle agent has no bound goal, so the goal guard has nothing to dedupe against.
     (store.getAgent as ReturnType<typeof vi.fn>).mockResolvedValue(agentFixture("agent-a", { taskId: null }));
 
     const taskWake = monitor.executeHeartbeat({
@@ -314,10 +343,10 @@ describe("one in-flight heartbeat session per (agent, goal)", () => {
     release();
     const [taskRun, idleRun] = await Promise.all([taskWake, idleWake]);
 
-    // A wake with no goal has nothing to dedupe against: it opens its own run (and takes its own
-    // no-assignment exit) instead of being handed the in-flight task session's identity.
-    expect(idleRun.id).not.toBe(taskRun.id);
-    expect((store as any).startHeartbeatRun).toHaveBeenCalledTimes(2);
+    // Refused by the per-agent guard, not by goal dedup: the idle wake is handed the live run's
+    // identity instead of opening a second session beside it.
+    expect(idleRun.id).toBe(taskRun.id);
+    expect((store as any).startHeartbeatRun).toHaveBeenCalledTimes(1);
     expect(dedupAuditRows(taskStore)).toHaveLength(0);
     expect(acquireSpy).toHaveBeenCalledTimes(1);
   });

@@ -924,6 +924,58 @@ export interface InstructionsBundleConfig {
 }
 
 /** Extended agent information including heartbeat history */
+/*
+FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+Types for the per-agentId dispatch-contention stats carried on AgentDetail. The status breakdown
+mirrors the FOUR-MEMBER AgentHeartbeatRun["status"] union unchanged: terminated stays its own bucket
+because it is a mid-session kill, not a failure. `overlapEpisodes` and the duration avg/max are
+nullable on purpose — null means "could not measure" (truncated page / no parseable timestamp pair)
+and 0 means "measured, none"; collapsing the distinction would re-create the invisible-terminated-day
+shape these stats exist to end. The computation lives on AgentStore.getHeartbeatRunStats and is
+derived from persisted run rows only, never runlog spans.
+*/
+
+/** Per-status dispatch counts; all four AgentHeartbeatRun statuses classified separately. */
+export interface AgentHeartbeatRunStatsByStatus {
+  active: number;
+  completed: number;
+  terminated: number;
+  failed: number;
+}
+
+/**
+ * Mid-session termination proof: durations of terminated runs (endedAt - startedAt) from the
+ * persisted rows. `avgMs`/`maxMs` are null when no terminated run in the window has a parseable
+ * timestamp pair (unmeasurable, never guessed); `unmeasurableCount` counts terminated runs whose
+ * endedAt is missing, unparseable, or precedes startedAt.
+ */
+export interface AgentHeartbeatTerminatedDurations {
+  /** Terminated runs with a measurable duration. */
+  count: number;
+  /** Terminated runs whose duration could not be measured from the persisted pair. */
+  unmeasurableCount: number;
+  avgMs: number | null;
+  maxMs: number | null;
+}
+
+/** Dispatch-contention stats for ONE agent over a window, computed from durable run rows only. */
+export interface AgentHeartbeatRunStats {
+  /** Observation window length in milliseconds. */
+  windowMs: number;
+  /**
+   * false when the paged read (50 rows) was exactly full, so older runs may exist beyond the page
+   * and the counts below may under-report. overlapEpisodes refuses to answer (null) in that case.
+   */
+  complete: boolean;
+  byStatus: AgentHeartbeatRunStatsByStatus;
+  /**
+   * Overlap episodes: pairs of this agent's in-window runs whose [startedAt, endedAt ?? now]
+   * intervals intersect. null when the read was truncated — could not measure, never a silent 0.
+   */
+  overlapEpisodes: number | null;
+  terminatedDurations: AgentHeartbeatTerminatedDurations;
+}
+
 export interface AgentDetail extends Agent {
   /** Recent heartbeat events (last N events) */
   heartbeatHistory: AgentHeartbeatEvent[];
@@ -931,6 +983,13 @@ export interface AgentDetail extends Agent {
   activeRun?: AgentHeartbeatRun;
   /** All completed runs for this agent */
   completedRuns: AgentHeartbeatRun[];
+  /**
+   * FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+   * Sessions in the window, overlap episodes, and mid-session termination durations for this agent
+   * (per agentId, never per display name). Optional so existing AgentDetail producers and test
+   * fixtures stay valid; getAgentDetail always populates it.
+   */
+  heartbeatRunStats?: AgentHeartbeatRunStats;
 }
 
 /** Input for creating a new agent */

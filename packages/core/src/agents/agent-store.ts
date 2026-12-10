@@ -29,6 +29,7 @@ import type {
   AgentApiKeyCreateResult,
   AgentHeartbeatEvent,
   AgentHeartbeatRun,
+  AgentHeartbeatRunStats,
   BlockedStateSnapshot,
   AgentDetail,
   AgentBudgetConfig,
@@ -605,6 +606,23 @@ window that lets these rows reach this sink is `RUN_LOG_TERMINAL_TAIL_CALLBACKS`
 flush is one row out of dozens of admitted deltas — the row bound here is the artifact bound.
 */
 export const RUN_LOG_TERMINAL_TAIL_ROWS = 6;
+
+/*
+FNXC:HeartbeatDispatchContention 2026-12-09-17:24 (RUFU-941):
+The stats TYPES (AgentHeartbeatRunStats and friends) live in types/agents/agents.ts — the public
+@fusion/core surface — so the dashboard's typed AgentDetail read can render them. The honesty
+contract lives with them: measured zero vs could-not-measure null, four separately classified
+statuses, terminated as a mid-session kill and never a failure.
+*/
+
+/** Default observation window for heartbeat run stats: one hour. */
+export const AGENT_RUN_STATS_DEFAULT_WINDOW_MS = 60 * 60 * 1000;
+
+/**
+ * Paged-read limit for the stats helper: the same 50-row page getActiveHeartbeatRun and
+ * getCompletedHeartbeatRuns already consume, so all three reads answer from one window.
+ */
+export const AGENT_RUN_STATS_READ_LIMIT = 50;
 
 /**
  * AgentStore manages agent lifecycle with SQLite-backed persistence.
@@ -1270,7 +1288,7 @@ export class AgentStore extends EventEmitter {
   }
 
   /**
-   * Get detailed agent info including heartbeat history.
+   * Get detailed agent info including heartbeat history and dispatch-contention stats.
    * @param agentId - The agent ID
    * @param heartbeatLimit - Max number of heartbeat events to return (default: 50)
    * @returns Agent detail, or null if not found
@@ -1279,10 +1297,17 @@ export class AgentStore extends EventEmitter {
     const agent = await this.getAgent(agentId);
     if (!agent) return null;
 
-    const [history, activeRun, completedRuns] = await Promise.all([
+    /*
+    FNXC:HeartbeatDispatchContention 2026-12-09-17:24 (RUFU-941):
+    The contention stats ride the SAME composed read the detail view already performs, so every surface
+    that serves GET /api/agents/:id carries them without a second store round-trip. Stats are per
+    agentId; the runlog surface is never consulted (see getHeartbeatRunStats).
+    */
+    const [history, activeRun, completedRuns, heartbeatRunStats] = await Promise.all([
       this.getHeartbeatHistory(agentId, heartbeatLimit),
       this.getActiveHeartbeatRun(agentId),
       this.getCompletedHeartbeatRuns(agentId),
+      this.getHeartbeatRunStats(agentId),
     ]);
 
     return {
@@ -1290,6 +1315,7 @@ export class AgentStore extends EventEmitter {
       heartbeatHistory: history,
       activeRun: activeRun ?? undefined,
       completedRuns,
+      heartbeatRunStats,
     };
   }
 
@@ -3438,6 +3464,110 @@ export class AgentStore extends EventEmitter {
     return recentRuns
       .filter((run) => run.status !== "active")
       .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime());
+  }
+
+  /*
+  FNXC:HeartbeatDispatchContention 2026-12-09-17:24 (RUFU-941):
+  The operator asked for one number the board never had: how many AI sessions an agent consumed and how
+  many were overlapping duplicates, readable from a durable surface instead of reconstructed from runlog
+  spans. Runlog row spans under-count duration (rows flush at end of run; a measured 117 s row span sat
+  beside 3 260 963 ms of real elapsedMs), so durations here come ONLY from the persisted rows' own
+  startedAt/endedAt, never from the runlog files.
+
+  Aggregation is per agentId and NEVER per display name: the operator's name-grouped table (24 rows named
+  CEO) is a different mechanism (registry duplicates, owned elsewhere) and a name-grouped count would
+  launder it into this number. All four AgentHeartbeatRun statuses are classified separately — a
+  terminated row is a mid-session kill, not a failure — because `zeroAgentRunSummary` folds terminated
+  into the unnamed remainder and that is how a 71 %-terminated day stayed invisible on the board.
+
+  Measured zero and could-not-measure stay distinct: overlapEpisodes is null when the paged read was
+  truncated (the live row or the overlapping predecessor may sit beyond the page), and avgMs/maxMs are
+  null when no terminated run in the window carries a parseable startedAt/endedAt pair. A missing or
+  unparseable endedAt is unmeasurable, never guessed.
+  */
+  /**
+   * Compute heartbeat dispatch contention stats for ONE agent from persisted run rows only.
+   *
+   * Read path: `getRecentRuns(agentId, AGENT_RUN_STATS_READ_LIMIT)` — the same 50-row page
+   * `getActiveHeartbeatRun`/`getCompletedHeartbeatRuns` already use, so a live row is found inside the
+   * same window the other reads see. When that page is exactly full the read is truncated: older runs
+   * may exist beyond it, so `complete` is false and `overlapEpisodes` refuses to answer (null), while
+   * the per-status counts and durations still report what the page holds.
+   *
+   * Window membership: a run counts when its `[startedAt, endedAt ?? now]` interval touches the window,
+   * so a run that started before the window and is still live participates in overlap counts. A run
+   * whose startedAt is unparseable cannot be placed in the window and is excluded entirely.
+   *
+   * @param agentId - The agent whose runs are counted (per agentId, never per display name)
+   * @param windowMs - Observation window length; default one hour
+   */
+  async getHeartbeatRunStats(agentId: string, windowMs: number = AGENT_RUN_STATS_DEFAULT_WINDOW_MS): Promise<AgentHeartbeatRunStats> {
+    const nowMs = Date.now();
+    const windowStartMs = nowMs - windowMs;
+    const runs = await this.getRecentRuns(agentId, AGENT_RUN_STATS_READ_LIMIT);
+    const complete = runs.length < AGENT_RUN_STATS_READ_LIMIT;
+
+    const byStatus = { active: 0, completed: 0, terminated: 0, failed: 0 };
+    const intervals: Array<{ startMs: number; endMs: number }> = [];
+    const terminatedDurations: number[] = [];
+    let terminatedUnmeasurable = 0;
+
+    for (const run of runs) {
+      const startMs = Date.parse(run.startedAt);
+      if (!Number.isFinite(startMs)) continue; // unplaceable in the window; excluded, never guessed
+      const hasEnd = typeof run.endedAt === "string" && Number.isFinite(Date.parse(run.endedAt));
+      const rawEndMs = hasEnd ? Date.parse(run.endedAt as string) : nowMs;
+      // A run interval never ends before it starts; a skew-corrected end only bounds overlap math.
+      const endMs = Math.max(startMs, rawEndMs);
+      // A run belongs to the window when its [start, end] interval intersects it: an in-flight run's
+      // end is already `now`, so a live run started before the window still participates.
+      const inWindow = startMs <= nowMs && endMs >= windowStartMs;
+      if (!inWindow) continue;
+
+      byStatus[run.status] += 1;
+      intervals.push({ startMs, endMs });
+
+      if (run.status === "terminated") {
+        // Duration proof is the persisted pair only: missing/unparseable/skewed endedAt is unmeasurable.
+        if (hasEnd && rawEndMs >= startMs) {
+          terminatedDurations.push(rawEndMs - startMs);
+        } else {
+          terminatedUnmeasurable += 1;
+        }
+      }
+    }
+
+    /*
+     * Overlap episodes: pairs whose [start, end] intervals intersect (an in-flight run's end is now).
+     * The list is sorted by start first — the storage helper returns newest-first, and the
+     * "j starts before i ends" test is only an intersection test once starts are ascending.
+     * O(n^2) over a bounded 50-row page.
+     */
+    let overlapEpisodes: number | null = null;
+    if (complete) {
+      intervals.sort((a, b) => a.startMs - b.startMs);
+      let pairs = 0;
+      for (let i = 0; i < intervals.length; i += 1) {
+        for (let j = i + 1; j < intervals.length; j += 1) {
+          if (intervals[j].startMs < intervals[i].endMs) pairs += 1;
+        }
+      }
+      overlapEpisodes = pairs;
+    }
+
+    const measuredCount = terminatedDurations.length;
+    return {
+      windowMs,
+      complete,
+      byStatus,
+      overlapEpisodes,
+      terminatedDurations: {
+        count: measuredCount,
+        unmeasurableCount: terminatedUnmeasurable,
+        avgMs: measuredCount > 0 ? Math.round(terminatedDurations.reduce((sum, ms) => sum + ms, 0) / measuredCount) : null,
+        maxMs: measuredCount > 0 ? Math.max(...terminatedDurations) : null,
+      },
+    };
   }
 
   /**

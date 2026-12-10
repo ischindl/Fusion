@@ -1502,6 +1502,38 @@ silenced into "no candidates".
 const AGENT_STORE_TASK_MOUNT_GUARD =
   /TaskStore not configured for task-handoff operations|TaskStore not configured for task-claim operations|TaskStore handoff requires PostgreSQL persistence/;
 
+/*
+FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+The typed refusal `startRun` raises when the active row belongs to a dispatch this process must not
+replace: the closed ownership verdict says a live peer owns it (`live-peer`), or liveness cannot be
+proven either way (`unprovable` — and "cannot tell" withholds here exactly as it withholds in the
+reapers). The caller's contract is to hand `liveRun` back as the wake's returned identity and open
+nothing; swallowing this error into "continuing with new run" would re-create the clobber the card
+exists to stop.
+*/
+export class HeartbeatDispatchRefusedError extends Error {
+  /** The live run's row — the identity the refusing wake hands back. Never a synthetic row. */
+  readonly liveRun: AgentHeartbeatRun;
+  /** Closed set from `HeartbeatRunOwnerVerdict`: only the two withholding kinds reach this error. */
+  readonly refusal: "live-peer" | "unprovable";
+
+  constructor(liveRun: AgentHeartbeatRun, refusal: "live-peer" | "unprovable") {
+    super(`Heartbeat dispatch refused for ${liveRun.agentId}: active run ${liveRun.id} is owned by a live process (${refusal})`);
+    this.name = "HeartbeatDispatchRefusedError";
+    this.liveRun = liveRun;
+    this.refusal = refusal;
+  }
+}
+
+/*
+FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+The two closed vocabularies of the dispatch-contention record. `overlapAgeBucket` is a fixed age
+band of the live run at the decision instant — `unknown` whenever the row could not be read — so the
+count stays readable without any prose or timestamp formatting in the row.
+*/
+export type HeartbeatDispatchContentionOutcome = "refused" | "overlap-admitted";
+export type HeartbeatDispatchOverlapAgeBucket = "lt-1m" | "1m-10m" | "10m-60m" | "gt-60m" | "unknown";
+
 export class HeartbeatMonitor {
   private store: AgentStore;
   private configStore: AgentStore;
@@ -1525,6 +1557,18 @@ export class HeartbeatMonitor {
   private approvalRequestStore?: ApprovalRequestStore;
   private snapshotManager?: AutoClaimSnapshotManager;
   private secretsStore?: Pick<import("@fusion/core").SecretsStore, "listEnvExportable">;
+  /*
+  FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+  Per-(agent, outcome) episode dedupe for the dispatch-contention record, mirroring the
+  `agent:assignment-wake-suppressed` precedent: at most one row per (agent, outcome) per floor window,
+  with the episode's first sample counted, a 512-entry cap, and oldest-first eviction. A sustained
+  contention at wake cadence must not flood the audit store — the bound is the window, not the wake.
+  */
+  private static readonly DISPATCH_CONTENTION_AUDIT_FLOOR_MS = 5 * 60 * 1000;
+  private dispatchContentionEpisodes: Map<
+    string,
+    { outcome: HeartbeatDispatchContentionOutcome; emittedAtMs: number; contentionCount: number }
+  > = new Map();
 
   private trackedAgents: Map<string, TrackedAgent> = new Map();
   /*
@@ -2921,35 +2965,66 @@ export class HeartbeatMonitor {
    * @returns The created run
    */
   async startRun(agentId: string, options?: WakeupOptions): Promise<AgentHeartbeatRun> {
-    // Safety net: fail any existing active runs for this agent before creating a new one.
-    // This prevents accumulation of zombie runs when startRun is called multiple times
-    // (e.g., concurrent timer + on-demand triggers, or retries after crashes).
+    /*
+    Safety net: fail any existing active runs for this agent before creating a new one.
+    This prevents accumulation of zombie runs when startRun is called multiple times
+    (e.g., concurrent timer + on-demand triggers, or retries after crashes).
+
+    FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+    The net used to terminate ANY active row unconditionally — including a row another live host is
+    streaming into, and including this process's own live row when a raised ceiling admits a
+    coexisting dispatch. It now asks two questions before writing:
+    1. The closed ownership verdict: `live-peer`/`unprovable` is positive proof the row belongs to a
+       live dispatch somewhere — refuse with `HeartbeatDispatchRefusedError` and let the caller hand
+       the identity back. "Cannot tell" withholds here exactly as it withholds in the reapers.
+    2. This process's lane ledgers: a `self`-owned row whose runId the tracked session or pending
+       fence still names is a live sibling under a raised ceiling — leave it in place and open the
+       new run beside it.
+    Everything else (owner-gone, pid-recycled, unrecorded, or a self orphan with no live lane) keeps
+    the terminate-and-replace path BYTE-IDENTICALLY, including its `stderrExcerpt` writer text: that
+    sentence is the census fingerprint the 24h terminated-row attribution groups by, and a reworded
+    excerpt would silently orphan every historical reader.
+    */
     try {
       const existingRun = await this.store.getActiveHeartbeatRun(agentId);
       if (existingRun) {
-        heartbeatLog.warn(
-          `Agent ${agentId} has active run ${existingRun.id} — marking failed before starting new run`,
-        );
-        try {
-          const existingDetail = await this.store.getRunDetail(agentId, existingRun.id);
-          if (existingDetail) {
-            await this.store.saveRun({
-              ...existingDetail,
-              endedAt: new Date().toISOString(),
-              status: "terminated",
-              stderrExcerpt: "Superseded by new heartbeat run (previous run was stale)",
-            });
-          }
-          await this.store.endHeartbeatRun(existingRun.id, "terminated");
-          this.clearRunState(agentId);
-        } catch (failErr) {
-          const failErrMessage = failErr instanceof Error ? failErr.message : String(failErr);
-          heartbeatLog.warn(
-            `Failed to terminate stale active run ${existingRun.id} for ${agentId}: ${failErrMessage} — continuing anyway`,
+        const ownerVerdict = classifyHeartbeatRunOwner(existingRun, this.runOwnerDeps);
+        if (ownerVerdict.kind === "live-peer" || ownerVerdict.kind === "unprovable") {
+          throw new HeartbeatDispatchRefusedError(existingRun, ownerVerdict.kind);
+        }
+        const inProcessRunId = this.trackedAgents.get(agentId)?.runId ?? this.pendingHeartbeatRuns.get(agentId)?.runId;
+        if (inProcessRunId !== undefined && inProcessRunId === existingRun.id) {
+          heartbeatLog.log(
+            `Heartbeat startRun leaving live run ${existingRun.id} in place for ${agentId} (lane live here at a raised ceiling) — opening a coexisting run instead of terminating`,
           );
+        } else {
+          heartbeatLog.warn(
+            `Agent ${agentId} has active run ${existingRun.id} — marking failed before starting new run`,
+          );
+          try {
+            const existingDetail = await this.store.getRunDetail(agentId, existingRun.id);
+            if (existingDetail) {
+              await this.store.saveRun({
+                ...existingDetail,
+                endedAt: new Date().toISOString(),
+                status: "terminated",
+                stderrExcerpt: "Superseded by new heartbeat run (previous run was stale)",
+              });
+            }
+            await this.store.endHeartbeatRun(existingRun.id, "terminated");
+            this.clearRunState(agentId);
+          } catch (failErr) {
+            const failErrMessage = failErr instanceof Error ? failErr.message : String(failErr);
+            heartbeatLog.warn(
+              `Failed to terminate stale active run ${existingRun.id} for ${agentId}: ${failErrMessage} — continuing anyway`,
+            );
+          }
         }
       }
     } catch (activeRunCheckErr) {
+      // The typed refusal is the guard's answer, not a check failure: it must reach the caller, not
+      // be swallowed into "continuing with new run" (which would re-create the clobber it exists to stop).
+      if (activeRunCheckErr instanceof HeartbeatDispatchRefusedError) throw activeRunCheckErr;
       const msg = activeRunCheckErr instanceof Error ? activeRunCheckErr.message : String(activeRunCheckErr);
       heartbeatLog.warn(`Failed to check for existing active run for ${agentId}: ${msg} — continuing with new run`);
     }
@@ -2990,6 +3065,201 @@ export class HeartbeatMonitor {
 
     this.onRunStarted?.(agentId, run);
     return run;
+  }
+
+  /*
+  FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+  The effective dispatch ceiling for one agent: `agent.runtimeConfig.maxConcurrentRuns` resolved
+  through `applyAgentRuntimeConfig`, the SAME clamp (`Math.max(1, Math.round(...))`) and the SAME
+  default chain (monitor option -> agent setting) every other config reader uses. There is exactly
+  one named ceiling; a second derivation would be a second policy. Absent or invalid, it is 1.
+  */
+  private resolveDispatchCeiling(agent: Agent | null | undefined): number {
+    const result: ResolvedHeartbeatConfig = {
+      pollIntervalMs: this.pollIntervalMs,
+      heartbeatTimeoutMs: this.heartbeatTimeoutMs,
+      maxConcurrentRuns: this.maxConcurrentRuns,
+    };
+    this.applyAgentRuntimeConfig(agent, result);
+    return result.maxConcurrentRuns;
+  }
+
+  /**
+   * FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+   * The composed liveness answer the choke-point guard consumes. `count` is the number of live
+   * dispatches for this agent across BOTH authorities (never double-counting one run both can see);
+   * `handback` is the live run's persisted identity for the refusing wake to return, or null when it
+   * could not be resolved (the guard then fails open with a warn). `verdictKind` and
+   * `storeReadOutcome` are fixed enums for the contention record — never prose.
+   */
+  private async evaluateLiveDispatches(agentId: string): Promise<{
+    count: number;
+    handback: AgentHeartbeatRun | null;
+    liveRunId?: string;
+    verdictKind?: HeartbeatRunOwnerVerdict["kind"];
+    storeReadOutcome: "ok" | "failed";
+  }> {
+    const tracked = this.trackedAgents.get(agentId);
+    const pending = this.pendingHeartbeatRuns.get(agentId);
+    const inProcessRunId = tracked?.runId ?? pending?.runId;
+    const inProcessLive = inProcessRunId !== undefined;
+
+    let activeRun: AgentHeartbeatRun | null = null;
+    let storeReadOutcome: "ok" | "failed" = "ok";
+    try {
+      activeRun = await this.store.getActiveHeartbeatRun(agentId);
+    } catch (err) {
+      storeReadOutcome = "failed";
+      heartbeatLog.warn(
+        `Heartbeat dispatch guard could not read the active run for ${agentId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    let verdictKind: HeartbeatRunOwnerVerdict["kind"] | undefined;
+    let durableLive = false;
+    if (activeRun) {
+      const verdict = classifyHeartbeatRunOwner(activeRun, this.runOwnerDeps);
+      verdictKind = verdict.kind;
+      // The two withholding kinds are the only positive proof of a live dispatch across processes.
+      // `self` with nothing tracked is this process's own orphan (reaper-able); owner-gone,
+      // pid-recycled, and unrecorded are not live dispatches either.
+      durableLive = verdict.kind === "live-peer" || verdict.kind === "unprovable";
+    }
+
+    if (storeReadOutcome === "failed") {
+      // The in-process authority alone still answers: a tracked lane is live regardless of the row.
+      return { count: inProcessLive ? 1 : 0, handback: null, liveRunId: inProcessRunId, storeReadOutcome };
+    }
+
+    if (activeRun && inProcessLive && activeRun.id === inProcessRunId) {
+      // Both authorities name the same run: one live dispatch, one identity.
+      return {
+        count: 1,
+        handback: await this.resolveRunIdentity(agentId, activeRun.id, activeRun),
+        liveRunId: inProcessRunId,
+        verdictKind,
+        storeReadOutcome,
+      };
+    }
+
+    let count = inProcessLive ? 1 : 0;
+    if (activeRun && durableLive) count += 1;
+    if (count === 0) {
+      return { count: 0, handback: null, verdictKind, storeReadOutcome };
+    }
+    if (activeRun && durableLive) {
+      // Cross-host evidence outranks the local ledger for the hand-back identity: it is the row the
+      // other host is streaming into.
+      return {
+        count,
+        handback: await this.resolveRunIdentity(agentId, activeRun.id, activeRun),
+        liveRunId: activeRun.id,
+        verdictKind,
+        storeReadOutcome,
+      };
+    }
+    return {
+      count,
+      handback: await this.resolveRunIdentity(agentId, inProcessRunId as string, null),
+      liveRunId: inProcessRunId,
+      verdictKind,
+      storeReadOutcome,
+    };
+  }
+
+  /**
+   * FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+   * Resolve a run's persisted identity for hand-back. The detail read wins; the row already in hand
+   * is the fallback; a failed read yields null (the caller fails open), because inventing a run row
+   * is exactly what the dedupe contract forbids.
+   */
+  private async resolveRunIdentity(
+    agentId: string,
+    runId: string,
+    fallback: AgentHeartbeatRun | null,
+  ): Promise<AgentHeartbeatRun | null> {
+    try {
+      const detail = await this.store.getRunDetail(agentId, runId);
+      return detail ?? fallback;
+    } catch (err) {
+      heartbeatLog.warn(
+        `Heartbeat dispatch guard could not resolve run ${runId} for ${agentId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return fallback;
+    }
+  }
+
+  /**
+   * FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+   * Fixed age band of the live run at the decision instant. Unparseable or absent start times are
+   * `unknown`, never a fabricated band — a bucket is a measurement, not an inference.
+   */
+  private overlapAgeBucketFrom(startedAt: string | undefined): HeartbeatDispatchOverlapAgeBucket {
+    if (!startedAt) return "unknown";
+    const startedMs = Date.parse(startedAt);
+    if (!Number.isFinite(startedMs)) return "unknown";
+    const ageMs = Date.now() - startedMs;
+    if (ageMs < 60_000) return "lt-1m";
+    if (ageMs < 600_000) return "1m-10m";
+    if (ageMs < 3_600_000) return "10m-60m";
+    return "gt-60m";
+  }
+
+  /**
+   * FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+   * One bounded contention record per (agent, outcome) episode, deduped by the floor window with the
+   * episode's first sample counted — the `agent:assignment-wake-suppressed` shape, applied to the
+   * dispatch lane. Metadata stays ids/counts/fixed enums only; run rows, agent names, and error prose
+   * never enter it. The bounded seam means an absent, throwing, or hanging sink cannot alter the
+   * refusal, the admission, or the hand-back this record reports.
+   */
+  private async recordDispatchContention(params: {
+    agentId: string;
+    outcome: HeartbeatDispatchContentionOutcome;
+    ceiling: number;
+    liveDispatchCount: number;
+    liveRunId?: string;
+    refusedSource?: HeartbeatInvocationSource;
+    overlapAgeBucket: HeartbeatDispatchOverlapAgeBucket;
+    overlapVerdict?: HeartbeatRunOwnerVerdict["kind"];
+    storeReadOutcome: "ok" | "failed";
+  }): Promise<void> {
+    const key = `${params.agentId}:${params.outcome}`;
+    const episode = this.dispatchContentionEpisodes.get(key);
+    const nowMs = Date.now();
+    const due = !episode || nowMs - episode.emittedAtMs >= HeartbeatMonitor.DISPATCH_CONTENTION_AUDIT_FLOOR_MS;
+    const contentionCount = (episode?.contentionCount ?? 0) + 1;
+    this.dispatchContentionEpisodes.set(key, {
+      outcome: params.outcome,
+      emittedAtMs: episode && !due ? episode.emittedAtMs : nowMs,
+      contentionCount,
+    });
+    if (this.dispatchContentionEpisodes.size > 512) {
+      for (const oldestKey of [...this.dispatchContentionEpisodes.keys()].slice(0, 256)) {
+        this.dispatchContentionEpisodes.delete(oldestKey);
+      }
+    }
+    if (!due) return;
+
+    await emitBoundedRunAudit(this.taskStore, {
+      agentId: params.agentId,
+      runId: `heartbeat-dispatch-contention:${params.agentId}`,
+      domain: "database",
+      mutationType: "agent:heartbeat-dispatch-contention",
+      target: params.agentId,
+      // ids / counts / fixed enums only — see the declaration's FNXC note in @fusion/core run-audit.ts.
+      metadata: {
+        outcome: params.outcome,
+        ceiling: params.ceiling,
+        liveDispatchCount: params.liveDispatchCount,
+        ...(params.liveRunId ? { liveRunId: params.liveRunId } : {}),
+        ...(params.refusedSource ? { refusedSource: params.refusedSource } : {}),
+        overlapAgeBucket: params.overlapAgeBucket,
+        ...(params.overlapVerdict ? { overlapVerdict: params.overlapVerdict } : {}),
+        storeReadOutcome: params.storeReadOutcome,
+        contentionCount,
+      },
+    });
   }
 
   /*
@@ -4572,11 +4842,29 @@ export class HeartbeatMonitor {
     wake falls through and runs — a goal nobody is working on is never swallowed.
     */
     let wakeGoalTaskId = explicitTaskId ?? this.store.getCachedAgent?.(agentId)?.taskId ?? undefined;
+    /*
+    FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+    The dispatch-ceiling guard below reads the agent's `runtimeConfig.maxConcurrentRuns`, so the goal
+    block's agent read is captured here instead of discarded: one read serves both questions whenever
+    the goal hint missed. When the hint hit (or an explicit task was passed) and the sync hint is
+    null — the PostgreSQL mode shape — a single extra read resolves the ceiling; a failed read
+    degrades to the monitor default ceiling, never to an unbounded lane.
+    */
+    let ceilingAgent: Agent | null | undefined = this.store.getCachedAgent?.(agentId);
     if (!wakeGoalTaskId) {
       try {
-        wakeGoalTaskId = (await this.store.getAgent(agentId))?.taskId ?? undefined;
+        const preloaded = await this.store.getAgent(agentId);
+        ceilingAgent = preloaded;
+        wakeGoalTaskId = preloaded?.taskId ?? undefined;
       } catch (preloadErr) {
         heartbeatLog.warn(`Agent ${agentId} wake-goal agent read failed: ${preloadErr instanceof Error ? preloadErr.message : String(preloadErr)} — skipping wake dedupe`);
+      }
+    }
+    if (!ceilingAgent) {
+      try {
+        ceilingAgent = await this.store.getAgent(agentId);
+      } catch (ceilingErr) {
+        heartbeatLog.warn(`Agent ${agentId} dispatch-ceiling agent read failed: ${ceilingErr instanceof Error ? ceilingErr.message : String(ceilingErr)} — using the monitor default ceiling`);
       }
     }
 
@@ -4587,6 +4875,99 @@ export class HeartbeatMonitor {
         return duplicate;
       }
       wakeClaim = this.claimWakeGoal(agentId, wakeGoalTaskId);
+    }
+
+    /*
+    FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+    ONE live dispatch per agent, enforced at the choke point every producer crosses. The scheduler
+    guards (RUFU-1119) only see wakes arriving through `HeartbeatTriggerScheduler`; `executeHeartbeat`
+    is also called directly by the mailbox detached fire, `resumeAgent`, the routine runner, the
+    review-dispatch sweep, and the dashboard manual-run delegate — none of which asked whether the
+    agent already had a live dispatch, and the `startRun` safety net terminated whatever row it found
+    on the way in (the supersede writer — the largest terminated-row producer in the 24h census at
+    46 rows, avg ~19.5 min).
+
+    The guard sits BEFORE `withAgentStartLock` on purpose: the lock serializes run starts, so a wake
+    that queues behind a live body is served only after that body returns — the refusal must not
+    inherit the lock's queueing. Liveness is composed from two authorities and neither alone suffices:
+    this process's lane ledgers (tracked session ?? pending fence, the R3 pre-track window) and the
+    durable row under the closed ownership verdict set (`live-peer`/`unprovable` are positive proof of
+    a live dispatch; `self` with nothing tracked is this process's own orphan and stays reaper-able).
+
+    On refusal the wake hands back the live run's identity and never invents a row — the same
+    contract `findDuplicateInFlightRun` established. If the identity cannot be resolved (the durable
+    read failed and no row exists to hand back), the guard fails OPEN with a warn: the scheduler
+    guards remain the safety net, and a guard that turns a broken read into a refused dispatch makes
+    intake hostage to the store under repair.
+
+    FNXC:HeartbeatSingleDispatch 2026-12-09-20:59 (RUFU-941 code-review P2):
+    Reading the fail-open episode in the durable rows. A fail-open wake still writes its contention
+    row with outcome "refused", so the outcome value alone does NOT mean the wake was refused: the
+    row that actually refused always carries the live run's `liveRunId`, while a row with
+    `storeReadOutcome: "failed"` and NO `liveRunId` means "attempted refusal, dispatched anyway" —
+    the wake fell through the guard and opened a run beside whatever the durable read could not
+    prove. An operator counting refusals over a window must exclude those rows (or the
+    `storeReadOutcome: "failed"` rows wholesale), or every store outage over-counts refusals.
+
+    The ceiling is `agent.runtimeConfig.maxConcurrentRuns` resolved through the SAME clamp as
+    `applyAgentRuntimeConfig` (single source: monitor default -> agent setting -> >=1). Absent, it is
+    1. A ceiling above 1 admits a second dispatch and records it as an overlap episode — raising the
+    ceiling makes overlaps countable, never silent.
+    */
+    const dispatchCeiling = this.resolveDispatchCeiling(ceilingAgent);
+    const liveDispatches = await this.evaluateLiveDispatches(agentId);
+    if (liveDispatches.count >= dispatchCeiling) {
+      // This wake is leaving without opening a run; hand its goal claim back so a later wake for the
+      // same goal is not refused against a session that will never arrive.
+      this.releaseWakeGoalClaim(agentId, wakeClaim);
+      if (liveDispatches.handback) {
+        heartbeatLog.debug(
+          `Heartbeat wake refused for ${agentId} (source=${source}): ${liveDispatches.count} live dispatch(es) at ceiling ${dispatchCeiling} — handing back run ${liveDispatches.handback.id}`,
+        );
+        await this.recordDispatchContention({
+          agentId,
+          outcome: "refused",
+          ceiling: dispatchCeiling,
+          liveDispatchCount: liveDispatches.count,
+          liveRunId: liveDispatches.handback.id,
+          refusedSource: source,
+          overlapAgeBucket: this.overlapAgeBucketFrom(liveDispatches.handback.startedAt),
+          overlapVerdict: liveDispatches.verdictKind,
+          storeReadOutcome: liveDispatches.storeReadOutcome,
+        });
+        return liveDispatches.handback;
+      }
+      heartbeatLog.warn(
+        `Heartbeat dispatch guard for ${agentId} (source=${source}) could not resolve the live run's identity — failing open; the scheduler guards remain the safety net`,
+      );
+      await this.recordDispatchContention({
+        agentId,
+        outcome: "refused",
+        ceiling: dispatchCeiling,
+        liveDispatchCount: liveDispatches.count,
+        ...(liveDispatches.liveRunId ? { liveRunId: liveDispatches.liveRunId } : {}),
+        refusedSource: source,
+        overlapAgeBucket: "unknown",
+        overlapVerdict: liveDispatches.verdictKind,
+        storeReadOutcome: liveDispatches.storeReadOutcome,
+      });
+    } else if (liveDispatches.count > 0) {
+      /*
+      A raised ceiling admitted a second dispatch while one lane was live. Recording it is the point:
+      the card's contract is that raising the ceiling makes overlaps countable, never silent.
+      */
+      await this.recordDispatchContention({
+        agentId,
+        outcome: "overlap-admitted",
+        ceiling: dispatchCeiling,
+        liveDispatchCount: liveDispatches.count,
+        ...(liveDispatches.handback ? { liveRunId: liveDispatches.handback.id } : {}),
+        overlapAgeBucket: liveDispatches.handback
+          ? this.overlapAgeBucketFrom(liveDispatches.handback.startedAt)
+          : "unknown",
+        overlapVerdict: liveDispatches.verdictKind,
+        storeReadOutcome: liveDispatches.storeReadOutcome,
+      });
     }
 
     // Serialize per-agent
@@ -4711,11 +5092,41 @@ export class HeartbeatMonitor {
       }
 
       // Start run
-      const run = await this.startRun(agentId, {
-        source,
-        triggerDetail,
-        contextSnapshot: Object.keys(runContextSnapshot).length > 0 ? runContextSnapshot : undefined,
-      });
+      /*
+      FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+      The pre-lock guard can be raced: a foreign host may open its run between the guard's durable read
+      and this body's `startRun`. `startRun` refuses that row with `HeartbeatDispatchRefusedError`
+      instead of terminating it; this catch is the hand-back half of the same contract — release the
+      claim, return the live run's identity, open nothing.
+      */
+      let run: AgentHeartbeatRun;
+      try {
+        run = await this.startRun(agentId, {
+          source,
+          triggerDetail,
+          contextSnapshot: Object.keys(runContextSnapshot).length > 0 ? runContextSnapshot : undefined,
+        });
+      } catch (startRunErr) {
+        if (startRunErr instanceof HeartbeatDispatchRefusedError) {
+          this.releaseWakeGoalClaim(agentId, wakeClaim);
+          heartbeatLog.debug(
+            `Heartbeat wake refused for ${agentId} at startRun: run ${startRunErr.liveRun.id} is owned by a live process (${startRunErr.refusal}) — handing it back`,
+          );
+          await this.recordDispatchContention({
+            agentId,
+            outcome: "refused",
+            ceiling: dispatchCeiling,
+            liveDispatchCount: 1,
+            liveRunId: startRunErr.liveRun.id,
+            refusedSource: source,
+            overlapAgeBucket: this.overlapAgeBucketFrom(startRunErr.liveRun.startedAt),
+            overlapVerdict: startRunErr.refusal,
+            storeReadOutcome: "ok",
+          });
+          return startRunErr.liveRun;
+        }
+        throw startRunErr;
+      }
       const isRunCancellationRequested = (): boolean => {
         const pending = this.pendingHeartbeatRuns.get(agentId);
         return pending?.runId === run.id && pending.cancellationRequested;

@@ -8490,6 +8490,28 @@ export function createGetAgentConfigTool(agentStore: AgentStore, callingAgentId:
       }
 
       const runtimeConfig = (target.runtimeConfig ?? {}) as Record<string, unknown>;
+      /*
+      FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+      The coordinator agent reads its reports' cadence tax through this block, so the SAME numbers
+      the operator surface shows ride here as plain text: the EFFECTIVE ceiling (the setting is now
+      enforced at the executeHeartbeat choke point and clamped to >=1 — a raw 0 must not read as
+      "unlimited"), plus sessions-in-window, overlap episodes, and terminated-run durations from the
+      durable run rows (never runlog spans). A failed stats read degrades to "(unavailable)" and
+      never fails the config read; "not measured" stays distinct from a measured 0.
+      */
+      const rawCeiling = typeof runtimeConfig.maxConcurrentRuns === "number" ? runtimeConfig.maxConcurrentRuns : undefined;
+      const effectiveCeiling = Math.max(1, Math.round(rawCeiling ?? 1));
+      let contentionText = "Dispatch Contention (last hour): (unavailable)";
+      try {
+        const stats = await agentStore.getHeartbeatRunStats(target.id);
+        const sessions = stats.byStatus.active + stats.byStatus.completed + stats.byStatus.terminated + stats.byStatus.failed;
+        const overlaps = stats.overlapEpisodes === null ? "not measured" : String(stats.overlapEpisodes);
+        const avgMs = stats.terminatedDurations.avgMs === null ? "not measured" : String(Math.round(stats.terminatedDurations.avgMs));
+        const maxMs = stats.terminatedDurations.maxMs === null ? "not measured" : String(Math.round(stats.terminatedDurations.maxMs));
+        contentionText = `Dispatch Contention (last hour): sessions=${sessions}, overlaps=${overlaps}, terminatedMidSession=${stats.terminatedDurations.count}, terminatedAvgMs=${avgMs}, terminatedMaxMs=${maxMs}`;
+      } catch {
+        // Stats are diagnostic only: the config read must not fail because of them.
+      }
       const lines: string[] = [
         `Agent Config: ${target.name} (${target.id})`,
         `Role: ${target.role}`,
@@ -8509,8 +8531,11 @@ export function createGetAgentConfigTool(agentStore: AgentStore, callingAgentId:
         `heartbeatIntervalMs: ${String(runtimeConfig.heartbeatIntervalMs ?? "(default)")}`,
         `heartbeatTimeoutMs: ${String(runtimeConfig.heartbeatTimeoutMs ?? "(default)")}`,
         `maxConcurrentRuns: ${String(runtimeConfig.maxConcurrentRuns ?? "(default)")}`,
+        `maxConcurrentRunsEffective: ${effectiveCeiling}`,
         `messageResponseMode: ${String(runtimeConfig.messageResponseMode ?? "(default)")}`,
         `budget: ${JSON.stringify(runtimeConfig.budget ?? null)}`,
+        "",
+        contentionText,
         "",
         "Memory:",
         target.memory ?? "(none)",

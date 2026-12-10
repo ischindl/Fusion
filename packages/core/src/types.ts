@@ -1568,8 +1568,8 @@ export {
 export type { AgentState };
 
 /** Heartbeat event/run types peeled into types/agents.ts */
-import type { AgentHeartbeatEvent, AgentHeartbeatRun, HeartbeatInvocationSource } from "./types/agents/agents.js";
-export type { AgentHeartbeatEvent, AgentHeartbeatRun, HeartbeatInvocationSource };
+import type { AgentHeartbeatEvent, AgentHeartbeatRun, HeartbeatInvocationSource, AgentHeartbeatRunStats, AgentHeartbeatRunStatsByStatus, AgentHeartbeatTerminatedDurations } from "./types/agents/agents.js";
+export type { AgentHeartbeatEvent, AgentHeartbeatRun, HeartbeatInvocationSource, AgentHeartbeatRunStats, AgentHeartbeatRunStatsByStatus, AgentHeartbeatTerminatedDurations };
 
 /*
 FNXC:AutomationTools 2026-06-26-00:00:

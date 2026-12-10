@@ -619,6 +619,24 @@ export type RunAuditMutationType =
   */
   | "agent:builtin-ownership-repair"
   /*
+  FNXC:HeartbeatSingleDispatch 2026-12-09-11:46 (RUFU-941):
+  One row per dispatch-contention episode: a heartbeat wake arrived while the agent's lane was
+  provably live, and the named ceiling (`agent.runtimeConfig.maxConcurrentRuns`) decided its fate.
+  `outcome: "refused"` means the wake handed the live run's identity back and opened nothing; `outcome:
+  "overlap-admitted"` means a raised ceiling admitted a second dispatch — overlaps become countable,
+  never silent. Metadata is a closed set of ids/counts/fixed enums only: `outcome`, `ceiling`,
+  `liveDispatchCount`, optional `liveRunId`, optional `refusedSource` (the invocation-source enum of
+  the refused wake), `overlapAgeBucket` (fixed age band of the live run at the decision, `unknown`
+  when the row could not be read), optional `overlapVerdict` (the closed ownership-verdict kind),
+  `storeReadOutcome`, and `contentionCount` describing the episode's first sample. Error prose, run
+  rows, and agent names never enter the row. Deliberately OUTSIDE the curated delivery-pipeline
+  catalogue — documented as prose in docs/run-audit.md, the same exclusion the memory and runtime
+  diagnostics carry. Emitted through the FN-9175 bounded seam with per-(agent, outcome) episode
+  dedupe mirroring `agent:assignment-wake-suppressed`, so a sustained contention never floods the
+  store at wake cadence.
+  */
+  | "agent:heartbeat-dispatch-contention"
+  /*
   FNXC:VitestKillScopeAttribution 2026-12-04-00:11 (RUFU-1136):
   One row for a vitest kill that went out while process attribution was NOT in force. RUFU-760 made
   the probe drop a candidate only on positive proof of foreignness, and kept the fail-open direction

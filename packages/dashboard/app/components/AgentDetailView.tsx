@@ -1639,6 +1639,41 @@ function DashboardTab({
             <p className="dashboard-summary-label">{t("agents.status", "Status")}</p>
             <p className="dashboard-summary-health-row"><span className={cn("status-dot", agent.state === "running" && "status-dot--running")} />{health.label}{health.reason && <span className="text-secondary dashboard-summary-health-reason" title={health.reason}>({health.reason})</span>}</p>
           </div>
+          {/*
+          FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+          The operator's dispatch-contention numbers, per agentId over the last hour, from the same
+          durable run rows the store derives them from (agent.heartbeatRunStats). A measured 0 and a
+          could-not-measure null are rendered differently on purpose: "not measured" is what a
+          truncated page (or no parseable timestamp pair) shows, and collapsing it into 0 would re-
+          create the invisible-terminated-day shape this readout exists to end. No new CSS, no new
+          clickable element — plain summary-grid cells reusing the existing label class.
+          */}
+          {agent.heartbeatRunStats ? (
+            <>
+              <div>
+                <p className="dashboard-summary-label">{t("agents.sessionsInWindow", "Sessions in window")}</p>
+                <p title={t("agents.dispatchContentionTitle", "Dispatch Contention (Last Hour)")}>
+                  {agent.heartbeatRunStats.byStatus.active + agent.heartbeatRunStats.byStatus.completed + agent.heartbeatRunStats.byStatus.terminated + agent.heartbeatRunStats.byStatus.failed}
+                </p>
+              </div>
+              <div>
+                <p className="dashboard-summary-label">{t("agents.overlapsInWindow", "Overlapping sessions")}</p>
+                <p title={t("agents.dispatchContentionTitle", "Dispatch Contention (Last Hour)")}>
+                  {agent.heartbeatRunStats.overlapEpisodes === null
+                    ? t("agents.dispatchNotMeasured", "not measured")
+                    : agent.heartbeatRunStats.overlapEpisodes}
+                </p>
+              </div>
+              <div>
+                <p className="dashboard-summary-label">{t("agents.terminatedMidSessionAvg", "Terminated mid-session (avg)")}</p>
+                <p title={t("agents.dispatchContentionTitle", "Dispatch Contention (Last Hour)")}>
+                  {agent.heartbeatRunStats.terminatedDurations.avgMs === null
+                    ? t("agents.dispatchNotMeasured", "not measured")
+                    : formatDurationMs(agent.heartbeatRunStats.terminatedDurations.avgMs)}
+                </p>
+              </div>
+            </>
+          ) : null}
         </div>
       </section>
 
@@ -2683,6 +2718,16 @@ function formatDuration(start: Date, end: Date): string {
   if (diff < 60) return `${diff}s`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m ${diff % 60}s`;
   return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
+}
+
+/*
+FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+Renders a raw millisecond duration (terminated-run average) with the same human shape as
+formatDuration. Epoch-based call keeps ONE duration formatter in this file instead of a second
+parallel implementation of the same unit ladder.
+*/
+function formatDurationMs(ms: number): string {
+  return formatDuration(new Date(0), new Date(Math.max(0, Math.round(ms))));
 }
 
 /*
@@ -4253,6 +4298,16 @@ function ConfigTab({
   const [heartbeatEnabled, setHeartbeatEnabled] = useState<boolean>(
     () => isAgentHeartbeatEnabled(agent),
   );
+  /*
+  FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+  The setting is the enforced heartbeat-dispatch ceiling, and the engine clamps it to >=1
+  (applyAgentRuntimeConfig). The hint shows this effective value so a raw 0 can never read as
+  "unlimited" while the engine refuses every dispatch past the first.
+  */
+  const effectiveMaxConcurrentRuns = Math.max(
+    1,
+    Math.round(Number(heartbeatValues.maxConcurrentRuns) || 1),
+  );
   const [autoClaimRelevantTasksEnabled, setAutoClaimRelevantTasksEnabled] = useState<boolean>(
     () => deriveAutoClaimRelevantTasksEnabled(agent.runtimeConfig),
   );
@@ -5692,7 +5747,17 @@ function ConfigTab({
             {errors.maxConcurrentRuns ? (
               <span className="config-error">{errors.maxConcurrentRuns}</span>
             ) : (
-              <span className="config-hint">{t("agents.maxConcurrentRunsHint", "Maximum simultaneous heartbeat runs for this agent. Leave empty for system default (1).")}</span>
+              <span className="config-hint">
+                {t("agents.maxConcurrentRunsHint", "Maximum simultaneous heartbeat runs for this agent. Leave empty for system default (1).")}
+                {/*
+                FNXC:HeartbeatDispatchContention 2026-12-09-18:35 (RUFU-941):
+                The setting is now the ENFORCED ceiling (choke-point guard in executeHeartbeat), and
+                the runtime clamps it to >=1, so the surface shows the effective value rather than
+                only the raw setting — a raw 0 must not read as "unlimited" when the engine refuses
+                every dispatch past the first.
+                */}
+                {t("agents.maxConcurrentRunsEffective", " Effective ceiling: {{value}}.", { value: String(effectiveMaxConcurrentRuns) })}
+              </span>
             )}
           </div>
 

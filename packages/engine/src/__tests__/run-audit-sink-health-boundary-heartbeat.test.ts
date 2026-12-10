@@ -76,14 +76,25 @@ describe("column-boundary and heartbeat run-audit sink health", () => {
       const audit = sink ? vi.fn(sink) : undefined;
       const boundary = hooks(audit);
       const transition = boundary.emitAudit({ type: "task:column-transition", taskId: "FN-1", workflowId: "wf", fromColumn: "todo", toColumn: "in-progress", nodeId: "execute", irHash: "hash" } as any);
-      const pinned = boundary.emitAudit({ type: "task:workflow-node-pinned", taskId: "FN-1", workflowId: "wf", pinnedNodeId: "execute", reason: "entry" } as any);
+      /*
+      FNXC:RunAudit 2026-12-09-18:22 (RUFU-941):
+      This leg used to emit a fabricated `task:workflow-node-pinned` event that no production event
+      union carries; the boundary hook's exhaustive metadata switch fell through to its `never`
+      default and echoed the WHOLE event (including the `type` key) as metadata, so the exact-metadata
+      assertion could never pass — a pre-existing stale expectation on main (red at this branch's
+      merge-base too, verified by running the file at 263775e7fb), not an RUFU-941 regression. The
+      pinned-drift semantics it meant to pin are a real union member: `task:reconcile-workflow-drift`,
+      whose metadata arm is exactly { taskId, workflowId, pinnedNodeId, reason }. The sink-health
+      contract (both events resolve under hostile sinks) is unchanged.
+      */
+      const pinned = boundary.emitAudit({ type: "task:reconcile-workflow-drift", taskId: "FN-1", workflowId: "wf", pinnedNodeId: "execute", reason: "entry" } as any);
       if (name === "hangs" || name === "late") {
         for (let turn = 0; turn < 3; turn += 1) await vi.advanceTimersByTimeAsync(RUN_AUDIT_EMIT_TIMEOUT_MS + 1);
       }
       await expect(Promise.all([transition, pinned])).resolves.toEqual([undefined, undefined]);
       if (audit) {
         expect(audit).toHaveBeenCalledWith(expect.objectContaining({ mutationType: "task:column-transition", metadata: expect.objectContaining({ fromColumn: "todo", toColumn: "in-progress" }) }));
-        expect(audit).toHaveBeenCalledWith(expect.objectContaining({ mutationType: "task:workflow-node-pinned", metadata: { taskId: "FN-1", workflowId: "wf", pinnedNodeId: "execute", reason: "entry" } }));
+        expect(audit).toHaveBeenCalledWith(expect.objectContaining({ mutationType: "task:reconcile-workflow-drift", metadata: { taskId: "FN-1", workflowId: "wf", pinnedNodeId: "execute", reason: "entry" } }));
       }
     } finally { vi.useRealTimers(); }
   });

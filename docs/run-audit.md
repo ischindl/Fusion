@@ -4416,3 +4416,60 @@ FROM run_audit_events
 WHERE mutation_type = 'maintenance:batch-budget-exceeded'
 ORDER BY 3 DESC;
 ```
+
+## One live heartbeat dispatch per agent (RUFU-941)
+
+`agent:heartbeat-dispatch-contention` records one dispatch-contention EPISODE per agent: a heartbeat
+wake arrived while the agent's lane was provably live, and the named ceiling
+(`agent.runtimeConfig.maxConcurrentRuns`, effective value clamped to at least 1) decided its fate.
+`outcome: "refused"` means the wake handed the live run's identity back and opened nothing;
+`outcome: "overlap-admitted"` means a raised ceiling admitted a second dispatch — overlaps become
+countable, never silent. It exists because the same agent held two concurrently live dispatches
+(measured 2026-11-10 on `agent-ce645ede`: 36 dispatches, 14 overlaps, tightest start gap 6 s, one
+tick 600 s against a ~300 s interval) and the mid-session terminations those overlaps produced were
+readable only from two runlog files that under-report duration, never from a durable row.
+
+Metadata is a closed set of ids, counts, and fixed enums only: `outcome` (`refused` |
+`overlap-admitted`), `ceiling` (the effective value the decision used), `liveDispatchCount`, optional
+`liveRunId`, optional `refusedSource` (the refused wake's invocation-source enum value),
+`overlapAgeBucket` (fixed age band of the live run at the decision: `lt-1m` | `1m-10m` | `10m-60m` |
+`gt-60m` | `unknown` when the row could not be read), optional `overlapVerdict` (the closed
+ownership-verdict kind from `heartbeat-run-ownership.ts` when the decision came through the reap
+authority), `storeReadOutcome` (`ok` | `failed`), and `contentionCount` — the episode's first sample,
+the RUFU-442 shape: a fluctuating count folded into wait identity would turn one sustained contention
+into a row per poll.
+
+Error prose, run rows, wake payloads, agent display names, and prompt text never enter the row.
+Target is the `agentId` with a synthetic `heartbeat-dispatch-contention:<agentId>` run id, so the row
+is answerable per agent without a display-name join — this card's invariant is per `agentId`, never
+per display name.
+
+One row is written per (agent, outcome) EPISODE, bounded by a 5-minute refresh floor per process:
+the first contention of an episode always announces itself and a sustained episode re-announces at
+most once per floor, mirroring the `agent:assignment-wake-suppressed` precedent. Emission is the
+FN-9175 bounded seam, so an absent, throwing, rejecting, or hanging sink cannot alter, delay, or
+replace the refusal, the admission, or the hand-back the row reports — telemetry must never become
+the dispatch decision it measures.
+
+This event is **deliberately outside** the curated delivery-pipeline catalogue: dispatch contention
+is a heartbeat-mechanics fact about an agent's own lane, not a delivery-stage verdict, and
+`run-audit-catalogue.test.ts` locks the catalogue table-for-table against this document's table
+rows. This is prose on purpose, the same exclusion the memory and runtime diagnostics carry.
+
+```sql
+-- Which agents contend, how often, and does the ceiling admit or refuse?
+SELECT metadata->>'outcome' AS outcome, count(*) AS episodes,
+       max((metadata->>'contentionCount')::int) AS largest_episode
+FROM run_audit_events
+WHERE mutation_type = 'agent:heartbeat-dispatch-contention'
+  AND timestamp::timestamptz > now() - interval '24 hours'
+GROUP BY 1;
+
+-- Per-agent contention with the effective ceiling that decided it.
+SELECT target AS agent_id, metadata->>'ceiling' AS ceiling,
+       metadata->>'overlapAgeBucket' AS age_bucket, count(*)
+FROM run_audit_events
+WHERE mutation_type = 'agent:heartbeat-dispatch-contention'
+GROUP BY 1, 2, 3
+ORDER BY 4 DESC;
+```
