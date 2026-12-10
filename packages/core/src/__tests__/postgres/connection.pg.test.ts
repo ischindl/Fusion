@@ -23,9 +23,12 @@ import { DEFAULT_PROJECT_SETTINGS } from "../../config/settings-schema.js";
 // Use FUSION_PG_TEST_URL_BASE (which includes credentials on CI) instead of the
 // bare FUSION_PG_TEST_URL default that omits user/password, causing postgres.js
 // to fall back to the OS user ('runner' on GitHub Actions) and fail auth.
+// FNXC:PgTestReservedPorts 2026-12-09-22:50 (RUFU-848): the fallback is the harness's
+// code-owned default (25432), never the global PostgreSQL port 5432.
+import { DEFAULT_PG_TEST_URL_BASE } from "../../__test-utils__/pg-test-defaults.js";
 const PG_TEST_URL =
   process.env.FUSION_PG_TEST_URL ??
-  `${process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432"}/postgres`;
+  `${process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE}/postgres`;
 
 const PG_AVAILABLE =
   process.env.FUSION_PG_TEST_SKIP !== "1" && Boolean(PG_TEST_URL);

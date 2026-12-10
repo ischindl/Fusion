@@ -97,12 +97,24 @@ import {
   archiveTableNames,
 } from "../postgres/schema/index.js";
 
+/*
+FNXC:PgTestReservedPorts 2026-12-09-22:45 (RUFU-848):
+The code-owned default port lives in the side-effect-free leaf pg-test-defaults.ts so test
+files that only need the default URL can import it without paying this harness's module-load
+TCP probe. Re-exported here so the harness's public surface (@fusion/test-utils/pg-test-harness)
+keeps carrying the constant alongside PG_TEST_URL_BASE.
+*/
+export { DEFAULT_PG_TEST_PORT, DEFAULT_PG_TEST_URL_BASE } from "./pg-test-defaults.js";
+
+import { DEFAULT_PG_TEST_URL_BASE } from "./pg-test-defaults.js";
+
 /**
- * Base URL for the test PostgreSQL server. Defaults to the local Homebrew
- * instance on localhost:5432. Override via FUSION_PG_TEST_URL_BASE.
+ * Base URL for the test PostgreSQL server. Defaults to the code-owned port Fusion provisions
+ * (DEFAULT_PG_TEST_URL_BASE, 25432 since RUFU-848 - never the global PostgreSQL default 5432).
+ * Override via FUSION_PG_TEST_URL_BASE.
  */
 export const PG_TEST_URL_BASE =
-  process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432";
+  process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE;
 
 let pgLaneAnnounced = false;
 

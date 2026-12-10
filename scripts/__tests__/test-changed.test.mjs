@@ -1081,7 +1081,7 @@ test("createTestProcessEnv: never forwards production database targets into test
     NODE_ENV: "production",
     DATABASE_URL: "postgresql://operator:secret@production.example/fusion",
     DATABASE_MIGRATION_URL: "postgresql://operator:secret@production.example/fusion",
-    FUSION_PG_TEST_URL_BASE: "postgresql://localhost:5432",
+    FUSION_PG_TEST_URL_BASE: "postgresql://localhost:25432",
   };
 
   const env = createTestProcessEnv(input);

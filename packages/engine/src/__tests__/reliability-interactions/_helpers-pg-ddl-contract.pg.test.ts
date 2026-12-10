@@ -11,7 +11,10 @@ import postgres from "postgres";
 
 import { createPgLayer, hasPg } from "./_helpers.js";
 
-const PG_TEST_URL_BASE = process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432";
+// FNXC:PgTestReservedPorts 2026-12-09-22:50 (RUFU-848): the fallback is the core defaults
+// leaf's code-owned default (25432), never the global PostgreSQL port 5432.
+import { DEFAULT_PG_TEST_URL_BASE } from "../../../../core/src/__test-utils__/pg-test-defaults.js";
+const PG_TEST_URL_BASE = process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE;
 
 function maintenanceUrl(): string {
   const url = new URL(PG_TEST_URL_BASE);

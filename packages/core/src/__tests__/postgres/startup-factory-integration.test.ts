@@ -9,7 +9,8 @@
  *   5. shutdown() releases the pool cleanly.
  *
  * Skipped when PostgreSQL is unreachable (FUSION_PG_TEST_SKIP=1) so the merge
- * gate stays green without a running server. Run locally with PG on 5432.
+ * gate stays green without a running server. Run locally with the code-owned test server
+ * (pnpm pg:test:up, default port 25432 since RUFU-848) or FUSION_PG_TEST_URL_BASE.
  */
 
 import { afterEach, describe, it, expect } from "vitest";
@@ -24,8 +25,11 @@ import { DatabaseSync } from "../../db/sqlite-adapter.js";
 import postgres from "postgres";
 import { sql } from "drizzle-orm";
 
+// FNXC:PgTestReservedPorts 2026-12-09-22:50 (RUFU-848): the fallback is the harness's
+// code-owned default (25432), never the global PostgreSQL port 5432.
+import { DEFAULT_PG_TEST_URL_BASE } from "../../__test-utils__/pg-test-defaults.js";
 const PG_TEST_URL_BASE =
-  process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432";
+  process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE;
 const PG_AVAILABLE =
   process.env.FUSION_PG_TEST_SKIP !== "1" && Boolean(PG_TEST_URL_BASE);
 

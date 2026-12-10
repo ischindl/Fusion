@@ -106,6 +106,9 @@ The initial harness wiring made a 27-worker PostgreSQL directory run worse, even
 
 Use `pnpm pg:test:up`, `pnpm pg:test:status`, and `pnpm pg:test:down`; forward flags as `pnpm pg:test:up -- --replace` and `pnpm pg:test:down -- --purge`. The script stages the pinned embedded PostgreSQL binaries under `~/.fusion/pg-test-server` (or `FUSION_PG_TEST_SERVER_HOME`) and never starts a relative or worktree-native executable. `dynamic_library_path` cannot repair `$libdir/plpgsql` because PostgreSQL resolves that path from its executable.
 
+<!-- FNXC:PgTestReservedPorts 2026-12-09-23:00 (RUFU-848): the default port and the reserved set are code-owned policy; document what the refusal enforces so operators do not have to read the script. -->
+**The default provisioning port is `25432`, and ports `4040` and `5432` are reserved.** `pg:test:up` resolves to `postgresql://localhost:25432` unless `FUSION_PG_TEST_URL_BASE` (or `--port`) says otherwise. `4040` belongs to the Fusion dashboard and `5432` is the global PostgreSQL default port that other projects on the same host keep their own databases on; `pg:test:up` refuses to provision on either, loudly, naming the reservation and printing the remediation (`pnpm pg:test:up -- --port 25432`, then `export FUSION_PG_TEST_URL_BASE=postgresql://localhost:25432`). There is no alternate-port retry and no silent fallback. `FUSION_RESERVED_PORTS` only **adds** to the reserved set — it never removes `4040` or `5432`. `pg:test:status` and `pg:test:down` are exempt from the reservation (CI's read-only prerequisite and stopping a legacy script-owned cluster on a now-reserved port must keep working). The same default port is shared by the provisioning script, the test harness (`DEFAULT_PG_TEST_URL_BASE` in `packages/core/src/__test-utils__/pg-test-defaults.ts`), and every test that derives its own `FUSION_PG_TEST_URL_BASE` fallback; a drift guard in `scripts/__tests__/pg-test-server.test.mjs` fails the build if any fallback expression resolves to `5432` again.
+
 On Darwin, `pnpm pg:test:status` is supported for a manually provisioned local target and performs only target resolution plus read-only health probes. It cannot start, stop, replace, repair, clean, create roles, or create databases. `pnpm pg:test:up` and `pnpm pg:test:down` remain explicitly refused on Darwin; configure `FUSION_PG_TEST_URL_BASE` for the local server you operate yourself.
 
 <!-- FNXC:PgTestProvisioning 2026-11-24-17:27: RUFU-929 - the shared-postmaster constraint is what forced a shutdown invariant's tests to be fixtures-plus-read-only rather than a live shutdown leg. -->
@@ -1074,8 +1077,8 @@ Give
 `FUSION_PG_TEST_URL_BASE=postgresql://localhost:<free port>` (a port nothing is listening on — `ss -ltn`
 answers that) with **no** database path appended and **then** run `pnpm pg:test:up`, which provisions that
 port and prints the same export line back. Passing `--port` without exporting first does not repoint the
-harness probe — it measures the default server and refuses. The machine's default `localhost:5432` refuses
-this OS user, and the engine's embedded instance is never a test database.
+harness probe — it measures the default server and refuses. The machine's global PostgreSQL default `localhost:5432` refuses
+this OS user (and since RUFU-848 `pg:test:up` refuses to provision on it at all), and the engine's embedded instance is never a test database.
 
 **Three checks were already red at the deployed pin and are not this change's.** When this work
 landed, `schema-applier.test.ts` failed 7 assertions (FN-227 added migration `0071` without updating
@@ -1921,7 +1924,7 @@ FNXC:PgClusterHygiene 2026-08-19-18:58: PostgreSQL's unaligned boolean output is
 
 Before every FN-9152/FN-9153 campaign run, capture the maintenance-cluster rows and retain the three capture files plus the JSON report in the task document. The four counted hygiene classes are `fusion_test_%`, `fusion_schema_template%` per-module templates, `fusion_schema_template_<pid>_golden<token>` golden templates, and `fusion_pool_%`. The report classifies names itself, so the deliberately conservative SQL patterns cannot silently hide an unexpected matching name.
 
-A capture is an envelope, not bare `psql -qAt` output: the `# fusion-hygiene-capture v1` banner, `kind`, cluster identity, ISO timestamp, query identity, declared row count, body, and terminal `# end` make `rows: 0` a measured zero. Missing, empty, header-less, truncated, count-mismatched, or wrong-kind captures are `insufficient-data`, never clean evidence. A supplied-but-unmeasured or wrong-kind `--markers`/`--liveness` companion makes the whole report `insufficient-data`; an omitted companion is not evidence, so Path A/C/D clean evidence requires all three captures supplied, measured, and bearing the same cluster identity. A stale marker row is dirty terminal evidence even when all four database counts are zero. With `PG_URL="${FUSION_PG_TEST_URL_BASE:-postgresql://localhost:5432}"`, capture the database and marker rows as follows (write the displayed envelope fields around each query result):
+A capture is an envelope, not bare `psql -qAt` output: the `# fusion-hygiene-capture v1` banner, `kind`, cluster identity, ISO timestamp, query identity, declared row count, body, and terminal `# end` make `rows: 0` a measured zero. Missing, empty, header-less, truncated, count-mismatched, or wrong-kind captures are `insufficient-data`, never clean evidence. A supplied-but-unmeasured or wrong-kind `--markers`/`--liveness` companion makes the whole report `insufficient-data`; an omitted companion is not evidence, so Path A/C/D clean evidence requires all three captures supplied, measured, and bearing the same cluster identity. A stale marker row is dirty terminal evidence even when all four database counts are zero. With `PG_URL="${FUSION_PG_TEST_URL_BASE:-postgresql://localhost:25432}"` (the code-owned default since RUFU-848; `5432` is reserved for foreign servers), capture the database and marker rows as follows (write the displayed envelope fields around each query result):
 
 ```bash
 capture() { # capture KIND QUERY SQL OUTPUT
@@ -2147,9 +2150,12 @@ deferral survived a green suite. Concretely:
 Cross-process behaviour is proven against a REAL PostgreSQL server, because the guarantees are the
 server's: `NOTIFY` after commit, nothing on rollback, nothing for the window before `LISTEN`. Use
 `createSharedPgTaskStoreTestHarness` with an explicit bound `projectId` (the wake payload is
-project-scoped, and an unscoped store deliberately publishes nothing), and set
-`FUSION_PG_TEST_URL_BASE=postgresql://postgres:postgres@localhost:5432` so the embedded server is
-reached as the right role. A negative assertion needs a committed CONTROL wake to bound it, otherwise
+project-scoped, and an unscoped store deliberately publishes nothing), and point
+`FUSION_PG_TEST_URL_BASE` at the server you provisioned. With the default local server there is
+nothing to export: `pnpm pg:test:up` provisions `postgresql://localhost:25432` and the harness
+already defaults to it. Only a CI-shaped server (service container with its own credentials) needs
+an explicit export such as `FUSION_PG_TEST_URL_BASE=postgresql://postgres:postgres@localhost:<port>`.
+A negative assertion needs a committed CONTROL wake to bound it, otherwise
 it also passes against a dead subscription.
 
 ```bash
@@ -2157,8 +2163,7 @@ pnpm --filter @fusion/engine exec vitest run src/__tests__/event-driven-dispatch
   src/__tests__/dispatch-wake-wiring.test.ts src/__tests__/dispatch-latency.test.ts \
   --silent=passed-only --reporter=dot
 
-FUSION_PG_TEST_URL_BASE=postgresql://postgres:postgres@localhost:5432 \
-  pnpm --filter @fusion/core exec vitest run --config vitest.pg.config.ts \
+pnpm --filter @fusion/core exec vitest run --config vitest.pg.config.ts \
   src/__tests__/postgres/dispatch-wake.pg.test.ts --silent=passed-only --reporter=dot
 ```
 

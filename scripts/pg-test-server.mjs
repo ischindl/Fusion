@@ -10,10 +10,82 @@ import { URL, fileURLToPath } from "node:url";
 const VERSION = "15.18.0-beta.17";
 const MARKER = ".fusion-pg-test-native.json";
 const OWNER_MARKER = "fusion-pg-test-server.json";
-const DEFAULT_URL = "postgresql://localhost:5432";
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
-const RESERVED_PORTS = new Set((process.env.FUSION_RESERVED_PORTS ?? "4040").split(",").map(Number));
 const rootDir = dirname(fileURLToPath(import.meta.url));
+
+/*
+FNXC:PgTestReservedPorts 2026-12-09-22:29 (RUFU-848):
+Operator acceptance criteria for the test-server port policy:
+  1. Default `pnpm pg:test:up` never binds a port this repository declares reserved.
+  2. The reserved list is not fixed to "4040": 5432 (the global PostgreSQL default that
+     other projects on the same host keep their own databases on) is reserved too, and
+     FUSION_RESERVED_PORTS only ADDS to the base set - it never replaces it.
+  3. An explicit request for a reserved port fails loudly, naming the reservation and the
+     remediation. There is no alternate-port retry and no silent fallback anywhere.
+The default port 25432 is below the Linux ephemeral range and is already the port this team's
+own pg:test runbooks use, so it collides with neither the dashboard (4040) nor the global
+PostgreSQL default (5432).
+*/
+export const DEFAULT_PG_TEST_PORT = 25432;
+export const DEFAULT_PG_TEST_URL_BASE = `postgresql://localhost:${DEFAULT_PG_TEST_PORT}`;
+const DEFAULT_URL = DEFAULT_PG_TEST_URL_BASE;
+
+/*
+Base reservations, each with a named owner:
+  - 4040: the Fusion dashboard (scripts/check-no-kill-4040.mjs guards it repo-wide).
+  - 5432: the global PostgreSQL default port. Measured 2026-12-09 on this host: a foreign
+    process holds it, and a second project's pgvector test suite dies when Fusion squats it
+    with a server that lacks the vector extension. Fusion may INSPECT a foreign 5432 server
+    (status) or stop a legacy script-owned cluster there (down), but never PROVISION on it.
+Sibling implementations that already encode the same convention (4040 always reserved plus
+env additive) and stay behaviorally unchanged: scripts/check-no-kill-4040.mjs,
+scripts/boot-smoke.mjs, packages/core/src/__test-utils__/port-probe-policy.ts.
+*/
+export const RESERVED_PORT_BASES = new Set([4040, 5432]);
+const RESERVED_PORT_OWNERS = new Map([
+  [4040, "the Fusion dashboard"],
+  [5432, "the global PostgreSQL default port"],
+]);
+
+/*
+FNXC:PgTestReservedPorts 2026-12-09-22:29 (RUFU-848):
+The port the libpq client library dials when a URL carries none. This is deliberately NOT
+DEFAULT_PG_TEST_PORT: pg-startup-probe.ts's parsePgProbeTarget mirrors the same value, so
+re-pointing these fallbacks would provision a cluster neither the driver nor the probe dials,
+and env-target-divergence would name a probe port the probe never connects to. The
+reservation guard is what turns this honest mirror into a loud refusal under `up`.
+*/
+export const LIBPQ_DEFAULT_PORT = 5432;
+
+/**
+ * Parse a comma-separated port list, admitting only integers inside the range resolveTarget
+ * accepts (1024..65535). The old `.split(",").map(Number)` initializer admitted NaN, and a
+ * malformed entry would poison the whole set; a bad entry is now simply dropped.
+ */
+function parsePortList(raw) {
+  if (typeof raw !== "string") return [];
+  return raw
+    .split(",")
+    .map((entry) => Number(entry.trim()))
+    .filter((port) => Number.isInteger(port) && port >= 1024 && port <= 65535);
+}
+
+/**
+ * The effective reserved set for an environment: the base reservations PLUS whatever
+ * FUSION_RESERVED_PORTS adds. Additive by contract - every caller of this keeps 4040 and
+ * 5432 reserved regardless of what the env list says, including when it is unset, empty,
+ * or malformed.
+ */
+export function resolveReservedPorts(env = process.env) {
+  return new Set([...RESERVED_PORT_BASES, ...parsePortList(env.FUSION_RESERVED_PORTS)]);
+}
+
+/** Name the owner of a reserved port, for the loud refusal message. */
+export function describeReservation(port, env = process.env) {
+  const owner = RESERVED_PORT_OWNERS.get(port);
+  if (owner) return `port ${port} (${owner})`;
+  return `port ${port} (reserved by FUSION_RESERVED_PORTS)`;
+}
 
 /*
 FNXC:PgTestProvisioning 2026-08-22-16:49:
@@ -97,19 +169,33 @@ export function deriveIdentityForUrl({ url, env = process.env, osUsername = user
   return { role, password, database: pathDatabase || env.PGDATABASE || role };
 }
 
-export function resolveTarget({ argv = {}, env = process.env, osUsername = userInfo().username }) {
+export function resolveTarget({ argv = {}, env = process.env, osUsername = userInfo().username, command = "up" }) {
   let url;
   try { url = new URL(env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_URL); } catch { return { refusal: "malformed-url", message: "FUSION_PG_TEST_URL_BASE must be a valid PostgreSQL URL." }; }
-  const envPort = url.port ? Number(url.port) : Number(env.PGPORT || 5432);
+  const envPort = url.port ? Number(url.port) : Number(env.PGPORT || LIBPQ_DEFAULT_PORT);
   const host = url.hostname || env.PGHOST || "localhost";
   const port = argv.port ?? envPort;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) return { refusal: "invalid-port", message: "--port must be an integer in 1024..65535." };
   if (argv.port && env.FUSION_PG_TEST_URL_BASE && url.port && argv.port !== Number(url.port)) return { refusal: "port-conflict", message: `--port ${argv.port} conflicts with URL port ${url.port}. export FUSION_PG_TEST_URL_BASE=${url.toString()}` };
   if (!LOCAL_HOSTS.has(host)) return { refusal: "non-local-host", message: `Cannot provision remote host ${host}.` };
+  /*
+  FNXC:PgTestReservedPorts 2026-12-09-22:29 (RUFU-848):
+  The reservation refusal is scoped to PROVISIONING (`up`). `status` and `down` stay exempt
+  on purpose: CI's pipeline-smoke prerequisite runs `pg:test:status` against a foreign
+  service on 5432, and `down` must still be able to stop a legacy script-owned cluster an
+  older build provisioned on a port that is now reserved. Omitting the command behaves as
+  `up` - fail-closed for every current call site. The refusal names the reservation and
+  prints the exact remediation; there is no alternate-port retry anywhere in this file.
+  */
   // port-4040-allowlist: this is a refusal guard, not a process-management operation.
-  if (RESERVED_PORTS.has(port)) return { refusal: "reserved-port", message: `Port ${port} is reserved and cannot host test PostgreSQL.` };
+  if (command === "up" && resolveReservedPorts(env).has(port)) {
+    return {
+      refusal: "reserved-port",
+      message: `Refusing to provision on ${describeReservation(port, env)}: reserved ports cannot host test PostgreSQL. Run pnpm pg:test:up -- --port ${DEFAULT_PG_TEST_PORT}, then export FUSION_PG_TEST_URL_BASE=${DEFAULT_PG_TEST_URL_BASE}`,
+    };
+  }
   const probeHost = url.hostname || "localhost";
-  const probePort = url.port ? Number(url.port) : 5432;
+  const probePort = url.port ? Number(url.port) : LIBPQ_DEFAULT_PORT;
   if ((!url.port && env.PGPORT && Number(env.PGPORT) !== probePort) || (!url.hostname && env.PGHOST && env.PGHOST !== probeHost)) return { refusal: "env-target-divergence", message: `PGHOST/PGPORT diverge from harness probe ${probeHost}:${probePort}; export FUSION_PG_TEST_URL_BASE=postgresql://${host}:${port}` };
   const identity = deriveIdentityForUrl({ url, env, osUsername });
   const bareUrl = new URL(`postgresql://${host}:${port}`);
@@ -289,12 +375,19 @@ async function provisionIdentity(target) {
 function quote(value) { return `"${String(value).replace(/"/g, '""')}"`; }
 function quoteLiteral(value) { return `'${String(value).replace(/'/g, "''")}'`; }
 function print(value, json) { console.log(json ? JSON.stringify(value) : typeof value === "string" ? value : JSON.stringify(value, null, 2)); }
-function help() { console.log("Usage: pnpm pg:test:up [-- --port N|--replace|--json]\n       pnpm pg:test:status [-- --port N|--json]\n       pnpm pg:test:down [-- --purge|--port N]\nUse the same FUSION_PG_TEST_URL_BASE for up, status, and down."); }
+function help() {
+  console.log(`Usage: pnpm pg:test:up [-- --port N|--replace|--json]
+       pnpm pg:test:status [-- --port N|--json]
+       pnpm pg:test:down [-- --purge|--port N]
+Use the same FUSION_PG_TEST_URL_BASE for up, status, and down.
+Default provisioning port: ${DEFAULT_PG_TEST_URL_BASE} (ports 4040 and 5432 are reserved; FUSION_RESERVED_PORTS adds to that list).`);
+}
 
 async function main() {
   const args = parseArgs(process.argv.slice(2)); if (args.help) return help();
   assertPlatformSupportsCommand(process.platform, args.command);
-  const target = resolveTarget({ argv: args }); if (target.refusal) throw new Error(`${target.refusal}: ${target.message}`);
+  // Thread the command so the reserved-port guard is provision-scoped (FNXC:PgTestReservedPorts, RUFU-848).
+  const target = resolveTarget({ argv: args, command: args.command }); if (target.refusal) throw new Error(`${target.refusal}: ${target.message}`);
   const home = serverHome(process.env); const dataDir = join(clusterRoot(target, process.env), "data");
   let health; try { health = await probe(target, markerMatches(dataDir, home) ? "script-owned" : "foreign-proven", { includeDdl: args.command === "up" }); } catch { health = { status: "unreachable", defects: ["unreachable"], notes: [] }; }
   if (args.command === "status") { print({ target, health }, args.json); if (health.status !== "healthy") process.exitCode = 1; return; }

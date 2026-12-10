@@ -55,6 +55,7 @@ import {
   createTaskStoreForTest,
   type PgTestHarness,
 } from "../../__test-utils__/pg-test-harness.js";
+import { DEFAULT_PG_TEST_URL_BASE } from "../../__test-utils__/pg-test-defaults.js";
 
 /* ------------------------------------------------------------------ shared fixture */
 
@@ -502,7 +503,9 @@ describe("board-feed projection — derived per read, refreshed by the write and
  */
 let pgServerUsable = false;
 try {
-  const probeClient = postgres(process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432", {
+  // FNXC:PgTestReservedPorts 2026-12-09-22:50 (RUFU-848): the fallback is the harness's
+  // code-owned default (25432), never the global PostgreSQL port 5432.
+  const probeClient = postgres(process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE, {
     max: 1,
     connect_timeout: 3,
     onnotice: () => {},
@@ -547,15 +550,23 @@ pgTest("board-feed projection against a real PostgreSQL (transaction semantics)"
         throw new Error(ROLLBACK);
       })).rejects.toThrow(ROLLBACK);
 
+      /*
+       * FNXC:BoardFeedBaselineColumn 2026-12-09-23:50 (RUFU-848):
+       * The pre-mutation column is whatever the entry column resolved to at create time
+       * (today `todo`; it was hardcoded to `in-review` and went stale when the entry column
+       * changed). The property under test is that the projection reflects the mutation inside
+       * the transaction and that the rolled-back mutation changed nothing — so the baseline is
+       * the created row's own column, not a literal lane name that can drift.
+       */
       // Property 1: the mutation itself refreshes the derived representation, in its own transaction.
-      expect(insideBefore?.column).toBe("in-review");
+      expect(insideBefore?.column, "the pre-mutation read did not show the created row's column").toBe(created.column);
       expect(insideAfter?.column, "the projection did not reflect the mutation in its own transaction").toBe("done");
       expect((insideAfter?.sourceMetadata as Record<string, unknown> | undefined)?.agentName)
         .toBe("Reviewer-after-mutation");
 
       // Property 2: the rolled-back mutation changed nothing, exactly as a NOTIFY on that handle is discarded.
       const afterRollback = (await readProjected(h.layer.db as never))[0];
-      expect(afterRollback?.column, "a rolled-back mutation moved the card").toBe("in-review");
+      expect(afterRollback?.column, "a rolled-back mutation moved the card").toBe(created.column);
       expect((afterRollback?.sourceMetadata as Record<string, unknown> | undefined)?.agentName)
         .not.toBe("Reviewer-after-mutation");
     } finally {

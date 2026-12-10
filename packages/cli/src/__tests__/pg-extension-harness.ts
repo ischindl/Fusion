@@ -13,7 +13,7 @@
  * `__setCachedStoreForTesting`, so every tool call for the harness rootDir
  * resolves to the SAME PostgreSQL-backed store the test seeds against. No
  * embedded PostgreSQL is started in the test process — the shared external test
- * server (localhost:5432, or FUSION_PG_TEST_URL_BASE) is used, and the whole
+ * server (the code-owned default on port 25432 since RUFU-848, or FUSION_PG_TEST_URL_BASE) is used, and the whole
  * describe is skipped when PostgreSQL is unreachable (pgDescribe contract).
  *
  * Assert against task state through `store().getTask(id, { includeDeleted: true })`

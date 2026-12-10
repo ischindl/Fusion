@@ -43,7 +43,11 @@ provision a PG service container. Tests skip locally when PG is not reachable.
 The TCP probe remains duplicated because pg-test-harness is not exported from @fusion/core's
 public API, while provisioning diagnostics are shared from its test-only sibling module.
 */
-const PG_TEST_URL_BASE = process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432";
+// FNXC:PgTestReservedPorts 2026-12-09-22:50 (RUFU-848): the fallback is the core defaults
+// leaf's code-owned default (25432), never the global PostgreSQL port 5432. The leaf has no
+// imports and no probe side effects, so this stays cheap for every reliability fixture.
+import { DEFAULT_PG_TEST_URL_BASE } from "../../../../core/src/__test-utils__/pg-test-defaults.js";
+const PG_TEST_URL_BASE = process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE;
 
 function parseProbeTarget(url: string): { host: string; port: number } {
   try {

@@ -233,6 +233,16 @@ describe("Merge gate (.github/workflows/pr-checks.yml)", () => {
   28P01-ing on every dev box replicating CI, with no test naming the change.
   Mirror the Full Suite pin onto the gate job, asserting the exact credential URL
   literal so a rename fails here instead of surfacing as an opaque auth error.
+
+  FNXC:PgTestReservedPorts 2026-12-09-23:02 (RUFU-848):
+  Reconciliation note for the RUFU-848 port policy. The 5432 asserted here is the CI
+  service container's own port mapping (5432:5432 inside the runner) - CI never runs
+  pg:test:up and never binds a host reserved port, so this pin is unchanged by the policy.
+  The code-owned LOCAL provisioning default is 25432 (scripts/pg-test-server.mjs and
+  packages/core/src/__test-utils__/pg-test-defaults.ts), and 4040/5432 are the reserved
+  set for local provisioning only. scripts/__tests__/pg-test-server.test.mjs drift guard (c)
+  keeps workflows on 5432 (foreign service) or 25432 (code-owned default) and forbids any
+  workflow from running the provisioning command; do not "fix" this pin to 25432.
   */
   it("keeps PostgreSQL provisioned and credentialed for the merge-gate pg lane", () => {
     const job = workflow.jobs?.gate;

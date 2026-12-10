@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { PG_TEST_URL_BASE } from "@fusion/test-utils/pg-test-harness";
+import { DEFAULT_PG_TEST_URL_BASE, PG_TEST_URL_BASE } from "@fusion/test-utils/pg-test-harness";
 
 const harnessSourcePath = fileURLToPath(new URL("./_harness.ts", import.meta.url));
 const pipelineStoreSourcePath = fileURLToPath(new URL("./pipeline-store.pg.test.ts", import.meta.url));
@@ -19,8 +19,15 @@ before the PG-gated integration suites are reached.
 */
 describe("CE PostgreSQL test base URL derivation", () => {
   it("uses the shared configured base URL and its credential-free local default", () => {
+    /*
+    FNXC:PgTestReservedPorts 2026-12-09-22:40 (RUFU-848):
+    This assertion used to re-state the old localhost:5432 default inline, which pinned the
+    pre-RUFU-848 behavior. It now compares against the harness's own code-owned constant, so
+    the guard can never re-freeze a stale default: the contract is "PG_TEST_URL_BASE equals the
+    env override when set, else the harness's DEFAULT_PG_TEST_URL_BASE".
+    */
     expect(PG_TEST_URL_BASE).toBe(
-      process.env.FUSION_PG_TEST_URL_BASE ?? "postgresql://localhost:5432",
+      process.env.FUSION_PG_TEST_URL_BASE ?? DEFAULT_PG_TEST_URL_BASE,
     );
 
     if (process.env.FUSION_PG_TEST_URL_BASE === undefined) {
