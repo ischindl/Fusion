@@ -11643,6 +11643,7 @@ export default interface Resources {
       "notRunReasonExecutionModeSkip": "fast mode skipped this check",
       "notRunReasonNotConfigured": "no test or build command is configured",
       "notRunReasonRepositoryContextUnresolved": "the workspace repository context could not be resolved",
+      "notRunReasonStepExecutionIncomplete": "the implementation step ledger is not finished",
       "notRunReasonToolingUnavailable": "a required tool was unavailable",
       "notes": "Notes:",
       "output": "Output:",

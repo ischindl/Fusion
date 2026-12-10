@@ -1689,6 +1689,7 @@
     "summarySeparator": " · ",
     "notRunReasonRepositoryContextUnresolved": "the workspace repository context could not be resolved",
     "notRunReasonCiRepositoryUnresolved": "the CI evidence repository is not configured for this gate",
+    "notRunReasonStepExecutionIncomplete": "the implementation step ledger is not finished",
     "workflowName": "Workflow",
     "aggregateNoResults": "No results",
     "hideOutput": "Hide output",

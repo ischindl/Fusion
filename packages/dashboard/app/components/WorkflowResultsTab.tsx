@@ -121,6 +121,15 @@ const NOT_RUN_REASON_LABELS = {
   exist"; the wrong noun sends the operator to hunt for a pipeline instead of filling in one setting.
   */
   "ci-repository-unresolved": ["app:workflow.notRunReasonCiRepositoryUnresolved", "the CI evidence repository is not configured for this gate"],
+  /*
+  FNXC:ReviewGateImplementationAdmission 2026-12-10-01:05 (RUFU-905):
+  Copy discipline for this row: it must say the implementation ledger is unfinished, never that the review
+  FAILED or was refused on content. Measured cause (RUFU-473): the gate was dispatched over a step ledger
+  with two non-terminal instances, spent a real model run, and recorded an approval the same dispatch's
+  merge boundary contradicted 39 s later. This row means the reviewer was never called — the honest label
+  keeps "Not executed" truthful and points the operator at the unfinished steps, not at a review verdict.
+  */
+  "step-execution-incomplete": ["app:workflow.notRunReasonStepExecutionIncomplete", "the implementation step ledger is not finished"],
 } as const;
 
 function getStatusLabel(result: WorkflowStepResult, t: ReturnType<typeof useTranslation>["t"]): string {

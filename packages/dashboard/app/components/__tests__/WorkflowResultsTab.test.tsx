@@ -586,6 +586,38 @@ describe("WorkflowResultsTab", () => {
     expect(screen.getByTestId("workflow-results-summary")).toHaveTextContent("1 not executed");
   });
 
+  /*
+  FNXC:ReviewGateImplementationAdmission 2026-12-10-01:10 (RUFU-905):
+  RUFU-473's operator-facing half: when a pre-merge content-review gate was withheld because the card's own
+  step-execute ledger still has a non-terminal instance, the badge must say the ledger is unfinished and must
+  NOT read as a review verdict (passed, failed, or refused on content). The negative assertions are the point:
+  the measured defect was a passed row the same dispatch's merge boundary contradicted 39 s later, so any
+  wording that could be read as a verdict on the content is the regression this test guards.
+  */
+  it("labels a withheld pre-merge review gate as not executed because the step ledger is unfinished", () => {
+    render(
+      <WorkflowResultsTab
+        taskId="FN-001"
+        task={baseTask}
+        settings={mockSettings}
+        results={[{
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          phase: "pre-merge",
+          status: "skipped",
+          notRunReason: "step-execution-incomplete",
+        }]}
+      />,
+    );
+
+    const badge = screen.getByTestId("workflow-result-badge-code-review");
+    expect(badge).toHaveTextContent("Not executed \u2014 the implementation step ledger is not finished");
+    expect(badge).toHaveClass("workflow-result-badge--not-run");
+    expect(badge).not.toHaveTextContent("Passed");
+    expect(badge).not.toHaveTextContent("Failed");
+    expect(screen.getByTestId("workflow-results-summary")).toHaveTextContent("1 not executed");
+  });
+
   it("keeps the documentation-delivery name and status badge on the Workflow tab", () => {
     render(
       <WorkflowResultsTab

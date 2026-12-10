@@ -32,7 +32,18 @@ FNXC:PostMergeCiRepository 2026-10-11-02:35 (RUFU-375):
 reason missing here would render a real not-run gate as a plain `skipped` row — hiding the fact that the post-merge
 Full Suite gate refused because nobody told it which repository runs CI.
 */
-export const WORKFLOW_STEP_NOT_RUN_REASONS = ["not-configured", "tooling-unavailable", "execution-mode-skip", "repository-context-unresolved", "ci-repository-unresolved", "required-gate-refused-owed-verdict"] as const;
+export const WORKFLOW_STEP_NOT_RUN_REASONS = ["not-configured", "tooling-unavailable", "execution-mode-skip", "repository-context-unresolved", "ci-repository-unresolved", "required-gate-refused-owed-verdict", "step-execution-incomplete"] as const;
+
+/*
+FNXC:ReviewGateImplementationAdmission 2026-12-10-01:00 (RUFU-905):
+`step-execution-incomplete` is appended in the same change as the core tuple: the drift test
+(`taskProgress.test.ts` asserts `toEqual(CORE_WORKFLOW_STEP_NOT_RUN_REASONS)`) makes a one-sided update red.
+This is the honest seventh reason — a pre-merge content-review gate was never dispatched because the
+card's own step-execute ledger still has a non-terminal expected instance (RUFU-473 shape). Like the
+core honest set (built by excluding the owed-verdict value BY NAME), this value joins the honest set
+here automatically: it is not the owed-verdict discriminator, so `isWorkflowStepNotRun` admits it and
+the label map's exhaustive indexing forces an operator-facing label at compile time.
+*/
 
 /*
 FNXC:VerdictlessSkippedGate 2026-11-12-21:55 (RUFU-657):
