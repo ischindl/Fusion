@@ -4473,3 +4473,41 @@ WHERE mutation_type = 'agent:heartbeat-dispatch-contention'
 GROUP BY 1, 2, 3
 ORDER BY 4 DESC;
 ```
+
+## The member checkout a reclaimed workspace lost (RUFU-677)
+
+`worktree:workspace-member-worktree-restored` records each verdict of the workspace member-restore fence
+(`SelfHealingManager.restoreWorkspaceMemberWorktrees`), the single recovery owner shared by the
+`reconcileWorkspaceMemberWorktreeRestorations` sweep and the operator verb
+`fn task workspace-restore <id>`. Before this fence a reclaimed member worktree had no recovery owner at
+all: the merge door named `workspace-member-worktree-missing:<member>` and nothing could supply it.
+
+Metadata is ids and fixed enums only — `{ taskId, repoRelPath, outcome, refusalCode? }`, where
+`repoRelPath` names the member repository (the same identifier class `worktree:workspace-repo-acquire-reclaimed`
+and `worktree:workspace-root-member-reused` already carry; `"*"` for a card-level refusal), `outcome` is
+`restored` | `refused` | `skipped`, and `refusalCode` is one of the closed nine (`task-not-workspace`,
+`no-member-entries`, `entry-missing`, `user-paused`, `acquire-lease-held`, `member-branch-absent`,
+`unsafe-worktree-path`, `worktree-live`, `git-failed`). The derived member path rides the operator's
+terminal output and the card's History line, never the row; refusal sentences and error text never enter
+the metadata. One row per member per verdict.
+
+The fence performs git + record work only and preserves the branch: it attaches the card's existing
+`fusion/<id>` ref at the derived member path and refuses with `member-branch-absent` rather than
+re-deriving a branch from base when that ref is gone. Emission is the FN-9175 bounded seam under the
+synthetic `workspace-restore` (manual verb) or `self-healing` (sweep) agent id, so an absent, throwing,
+hanging, or late-settling sink cannot alter, delay, or fail the restore.
+
+Like RUFU-595's isolation refusal and RUFU-485's deterministic-spec park, this event is deliberately
+**outside** the curated delivery-pipeline catalogue: it records a recovery of board state, not a
+delivery-pipeline step, so `run-audit-catalogue.test.ts` has no table row to lock against it and no row
+was added. This is prose on purpose.
+
+```sql
+-- Which members were refused restoration, and why?
+SELECT metadata->>'repoRelPath', metadata->>'refusalCode', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'worktree:workspace-member-worktree-restored'
+  AND metadata->>'outcome' = 'refused'
+GROUP BY 1, 2
+ORDER BY count(*) DESC;
+```

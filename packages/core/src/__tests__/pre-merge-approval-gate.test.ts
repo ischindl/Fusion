@@ -316,7 +316,7 @@ describe("positive pre-merge approval gate", () => {
         .toContain("task has no provable approval for the content being merged").toContain("(unprovable-content)");
     }
 
-    const downgraded = resolveUnprovenReviewApproval(approval, { workspace: false })!.downgraded;
+    const downgraded = resolveUnprovenReviewApproval(approval, { carrierVerdict: "not-workspace" })!.downgraded;
     const recoverable = { ...base, workflowStepResults: [downgraded] };
     for (const manual of [false, true]) {
       expect(getTaskMergeBlocker(recoverable, { manual, requiredPreMergeStepIds: required, mergeContent }))

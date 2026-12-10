@@ -203,10 +203,28 @@ describe("reconcileUnprovenReviewApprovals", () => {
       bypassedAt: now,
       bypassReason: "Reviewer unavailable",
     };
+    /*
+    FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+    The untouched workspace fixture is now a CARRIER-PROVEN row: the blanket workspace veto is gone,
+    so a workspace card is left alone because its row binds the current scope generation with full
+    per-repository evidence — not because the card carries a workspace record.
+    */
     const rows = [
       task("user-paused", { userPaused: true }),
       task("live"),
-      task("workspace", { workspaceWorktrees: {} }),
+      task("workspace-proven", {
+        workspaceWorktrees: {},
+        repositoryScope: {
+          state: "confirmed",
+          revision: 3,
+          repositories: ["api", "web"],
+          reviewEvidence: {
+            api: { fingerprint: "api-a", approvedAt: now },
+            web: { fingerprint: "web-a", approvedAt: now },
+          },
+        },
+        workflowStepResults: [approval({ repositoryScopeRevision: 3 })],
+      }),
       task("fingerprinted", { workflowStepResults: [approval({ reviewInputFingerprint: "proof" })] }),
       task("fast", { workflowStepResults: [approval({ ...audited, bypassedBy: FAST_MODE_BYPASS_ACTOR })] }),
       task("operator", { workflowStepResults: [approval(audited)] }),
@@ -219,6 +237,96 @@ describe("reconcileUnprovenReviewApprovals", () => {
     expect(store.updateTaskAtomic).not.toHaveBeenCalled();
     expect(store.updateTask).not.toHaveBeenCalled();
     for (const row of rows) expect(row.workflowStepResults).toEqual(snapshots.get(row.id));
+  });
+
+  /*
+  FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677) — F3 of the symptom verification:
+  the carrier-proven workspace row is left untouched, and the carrier-less row is downgraded with
+  one audit row plus one History line. The sweep no longer vetoes workspace cards wholesale; each
+  row is judged by its durable carrier.
+  */
+  describe("workspace carrier verdict (RUFU-677)", () => {
+    it("repairs a carrier-less workspace approval with one audit row and one History line", async () => {
+      const row = task("FN-WORKSPACE-NOCARRIER", {
+        workspaceWorktrees: {},
+        workflowStepResults: [approval()],
+      });
+      const { manager, store, auditEvents } = harness([row]);
+
+      await expect(manager.reconcileUnprovenReviewApprovals()).resolves.toBe(1);
+
+      const repaired = row.workflowStepResults?.[0];
+      expect(repaired).toMatchObject({ status: "failed" });
+      expect(repaired).not.toHaveProperty("verdict");
+      expect(store.logEntry).toHaveBeenCalledTimes(1);
+      expect(store.logEntry).toHaveBeenCalledWith(row.id, expect.stringContaining("code-review"));
+      expect(auditEvents).toHaveLength(1);
+      const event = auditEvents[0] as { mutationType: string; metadata: Record<string, unknown> };
+      expect(event.mutationType).toBe("task:reconcile-unproven-review-approval");
+      expect(event.metadata).toMatchObject({ taskId: row.id, workflowStepId: "code-review", repairedCount: 1 });
+    });
+
+    it("names the repositories whose evidence is absent in the History reason", async () => {
+      const row = task("FN-WORKSPACE-PARTIAL", {
+        workspaceWorktrees: {},
+        repositoryScope: {
+          state: "confirmed",
+          revision: 3,
+          repositories: ["api", "web"],
+          reviewEvidence: { api: { fingerprint: "api-a", approvedAt: now } },
+        },
+        workflowStepResults: [approval({ repositoryScopeRevision: 3 })],
+      });
+      const { manager, store } = harness([row]);
+
+      await expect(manager.reconcileUnprovenReviewApprovals()).resolves.toBe(1);
+
+      expect(row.workflowStepResults?.[0]).toMatchObject({ status: "failed" });
+      expect(store.logEntry).toHaveBeenCalledWith(row.id, expect.stringContaining("Workspace content proof absent for: web."));
+    });
+
+    it("invalidates a row bound to a stale scope revision", async () => {
+      const row = task("FN-WORKSPACE-STALE", {
+        workspaceWorktrees: {},
+        repositoryScope: {
+          state: "confirmed",
+          revision: 3,
+          repositories: ["api", "web"],
+          reviewEvidence: {
+            api: { fingerprint: "api-a", approvedAt: now },
+            web: { fingerprint: "web-a", approvedAt: now },
+          },
+        },
+        workflowStepResults: [approval({ repositoryScopeRevision: 2 })],
+      });
+      const { manager } = harness([row]);
+
+      await expect(manager.reconcileUnprovenReviewApprovals()).resolves.toBe(1);
+      expect(row.workflowStepResults?.[0]).toMatchObject({ status: "failed" });
+    });
+
+    it("leaves a carrier-proven workspace approval untouched through the atomic recompute", async () => {
+      const row = task("FN-WORKSPACE-PROVEN-ATOMIC", {
+        workspaceWorktrees: {},
+        repositoryScope: {
+          state: "confirmed",
+          revision: 3,
+          repositories: ["api", "web"],
+          reviewEvidence: {
+            api: { fingerprint: "api-a", approvedAt: now },
+            web: { fingerprint: "web-a", approvedAt: now },
+          },
+        },
+        workflowStepResults: [approval({ repositoryScopeRevision: 3 })],
+      });
+      const { manager, store, auditEvents } = harness([row]);
+
+      await expect(manager.reconcileUnprovenReviewApprovals()).resolves.toBe(0);
+      expect(store.updateTaskAtomic).not.toHaveBeenCalled();
+      expect(store.logEntry).not.toHaveBeenCalled();
+      expect(auditEvents).toEqual([]);
+      expect(row.workflowStepResults?.[0]).toMatchObject({ status: "passed", verdict: "APPROVE" });
+    });
   });
 
   it("feeds an auto-merge-eligible repaired row into failed-step recovery in the same lifecycle", async () => {
@@ -278,12 +386,19 @@ describe("reconcileUnprovenReviewApprovals", () => {
     await expect(manager.reconcileUnprovenReviewApprovals()).resolves.toBe(0);
     await expect(manager.recoverReviewTasksWithFailedPreMergeSteps()).resolves.toBe(0);
     const mergeContent = { kind: "singular" as const, diff: { state: "fingerprint" as const, fingerprint: "current" } };
+    /*
+    FNXC:MergeLaneDeclineShape 2026-12-09-20:45: RUFU-604 (a7c58d1f20) reformatted the merge-lane
+    refusal to "<gate> is refused (<code>) - <remedy>: <canonical tail>"; this test predated that
+    format and asserted the bare tail. The intent is unchanged — the machine-written fast waiver
+    clears NOTHING — so the assertion records the new truth by pinning the canonical tail inside the
+    current shape instead of the whole pre-RUFU-604 sentence.
+    */
     for (const manual of [false, true]) {
       expect(getTaskMergeBlocker(row, {
         manual,
         requiredPreMergeStepIds: new Set(["code-review"]),
         mergeContent,
-      })).toBe("task has no provable approval for the content being merged");
+      })).toContain("task has no provable approval for the content being merged");
     }
   });
 });

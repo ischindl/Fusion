@@ -1268,6 +1268,7 @@ fn task attach FN-001 ./trace.log
 fn task merge FN-001
 fn task reconcile FN-001
 fn task reconcile FN-001 --reopen
+fn task workspace-restore FN-001
 fn task duplicate FN-001
 fn task refine FN-001 --feedback "Add rollback handling"
 fn task archive FN-001
@@ -1290,6 +1291,7 @@ Notes:
 - `fn task unarchive <id>` restores the card to its saved pre-archive column, falling back to `done` for archives written before that was recorded.
 - Both commands exist only for a project whose workflow declares an archive lane. On a board with no column carrying the `archived` role there is nothing to move the card into, and Archive is not offered.
 - `fn task retry <id>` releases an engine-authored park, not just a failed status. Besides zeroing the retry counters (stuck-kill, recovery, requeue-loop, and siblings) it lifts the pause for the reasons the engine itself wrote: the review-lane stall deadlock, the two branch-conflict exhaustion reasons, and `STUCK_LOOP_EXHAUSTED` — a planning card the stuck watchdog killed 6/6 times while it was only throttled. That last one previously reset the kill budget and reported success while the card stayed paused, and a paused card is never admitted for planning, so the retry looked like a no-op. An explicit operator pause (`userPaused`) is never lifted by retry; use `fn task unpause`.
+- `fn task workspace-restore <id>` restores the member checkouts of a workspace card whose recorded worktree directories were reclaimed (for example by the orphan-worktree sweep), which is the recovery the merge door's `workspace-member-worktree-missing:<member>` refusal used to have none. It prints one verdict line per member — `restored` with the path the branch was attached at, `skipped` for a member whose checkout is still live, or `refused (<fixed code>)` — and exits 1 when any member was refused, the final sentence naming the remedy for `member-branch-absent` (the branch is gone and nothing recreates it). It attaches the card's existing `fusion/<id>` branch: it never creates a fresh branch, never re-derives a base, and never moves the card. The automatic recovery pass (`reconcileWorkspaceMemberWorktreeRestorations`) calls the same fence, so the verb and the sweep cannot disagree.
 
 ### Branch conflict handling
 

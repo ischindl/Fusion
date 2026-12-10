@@ -428,6 +428,13 @@ FNXC:ReviewInputProof 2026-09-01-11:28:
 A proofless content approval is already terminal `passed`, so neither the failed-step bypass nor the
 pending-step resume surface can select it. Rewrite only that invalid singular approval to `failed`,
 never delete it, so recovery can re-run the gate and the operator retains a selectable audit carrier.
+
+FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+"Singular" above named the OLD scope of this rewrite: the blanket `options.workspace` veto kept every
+workspace card out of reach, fingerprint-less rows included. The workspace row is now judged by
+`evaluateWorkspaceCarrierVerdict` instead — a row bound to the current scope generation with full
+per-repository evidence is `proven` and stays untouched; every other workspace row is repaired here
+exactly like a singular proofless row.
 */
 /*
 FNXC:PreMergeApproval 2026-09-05-22:11:
@@ -479,11 +486,11 @@ export function resolveCollateralArchivedReviewGate(
 
 export function resolveUnprovenReviewApproval(
   result: WorkflowStepResult,
-  options: { workspace: boolean },
+  options: { carrierVerdict: WorkspaceCarrierVerdict },
 ): { downgraded: WorkflowStepResult; reason: string } | undefined {
   if ((result.phase ?? "pre-merge") !== "pre-merge"
     || !requiresContentReviewProof(result.workflowStepId, result)
-    || options.workspace
+    || options.carrierVerdict === "proven"
     || result.status !== "passed"
     || (result.verdict !== "APPROVE" && result.verdict !== "APPROVE_WITH_NOTES")
     || result.reviewInputFingerprint !== undefined
@@ -501,6 +508,52 @@ export function resolveUnprovenReviewApproval(
     },
     reason: UNPROVEN_REVIEW_APPROVAL_DIAGNOSTIC,
   };
+}
+
+/*
+FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+THE CARRIER VERDICT THAT REPLACED THE BLANKET FN-279 WORKSPACE VETO.
+
+A workspace content approval does not bind a singular diff fingerprint: it binds the durable
+per-repository evidence in `task.repositoryScope.reviewEvidence`, fenced by
+`result.repositoryScopeRevision` vs `task.repositoryScope.revision` — the same two facts the merge
+door's workspace admission branch proves content from. The old repair lane therefore refused every
+workspace card outright (`options.workspace`), which made a fingerprint-less workspace approval —
+the exact shape FN-279 exists to downgrade and re-run — permanently unrecoverable (measured on the
+Saneca board: SANE-532's only code-review row carried no fingerprint and no lane could reach it).
+
+This helper judges ONE row from durable row data alone, never from the descriptor or the checkout:
+- `not-workspace` — the task carries no `repositoryScope`; the singular fingerprint rule is the
+  whole answer and repair behaves exactly as before.
+- `proven` — the row binds the CURRENT scope generation (its `repositoryScopeRevision` equals the
+  scope revision, which must itself be a recorded number) AND the scope carries review evidence for
+  every repository in scope. A row like this is a legitimate workspace approval; downgrading it
+  would destroy a real verdict on a premise ("no fingerprint") that does not apply to workspace
+  content.
+- `unprovable` — anything else: no revision binding, a stale binding, an empty scope repository
+  list, or evidence that does not cover every repository. The row cannot prove it reviewed the
+  content now in front of it, so it is repaired like any singular proofless row and the gate can
+  run again.
+
+The verdict is a closed three-value enum: no repository names, no prose, and nothing derived from
+the descriptor side — the merge door keeps its descriptor-side checks, and this predicate answers
+the row-side question the repair lane (and the graph's persistence seam) must not guess.
+*/
+export type WorkspaceCarrierVerdict = "proven" | "unprovable" | "not-workspace";
+
+export function evaluateWorkspaceCarrierVerdict(
+  task: Pick<Task, "repositoryScope">,
+  result: Pick<WorkflowStepResult, "repositoryScopeRevision">,
+): WorkspaceCarrierVerdict {
+  const scope = task.repositoryScope;
+  if (!scope) return "not-workspace";
+  // Both sides must carry a recorded revision number: `undefined !== undefined` compares equal,
+  // and an unbound row must never read as bound to an unversioned scope.
+  if (typeof scope.revision !== "number" || result.repositoryScopeRevision !== scope.revision) return "unprovable";
+  const repositories = scope.repositories ?? [];
+  const evidence = scope.reviewEvidence;
+  if (repositories.length === 0 || !evidence) return "unprovable";
+  return repositories.every((repository) => evidence[repository] !== undefined) ? "proven" : "unprovable";
 }
 
 /*

@@ -34,6 +34,7 @@ import {
   resolveMaxConsecutiveToolFailureRetries,
   resolveTaskOutputLanguage,
   resolveUnprovenReviewApproval,
+  evaluateWorkspaceCarrierVerdict,
   resolveWorkflowIrForTask,
   upsertWorkflowStepResult,
   applySupersededFindingIds,
@@ -580,8 +581,15 @@ export async function persistWorkflowStepResultWithOutcome(
         return null;
       }
       const resultForPersistence = unavailablePlanLockDiagnostic ? activityResult : result;
+      /*
+      FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+      The persistence seam judges the row by its durable carrier instead of vetoing every workspace
+      card wholesale: a row bound to the current scope generation with full per-repository evidence
+      is `proven` and persists as approved; an unbound or stale-bound workspace row is repaired here
+      exactly like a singular proofless one, so the sweep and this seam cannot disagree.
+      */
       const unprovenApproval = resolveUnprovenReviewApproval(resultForPersistence, {
-        workspace: current.workspaceWorktrees !== undefined,
+        carrierVerdict: evaluateWorkspaceCarrierVerdict(current, resultForPersistence),
       });
       const built = buildWorkflowStepResultPatch(
         current,

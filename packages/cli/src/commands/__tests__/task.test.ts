@@ -278,7 +278,7 @@ import { watchFile, unwatchFile, statSync, existsSync, readFileSync, mkdtempSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exec } from "node:child_process";
-import { runTaskShow, runTaskCreate, runTaskList, runTaskDuplicate, runTaskRefine, runTaskDelete, runTaskRetry, runTaskLogs, runTaskComment, runTaskComments, runTaskPrCreate, runTaskPlan, runTaskMove, runTaskAttach, runTaskPause, runTaskUnpause, runTaskSteer, runTaskSetNode, runTaskClearNode, runTaskImportFromGitHub, runTaskImportGitHubInteractive, runTaskUpdate, runTaskLog, runTaskMerge, type LogsOptions } from "../task.js";
+import { runTaskShow, runTaskCreate, runTaskList, runTaskDuplicate, runTaskRefine, runTaskDelete, runTaskRetry, runTaskLogs, runTaskComment, runTaskComments, runTaskPrCreate, runTaskPlan, runTaskMove, runTaskAttach, runTaskPause, runTaskUnpause, runTaskSteer, runTaskSetNode, runTaskClearNode, runTaskWorkspaceRestore, runTaskImportFromGitHub, runTaskImportGitHubInteractive, runTaskUpdate, runTaskLog, runTaskMerge, type LogsOptions } from "../task.js";
 import {
   getCurrentRepo,
   isGhAuthenticated,
@@ -288,7 +288,7 @@ import {
 import { GitHubClient, generatePrMetadata, isGitHubIssueAlreadyImported } from "@fusion/dashboard";
 import { createSession, submitResponse } from "@fusion/dashboard/planning";
 import { resolveProject, createLocalStore, closeProjectStore } from "../../project-context.js";
-import { admitTaskToWip, aiMergeTask, isFirstPlanningToWipAdmission, planTaskWorktreePath, runAiMerge, landWorkspaceTask, reconcileUnownedStaleMergeStamp, clearOwnedMergeStamp } from "@fusion/engine";
+import { admitTaskToWip, aiMergeTask, isFirstPlanningToWipAdmission, planTaskWorktreePath, runAiMerge, landWorkspaceTask, reconcileUnownedStaleMergeStamp, clearOwnedMergeStamp, SelfHealingManager } from "@fusion/engine";
 
 const mockedExec = vi.mocked(exec);
 
@@ -1971,7 +1971,18 @@ describe("project-aware task command behavior", () => {
     const warnings: string[] = [];
     const writtenRows: { mutationType: string }[] = [];
     const store = makeSinkBackedStore(warnings, writtenRows, {
-      addTaskComment: vi.fn().mockResolvedValue({ author: "user", message: "hello" }),
+      /*
+      FNXC:RunAuditRowShaping 2026-12-09-20:20 (RUFU-969, 187e702fa3):
+      The real `addTaskComment` returns the updated task, so the delivery row's `target` is the task id and is
+      never blank. The sink shapes every row at SUBMIT time and isolates a blank-target row
+      (`row-rejected:missing-target`) instead of writing it, so a bare `{ author, message }` stub would test
+      the rejection path rather than the delivery path this case exists for. The fixture states its original
+      intent explicitly: the appended comment's row reaches the sink with a real target.
+      */
+      addTaskComment: vi.fn().mockResolvedValue(makeTask({
+        id: "FN-123",
+        comments: [{ id: "cmt-hello", text: "hello", author: "user", createdAt: "2026-12-09T00:00:00.000Z" }],
+      })),
       getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-123", comments: [] })),
     });
     vi.mocked(resolveProject).mockResolvedValue({
@@ -4059,7 +4070,7 @@ describe("runTaskRetry", () => {
       episode, so a Retry that left the key standing would clear the `failed` badge and be refused again on
       the next maintenance pass — Retry is the declared sole exit for `MERGE_REARM_EXHAUSTED:`.
       */
-      sourceMetadataPatch: { planPremiseRejection: null, planAdmissionStall: null, branchConflictRecoveryEpisode: null, deterministicSpecRejection: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, mergeGateRerouteEpisode: null, stallParkEpisode: null, promptWriteOutputBudgetStall: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null },  // FNXC:TestBehaviourOwnership 2026-12-01-12:25 (RUFU-1287): two more keys `buildManualRetryResetPatch` nulls were missing here and the file sat RED on main. `mergeGateRerouteEpisode` (MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, added by 1e5362bcc3, the bounded pre-merge-gate re-seed for RUFU-588) and `promptWriteOutputBudgetStall` (PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, added by c3c0297465, RUFU-1067's staged spec-writer output budget) are both manual-retry exits, so a Retry must clear both registers. Same blind spot the 2026-11-14 note above describes: the writers live in @fusion/core, this assertion lives in @runfusion/fusion, so changed-file-scoped verification never ran this file. Listing the keys states the truth the patch already had; dropping either would make the assertion fail rather than weaken.  // FNXC:TestBehaviourOwnership 2026-11-14-01:32 (RUFU-1027 / RUFU-547): this asserts the EXACT manual-retry reset patch, so every key `buildManualRetryResetPatch` nulls must be listed here. `strandedContinuationReclaim` arrived with d956ffca31 (RUFU-547) and `executionRearmEpisode` with 0c911adda3 (RUFU-1027); neither lane updated this CLI assertion, because the writer lives in @fusion/core and this file lives in @runfusion/fusion, so changed-file-scoped verification could not see it. Listing a key is not a weakening: dropping one would still fail. `unclaimedGraphWork` (RUFU-1050) was missing here for the same reason and is added back by RUFU-807; `holdReleaseStarvation` (RUFU-807) is the manual-retry exit for a card the hold/release sweep keeps truncating past its budget; `mergeRearmEpisode` (RUFU-834) is the ninth, the manual-retry exit for a review-lane card whose merge re-entry budget is spent. The last three — `stallParkEpisode` (RUFU-877, the no-attempt stall-park register) and `workspaceWorktreeTeardownStall` / `workspaceTeardownNotice` (RUFU-537, workspace teardown) — were missing and this file sat RED on main from 2026-11-27 onward: the same cross-package blind spot the first half of this note describes, found only because RUFU-850 AC2 removed one key from this object and forced the file to run.
+      sourceMetadataPatch: { planPremiseRejection: null, planAdmissionStall: null, branchConflictRecoveryEpisode: null, deterministicSpecRejection: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, mergeGateRerouteEpisode: null, stallParkEpisode: null, promptWriteOutputBudgetStall: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, preMergeGateReseedRegister: null, preMergeGateReseedReArm: { resetAt: expect.any(String) } },  // FNXC:TestBehaviourOwnership 2026-12-01-12:25 (RUFU-1287): two more keys `buildManualRetryResetPatch` nulls were missing here and the file sat RED on main. `mergeGateRerouteEpisode` (MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, added by 1e5362bcc3, the bounded pre-merge-gate re-seed for RUFU-588) and `promptWriteOutputBudgetStall` (PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, added by c3c0297465, RUFU-1067's staged spec-writer output budget) are both manual-retry exits, so a Retry must clear both registers. Same blind spot the 2026-11-14 note above describes: the writers live in @fusion/core, this assertion lives in @runfusion/fusion, so changed-file-scoped verification never ran this file. Listing the keys states the truth the patch already had; dropping either would make the assertion fail rather than weaken.  // FNXC:TestBehaviourOwnership 2026-11-14-01:32 (RUFU-1027 / RUFU-547): this asserts the EXACT manual-retry reset patch, so every key `buildManualRetryResetPatch` nulls must be listed here. `strandedContinuationReclaim` arrived with d956ffca31 (RUFU-547) and `executionRearmEpisode` with 0c911adda3 (RUFU-1027); neither lane updated this CLI assertion, because the writer lives in @fusion/core and this file lives in @runfusion/fusion, so changed-file-scoped verification could not see it. Listing a key is not a weakening: dropping one would still fail. `unclaimedGraphWork` (RUFU-1050) was missing here for the same reason and is added back by RUFU-807; `holdReleaseStarvation` (RUFU-807) is the manual-retry exit for a card the hold/release sweep keeps truncating past its budget; `mergeRearmEpisode` (RUFU-834) is the ninth, the manual-retry exit for a review-lane card whose merge re-entry budget is spent. The last three — `stallParkEpisode` (RUFU-877, the no-attempt stall-park register) and `workspaceWorktreeTeardownStall` / `workspaceTeardownNotice` (RUFU-537, workspace teardown) — were missing and this file sat RED on main from 2026-11-27 onward: the same cross-package blind spot the first half of this note describes, found only because RUFU-850 AC2 removed one key from this object and forced the file to run. RUFU-958 (3de517326a) added the tenth and eleventh keys: Manual Retry is the declared door that re-arms the gate-reseed episode, so both full-shape literals list preMergeGateReseedRegister (nulled) and preMergeGateReseedReArm (an ISO resetAt stamp, asserted with expect.any(String) because the stamp is the reset moment). Listing a key is not a weakening: dropping either would make the assertion fail rather than weaken.
     });
     // FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): the CLI retry re-queue must state release intent — without parkOnHold:false the rebound parks the card it was asked to run.
     expect(mockMoveTask).toHaveBeenCalledWith("FN-001", "todo", { parkOnHold: false });
@@ -4176,7 +4187,7 @@ describe("runTaskRetry", () => {
       The ninth key, on this path too — the same builder backs both retry statuses, so both full-shape
       assertions must track it, exactly as RUFU-395's third key does above.
       */
-      sourceMetadataPatch: { planPremiseRejection: null, planAdmissionStall: null, branchConflictRecoveryEpisode: null, deterministicSpecRejection: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, mergeGateRerouteEpisode: null, stallParkEpisode: null, promptWriteOutputBudgetStall: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null },  // FNXC:TestBehaviourOwnership 2026-12-01-12:25 (RUFU-1287): two more keys `buildManualRetryResetPatch` nulls were missing here and the file sat RED on main. `mergeGateRerouteEpisode` (MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, added by 1e5362bcc3, the bounded pre-merge-gate re-seed for RUFU-588) and `promptWriteOutputBudgetStall` (PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, added by c3c0297465, RUFU-1067's staged spec-writer output budget) are both manual-retry exits, so a Retry must clear both registers. Same blind spot the 2026-11-14 note above describes: the writers live in @fusion/core, this assertion lives in @runfusion/fusion, so changed-file-scoped verification never ran this file. Listing the keys states the truth the patch already had; dropping either would make the assertion fail rather than weaken.  // FNXC:TestBehaviourOwnership 2026-11-14-01:32 (RUFU-1027 / RUFU-547): this asserts the EXACT manual-retry reset patch, so every key `buildManualRetryResetPatch` nulls must be listed here. `strandedContinuationReclaim` arrived with d956ffca31 (RUFU-547) and `executionRearmEpisode` with 0c911adda3 (RUFU-1027); neither lane updated this CLI assertion, because the writer lives in @fusion/core and this file lives in @runfusion/fusion, so changed-file-scoped verification could not see it. Listing a key is not a weakening: dropping one would still fail. `unclaimedGraphWork` (RUFU-1050) was missing here for the same reason and is added back by RUFU-807; `holdReleaseStarvation` (RUFU-807) is the manual-retry exit for a card the hold/release sweep keeps truncating past its budget; `mergeRearmEpisode` (RUFU-834) is the ninth, the manual-retry exit for a review-lane card whose merge re-entry budget is spent. The last three — `stallParkEpisode` (RUFU-877, the no-attempt stall-park register) and `workspaceWorktreeTeardownStall` / `workspaceTeardownNotice` (RUFU-537, workspace teardown) — were missing and this file sat RED on main from 2026-11-27 onward: the same cross-package blind spot the first half of this note describes, found only because RUFU-850 AC2 removed one key from this object and forced the file to run.
+      sourceMetadataPatch: { planPremiseRejection: null, planAdmissionStall: null, branchConflictRecoveryEpisode: null, deterministicSpecRejection: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, mergeGateRerouteEpisode: null, stallParkEpisode: null, promptWriteOutputBudgetStall: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, preMergeGateReseedRegister: null, preMergeGateReseedReArm: { resetAt: expect.any(String) } },  // FNXC:TestBehaviourOwnership 2026-12-01-12:25 (RUFU-1287): two more keys `buildManualRetryResetPatch` nulls were missing here and the file sat RED on main. `mergeGateRerouteEpisode` (MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, added by 1e5362bcc3, the bounded pre-merge-gate re-seed for RUFU-588) and `promptWriteOutputBudgetStall` (PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, added by c3c0297465, RUFU-1067's staged spec-writer output budget) are both manual-retry exits, so a Retry must clear both registers. Same blind spot the 2026-11-14 note above describes: the writers live in @fusion/core, this assertion lives in @runfusion/fusion, so changed-file-scoped verification never ran this file. Listing the keys states the truth the patch already had; dropping either would make the assertion fail rather than weaken.  // FNXC:TestBehaviourOwnership 2026-11-14-01:32 (RUFU-1027 / RUFU-547): this asserts the EXACT manual-retry reset patch, so every key `buildManualRetryResetPatch` nulls must be listed here. `strandedContinuationReclaim` arrived with d956ffca31 (RUFU-547) and `executionRearmEpisode` with 0c911adda3 (RUFU-1027); neither lane updated this CLI assertion, because the writer lives in @fusion/core and this file lives in @runfusion/fusion, so changed-file-scoped verification could not see it. Listing a key is not a weakening: dropping one would still fail. `unclaimedGraphWork` (RUFU-1050) was missing here for the same reason and is added back by RUFU-807; `holdReleaseStarvation` (RUFU-807) is the manual-retry exit for a card the hold/release sweep keeps truncating past its budget; `mergeRearmEpisode` (RUFU-834) is the ninth, the manual-retry exit for a review-lane card whose merge re-entry budget is spent. The last three — `stallParkEpisode` (RUFU-877, the no-attempt stall-park register) and `workspaceWorktreeTeardownStall` / `workspaceTeardownNotice` (RUFU-537, workspace teardown) — were missing and this file sat RED on main from 2026-11-27 onward: the same cross-package blind spot the first half of this note describes, found only because RUFU-850 AC2 removed one key from this object and forced the file to run. RUFU-958 (3de517326a) added the tenth and eleventh keys: Manual Retry is the declared door that re-arms the gate-reseed episode, so both full-shape literals list preMergeGateReseedRegister (nulled) and preMergeGateReseedReArm (an ISO resetAt stamp, asserted with expect.any(String) because the stamp is the reset moment). Listing a key is not a weakening: dropping either would make the assertion fail rather than weaken.
     });
     // FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): release intent pinned on the retry move args.
     expect(mockMoveTask).toHaveBeenCalledWith("FN-001", "todo", { parkOnHold: false });
@@ -4190,7 +4201,14 @@ describe("runTaskRetry", () => {
     expect(successLine![0]).toContain("todo");
   });
 
-  it("retries stranded in-review task with status none and incomplete steps to todo preserving progress", async () => {
+  /*
+  FNXC:UnrunGateRetryAdmission 2026-12-09-20:20 (RUFU-402 wedge):
+  A status-none review-lane card whose required pre-merge gates hold ZERO result rows is classified as the
+  unrun-gate shape and discharged in place, which intercepted every fixture below before RUFU-402 landed.
+  This test names the execution-failure branch, so the fixture states the other half of its intent
+  explicitly: the card's gates already hold rows, so the unrun-gate arm does not admit it.
+  */
+  it("retries in-review execution failure (incomplete steps, required gates hold rows) to todo preserving progress", async () => {
     mockGetTask.mockResolvedValueOnce(makeTask({
       id: "FN-001",
       status: null,
@@ -4200,6 +4218,10 @@ describe("runTaskRetry", () => {
         { name: "Step 0", status: "done" },
         { name: "Step 1", status: "in-progress" },
         { name: "Step 2", status: "pending" },
+      ],
+      workflowStepResults: [
+        { workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-12-09T00:00:00.000Z" },
+        { workflowStepId: "code-review", workflowStepName: "Code Review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-12-09T00:00:00.000Z" },
       ],
     }));
     mockUpdateTask.mockResolvedValueOnce(makeTask({ id: "FN-001", status: undefined, error: undefined }));
@@ -4221,13 +4243,17 @@ describe("runTaskRetry", () => {
     );
   });
 
-  it("retries stranded zero-step in-review task with no merge attempts to todo", async () => {
+  it("retries zero-step in-review task with no merge attempts (required gates hold rows) to todo", async () => {
     mockGetTask.mockResolvedValueOnce(makeTask({
       id: "FN-001",
       status: null,
       column: "in-review",
       mergeRetries: 0,
       steps: [],
+      workflowStepResults: [
+        { workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-12-09T00:00:00.000Z" },
+        { workflowStepId: "code-review", workflowStepName: "Code Review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-12-09T00:00:00.000Z" },
+      ],
     }));
     mockUpdateTask.mockResolvedValueOnce(makeTask({ id: "FN-001", status: undefined, error: undefined }));
     mockMoveTask.mockResolvedValueOnce(makeTask({ id: "FN-001", column: "todo" }));
@@ -4243,7 +4269,7 @@ describe("runTaskRetry", () => {
     );
   });
 
-  it("retries stranded in-review task with status none and prior merge attempts as merge retry", async () => {
+  it("retries in-review task with status none and prior merge attempts (required gates hold rows) as merge retry", async () => {
     mockGetTask.mockResolvedValueOnce(makeTask({
       id: "FN-001",
       status: null,
@@ -4252,6 +4278,10 @@ describe("runTaskRetry", () => {
       steps: [
         { name: "Step 0", status: "done" },
         { name: "Step 1", status: "done" },
+      ],
+      workflowStepResults: [
+        { workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-12-09T00:00:00.000Z" },
+        { workflowStepId: "code-review", workflowStepName: "Code Review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-12-09T00:00:00.000Z" },
       ],
     }));
     mockUpdateTask.mockResolvedValueOnce(makeTask({ id: "FN-001", status: undefined, error: undefined }));
@@ -4307,6 +4337,45 @@ describe("runTaskRetry", () => {
       mergeRetries: 0,
     }));
     expect(mockMoveTask).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:UnrunGateRetryAdmission 2026-12-09-20:20 (RUFU-402 wedge, RUFU-958 re-arm):
+  The CLI sentence for the zero-row shape must name "never ran" rather than claim a row was discharged,
+  the card must not move, and the patch must re-arm the gate-reseed episode - the operator-facing half of
+  the classification the stranded-gate branch performs. Pinned here because three older fixtures in this
+  file were silently absorbed by that arm and recorded none of its behavior.
+  */
+  it("discharges a status-none in-review card whose required gates never ran in place and re-arms the re-seed episode", async () => {
+    mockGetTask.mockResolvedValueOnce(makeTask({
+      id: "FN-001",
+      status: null,
+      column: "in-review",
+      mergeRetries: 2,
+      steps: [
+        { name: "Step 0", status: "done" },
+        { name: "Step 1", status: "done" },
+      ],
+    }));
+    mockUpdateTask.mockResolvedValueOnce(makeTask({ id: "FN-001", status: undefined, error: undefined }));
+    mockLogEntry.mockResolvedValueOnce(makeTask({ id: "FN-001" }));
+
+    await runTaskRetry("FN-001");
+
+    expect(mockMoveTask).not.toHaveBeenCalled();
+    expect(mockUpdateTask).toHaveBeenCalledWith("FN-001", expect.objectContaining({
+      status: null,
+      error: null,
+      mergeRetries: 0,
+      sourceMetadataPatch: expect.objectContaining({
+        preMergeGateReseedRegister: null,
+        preMergeGateReseedReArm: expect.objectContaining({ resetAt: expect.any(String) }),
+      }),
+    }));
+    expect(mockLogEntry).toHaveBeenCalledWith(
+      "FN-001",
+      "Retry requested from CLI (required gate(s) plan-review, code-review never ran (zero result rows) in in-review; merge-gate re-seed episode re-armed; card did not move)",
+    );
   });
 
   it("refuses a completed status-none manual review hold without resetting it", async () => {
@@ -4432,7 +4501,14 @@ describe("runTaskLogs", () => {
     await runTaskLogs("FN-001");
 
     expect(mockGetTask).toHaveBeenCalledWith("FN-001");
-    expect(mockGetAgentLogs).toHaveBeenCalledWith("FN-001");
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-09-20:20 (RUFU-215, fd13b5f670):
+    The product now always passes the lane-exclusion options slot -
+    `getAgentLogs(id, options.excludeLane ? { excludeLane } : undefined)` - so the default call shape is
+    `(id, undefined)`. Recording the slot is not a weakening: dropping it would make the assertion fail
+    rather than weaken.
+    */
+    expect(mockGetAgentLogs).toHaveBeenCalledWith("FN-001", undefined);
     expect(logSpy).toHaveBeenCalledTimes(5);
 
     // Check that each type is formatted
@@ -5225,5 +5301,78 @@ describe("runTaskPrCreate", () => {
 
       expect(generatePrMetadata).not.toHaveBeenCalled();
     });
+  });
+});
+
+/*
+FNXC:WorkspaceMemberRestore 2026-12-09-20:15 (RUFU-677 Step 3):
+`fn task workspace-restore <id>` is the named operator verb for the member-restore fence. These cases
+pin the VERB's contract — one verdict line per member, a nonzero exit naming the refused member and
+its fixed code, and the `{ source: "manual" }` hand-off to the SAME fence the sweep calls — not the
+fence's git behavior, which the engine's real-git tests own.
+*/
+describe("task workspace-restore", () => {
+  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(process, "exit").mockImplementation(((code?: string | number | null) => {
+      throw new Error(`process.exit:${code ?? 0}`);
+    }) as (code?: number) => never);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function restoreContext(verdicts: Array<Record<string, unknown>>) {
+    const restore = vi.fn().mockResolvedValue(verdicts);
+    (SelfHealingManager as unknown as ReturnType<typeof vi.fn>).mockImplementation(function () {
+      return { restoreWorkspaceMemberWorktrees: restore } as never;
+    });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: {
+        getTask: vi.fn().mockResolvedValue(makeTask({ column: "in-review" })),
+      } as unknown as TaskStore,
+    } as never);
+    return restore;
+  }
+
+  it("prints one verdict line per restored member and exits 0", async () => {
+    const restore = restoreContext([
+      { repoRelPath: "repo-a", outcome: "restored", worktreePath: "/test/.fusion/worktrees/fn-001/repo-a" },
+    ]);
+
+    await expect(runTaskWorkspaceRestore("FN-001", "demo-project")).rejects.toThrow("process.exit:0");
+    // The verb calls the SAME fence the sweep calls, with the manual source.
+    expect(restore).toHaveBeenCalledWith("FN-001", { source: "manual" });
+    const output = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).toContain("repo-a: restored");
+  });
+
+  it("exits nonzero naming the refused member and its fixed code", async () => {
+    restoreContext([
+      { repoRelPath: "repo-b", outcome: "refused", refusalCode: "member-branch-absent" },
+    ]);
+
+    await expect(runTaskWorkspaceRestore("FN-001", "demo-project")).rejects.toThrow("process.exit:1");
+    const errors = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(errors).toContain("repo-b: refused (member-branch-absent)");
+  });
+
+  it("prints a skipped verdict for a live member without failing", async () => {
+    restoreContext([
+      { repoRelPath: "repo-a", outcome: "skipped", refusalCode: "worktree-live" },
+    ]);
+
+    await expect(runTaskWorkspaceRestore("FN-001", "demo-project")).rejects.toThrow("process.exit:0");
+    const output = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).toContain("repo-a: skipped (worktree-live)");
   });
 });

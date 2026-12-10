@@ -138,6 +138,23 @@ The non-atomic land loop has a partial-land window. The `task:reconcile-workspac
 
 If a member task branch is gone and Fusion has no recorded or otherwise proven `landedSha`, the sweep parks the task as failed with a manual-intervention-required error. Inspect the per-repository integration history and task logs, establish whether the missing work landed or must be recovered, then repair/retry the task only after the workspace is safe. Do not assume a partial land rolled back repositories that already landed.
 
+Containment is a landing proof. A member whose task branch is fully contained in that member's integration
+branch — with at least one commit of its own over the recorded base — is credited as landed even when no
+`landedSha` was ever persisted (arm C of `findProvenLandedCommit`). Arm C fires only on all four proofs:
+the branch ref resolves, its tip is an ancestor of the integration ref, the recorded base is an ancestor of
+the tip with at least one commit between them (a branch still at base, or a zero-diff class, is NOT
+landed), and the tip is not at or behind the revert boundary. It uses the same ancestry measurement as
+`createTipAncestryProbe`, so the sweep and `fn task reconcile` cannot disagree; with no recorded base it
+stays inert (fail-closed) and the member is named `unproven-no-base-commit`.
+
+Every member the sweep does not credit carries a fixed reason code — `unlanded-branch-ahead`,
+`unlanded-base-unresolvable`, `unlanded-branch-absent`, `unproven-git-unreadable`,
+`unproven-no-base-commit`, or `member-worktree-missing` — written to the card's History as one sentence
+per episode and projected (capped at 8) into the audit row's `memberReasons`. A repeating re-enqueue with
+no stated missing member is the failure this replaces. The NUMBER of re-enqueues is not bounded here:
+the ceiling on this loop is a separate, explicitly owned deliverable, and this card adds no second
+counter, ceiling, or charge.
+
 A card explicitly marked **No commits expected** is the exception: its plan states that delivery leaves no
 commits, so "no branch and no landedSha" is the expected delivery shape rather than lost work. For that card
 the sweep records `task:reconcile-workspace-partial-land-no-action` with reason `no-commits-expected` (once
@@ -147,6 +164,19 @@ that judges content. The same authorization also stops that park from refusing t
 the stall classifiers, or an operator's manual move to the completion lane.
 
 Additional sweeps emit `task:reconcile-orphaned-workspace-worktree` when they remove a recorded dead member worktree and `task:reclaim-phantom-workspace-land-lease` when they reclaim a leaked member landing lease. Acquisition exclusivity is decided by a renewable durable lease; owner deletion or an execution-lane exit releases its acquire claim, while `task:reclaim-phantom-workspace-acquire-lease` and `worktree:workspace-repo-acquire-reclaimed` diagnose defensive leaked-entry recovery. Search run-audit records for these event IDs and `task:reconcile-workspace-partial-land` when diagnosing recovery.
+
+A reclaimed member worktree has an owned restoration, so the reclaim sweep is no longer a one-way door.
+`SelfHealingManager.restoreWorkspaceMemberWorktrees` — called by the `reconcileWorkspaceMemberWorktreeRestorations`
+sweep and by the operator verb `fn task workspace-restore <id>` — proves each recorded entry is dead, then
+re-creates the checkout by attaching the card's EXISTING `refs/heads/fusion/<id>` at the derived member
+path. The branch-preservation rule is the contract: it never re-derives a branch from base, never creates
+a fresh branch, never moves the card, and performs git + record work only (no dependency bootstrap, no
+configured init command) because its consumer is evidence capture, which reads git alone. A missing branch
+ref refuses with `member-branch-absent` rather than inventing a branch; a live checkout, a user pause,
+another owner's acquire lease, an unsafe path, or a git failure each refuse with their own fixed code
+(`WORKSPACE_MEMBER_RESTORE_REFUSAL_CODES`). Every verdict emits
+`worktree:workspace-member-worktree-restored` (ids and fixed enums only), and a restored member writes a
+History line naming the branch it attached unchanged.
 
 The worktree-reclaim sweep reports exactly what it did, and an already-reclaimed entry is terminal. An entry
 whose recorded directory is gone, whose canonical `fusion/<id>` branch is proven absent, and whose

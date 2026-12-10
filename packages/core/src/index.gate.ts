@@ -1996,6 +1996,7 @@ export {
   evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
+  evaluateWorkspaceCarrierVerdict,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
 } from "./merge/pre-merge-approval.js";
 /*
@@ -2030,7 +2031,7 @@ export {
   clearPostMergeEvidenceRefusalPatch,
 } from "./merge/post-merge-evidence-refusal-episode.js";
 export type { PostMergeEvidenceRefusalEpisode, PostMergeEvidenceRefusalObservation, PostMergeEvidenceRefusalDecision } from "./merge/post-merge-evidence-refusal-episode.js";
-export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject } from "./merge/pre-merge-approval.js";
+export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject, WorkspaceCarrierVerdict } from "./merge/pre-merge-approval.js";
 
 export {
   MERGE_LANE_DECLINE_METADATA_KEY,

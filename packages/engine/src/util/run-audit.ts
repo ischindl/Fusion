@@ -141,6 +141,15 @@ export type GitMutationType =
   /* FNXC:Workspace 2026-08-15-07:05: Main-checkout guard reports only ids/counts/fixed outcomes. */
   | "worktree:workspace-main-checkout-edit"
   /*
+  FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
+  A reclaimed member checkout was (or could not be) restored. Metadata is ids/fixed enums only
+  { taskId, repoRelPath, outcome: "restored" | "refused" | "skipped", refusalCode? }; the restored
+  path, the branch ref, and the holder id never enter the row — the path and branch live on the task
+  row and the card's History line, and a holder id names another task the row must not carry.
+  Deliberately outside the curated delivery-pipeline catalogue; documented as prose in docs/run-audit.md.
+  */
+  | "worktree:workspace-member-worktree-restored"
+  /*
   FNXC:LaneLegGate 2026-11-11-22:50 (RUFU-425):
   A gate refused to measure a workspace leg because the leg is not its own repository. Metadata is
   { taskId, source, code, repository, legCount, entryCount } — the repository KEY from the task record,

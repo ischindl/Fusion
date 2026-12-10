@@ -2531,6 +2531,7 @@ export {
   evaluateGateRelease,
   resolveCollateralArchivedReviewGate,
   resolveUnprovenReviewApproval,
+  evaluateWorkspaceCarrierVerdict,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
 } from "./merge/pre-merge-approval.js";
 /*
@@ -2620,7 +2621,7 @@ export {
 export type { PostMergeCiRepositoryResolution, PostMergeCiRepositorySettings, PostMergePublishTargetFacts } from "./workflows/post-merge-ci-repository.js";
 export type { WorkflowNodeCiRepositoryConfig } from "./workflows/workflow-ir-types.js";
 export type { PostMergeEvidenceProvider, PostMergeEvidenceSource, PostMergeEvidenceReason, PostMergeEvidenceContract, PostMergeRepoFacts, DeclaredPostMergeEvidence } from "./merge/post-merge-evidence-contract.js";
-export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject } from "./merge/pre-merge-approval.js";
+export type { PreMergeAdmissionDecision, PreMergeApproval, PreMergeApprovalState, GateReleaseDecision, GateReleaseReasonCode, GateReleaseContentInput, GateReleaseSubject, WorkspaceCarrierVerdict } from "./merge/pre-merge-approval.js";
 
 /*
 FNXC:MergeLaneDecline 2026-11-24-19:41 (RUFU-604):

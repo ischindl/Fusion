@@ -118,6 +118,14 @@ export async function findProvenLandedCommit(
   before this card existed, is refused as proof and the scan falls through.
   */
   projectNamespace?: string | null,
+  /*
+  FNXC:WorkspacePartialLandProof 2026-12-09-18:41 (RUFU-677 Step 1):
+  The entry's recorded acquisition base commit. Arm C (containment) needs it to prove the branch
+  carried its OWN work over the base before its tip was credited as landed. Absent (undefined) or
+  unresolvable leaves arm C inert — fail-closed, so legacy callers and entries without a recorded
+  base never gain a new proof path.
+  */
+  baseCommitSha?: string,
 ): Promise<string | undefined> {
   const intRef = `refs/heads/${integrationBranch}`;
   if (!(await gitOk(["rev-parse", "--verify", intRef], repoRootDir))) {
@@ -221,6 +229,41 @@ export async function findProvenLandedCommit(
       }
     }
   }
+  /*
+  FNXC:WorkspacePartialLandProof 2026-12-09-18:41 (RUFU-677 Step 1, arm C — guarded containment):
+  A squash-merge workspace can land by FAST-FORWARD: the member integration branch ends up
+  containing the task branch tip itself, with no separate squash commit, no `landedSha` persist, and
+  no trailer inside the `merge-base..integration` window (the window self-defeats there — when the
+  branch is contained the scan range starts at the branch tip and the delivered commit sits at the
+  excluded boundary). Measured on Saneca: `git rev-list --count HEAD..fusion/<id>` was 0 in all
+  three members while the partial-land sweep re-enqueued the card every 11-23 minutes on a premise
+  it never stated.
+
+  Containment counts as landing proof ONLY on all four proofs, using the SAME two git invocations
+  `createTipAncestryProbe` measures (`workspace-commit-free-delivery.ts`) so the two owners of the
+  ancestry expression cannot disagree:
+    1. the branch ref resolves;
+    2. its tip is an ancestor of the integration ref;
+    3. the recorded `baseCommitSha` is an ancestor of the tip AND the branch carries >= 1 commit
+       over that base — this refuses the net-zero/ahead-but-empty class (a branch still at base,
+       or one whose tip only equals base) instead of laundering it into a delivery;
+    4. the tip is not at/behind the durable revert boundary.
+  Arm order stays A0, A1, C: an exact recorded proof still wins. The returned sha is the branch tip.
+  */
+  if (baseCommitSha && branch) {
+    const branchRef = `refs/heads/${branch}`;
+    const tip = await gitCapture(["rev-parse", "--verify", branchRef], repoRootDir);
+    if (
+      tip &&
+      (await gitOk(["merge-base", "--is-ancestor", tip, intRef], repoRootDir)) &&
+      (await gitOk(["merge-base", "--is-ancestor", baseCommitSha, tip], repoRootDir)) &&
+      !(await isAtOrBehindRevertBoundary(tip))
+    ) {
+      const countRaw = await gitCapture(["rev-list", "--count", `${baseCommitSha}..${tip}`], repoRootDir);
+      const ownCommitCount = countRaw === undefined ? 0 : Number(countRaw) || 0;
+      if (ownCommitCount >= 1) return tip;
+    }
+  }
   return undefined;
 }
 
@@ -233,6 +276,11 @@ export async function isRepoLanded(
   revertBoundarySha?: string,
   taskCreatedAt?: string | number,
   projectNamespace?: string | null,
+  /*
+  FNXC:WorkspacePartialLandProof 2026-12-09-18:41 (RUFU-677 Step 1): arm C's recorded acquisition
+  base. Absent keeps the predicate's pre-RUFU-677 behavior byte-identical (fail-closed).
+  */
+  baseCommitSha?: string,
 ): Promise<boolean> {
   return Boolean(
     await findProvenLandedCommit(
@@ -244,6 +292,7 @@ export async function isRepoLanded(
       revertBoundarySha,
       taskCreatedAt,
       projectNamespace,
+      baseCommitSha,
     ),
   );
 }

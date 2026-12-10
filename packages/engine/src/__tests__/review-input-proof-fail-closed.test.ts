@@ -666,8 +666,55 @@ describe("content-binding approval persistence backstop", () => {
     expect(harness.store.recordAgentActivity).toHaveBeenCalledWith(expect.objectContaining({ type: "workflow:gate-failed" }));
   });
 
+  /*
+  FNXC:WorkspaceCarrierVerdict 2026-12-09-20:40 (RUFU-677):
+  The persistence seam no longer skips workspace cards wholesale. A workspace row with no durable
+  carrier (no scope, no scope-revision binding, or evidence that does not cover the scope) is
+  downgraded here exactly like a singular proofless row; a carrier-proven row persists untouched.
+  The old blanket-skip case ("workspace" under "leaves untouched") encoded the pre-RUFU-677 veto.
+  */
+  it("downgrades a workspace approval that carries no scope binding", async () => {
+    const row = task({ workspaceWorktrees: {}, workflowStepResults: [{
+      workflowStepId: "documentation-delivery",
+      workflowStepName: "Documentation",
+      status: "passed",
+    }] });
+    const harness = sinkHarness(row);
+    await expect(persistWorkflowStepResultWithOutcome(harness.deps as never, row.id, approval())).resolves.toMatchObject({
+      scopeCurrent: true,
+      persisted: true,
+      disposition: "applied",
+      persistedResult: expect.objectContaining({ status: "failed" }),
+    });
+    const persisted = row.workflowStepResults?.find((entry) => entry.workflowStepId === "code-review");
+    expect(persisted).toMatchObject({ status: "failed" });
+    expect(persisted).not.toHaveProperty("verdict");
+    expect(persisted?.notes).toContain("reviewInputFingerprint");
+    expect(harness.store.logEntry).toHaveBeenCalledTimes(1);
+    expect(harness.store.recordAgentActivity).toHaveBeenCalledWith(expect.objectContaining({ type: "workflow:gate-failed" }));
+  });
+
+  it("persists a workspace approval whose carrier proves the current scope generation", async () => {
+    const row = task({
+      workspaceWorktrees: {},
+      repositoryScope: {
+        state: "confirmed",
+        revision: 3,
+        repositories: ["api", "web"],
+        reviewEvidence: {
+          api: { fingerprint: "api-a", approvedAt: now },
+          web: { fingerprint: "web-a", approvedAt: now },
+        },
+      },
+    });
+    const harness = sinkHarness(row);
+    const incoming = approval({ repositoryScopeRevision: 3 });
+    await persistWorkflowStepResultWithOutcome(harness.deps as never, row.id, incoming);
+    expect(row.workflowStepResults?.find((entry) => entry.workflowStepId === "code-review")).toMatchObject(incoming);
+    expect(harness.store.logEntry).not.toHaveBeenCalled();
+  });
+
   it.each([
-    ["workspace", task({ workspaceWorktrees: {} }), approval()],
     ["fingerprinted", task(), approval({ reviewInputFingerprint: "proof-279" })],
     ["fast bypass", task(), approval({
       status: "skipped",
