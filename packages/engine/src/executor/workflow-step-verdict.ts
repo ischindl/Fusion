@@ -7,7 +7,7 @@
  * review groups and prose cannot open a terminal lifecycle path.
  */
 import { proseSignalsClearApproval, extractJsonObjectCandidates, textHasStructuredVerdictKey } from "../execution/reviewer.js";
-import { normalizeSupersededFindingIds, normalizeWorkflowReviewFindings, PLAN_REVIEW_GROUP_ID, type WorkflowReviewFinding, type WorkflowRepositoryReviewOutcome, type WorkflowStepNotRunReason } from "@fusion/core";
+import { normalizeSupersededFindingIds, normalizeWorkflowReviewFindings, PLAN_REVIEW_GROUP_ID, type ReviewInputProofReason, type WorkflowReviewFinding, type WorkflowRepositoryReviewOutcome, type WorkflowStepNotRunReason } from "@fusion/core";
 
 /** Machine-readable workflow-step verdicts, including Plan Review CLOSE_NO_OP. */
 export type WorkflowStepVerdict = "APPROVE" | "APPROVE_WITH_NOTES" | "REVISE" | "CLOSE_NO_OP";
@@ -181,6 +181,14 @@ export interface WorkflowStepOutcome {
   success: boolean;
   /** Fixed reason when this successful control-flow outcome performed no check. */
   notRunReason?: WorkflowStepNotRunReason;
+  /*
+   * FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+   * Transient graph state for a refused reviewer dispatch: WHY the content-proof input was
+   * unprovable. It becomes durable only through the graph result writers (the optional-group
+   * terminal record and `recordNodeProgressFinish`), which re-parse it against the core-owned
+   * closed vocabulary before persisting; an unregistered value is dropped, never persisted.
+   */
+  reviewInputProofReason?: ReviewInputProofReason;
   revisionRequested?: boolean;
   output?: string;
   error?: string;

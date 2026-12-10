@@ -253,6 +253,29 @@ describe("upsertWorkflowStepResult", () => {
     expect(next[0].priorAttempts?.[0].findings?.map((finding) => finding.id)).toEqual(["old"]);
   });
 
+  /*
+  FNXC:ReviewInputProofReason 2026-12-08-18:50 (RUFU-857):
+  The refusal reason is durable evidence: an upsert replacement must carry it on the surviving entry
+  AND preserve the replaced attempt's reason inside `priorAttempts`, so a later re-refusal never
+  erases the cause of the earlier one. A result without the field must not gain an `undefined` key.
+  */
+  it("preserves reviewInputProofReason on the surviving entry and in the priorAttempts snapshot", () => {
+    const attempt1 = makeResult({ startedAt: "T1", status: "failed", reviewInputProofReason: "git-diff-too-large" });
+    const attempt2 = makeResult({ startedAt: "T2", status: "failed", reviewInputProofReason: "branch-ref-unresolvable" });
+    const next = upsertWorkflowStepResult([attempt1], attempt2);
+    expect(next).toHaveLength(1);
+    expect(next[0].reviewInputProofReason).toBe("branch-ref-unresolvable");
+    expect(next[0].priorAttempts).toHaveLength(1);
+    expect(next[0].priorAttempts?.[0].reviewInputProofReason).toBe("git-diff-too-large");
+  });
+
+  it("writes no reviewInputProofReason key when the incoming result lacks it", () => {
+    const plain = makeResult({ startedAt: "T1", status: "failed" });
+    const next = upsertWorkflowStepResult(undefined, plain);
+    expect(next).toHaveLength(1);
+    expect(Object.prototype.hasOwnProperty.call(next[0], "reviewInputProofReason")).toBe(false);
+  });
+
   it("snapshots a replaced advisory_failure entry", () => {
     const attempt1 = makeResult({ startedAt: "T1", status: "advisory_failure", output: "advisory-1" });
     const attempt2 = makeResult({ startedAt: "T2", status: "passed", output: "attempt-2" });

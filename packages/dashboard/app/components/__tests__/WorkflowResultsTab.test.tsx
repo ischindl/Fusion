@@ -618,6 +618,53 @@ describe("WorkflowResultsTab", () => {
     expect(screen.getByTestId("workflow-results-summary")).toHaveTextContent("1 not executed");
   });
 
+  /*
+  FNXC:ReviewInputProofReason 2026-12-08-19:30 (RUFU-857):
+  The operator-facing half of the durable refusal reason: a failed code-review row carrying the
+  reviewInputProofReason enum must name WHY the review was refused, and the same row WITHOUT the field
+  (every historical row, every non-refused step) must render the plain Failed label byte-identically.
+  The field is write-only evidence - it changes no badge class, no aggregate, and no gate decision.
+  */
+  it("names the refusal reason on a failed code-review row and leaves a field-less row plain", () => {
+    const { unmount } = render(
+      <WorkflowResultsTab
+        taskId="FN-001"
+        task={baseTask}
+        settings={mockSettings}
+        results={[{
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          phase: "pre-merge",
+          status: "failed",
+          reviewInputProofReason: "no-diff-base",
+        }]}
+      />,
+    );
+
+    const badge = screen.getByTestId("workflow-result-badge-code-review");
+    expect(badge).toHaveTextContent("Failed \u2014 there was no diff base to compare against");
+    expect(badge).toHaveClass("workflow-result-badge--failed");
+    unmount();
+
+    render(
+      <WorkflowResultsTab
+        taskId="FN-001"
+        task={baseTask}
+        settings={mockSettings}
+        results={[{
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          phase: "pre-merge",
+          status: "failed",
+        }]}
+      />,
+    );
+
+    const plainBadge = screen.getByTestId("workflow-result-badge-code-review");
+    expect(plainBadge).toHaveTextContent("Failed");
+    expect(plainBadge.textContent).toBe("Failed");
+  });
+
   it("keeps the documentation-delivery name and status badge on the Workflow tab", () => {
     render(
       <WorkflowResultsTab

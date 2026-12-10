@@ -579,6 +579,12 @@ describe("identity-only graph result writers", () => {
     expect(persisted.status).toBe("failed");
     expect(persisted.output).toEqual(expect.stringContaining("git-diff-too-large"));
     expect(persisted.output).not.toContain("(no feedback captured)");
+    /*
+    FNXC:ReviewInputProofReason 2026-12-08-18:50 (RUFU-857): the same refusal must ALSO name its
+    cause as the closed-enum field on the durable row, so the reason is queryable without reading
+    the output prose. The output sentence above is unchanged; the field is additive evidence.
+    */
+    expect(persisted.reviewInputProofReason).toBe("git-diff-too-large");
     expect(harness.executeWorkflowStep).not.toHaveBeenCalled();
   });
 

@@ -5,7 +5,7 @@
  * Extracted from types.ts; re-exported from the browser-safe types barrel.
  */
 
-import type { WorkflowStepNotRunReason } from "../../workflows/workflow-step-results.js";
+import type { ReviewInputProofReason, WorkflowStepNotRunReason } from "../../workflows/workflow-step-results.js";
 import type { ThinkingLevel } from "../board/board.js";
 
 /*
@@ -443,6 +443,18 @@ export interface WorkflowStepResult {
    * vocabulary prevents arbitrary prose from entering persisted workflow-step state.
    */
   notRunReason?: WorkflowStepNotRunReason;
+  /*
+   * FNXC:ReviewInputProofReason 2026-12-08-18:00:
+   * RUFU-857 — RUFU-281 sat `in-review` for five weeks on `review-input-unprovable` with the refusal
+   * cause recoverable from NO durable surface: the task row's error/pausedReason/status were empty and
+   * the reason sentence went to a retention-capped log line only. This field is the durable answer:
+   * a closed-enum name of WHY reviewer dispatch was refused, written ONLY at refusal time (never on a
+   * dispatched, verdict-bearing, or non-refused result). It is write-only evidence — it is NEVER read
+   * by `getTaskMergeBlocker`, verdict parsing, recovery selection, or the complete-column gate, so it
+   * changes no lifecycle or merge decision. Unregistered reason strings cannot reach it (the parse
+   * helper in workflows/workflow-step-results.ts collapses them to the catch-all member or drops them).
+   */
+  reviewInputProofReason?: ReviewInputProofReason;
   /** Durable input identity used to detect a repeated review over unchanged code or plan text. */
   reviewInputFingerprint?: string;
   /*

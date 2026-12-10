@@ -638,7 +638,15 @@ export async function executeWorkflowStep(
           undefined,
           deps.getRunContextFor(task.id),
         );
-        return { success: false, error: diagnostic, failureValue: "review-input-unprovable" };
+        /*
+        FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+        Emit site A (direct/legacy producer). The refusal keeps the class marker as its failure
+        value AND names the cause as the closed-enum reason, so the graph result writers can persist
+        it as a queryable field on the step result instead of the reason living only in the log
+        sentence above (RUFU-281: five weeks stuck, cause recoverable from no durable surface).
+        The diagnostic sentence, log call, and failure value are deliberately unchanged.
+        */
+        return { success: false, error: diagnostic, failureValue: "review-input-unprovable", reviewInputProofReason: proof.reason };
       }
       reviewInputFingerprint = proof.fingerprint;
     } else if (baseRef) {

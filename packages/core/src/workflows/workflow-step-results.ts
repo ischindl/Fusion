@@ -66,6 +66,46 @@ export function isRequiredGateOwedVerdictReason(result: Pick<WorkflowStepResult,
     && result.notRunReason === REQUIRED_GATE_OWED_VERDICT_NOT_RUN_REASON;
 }
 
+/*
+FNXC:ReviewInputProofReason 2026-12-08-18:00:
+RUFU-857 — a refused pre-merge review kept its reason only in a retention-capped log sentence and a
+synthesized `output` string, so the class marker `review-input-unprovable` covered both a card that
+reached `done` (RUFU-338) and a card stuck five weeks (RUFU-281) with no field on the row that could
+distinguish them. This closed vocabulary is the durable answer: `reviewInputProofReason` on the
+workflow-step result names WHY reviewer dispatch was refused, as a fixed enum, so one query against
+one card answers the question. Vocabulary decisions:
+- All six members are the reasons the probe family (`probeSingularReviewDiffFingerprint` /
+  `probeReviewDiffFingerprint`) can produce. `branch-ref-unresolvable` is named because RUFU-521 added
+  it to that family; collapsing a live probe reason into the catch-all would defeat the field's purpose.
+- `missing-worktree-or-base` is retained even though `resolveContentReviewInputProof` currently
+  collapses it to `no-diff-base`, so the vocabulary still names every reason the probes can emit.
+- `proof-probe-unavailable` is the CATCH-ALL: a probe reason string not registered here can never be
+  persisted — `parseReviewInputProofReason` returns `undefined` for it and the resolver maps it to
+  this member. An unregistered string must not reach a durable row.
+This field is write-only evidence: no gate, verdict, recovery, or merge-blocking decision may read it.
+*/
+export const REVIEW_INPUT_PROOF_REASONS = ["no-diff-base", "missing-worktree-or-base", "branch-ref-unresolvable", "git-diff-too-large", "git-diff-failed", "proof-probe-unavailable"] as const;
+export type ReviewInputProofReason = (typeof REVIEW_INPUT_PROOF_REASONS)[number];
+
+/** The catch-all member for a probe reason string not registered in the vocabulary. */
+export const REVIEW_INPUT_PROOF_REASON_UNREGISTERED = "proof-probe-unavailable" satisfies ReviewInputProofReason;
+
+/**
+ * Parse an untrusted reason value against the closed vocabulary. Returns the registered member or
+ * `undefined` — never the raw string — so an unregistered probe reason can never be persisted into
+ * the durable row. Mirrors the not-run reason contract above.
+ */
+export function parseReviewInputProofReason(value: unknown): ReviewInputProofReason | undefined {
+  return typeof value === "string" && (REVIEW_INPUT_PROOF_REASONS as readonly string[]).includes(value)
+    ? value as ReviewInputProofReason
+    : undefined;
+}
+
+/** Type guard keeping call sites total over the closed vocabulary. */
+export function isReviewInputProofReason(value: unknown): value is ReviewInputProofReason {
+  return parseReviewInputProofReason(value) !== undefined;
+}
+
 /**
  * FNXC:StaleReviewCallbackWaiver 2026-10-01-04:40:
  * A waiver receipt identifies the exact pending or no-verdict failed attempt it replaced. Derive the

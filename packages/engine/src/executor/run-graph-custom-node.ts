@@ -19,7 +19,7 @@ import type {
   WorkflowStep,
   WorkspaceConfig,
 } from "@fusion/core";
-import { applyNonInteractiveGitEnv, buildCiRepositoryNotRunOutput, isFastExecutionMode, isFastLaneSkippableCustomNode, isLegacyWorkspaceWorktreeLayout, POST_MERGE_CI_REPOSITORY_NOT_RUN_REASON, POST_MERGE_CI_REPOSITORY_PLACEHOLDER, POST_MERGE_CI_REPOSITORY_SETTING_KEY, requiresContentReviewProof, resolveEffectiveAgent, resolvePostMergeCiRepository, resolveWorkspaceTaskWorktreeDir, substituteCiRepositoryVariable, THINKING_LEVELS, WORKFLOW_STEP_NOT_RUN_REASONS } from "@fusion/core";
+import { applyNonInteractiveGitEnv, buildCiRepositoryNotRunOutput, isFastExecutionMode, isFastLaneSkippableCustomNode, isLegacyWorkspaceWorktreeLayout, parseReviewInputProofReason, POST_MERGE_CI_REPOSITORY_NOT_RUN_REASON, POST_MERGE_CI_REPOSITORY_PLACEHOLDER, POST_MERGE_CI_REPOSITORY_SETTING_KEY, requiresContentReviewProof, resolveEffectiveAgent, resolvePostMergeCiRepository, resolveWorkspaceTaskWorktreeDir, substituteCiRepositoryVariable, THINKING_LEVELS, WORKFLOW_STEP_NOT_RUN_REASONS } from "@fusion/core";
 import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import type { WorkflowNodeResult } from "../workflows/workflow-graph-executor.js";
@@ -1325,7 +1325,14 @@ export async function runGraphCustomNode(
           );
           // This refusal happens after environment construction but before session dispatch.
           if (nodeEnv) await closeFusionBrowserSession(nodeEnv);
-          outcome = { success: false, error: diagnostic, failureValue: "review-input-unprovable" };
+          /*
+          FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+          Emit site B (graph-custom-node producer). Same contract as emit site A: the class marker
+          stays the failure value and the closed-enum reason rides the outcome so the graph result
+          writers persist it as a queryable field on the step result. The diagnostic sentence, the
+          log call, the browser-session close ordering, and the failure value are unchanged.
+          */
+          outcome = { success: false, error: diagnostic, failureValue: "review-input-unprovable", reviewInputProofReason: proof.reason };
         } else {
           outcome = await dispatchSingularStep(proof.fingerprint);
         }
@@ -1387,6 +1394,17 @@ export async function runGraphCustomNode(
     if (typeof stepOutput === "string") contextPatch.output = stepOutput;
     if (typeof outcome.notRunReason === "string" && WORKFLOW_STEP_NOT_RUN_REASON_SET.has(outcome.notRunReason)) {
       contextPatch.notRunReason = outcome.notRunReason;
+    }
+    /*
+    FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+    This mapping is a one-key-at-a-time allowlist, so the refusal reason must be named here or it is
+    silently destroyed at the node boundary. Routed through the core parse helper (same posture as the
+    not-run gate above): an unregistered value is dropped rather than patched, so only a registered
+    enum member can ever ride the contextPatch toward a persisted row.
+    */
+    const parsedReviewInputProofReason = parseReviewInputProofReason(outcome.reviewInputProofReason);
+    if (parsedReviewInputProofReason !== undefined) {
+      contextPatch.reviewInputProofReason = parsedReviewInputProofReason;
     }
     if (typeof stepNotes === "string" && stepNotes) contextPatch.notes = stepNotes;
     /*

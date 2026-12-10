@@ -132,6 +132,23 @@ const NOT_RUN_REASON_LABELS = {
   "step-execution-incomplete": ["app:workflow.notRunReasonStepExecutionIncomplete", "the implementation step ledger is not finished"],
 } as const;
 
+/*
+FNXC:ReviewInputProofReason 2026-12-08-19:22 (RUFU-857):
+Operator-facing labels for a refused review's `reviewInputProofReason` (the closed-enum cause stamped on the
+workflow-step result when reviewer dispatch was refused because the review input was unprovable). Copy
+discipline mirrors NOT_RUN_REASON_LABELS: say what Fusion could not prove, never claim a pipeline, run, or
+the review itself is absent. A row without the field never reaches this map, so its rendering stays
+byte-identical to today.
+*/
+const REVIEW_INPUT_PROOF_REASON_LABELS = {
+  "no-diff-base": ["app:workflow.reviewInputProofReasonNoDiffBase", "there was no diff base to compare against"],
+  "missing-worktree-or-base": ["app:workflow.reviewInputProofReasonMissingWorktreeOrBase", "the review checkout or base commit is missing"],
+  "branch-ref-unresolvable": ["app:workflow.reviewInputProofReasonBranchRefUnresolvable", "the task branch could not be resolved to a commit"],
+  "git-diff-too-large": ["app:workflow.reviewInputProofReasonGitDiffTooLarge", "the diff was too large to read"],
+  "git-diff-failed": ["app:workflow.reviewInputProofReasonGitDiffFailed", "git could not be read"],
+  "proof-probe-unavailable": ["app:workflow.reviewInputProofReasonProbeUnavailable", "the review input could not be proven"],
+} as const;
+
 function getStatusLabel(result: WorkflowStepResult, t: ReturnType<typeof useTranslation>["t"]): string {
   /*
   FNXC:PostMergeGateOperatorWaiver 2026-11-14-02:10 (RUFU-599 Step 7, reproduction 2 / RUFU-474):
@@ -146,6 +163,18 @@ function getStatusLabel(result: WorkflowStepResult, t: ReturnType<typeof useTran
   if (isWorkflowStepNotRun(result)) {
     const [reasonKey, reasonFallback] = NOT_RUN_REASON_LABELS[result.notRunReason!];
     return t("app:workflow.statusNotRunWithReason", "Not executed — {{reason}}", {
+      reason: t(reasonKey, reasonFallback),
+    });
+  }
+  /*
+  FNXC:ReviewInputProofReason 2026-12-08-19:22 (RUFU-857):
+  A failed review row carrying the refusal-reason enum names its cause instead of only saying "Failed".
+  The arm fires only when the field is present, which the writers stamp exclusively on a refused review,
+  so every row that predates RUFU-857 (and every non-refused step) renders byte-identically to before.
+  */
+  if (result.status === "failed" && result.reviewInputProofReason) {
+    const [reasonKey, reasonFallback] = REVIEW_INPUT_PROOF_REASON_LABELS[result.reviewInputProofReason];
+    return t("app:workflow.statusFailedWithReason", "Failed — {{reason}}", {
       reason: t(reasonKey, reasonFallback),
     });
   }

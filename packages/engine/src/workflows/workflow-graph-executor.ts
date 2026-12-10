@@ -12,7 +12,7 @@ import type {
   WorkflowStepNotRunReason,
   PostMergeEvidenceKind,
 } from "@fusion/core";
-import { BUILTIN_CODING_WORKFLOW_IR, FAST_LANE_SKIP_VALUE, FAST_MODE_BYPASS_ACTOR, GRAPH_NATIVE_POST_MERGE_FLAG, PLAN_REVIEW_GROUP_ID, WORKFLOW_STEP_NOT_RUN_REASONS, WorkflowIrError, acceptedTerminalPlanReviewClose, authoredPostMergeEvidenceKindOf, classifyReviewLease, computeWorkflowIrPin, getWorkflowExtensionRegistry, instanceNodeId, isCompletionSummaryNode, isExperimentalFeatureEnabled, isNotRunPostMergeEvidence, isPlanReviewSatisfied, isWorkflowOptionalGroupEnabled, parseNoOpCompletionMarker, requiresContentReviewProof, resolveFastLaneRoute, resolveMaxReworkCycles, resolveRequiredPreMergeStepIds } from "@fusion/core";
+import { BUILTIN_CODING_WORKFLOW_IR, FAST_LANE_SKIP_VALUE, FAST_MODE_BYPASS_ACTOR, GRAPH_NATIVE_POST_MERGE_FLAG, PLAN_REVIEW_GROUP_ID, WORKFLOW_STEP_NOT_RUN_REASONS, WorkflowIrError, acceptedTerminalPlanReviewClose, authoredPostMergeEvidenceKindOf, classifyReviewLease, computeWorkflowIrPin, getWorkflowExtensionRegistry, instanceNodeId, isCompletionSummaryNode, isExperimentalFeatureEnabled, isNotRunPostMergeEvidence, isPlanReviewSatisfied, isWorkflowOptionalGroupEnabled, parseNoOpCompletionMarker, parseReviewInputProofReason, requiresContentReviewProof, resolveFastLaneRoute, resolveMaxReworkCycles, resolveRequiredPreMergeStepIds } from "@fusion/core";
 import {
   DEPENDENCY_BOOTSTRAP_CONFIGURATION_REQUIRED_VALUE,
   isDependencyBootstrapConfigurationBlock,
@@ -1727,6 +1727,17 @@ export class WorkflowGraphExecutor {
             ? exitContextPatch.reviewInputFingerprint
             : undefined;
           /*
+          FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+          Optional-group terminal writer: the refusal cause read back from the exit context-patch,
+          gated on the SAME predicate the dispatch guard uses (which also covers the identity-only
+          code-review group) and parsed against the core-owned closed vocabulary, so an unregistered
+          value is dropped rather than persisted. Spread conditionally below so absence never writes
+          an `undefined` key.
+          */
+          const reviewInputProofReason = requiresContentReviewProof(node.id, { reviewKind: this.workflowReviewKind(node) })
+            ? parseReviewInputProofReason(exitContextPatch?.reviewInputProofReason)
+            : undefined;
+          /*
            * STAS-400: forwarded unconditionally. Conditioning it on the merge gate's
            * `requiresContentReviewProof` is what dropped the plan identity on the floor here,
            * because a plan row fails that predicate by definition and the rounds therefore
@@ -1801,6 +1812,7 @@ export class WorkflowGraphExecutor {
             ...(repositoryReviewOutcomes?.length ? { repositoryReviewOutcomes } : {}),
             ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
             ...(reviewInputFingerprint !== undefined ? { reviewInputFingerprint } : {}),
+            ...(reviewInputProofReason !== undefined ? { reviewInputProofReason } : {}),
             ...(planReviewArtifactFingerprint !== undefined ? { planReviewArtifactFingerprint } : {}),
             ...(reviewedCommitSha !== undefined ? { reviewedCommitSha } : {}),
             ...(supersededFindingSourceWorkflowStepId && supersededFindingIds?.length ? { supersededFindingSourceWorkflowStepId, supersededFindingIds } : {}),
@@ -3197,6 +3209,15 @@ export class WorkflowGraphExecutor {
       && typeof contextPatch.reviewInputFingerprint === "string"
       ? contextPatch.reviewInputFingerprint
       : undefined;
+    /*
+    FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+    `recordNodeProgressFinish` top-level writer: same contract as the optional-group terminal writer —
+    the refusal cause is parsed against the closed vocabulary under the same content-proof gate, so a
+    top-level review node's refusal reaches the row identically and an absent reason writes no key.
+    */
+    const reviewInputProofReason = requiresContentReviewProof(node.id, { reviewKind: this.workflowReviewKind(node) })
+      ? parseReviewInputProofReason(contextPatch.reviewInputProofReason)
+      : undefined;
     // STAS-400: forwarded unconditionally, for the reason recorded at the group-terminal builder.
     const planReviewArtifactFingerprint = typeof contextPatch.planReviewArtifactFingerprint === "string"
       ? contextPatch.planReviewArtifactFingerprint
@@ -3249,6 +3270,7 @@ export class WorkflowGraphExecutor {
       ...(repositoryReviewOutcomes?.length ? { repositoryReviewOutcomes } : {}),
       ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
       ...(reviewInputFingerprint !== undefined ? { reviewInputFingerprint } : {}),
+      ...(reviewInputProofReason !== undefined ? { reviewInputProofReason } : {}),
       ...(planReviewArtifactFingerprint !== undefined ? { planReviewArtifactFingerprint } : {}),
       ...(reviewedCommitSha !== undefined ? { reviewedCommitSha } : {}),
       ...(supersededFindingSourceWorkflowStepId && supersededFindingIds?.length ? { supersededFindingSourceWorkflowStepId, supersededFindingIds } : {}),

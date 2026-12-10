@@ -9,6 +9,11 @@ import { promisify } from "node:util";
 import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
 import { resolveDescendantMergeBase } from "../execution/base-commit-capture.js";
 import { executorLog } from "../logger.js";
+/*
+ * FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857): the refusal-reason vocabulary is owned by
+ * core so both barrels, the persisted row type, and this producer share one declaration.
+ */
+import { REVIEW_INPUT_PROOF_REASON_UNREGISTERED, parseReviewInputProofReason, type ReviewInputProofReason } from "@fusion/core";
 
 const execFileAsync = promisify(execFile);
 
@@ -62,7 +67,14 @@ export const EMPTY_REVIEW_DIFF_FINGERPRINT = "empty-review-input:v1";
 
 export type ContentReviewInputProof =
   | { kind: "fingerprint"; fingerprint: string }
-  | { kind: "unprovable"; reason: string };
+  /*
+   * FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+   * The unprovable arm's reason is the CORE-owned closed enum, not a free-form string, so an
+   * unregistered probe reason cannot be typed into the field the refusal sites persist. Only this
+   * result is narrowed: `ReviewDiffFingerprintProbe` / `ReviewChangesSinceCommitProbe` keep their
+   * free-form reasons because their fixtures and the merge content descriptor share them.
+   */
+  | { kind: "unprovable"; reason: ReviewInputProofReason };
 
 /** Input for {@link probeSingularReviewDiffFingerprint}. */
 export type SingularReviewDiffProbeInput = {
@@ -236,7 +248,30 @@ export async function resolveContentReviewInputProof(
     return { kind: "fingerprint", fingerprint: EMPTY_REVIEW_DIFF_FINGERPRINT };
   }
   if (probe.state === "fingerprint") return { kind: "fingerprint", fingerprint: probe.fingerprint };
-  return { kind: "unprovable", reason: probe.reason === "missing-worktree-or-base" ? "no-diff-base" : probe.reason };
+  /*
+  FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
+  Route the collapse through the parse helper so the returned reason is ALWAYS a registered enum
+  member: the historical `missing-worktree-or-base` → `no-diff-base` collapse is preserved, an
+  RUFU-521 `branch-ref-unresolvable` survives as itself, and a probe reason string not registered in
+  the vocabulary collapses to the catch-all `proof-probe-unavailable` instead of reaching a durable
+  row as prose.
+  */
+  return { kind: "unprovable", reason: collapseProbeReasonToReviewInputProofReason(probe.reason) };
+}
+
+/*
+FNXC:ReviewInputProofReason 2026-12-08-18:45 (RUFU-857):
+The probe-reason -> proof-reason collapse is a PURE exported seam so its defensive catch-all is
+assertable without mocking the resolver away. The probe's reason vocabulary is closed today (every
+literal it can emit is registered), so no real Git outcome can reach the catch-all arm - the test
+suite must still prove the arm exists and is fail-closed, because a probe reason string that is NOT
+registered may never reach a durable row as prose. The historical `missing-worktree-or-base` ->
+`no-diff-base` collapse is preserved verbatim; an RUFU-521 `branch-ref-unresolvable` survives as
+itself; anything unregistered collapses to `proof-probe-unavailable`.
+*/
+export function collapseProbeReasonToReviewInputProofReason(reason: string): ReviewInputProofReason {
+  return parseReviewInputProofReason(reason === "missing-worktree-or-base" ? "no-diff-base" : reason)
+    ?? REVIEW_INPUT_PROOF_REASON_UNREGISTERED;
 }
 
 /*
