@@ -19,6 +19,8 @@ planning dispatch dropped by the very guard meant to spare it a doomed re-approa
 never crossed, and re-stamped its own marker forever. Deferral (`storm bound`) and non-deferral (`in-lane
 work`) are the same function read from two sides, and a suite that tests one side cannot see the other break.
 */
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Task, WorkflowIr } from "@fusion/core";
 import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS, wipAdmissionParkSignature, wipAdmissionStallWrite } from "@fusion/core";
@@ -618,5 +620,28 @@ describe("one episode, two lanes: the graph defers a dispatch on any gate, the s
     // allowlist; a card the sweep never refused through the pool cannot be paced by this bound at all.
     expect(wipAdmissionReleaseAttemptIsCooling(reviewParked, "downstream-full", NOW)).toBe(false);
     expect(wipAdmissionReleaseAttemptIsCooling(reviewParked, "column-capacity", NOW)).toBe(false);
+  });
+});
+
+/*
+FNXC:WipAdmissionFixtureFreshness 2026-12-10-10:20 (RUFU-1140):
+The defect this file already survived once (RUFU-558's frozen `Date.parse("2026-11-02...")` anchor aging
+three `executeCore` cases red 17 days later) has no structural tripwire: the anchor is one line and nothing
+fails when it is re-pinned to a calendar date - the suite simply starts decaying on a delay. The first
+sighting sits in the observed-flake register (suite-only-flakes-observed-register.md, entry
+"executor-wip-admission-deferral `executeCore` group"), whose second-sighting rule is a file-level
+quarantine that would evict every case here over one re-pinned line. So the invariant gets a guard of its
+own: the executable anchor must stay `const NOW = Date.now();` and no calendar-pinned `Date.parse` literal
+assignment to `NOW` may exist. This asserts a CODE CONSTRUCT (the anchor form), not comment prose - the
+FNXC history above legitimately quotes the retired literal and must survive.
+Bite measured 2026-12-10 by temporarily restoring the frozen literal: this guard reddens (1 failed | 33
+passed) and is the ONLY tripwire left - RUFU-1059 already anchored the `executeCore` fixtures to the live
+clock, so the three historical cases stay green on a frozen anchor and only this guard names the decay.
+*/
+describe("fixture clock freshness guard", () => {
+  it("keeps the NOW anchor on the live clock, so no case in this file can age out", () => {
+    const source = readFileSync(fileURLToPath(import.meta.url), "utf8");
+    expect(source).toMatch(/^const NOW = Date\.now\(\);$/m);
+    expect(source).not.toMatch(/const NOW = Date\.parse\(/);
   });
 });
