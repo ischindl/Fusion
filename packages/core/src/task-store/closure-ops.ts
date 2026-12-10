@@ -743,6 +743,28 @@ export async function closeTaskOutsideWorkflowImpl(
         closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its engine freeze still standing: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-10-11:04 (RUFU-1405):
+    RUFU-1139's ordering rule applies to the operator-closure family too. A review→done move runs
+    `getTaskMergeBlocker`, which reads `paused` FIRST (task-merge.ts), and BOTH operator-closure fence
+    clears run strictly after the move: moves.ts's human-lane-move clear (RUFU-648) and the post-crossing
+    follow-up below. Measured on RUFU-1405 at 2026-12-10T11:0xZ: the carry resolved, the pause gate
+    discharged, the crossing was attempted from `in-review`, and moveTask threw
+    `Cannot move RUFU-1405 to 'done': task is paused` — no audit row, board recorded nothing, card
+    uncloseable by the very verb whose fence names closing as its remedy. The same park crossed fine
+    three minutes earlier on RUFU-899 (todo→done) only because the merge-blocker check is confined to
+    review→done transitions, which is why the bug survived RUFU-1327's and RUFU-1139's landings.
+    A freeze cleared after the move is a freeze the move never saw: the pre-clear lands before the
+    crossing. A pre-clear that throws warns and the move is attempted anyway, degrading to the exact
+    prior refusal rather than inventing a second failure mode.
+    */
+    if (operatorClosureDischarged) {
+      try {
+        await store.updateTask(input.taskId, operatorClosureClear, input.runContext);
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: ${input.taskId} crossing attempted with its operator-closure park still standing: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     await store.moveTask(input.taskId, completeColumn, {
       // A closure is an operator-attributed crossing even when an agent carried it: `moveSource` names
       // the INTENT contract, and the agent's identity is on the record, not in this field.
