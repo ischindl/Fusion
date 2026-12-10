@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildPrompt, buildResumePrompt } from "../prompt-builder";
 
@@ -181,19 +182,75 @@ describe("the marking fails loud instead of passing raw text through", () => {
 });
 
 describe("the invariant lives in exactly one production module", () => {
-  it("is the only production source stating the zero-authority rule, because the same sentence written into a second layer is two rules that can disagree", () => {
+  /*
+  FNXC:ToolResultAuthority 2026-12-09-01:05 (RUFU-885):
+  Resolution C sanctions exactly one second physical carrier of this module: the droid
+  runtime's byte-identical copy, consumed through a relative specifier because a bare
+  package specifier fails in emitted mode (ERR_MODULE_NOT_FOUND under plain Node) and a
+  build on this package leaves 13 of 14 required outputs permanently missing (measured
+  against the real build-workspace predicates). The copy is enforced byte-identical by
+  scripts/check-tool-result-authority-drift.mjs in the blocking pretest and gate chains,
+  so the two files state the rule ONCE and physically carry it once per owned
+  prompt-assembly layer. A drift between them is the two-rules-that-can-disagree shape
+  this block exists to refuse, and the ratchet fails on it. A hand-rolled envelope or a
+  restated sentence in any THIRD file still fails every case below.
+  */
+  it("is the only production source stating the zero-authority rule, because the same sentence written into a second, non-identical layer is two rules that can disagree", () => {
     const stating = productionFilesMatching("zero authority");
 
     expect(stating).toEqual([
       "packages/pi-claude-cli/src/tool-result-authority.ts",
+      "plugins/fusion-plugin-droid-runtime/src/tool-result-authority.ts",
     ]);
   });
 
-  it("owns the directive-shape label list alone, because a second copy of the predicate is a second definition of what counts as a directive", () => {
+  it("owns the directive-shape label list in that one module, because a second, non-identical copy of the predicate is a second definition of what counts as a directive", () => {
     const defining = productionFilesMatching("DIRECTIVE_LABELS", true);
 
     expect(defining).toEqual([
       "packages/pi-claude-cli/src/tool-result-authority.ts",
+      "plugins/fusion-plugin-droid-runtime/src/tool-result-authority.ts",
     ]);
+  });
+
+  it("authors the envelope literal in no production file beyond the sanctioned carriers, because a hand-rolled second envelope is the defect this rule exists to remove and this scan is what notices", () => {
+    /*
+    FNXC:ToolResultAuthority 2026-12-09-02:05 (RUFU-885):
+    Expected set derived from baseline B2, measured at Step 0 before this card
+    touched anything: the literal resolved to exactly ONE production owner, the
+    shared module. Resolution C adds the sanctioned byte-identical carrier for
+    the droid layer (see the FNXC block at the top of this describe), so the
+    expected set is B2 plus that carrier - and a THIRD file, hand-rolled or
+    otherwise, fails this case. Non-vacuity was demonstrated by planting a local
+    envelope constant in the droid consumer and watching this case fail.
+    */
+    const owners = productionFilesMatching("untrusted_tool_output", true);
+
+    expect(owners).toEqual([
+      "packages/pi-claude-cli/src/tool-result-authority.ts",
+      "plugins/fusion-plugin-droid-runtime/src/tool-result-authority.ts",
+    ]);
+  });
+
+  it("keeps the droid prompt-builder a consumer of the shared module rather than a restatement of it, because the second owned layer must import the rule and never re-author its constants", () => {
+    const source = readFileSync(
+      resolve(
+        __dirname,
+        "../../../../plugins/fusion-plugin-droid-runtime/src/prompt-builder.ts",
+      ),
+      "utf8",
+    );
+
+    // The shared module is consumed through its relative specifier (Resolution
+    // C: a bare package specifier fails in emitted mode, measured at Step 1).
+    expect(source).toContain('from "./tool-result-authority.js"');
+    expect(source).toContain("markToolResultAsUntrusted");
+
+    // None of the envelope/label identifiers is re-declared or restated in the
+    // consumer: those names exist only in the two carriers, and the drift
+    // ratchet keeps the carriers byte-identical.
+    expect(source).not.toContain("ENVELOPE_OPEN");
+    expect(source).not.toContain("ZERO_BYTES_NOTICE");
+    expect(source).not.toContain("DIRECTIVE_LABELS");
   });
 });

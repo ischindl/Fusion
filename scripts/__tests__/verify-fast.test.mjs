@@ -178,6 +178,18 @@ const PRETEST_CHECKS = [
   a review note no gate can read.
   */
   "scripts/check-i18n-parity-gate.mjs",
+  /*
+  FNXC:ToolResultAuthority 2026-12-09-01:05 (RUFU-885):
+  Appends the tool-result authority drift ratchet to the canonical pretest chain, so verify:fast runs it too.
+  The zero-authority rule has one owner module; RUFU-885 measured that the droid prompt-assembly layer can only
+  carry it as a byte-identical copy (a bare package specifier fails in emitted mode under plain Node, and a
+  build on the canonical package leaves 13 of 14 required outputs permanently missing). The ratchet is the
+  enforcement of that sanction: two byte-identical files state the rule once, and any drift fails at the
+  developer's own pretest loop instead of shipping a second rule that can disagree. Its complements, the
+  single-owner inventory cases, live in a package no merge-gate test lane runs, which is why the gate chain
+  carries the validator itself.
+  */
+  "scripts/check-tool-result-authority-drift.mjs",
 ];
 const STATIC_STEP_IDS = PRETEST_CHECKS.map((script) => `static-check:${script.slice("scripts/".length, -".mjs".length)}`);
 const PRETEST_VALIDATORS_START = "<!-- pretest-validators:start -->";

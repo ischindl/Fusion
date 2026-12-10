@@ -1,22 +1,38 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ChildProcess } from "node:child_process";
 
-// Mock child_process.spawn before importing process-manager
-vi.mock("node:child_process", () => ({
-  spawn: vi.fn(() => {
-    const EventEmitter = require("node:events");
-    const proc = new EventEmitter();
-    proc.stdin = { write: vi.fn(), end: vi.fn() };
-    proc.stdout = new EventEmitter();
-    proc.stderr = new EventEmitter();
-    proc.killed = false;
-    proc.kill = vi.fn(() => {
-      proc.killed = true;
-    });
-    proc.pid = 12345;
-    return proc;
-  }),
-}));
+// Mock child_process.spawn before importing process-manager.
+/*
+FNXC:ChildProcessMockCompleteness 2026-12-09-01:52:
+The factory below used to return `spawn` alone. The module graph this test loads
+reaches `@fusion/core` (the plugin process-manager imports
+`applyNonInteractiveGitEnv`, RUFU-216), and core's pg-backup destructures
+`execFile` from `node:child_process` at module scope (FN-9255). A partial
+`vi.mock` factory makes Vitest throw at collection time for every named export
+the graph destructures but the factory omits, so the whole file failed to
+collect with "No execFile export is defined". The factory now stays open
+against the real module: `spawn` remains the only mocked export and every other
+export keeps its real value, which is what this suite ever meant to mock.
+*/
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: vi.fn(() => {
+      const EventEmitter = require("node:events");
+      const proc = new EventEmitter();
+      proc.stdin = { write: vi.fn(), end: vi.fn() };
+      proc.stdout = new EventEmitter();
+      proc.stderr = new EventEmitter();
+      proc.killed = false;
+      proc.kill = vi.fn(() => {
+        proc.killed = true;
+      });
+      proc.pid = 12345;
+      return proc;
+    }),
+  };
+});
 
 const mocks = vi.hoisted(() => ({
   writeFileSync: vi.fn(),

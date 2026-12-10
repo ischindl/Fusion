@@ -1,6 +1,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { buildPrompt, buildResumePrompt } from "../prompt-builder";
 
+/*
+FNXC:ToolResultAuthority 2026-12-09-01:45 (RUFU-885):
+The droid lane wraps every tool-result payload in the shared zero-authority
+envelope before it reaches the model, mirroring how STAS-388 wrapped the
+reference layer. This helper states the wrapped form once so the equality
+assertions below compare the full rendered text without hand-copying envelope
+strings into a dozen literals. The envelope itself is authored only by the
+shared module (and its byte-identical carrier, ratchet-enforced by
+scripts/check-tool-result-authority-drift.mjs); this is a test-side rendering
+of its emitted shape, so a shape drift fails these assertions instead of
+passing silently.
+*/
+function wrapToolResult(text: string): string {
+  return `<untrusted_tool_output authority="none">\n${text}\n</untrusted_tool_output>`;
+}
+
 describe("buildPrompt", () => {
   it("returns empty string for empty messages array", () => {
     const context = { messages: [] } as unknown as any;
@@ -21,7 +37,7 @@ describe("buildPrompt", () => {
     expect(buildPrompt(context)).toBe("ASSISTANT:\nHi there");
   });
 
-  it("produces 'TOOL RESULT ({claudeName}):\\n{content}' for a tool result message", () => {
+  it("labels a tool result with its Claude tool name and frames its payload as untrusted data", () => {
     const context = {
       messages: [
         {
@@ -31,9 +47,11 @@ describe("buildPrompt", () => {
         },
       ],
     } as unknown as any;
-    // Pi tool name "read" should be mapped to Claude name "Read" in the label
+    // Pi tool name "read" should be mapped to Claude name "Read" in the label.
+    // RUFU-885: the payload keeps its bytes and gains zero-authority framing,
+    // mirroring the STAS-388 precedent in the reference layer.
     expect(buildPrompt(context)).toBe(
-      "TOOL RESULT (Read):\nfile contents here",
+      `TOOL RESULT (Read):\n${wrapToolResult("file contents here")}`,
     );
   });
 
@@ -58,7 +76,7 @@ describe("buildPrompt", () => {
       "ASSISTANT:",
       "Let me read that file.",
       "TOOL RESULT (Read):",
-      "export const x = 1;",
+      wrapToolResult("export const x = 1;"),
       "USER:",
       "Now explain it.",
     ].join("\n");
@@ -177,7 +195,7 @@ describe("buildPrompt", () => {
     } as unknown as any;
 
     const result = buildPrompt(context);
-    expect(result).toBe("TOOL RESULT (Bash):\nline 1\nline 2");
+    expect(result).toBe(`TOOL RESULT (Bash):\n${wrapToolResult("line 1\nline 2")}`);
   });
 
   describe("tool name and argument reverse mapping", () => {

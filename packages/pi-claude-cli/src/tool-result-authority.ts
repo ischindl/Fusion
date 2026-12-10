@@ -53,7 +53,42 @@
  * structured `tool_result` block; that package is an installed peer dependency
  * with no tracked source, no vendored copy and no patch hook in either owned
  * repository, so nothing here reaches it and lane 2 stays open on purpose.
+ *
+ * This repository owns a second prompt-assembly layer, RUFU-885: the droid
+ * runtime's `plugins/fusion-plugin-droid-runtime/src/prompt-builder.ts`,
+ * consumed through the one-line alias at
+ * `packages/droid-cli/src/prompt-builder.ts`. That layer consumes this module
+ * rather than restating the rule: it carries a byte-identical copy of it, and
+ * the copy is ratchet-enforced byte-identical by
+ * `scripts/check-tool-result-authority-drift.mjs`, so the rule is authored once
+ * here and cannot drift into a second, disagreeing statement. The measured
+ * sharing seam and its load-mode evidence are recorded in the FNXC block below.
  */
+
+/*
+FNXC:ToolResultAuthority 2026-12-09-02:10 (RUFU-885):
+Second owned layer of this rule: the droid runtime's prompt builder
+(plugins/fusion-plugin-droid-runtime/src/prompt-builder.ts, consumed through the
+one-line alias packages/droid-cli/src/prompt-builder.ts). The sharing seam was
+measured, not assumed. Resolution A (a bare
+"@fusion/pi-claude-cli/src/tool-result-authority.js" import) passes the Vite
+lane but fails emitted mode: plain Node against the built dist answers
+ERR_MODULE_NOT_FOUND. Resolution B (a dependency edge plus a build script on the
+plugin) flips isBuildResponsible to true, derives 14 required outputs, and leaves
+13 of them permanently missing, so evaluatePackageBuild answers missing-output
+forever. Resolution C therefore carries a byte-identical copy of this module
+inside the plugin (plugins/fusion-plugin-droid-runtime/src/tool-result-authority.ts)
+consumed through a relative specifier that resolves in all three plugin load
+modes: dev/worktree (the loader reads src when newer than dist), emitted
+(measured: the plugin's own tsc build emits both files and plain Node imports
+the built dist), and bundled (esbuild resolves the file-relative import when
+bundlePluginEntry pulls this module into the plugin entry graph).
+A copy that is not byte-identical, or a hand-rolled envelope in any third file,
+is a defect; the named detectors are
+scripts/check-tool-result-authority-drift.mjs (byte-identity, wired into the
+blocking pretest and gate chains) and the envelope-inventory plus structural
+consumption guards in this package's tool-result-authority test suite.
+*/
 
 /** Labels that make a payload read like a directive when one opens a line. */
 const DIRECTIVE_LABELS = [

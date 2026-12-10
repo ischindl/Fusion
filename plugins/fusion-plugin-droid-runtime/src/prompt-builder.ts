@@ -8,6 +8,35 @@
  * - Images in non-final messages get placeholder text with console.warn
  */
 
+/*
+FNXC:ToolResultAuthority 2026-12-09-01:05 (RUFU-885):
+Sharing seam for the zero-authority tool-result marking, recorded with its measured
+evidence. This layer owns a prompt-assembly path that turns tool-result bytes into
+model text, so the rule must hold here too - but the canonical module
+(packages/pi-claude-cli/src/tool-result-authority.ts) cannot be imported through a
+package specifier:
+
+- Resolution A (bare specifier import) fails in emitted mode. The plugin's own tsc build
+  succeeds, because the type layer maps a `.js` specifier to a `.ts` source, but plain
+  Node cannot resolve the raw-TypeScript subpath: importing the built dist/prompt-builder.js
+  or dist/index.js fails with ERR_MODULE_NOT_FOUND naming
+  node_modules/@fusion/pi-claude-cli/src/tool-result-authority.js. Only the Vite lane
+  (vitest) resolves it, and the plugin loader is a plain dynamic import.
+- Resolution B (give @fusion/pi-claude-cli a build that emits the module) needs the same
+  plugin dependency edge, and any edge fails `pnpm install --frozen-lockfile` with
+  ERR_PNPM_OUTDATED_LOCKFILE and rewrites pnpm-lock.yaml. It also flips the package to
+  build-responsible (scripts/build-workspace.mjs `isBuildResponsiblePackage`), where
+  `requiredPluginOutputs` derives one dist output per source file for a tsc-style build:
+  a single-file emit leaves 13 of 14 outputs permanently missing, so `evaluatePackageBuild`
+  answers missing-output forever and the artifact-truth verifier refuses the tree. Both
+  measurements were taken against the real exported predicates, not read off the source.
+- Resolution C lands: this layer carries a byte-identical copy of the module at
+  ./tool-result-authority.ts, and its tool-result choke point consumes the carrier through
+  a relative specifier. The copy is sanctioned exactly once and enforced byte-identical by
+  scripts/check-tool-result-authority-drift.mjs in the blocking pretest and gate chains:
+  the rule is stated once in the canonical module and never restated in this file.
+*/
+
 import { existsSync, readFileSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { homedir } from "node:os";
@@ -42,6 +71,7 @@ import {
   translatePiArgsToDroid,
   isCustomToolName,
 } from "./tool-mapping.js";
+import { markToolResultAsUntrusted } from "./tool-result-authority.js";
 
 /**
  * Anthropic API content block types for image passthrough.
@@ -159,6 +189,16 @@ function buildCustomToolResultPrompt(messages: PiMessage[]): string | null {
   }
   if (!userMessage) return null;
 
+  /*
+  FNXC:ToolResultAuthority 2026-12-09-01:12 (RUFU-885):
+  The tool result reaches the model as marked data: the shared carrier wraps it in an
+  untrusted envelope, and nothing inside the envelope carries instruction authority. The
+  bracketed lead-in and the trailing "Respond to the user using the tool result above."
+  sentence are ours, authored OUTSIDE the envelope and after its closing tag. That
+  position is the contract: the payload is data and this sentence is ours, so the
+  imperative must never move inside the envelope - the envelope is the only thing that
+  tells the model the payload carries no authority.
+  */
   const toolResult = toolResultContentToText(last.content);
   return `${userMessage}\n\n[The ${last.toolName} tool was called and returned the following result]\n${toolResult}\n\nRespond to the user using the tool result above.`;
 }
@@ -562,26 +602,35 @@ function contentToText(content: string | unknown[]): string {
     .join("\n");
 }
 
+/*
+FNXC:ToolResultAuthority 2026-12-09-02:10 (RUFU-885):
+Single choke point for tool-result bytes on the droid layer. The marking is not
+restated here: it comes from the byte-identical shared module
+(./tool-result-authority.ts, ratchet: scripts/check-tool-result-authority-drift.mjs).
+The image-placeholder count stays in THIS module because the console.warn that
+reads it lives here; the shared module must not own droid bookkeeping.
+*/
+
 /**
- * Converts tool result content to text.
- * Handles string content and array of content blocks.
- * Image blocks get placeholder text (actual image passthrough handled separately).
+ * Converts tool result content into the text a model is handed.
+ *
+ * This is the only place in this layer where tool-result bytes become
+ * model-facing text, so it is where the zero-authority marking is applied: once,
+ * and to every result. The marking itself is not restated here: it comes from the
+ * byte-identical carrier ./tool-result-authority.ts (RUFU-885 Resolution C), and
+ * the image-placeholder counter stays local because the warning that reads it
+ * lives in this module.
  */
 function toolResultContentToText(content: string | unknown[]): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-
-  const texts: string[] = [];
-  for (const rawBlock of content) {
-    const block = rawBlock as Record<string, unknown>;
-    if (block.type === "text") {
-      texts.push(typeof block.text === "string" ? block.text : "");
-    } else if (block.type === "image") {
-      texts.push("[An image was shared here but could not be included]");
-      placeholderImageCount++;
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if ((block as Record<string, unknown>).type === "image") {
+        placeholderImageCount++;
+      }
     }
   }
-  return texts.join("\n");
+
+  return markToolResultAsUntrusted(content);
 }
 
 /**

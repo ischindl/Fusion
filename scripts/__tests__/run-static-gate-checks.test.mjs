@@ -188,6 +188,21 @@ const EXPECTED_GATE_CHECKS = [
   costs nothing until it is about to be merged into the lane that will run it without one.
   */
   check("pg-test-naming"),
+  /*
+  FNXC:ToolResultAuthority 2026-12-09-01:05 (RUFU-885):
+  Appends the 30th validator, check-tool-result-authority-drift, at the end of the blocking chain
+  (the 29th when this validator landed; main had since appended docker-workspace-manifests, no other
+  member was inserted between). The zero-authority tool-result rule has exactly one owner module; RUFU-885
+  measured that the droid prompt-assembly layer can only carry it as a byte-identical copy, because a bare
+  package specifier fails in emitted mode (ERR_MODULE_NOT_FOUND under plain Node) and a build on the canonical
+  package flips it to build-responsible with 13 of 14 required outputs permanently missing. This ratchet is
+  the gate-side enforcement of that sanction: the moment the two carriers differ, the rule exists twice and can
+  disagree, which is invisible to lint, typecheck, build and every test lane outside the pi-claude-cli package.
+  It appends (never inserts) so the contiguous validator prefix keeps the order package.json declares, which the
+  deep-equal mirror above compares positionally, and it is pinned on its own below for the reason RUFU-257/265/
+  266/324 pinned theirs.
+  */
+  check("tool-result-authority-drift"),
 ];
 
 function createFixture() {
@@ -376,6 +391,23 @@ test("blocking gate chain enforces the PostgreSQL test-naming contract", () => {
   assert.ok(
     checks.includes(check("pg-test-naming")),
     "scripts/check-pg-test-naming.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:ToolResultAuthority 2026-12-09-01:05 (RUFU-885):
+Same membership-pin reasoning as the validators above: the deep-equal mirror is updated by the very
+reshuffle that would drop a validator, so blocking membership is asserted on its own. This ratchet is the
+only gate-side enforcement that the sanctioned byte-identical droid carrier of the zero-authority rule stays
+identical to its canonical module: the pi-claude-cli single-owner inventory cases that complement it live in
+a package no merge-gate test lane runs, so a chain reshuffle that dropped this validator would leave the
+copy sanction unchecked by anything blocking.
+*/
+test("blocking gate chain enforces the tool-result authority drift ratchet", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("tool-result-authority-drift")),
+    "scripts/check-tool-result-authority-drift.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
 
