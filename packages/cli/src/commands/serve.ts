@@ -717,8 +717,7 @@ export async function runServe(
     // FNXC:ServeFallbackOwnership 2026-12-10-23:17: the raw list can lead with a project owned by
     // another registered node, which ensureEngine refuses; that refusal used to be the only thing
     // standing between this arm and a healthy servable project, so the arm must offer bootable ones.
-    const fallbackProject = bootableProjects[0];
-    if (!fallbackProject) {
+    if (bootableProjects.length === 0) {
       return null;
     }
     /*
@@ -731,13 +730,32 @@ export async function runServe(
     this one. A null primary engine is a handled state (it is what "no registered projects"
     returns), so falling through here is safe.
     */
-    try {
-      return await ensure(fallbackProject.id, "fallback");
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.warn(`[serve] fallback project ${fallbackProject.id} failed to start — falling through: ${message}`);
-      return null;
+    /*
+    FNXC:ServeFallbackIteration 2026-12-10-23:42:
+    The fallback arm used to offer exactly ONE project and read its refusal as fatal. Measured
+    2026-12-10 00:36:55 CET on production, one minute after the ownership filter landed:
+    `[serve] fallback project proj_03d833f505c94f56 failed to start — falling through: Project … is
+    paused` → `[serve] No engines started` → `exit code=1`. The project was bootable (not owned by
+    another node) and merely paused, so a healthy servable project existed one position further down
+    the list and the host still died.
+
+    That is the shape the FNXC:DelegationNodeIdentity note above promises cannot happen — "one
+    project's engine failing to start must never kill the serve process" — except that promise only
+    covered a project whose ensure() THREW. A refusal is equally fatal when it is the last project
+    offered, so the arm now walks the bootable list and returns the first engine that accepts, which
+    is the same contract the cwd and default-setting arms already keep by falling through.
+    A refusal that no longer applies is logged per candidate; exhausting the list still returns null,
+    and "No engines started" remains the honest answer when there is genuinely nothing to serve.
+    */
+    for (const candidate of bootableProjects) {
+      try {
+        return await ensure(candidate.id, "fallback");
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(`[serve] fallback project ${candidate.id} failed to start — falling through: ${message}`);
+      }
     }
+    return null;
   };
 
   const primarySelection = await resolvePrimaryEngine();
