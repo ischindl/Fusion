@@ -81,6 +81,18 @@ export interface ClosureLegObservation {
   Absent/null means NOT PROVEN, and the `commits-ahead` refusal stands.
   */
   readonly tipOnLocalTrunk?: string | null;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-10-11:55 (RUFU-1405, measured refusal):
+  An ABSENT recorded directory is not, by itself, undelivered work — on this deployment a card executed
+  on a slave node records a worktree path that never existed on THIS host, and every such card was
+  born uncloseable (`leg-absent` refused the operator's closure order with no probe able to answer).
+  The caller may prove the leg's delivery from the branch ref that the shared repository still carries:
+  `contained` (the branch tip is an ancestor of the integration ref) or `patch-equivalent` (every commit
+  above the base has a patch-equivalent on the base side — what a squash landing reads). Absent/null
+  means NOT PROVEN and `leg-absent` stands: unknown is never absent (RUFU-476), and a probe that cannot
+  answer may not manufacture a delivery claim.
+  */
+  readonly branchRefProof?: "contained" | "patch-equivalent" | null;
   /** Content classification from `git status --porcelain --untracked-files=all`. */
   readonly content?: WorktreeContentClassification | null;
 }
@@ -99,7 +111,17 @@ export function classifyClosureLeg(leg: ClosureLegObservation): ClosureLegVerdic
   // No recorded path means no leg: the card never had a checkout here, so there is nothing to prove
   // and nothing to hide. The caller omits the leg rather than asserting a verdict about nothing.
   if (!leg.path) return "empty";
-  if (leg.directoryPresent === false) return "leg-absent";
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-10-11:55 (RUFU-1405):
+  An absent directory refuses UNLESS the caller proved the leg's branch already landed — containment
+  or bounded patch-equivalence measured from the shared repository's refs, named by `basis`. The verdict
+  is `already-landed`, not `empty`: the work exists and is delivered, which is the stronger and more
+  honest sentence for the durable record. Unproven absence keeps `leg-absent` byte-for-byte.
+  */
+  if (leg.directoryPresent === false) {
+    if (leg.branchRefProof === "contained" || leg.branchRefProof === "patch-equivalent") return "already-landed";
+    return "leg-absent";
+  }
   // Ownership gates every later read: a foreign toplevel makes `commitsAhead` and `content` facts
   // about somebody else's repository, which is precisely how a false green was recorded once.
   if (leg.ownership === "foreign") return "leg-not-own-repository";

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { getTaskHardMergeBlocker, getTaskMergeBlocker, PRE_MERGE_STEPS_NOT_RUN_BLOCKER } from "../merge/task-merge.js";
 import type { Task } from "../types.js";
 import { OUTSIDE_WORKFLOW_CLOSURE_KEY, type OutsideWorkflowClosureRecord } from "../workflows/closure-disposition.js";
+import { REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX } from "../tasks/review-gate-park.js";
 
 /*
 FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
@@ -105,11 +106,14 @@ describe("getTaskMergeBlocker — the missing-gate arm is the only thing a closu
 
     expect(getTaskMergeBlocker(dirtyHold, REQUIRED_GATE)).toBeDefined();
     expect(getTaskMergeBlocker({ ...reviewTask({ record: RECORD }), paused: true }, REQUIRED_GATE)).toBeDefined();
+    /*
+    FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
+    This assertion is now load-bearing for W2's narrowness: an ARBITRARY failed error still refuses a
+    closed card — only the producer's `REVIEW_GATE_REMEDIATION_UNSCHEDULED:` park discharges (asserted
+    in the RUFU-1405 describe below). The pending-steps case moved out of this test: the closure
+    record now discharges it by design (FNXC:ClosureIncompleteSteps), asserted there.
+    */
     expect(getTaskMergeBlocker({ ...reviewTask({ record: RECORD }), status: "failed", error: "boom" }, REQUIRED_GATE)).toBeDefined();
-    expect(getTaskMergeBlocker(
-      { ...reviewTask({ record: RECORD }), steps: [{ id: "implement", description: "x", status: "pending" }] as unknown as Task["steps"] },
-      REQUIRED_GATE,
-    )).toBeDefined();
   });
 
   it("answers the same confined way through getTaskHardMergeBlocker", () => {
@@ -120,5 +124,88 @@ describe("getTaskMergeBlocker — the missing-gate arm is the only thing a closu
       rows: [{ workflowStepId: "code-review", status: "failed", verdict: "REVISE", at: "2026-11-30T08:13:00.000Z" }],
     });
     expect(getTaskHardMergeBlocker(closedWithRejectedGate, REQUIRED_GATE)).toBeDefined();
+  });
+});
+
+/*
+FNXC:ReviewGatePark 2026-12-10-11:55 (RUFU-1405):
+The measured card, arm by arm. Delivery on `main` (patch-equivalent branch tip), the operator ordered
+the card closed, and the closure ladder refused at FOUR arms in sequence: the dead review lane's
+crashed gate left an ownerless `skipped` row (W4), the graph-failure sink parked the card
+`REVIEW_GATE_REMEDIATION_UNSCHEDULED:` (W2), step 1 sat `pending` behind a lane dead since 4.12 (W3),
+and the recorded worktree path never existed on this host (W1, proven in
+closure-absent-leg-branch-ref.test.ts). Each case below pins one widened discharge AND its negative
+control: the discharge is the closure record plus the NAMED shape, never a general amnesty for closed
+cards.
+*/
+
+const PARK_SENTENCE = `${REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX} Workflow graph run ended in 'in-review' with failed pre-merge step 'Code Review' still blocking merge — no remediation owner could be scheduled`;
+
+describe("getTaskMergeBlocker — a closure record discharges the engine's review-gate park (RUFU-1405 W2)", () => {
+  it("refuses the park for a card carrying no record", () => {
+    const task = { ...reviewTask(), status: "failed", error: PARK_SENTENCE } as Task;
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBe(`task is marked 'failed': ${PARK_SENTENCE}`);
+  });
+
+  it("clears the park for a card carrying a valid closure record", () => {
+    const task = { ...reviewTask({ record: RECORD }), status: "failed", error: PARK_SENTENCE } as Task;
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeUndefined();
+  });
+
+  it("still refuses an unrelated failed status under a record", () => {
+    const task = { ...reviewTask({ record: RECORD }), status: "failed", error: "PLANNING_FAILED_EXHAUSTED: budget spent" } as Task;
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeDefined();
+  });
+
+  it("does not let the park discharge a pause", () => {
+    const task = { ...reviewTask({ record: RECORD }), paused: true, status: "failed", error: PARK_SENTENCE } as Task;
+    const blocker = getTaskMergeBlocker(task, REQUIRED_GATE);
+    expect(blocker).toBeDefined();
+    expect(blocker).toContain("paused");
+  });
+
+  it("does not match the token mid-sentence", () => {
+    const task = { ...reviewTask({ record: RECORD }), status: "failed", error: `graph failed: ${PARK_SENTENCE}` } as Task;
+    expect(getTaskMergeBlocker(task, REQUIRED_GATE)).toBeDefined();
+  });
+});
+
+describe("getTaskMergeBlocker — a closure record discharges dead-lane steps (RUFU-1405 W3)", () => {
+  const pendingStep = [{ id: "implement", description: "x", status: "pending" }] as unknown as Task["steps"];
+
+  it("refuses incomplete steps for a card carrying no record", () => {
+    expect(getTaskMergeBlocker({ ...reviewTask(), steps: pendingStep } as Task, REQUIRED_GATE)).toBe("task has incomplete steps");
+  });
+
+  it("clears incomplete steps under a closure record", () => {
+    expect(getTaskMergeBlocker({ ...reviewTask({ record: RECORD }), steps: pendingStep } as Task, REQUIRED_GATE)).toBeUndefined();
+  });
+
+  it("composes through getTaskHardMergeBlocker", () => {
+    expect(getTaskHardMergeBlocker({ ...reviewTask({ record: RECORD }), steps: pendingStep } as Task, REQUIRED_GATE)).toBeUndefined();
+  });
+});
+
+describe("getTaskMergeBlocker — a closure record discharges the ownerless skipped row (RUFU-1405 W4)", () => {
+  const owedVerdictSkipRows = [{ workflowStepId: "code-review", status: "skipped", at: "2026-12-10T11:43:10.319Z" }];
+
+  it("refuses the ownerless row for a card carrying no record", () => {
+    const blocker = getTaskMergeBlocker(reviewTask({ rows: owedVerdictSkipRows }), REQUIRED_GATE);
+    expect(blocker).toBeDefined();
+    expect(blocker).toContain("code-review");
+  });
+
+  it("clears the ownerless row under a closure record", () => {
+    expect(getTaskMergeBlocker(reviewTask({ record: RECORD, rows: owedVerdictSkipRows }), REQUIRED_GATE)).toBeUndefined();
+  });
+
+  it("keeps refusing an authored REVISE under a record", () => {
+    const rows = [{ workflowStepId: "code-review", status: "failed", verdict: "REVISE", at: "2026-12-10T11:43:10.319Z" }];
+    expect(getTaskMergeBlocker(reviewTask({ record: RECORD, rows }), REQUIRED_GATE)).toBeDefined();
+  });
+
+  it("keeps refusing a pending gate row under a record", () => {
+    const rows = [{ workflowStepId: "code-review", status: "pending", at: "2026-12-10T11:43:10.319Z" }];
+    expect(getTaskMergeBlocker(reviewTask({ record: RECORD, rows }), REQUIRED_GATE)).toBeDefined();
   });
 });
