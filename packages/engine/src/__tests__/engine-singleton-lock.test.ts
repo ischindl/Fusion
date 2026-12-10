@@ -72,6 +72,32 @@ describe("engine-singleton-lock", () => {
     expect(existsSync(lock.lockFilePath)).toBe(true);
   });
 
+  /*
+  FNXC:BuildIdentity 2026-12-10-20:15:
+  The singleton holder publishes its build identity beside the lock and retires it on release, so a
+  board process reading the file always finds a claim that describes a live holder (or nothing). The
+  publish must never block acquisition: a workingDir that cannot be written still acquires both guards.
+  */
+  it("publishes the engine build identity on acquire and removes it on release", async () => {
+    const id = uniqueProjectId("buildinfo");
+    const infoPath = join(workDir, ".fusion", "engine-build-info.json");
+    expect(existsSync(infoPath)).toBe(false);
+
+    const lock = await acquireEngineSingleton(id, workDir);
+    acquired.push(lock);
+
+    expect(existsSync(infoPath)).toBe(true);
+    const { readEngineBuildInfoFile } = await import("@fusion/core");
+    const info = readEngineBuildInfoFile(workDir);
+    expect(info).not.toBeNull();
+    expect(info!.projectId).toBe(id);
+    expect(info!.pid).toBe(process.pid);
+    expect(Number.isFinite(Date.parse(info!.startedAt))).toBe(true);
+
+    await lock.release();
+    expect(existsSync(infoPath)).toBe(false);
+  });
+
   it("rejects a second acquisition for the same project + workingDir", async () => {
     const id = uniqueProjectId("double");
     const first = await acquireEngineSingleton(id, workDir);

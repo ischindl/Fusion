@@ -4967,6 +4967,13 @@ export { setLogLevelMarkerCapture, shouldEmitLogLevelMarkers } from "./process/l
 export { ACTIVE_WORKFLOW_WORK_ITEM_STATES } from "./types.js";
 export * from "./task-document-concurrency.js";
 /*
+FNXC:BuildIdentity 2026-12-10-20:15:
+Build-identity seam shared by three surfaces: the engine singleton holder publishes its process stamp,
+the dashboard server reads its own stamp for /api/build-info, and tests pin the resolution order. The
+barrel re-export keeps every consumer on the plain `@fusion/core` import.
+*/
+export * from "./build-info.js";
+/*
 FNXC:TaskDeleteAttribution 2026-07-26-14:30:
 Delete-caller attribution vocabulary. Exported from core because three packages must agree on it:
 the CLI/pi extension tags `agent-tool`, the engine tags `engine`, and the dashboard's browser client

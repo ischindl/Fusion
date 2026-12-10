@@ -30,7 +30,18 @@ import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import lockfile from "proper-lockfile";
-import { annotateEnospcError, type TempFsDiagnosticDeps } from "@fusion/core";
+/*
+FNXC:BuildIdentity 2026-12-10-20:15:
+The engine singleton holder publishes its build identity (pid + build stamp + start time) beside the
+lockfile so a board process on the same filesystem can show WHICH build the engine is actually running.
+Best-effort in both directions: a failed publish never blocks acquisition, and release removes the claim.
+*/
+import {
+  annotateEnospcError,
+  removeEngineBuildInfoFile,
+  writeEngineBuildInfoFile,
+  type TempFsDiagnosticDeps,
+} from "@fusion/core";
 
 const STALE_MS = 30_000;
 const UPDATE_MS = 10_000;
@@ -313,6 +324,14 @@ export async function acquireEngineSingleton(
     throw err;
   }
 
+  /*
+  FNXC:BuildIdentity 2026-12-10-20:15:
+  Publish the engine identity only AFTER both guards are held, so a file that exists always describes a
+  live singleton holder (and release retires it). The write is best-effort: visibility must never become
+  an acquisition dependency — an unpublished engine renders as "engine build unknown" on the board.
+  */
+  writeEngineBuildInfoFile(workingDir, projectId);
+
   let released = false;
   const lockPath = lock.path;
   const release = lock.release;
@@ -323,6 +342,7 @@ export async function acquireEngineSingleton(
     async release() {
       if (released) return;
       released = true;
+      removeEngineBuildInfoFile(workingDir);
       await closeServer(boundServer).catch(() => {});
       await release().catch(() => {});
     },

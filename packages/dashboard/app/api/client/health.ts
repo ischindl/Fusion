@@ -183,6 +183,35 @@ export function fetchEngineStatus(projectId?: string): Promise<EngineStatusRespo
   return api<EngineStatusResponse>(withProjectId("/engine/status", projectId));
 }
 
+/*
+ * FNXC:BuildIdentity 2026-12-10-20:15:
+ * Mirrors the server payload field-for-field. `server.buildVersion` is the stamp of the artifact tree
+ * the SERVING process loaded at startup (a redeploy that rebuilt dist/ under a running process does
+ * not change it — that drift is the point of the chip). `engine.mode` is evidence-shaped:
+ * "embedded" means this process holds the engine, "external" means another process on this machine
+ * proved live via its singleton, and `buildVersion: null` there means the engine never published a
+ * stamp (an older build) — "unknown", never a fabricated match.
+ */
+export interface BuildInfoResponse {
+  server: {
+    buildVersion: string | null;
+    pid: number;
+    startedAt: string;
+  };
+  engine: {
+    mode: "embedded" | "external" | "none";
+    buildVersion: string | null;
+    pid: number | null;
+    startedAt: string | null;
+    projectId: string | null;
+    checkedAt: string;
+  };
+}
+
+export function fetchBuildInfo(projectId?: string): Promise<BuildInfoResponse> {
+  return api<BuildInfoResponse>(withProjectId("/build-info", projectId));
+}
+
 export function startEngine(projectId?: string): Promise<EngineStatusResponse> {
   return api<EngineStatusResponse>(withProjectId("/engine/start", projectId), { method: "POST" });
 }

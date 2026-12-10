@@ -11916,6 +11916,11 @@
     "statusCliDiscoveryFailed": "CLI discovery failed: {{reason}}"
   },
   "executor": {
+    "buildIdentityTitle": "Build identity — UI {{ui}} (pid {{uiPid}}, since {{uiSince}}) · Engine {{engine}} ({{mode}}, pid {{enginePid}}, since {{engineSince}})",
+    "buildUnknown": "unknown",
+    "engineModeEmbedded": "this process",
+    "engineModeExternal": "separate process",
+    "engineModeNone": "not running",
     "minutesAgo_other": "{{count}}m ago",
     "overlapSummary_other": "{{blockerId}} · {{count}} todo",
     "engineControls": "Engine controls",

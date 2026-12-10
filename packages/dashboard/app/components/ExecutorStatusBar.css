@@ -484,3 +484,43 @@ html[data-viewport-mode="desktop"] .executor-status-bar.executor-status-bar--key
 [data-theme="light"] .executor-status-bar__state {
   color: var(--color-success);
 }
+
+/*
+FNXC:BuildIdentity 2026-12-10-20:15:
+Footer build-identity chip: the serving process's startup-time build stamp beside the engine
+process's published stamp, colored by their relationship (match / mismatch / unknown). Visibility
+follows the time segment's exact pattern — shown on desktop, hidden on the narrow mobile band where
+the footer already sheds the time segment first. Text is mono so SHA columns align; colors are
+semantic tokens only, never hardcoded hex.
+*/
+.executor-status-bar__segment--build {
+  flex-shrink: 0;
+}
+
+.executor-status-bar__build--match {
+  color: var(--color-success);
+}
+
+.executor-status-bar__build--mismatch {
+  color: var(--color-error);
+}
+
+.executor-status-bar__build--unknown {
+  color: var(--text-dim);
+}
+
+.executor-status-bar__build-text {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .executor-status-bar__segment--build {
+    display: none;
+  }
+}
+
+html[data-viewport-mode="desktop"] .executor-status-bar__segment--build {
+  display: flex;
+}

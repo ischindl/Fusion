@@ -28,6 +28,16 @@ vi.mock("../../hooks/useExecutorStats", () => ({
   useExecutorStats: vi.fn(),
 }));
 
+/*
+FNXC:BuildIdentity 2026-12-10-20:15:
+The build-identity chip owns its own polling hook; the footer tests drive it through a mock so no
+real fetch fires in jsdom and each case states the exact BuildInfoResponse it renders.
+*/
+const mockUseBuildInfo = vi.hoisted(() => vi.fn());
+vi.mock("../../hooks/useBuildInfo", () => ({
+  useBuildInfo: mockUseBuildInfo,
+}));
+
 vi.mock("../EngineControlMenu", async () => {
   const React = await import("react");
   return {
@@ -119,6 +129,7 @@ describe("ExecutorStatusBar", () => {
     vi.clearAllMocks();
     viewportModeMock.value = "desktop";
     mockFetchScripts.mockResolvedValue({ build: "pnpm build" });
+    mockUseBuildInfo.mockReturnValue({ info: null, error: null });
     vi.mocked(mockUseExecutorStats).mockReturnValue({
       stats: defaultStats,
       loading: false,
@@ -1079,6 +1090,101 @@ describe("ExecutorStatusBar", () => {
       });
       render(<ExecutorStatusBar tasks={emptyTasks} />);
       expect(screen.getByRole("status")).toHaveClass("executor-status-bar");
+    });
+  });
+
+  /*
+  FNXC:BuildIdentity 2026-12-10-20:15:
+  The footer chip's three relationship states, driven through the mocked hook. The invariant under
+  test is the COLOR SEMANTICS: only equal stamps may read success; any unreadable half must read
+  "unknown", never a fabricated match; different stamps must read mismatch. A chip that rendered
+  null-on-null as a match would be the exact false reassurance this feature exists to remove.
+  */
+  describe("build identity chip", () => {
+    function buildInfo(overrides: {
+      serverBuild?: string | null;
+      engineMode?: "embedded" | "external" | "none";
+      engineBuild?: string | null;
+    } = {}) {
+      // `in` checks, not `??`: an explicit null ("never published") must survive into the payload,
+      // because null-vs-missing is exactly the state distinction under test.
+      const serverBuild = "serverBuild" in overrides ? overrides.serverBuild! : "5a44e77c2f-d6cf27eb";
+      const engineBuild = "engineBuild" in overrides ? overrides.engineBuild! : "5a44e77c2f-d6cf27eb";
+      return {
+        server: {
+          buildVersion: serverBuild,
+          pid: 100,
+          startedAt: "2026-12-10T15:46:14.000Z",
+        },
+        engine: {
+          mode: overrides.engineMode ?? "external",
+          buildVersion: engineBuild,
+          pid: 200,
+          startedAt: "2026-12-10T20:19:49.000Z",
+          projectId: "proj_a",
+          checkedAt: "2026-12-10T21:00:00.000Z",
+        },
+      };
+    }
+
+    it("renders nothing until the first build-info answer lands", () => {
+      mockUseBuildInfo.mockReturnValue({ info: null, error: null });
+      render(<ExecutorStatusBar tasks={emptyTasks} />);
+      expect(screen.queryByTestId("executor-build-identity")).toBeNull();
+    });
+
+    it("reads success when UI and engine run the same build", () => {
+      mockUseBuildInfo.mockReturnValue({ info: buildInfo(), error: null });
+      render(<ExecutorStatusBar tasks={emptyTasks} />);
+      const chip = screen.getByTestId("executor-build-identity");
+      expect(chip).toHaveAttribute("data-build-state", "match");
+      expect(chip).toHaveClass("executor-status-bar__build--match");
+      expect(chip).toHaveTextContent("5a44e77c2f");
+    });
+
+    it("reads error when the two processes run different builds", () => {
+      mockUseBuildInfo.mockReturnValue({
+        info: buildInfo({ engineBuild: "8ab12f3456-11111111" }),
+        error: null,
+      });
+      render(<ExecutorStatusBar tasks={emptyTasks} />);
+      const chip = screen.getByTestId("executor-build-identity");
+      expect(chip).toHaveAttribute("data-build-state", "mismatch");
+      expect(chip).toHaveClass("executor-status-bar__build--mismatch");
+      expect(chip).toHaveTextContent("5a44e77c2f/8ab12f3456");
+    });
+
+    it("reads unknown — never a match — when the engine build is unpublished", () => {
+      mockUseBuildInfo.mockReturnValue({
+        info: buildInfo({ engineMode: "external", engineBuild: null }),
+        error: null,
+      });
+      render(<ExecutorStatusBar tasks={emptyTasks} />);
+      const chip = screen.getByTestId("executor-build-identity");
+      expect(chip).toHaveAttribute("data-build-state", "unknown");
+      expect(chip).toHaveClass("executor-status-bar__build--unknown");
+      expect(chip).not.toHaveClass("executor-status-bar__build--match");
+    });
+
+    it("reads unknown when no engine is proven for the project", () => {
+      mockUseBuildInfo.mockReturnValue({
+        info: buildInfo({ engineMode: "none", engineBuild: null }),
+        error: null,
+      });
+      render(<ExecutorStatusBar tasks={emptyTasks} />);
+      expect(screen.getByTestId("executor-build-identity"))
+        .toHaveAttribute("data-build-state", "unknown");
+    });
+
+    it("collapses an embedded engine to the server identity and still reads match", () => {
+      mockUseBuildInfo.mockReturnValue({
+        info: buildInfo({ engineMode: "embedded", engineBuild: "5a44e77c2f-d6cf27eb" }),
+        error: null,
+      });
+      render(<ExecutorStatusBar tasks={emptyTasks} />);
+      const chip = screen.getByTestId("executor-build-identity");
+      expect(chip).toHaveAttribute("data-build-state", "match");
+      expect(chip).toHaveTextContent("5a44e77c2f");
     });
   });
 });

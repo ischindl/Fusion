@@ -26,6 +26,8 @@ import {
   drainPendingDashboardChildExits,
   getMergeAttemptPhaseCounts,
   loadCloudLinkState,
+  readBuildVersionFile,
+  readEngineBuildInfoFile,
   resolveGlobalDir,
   resolveReboundTargetForTask,
   setRunningAgentCountSource,
@@ -1170,6 +1172,102 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/*
+FNXC:BuildIdentity 2026-12-10-20:15:
+Module-load instant approximates process start for the /api/build-info identity answer. It is read
+once per process and quoted as `startedAt`, so an operator can tell "engine restarted after the last
+deploy" from "engine has been up since before it" without querying systemd.
+*/
+const PROCESS_MODULE_LOADED_AT_MS = Date.now();
+
+/** The `/api/build-info` answer shape; mirrored field-for-field by the browser client. */
+export interface BuildInfoPayload {
+  server: {
+    buildVersion: string | null;
+    pid: number;
+    startedAt: string;
+  };
+  engine: {
+    mode: "embedded" | "external" | "none";
+    buildVersion: string | null;
+    pid: number | null;
+    startedAt: string | null;
+    projectId: string | null;
+    checkedAt: string;
+  };
+}
+
+/*
+FNXC:BuildIdentity 2026-12-10-20:15:
+Answers "which build is actually running?" for BOTH halves of the split deployment in one read:
+the server process serving this UI (its own once-at-startup stamp) and the engine process holding
+the project's singleton (the identity file it publishes beside its lock). The three engine modes
+are evidence-shaped, never guessed:
+  - "embedded": THIS process holds the engine handle, so engine identity == server identity.
+  - "external": another process on this machine holds the singleton (the manager's external-engine
+    marker, or the fail-closed loopback presence probe); its published file supplies pid/SHA/start.
+    A live engine whose file is missing or unreadable reports buildVersion null — an older engine
+    build that never published — and the UI renders "unknown", never a fabricated match.
+  - "none": no engine proven for this project; identity fields stay null.
+A manager-free board host (the `--no-engine` production shape) always lands on the external/none
+arms, which is the point: the chip must tell the operator when the engine host has NOT been
+restarted since the last deploy even though the board has.
+*/
+export async function buildBuildInfoPayload(
+  projectId: string | undefined,
+  options: ServerOptions | undefined,
+  processBuildVersion: string | null,
+): Promise<BuildInfoPayload> {
+  const engineManager = options?.engineManager;
+
+  let projectPath: string | undefined;
+  if (projectId) {
+    try {
+      const project = await options?.centralCore?.getProject?.(projectId);
+      const path = (project as { path?: unknown } | undefined)?.path;
+      if (typeof path === "string" && path.trim().length > 0) projectPath = path;
+    } catch {
+      // An unreadable registry row withholds the engine identity only; the server identity is
+      // still true and the answer must not fail because of it.
+    }
+  }
+
+  let engineMode: "embedded" | "external" | "none" = "none";
+  if (projectId) {
+    if (engineManager?.getEngine(projectId)) {
+      engineMode = "embedded";
+    } else {
+      const externallyOwned = engineManager?.getExternalEngineIds?.().has(projectId) ?? false;
+      const live = externallyOwned || await isEngineSingletonLive(projectId, options?.enginePresenceProbe);
+      if (live) engineMode = "external";
+    }
+  }
+
+  const engineInfo = engineMode === "external" && projectPath
+    ? readEngineBuildInfoFile(projectPath)
+    : null;
+
+  return {
+    server: {
+      buildVersion: processBuildVersion,
+      pid: process.pid,
+      startedAt: new Date(PROCESS_MODULE_LOADED_AT_MS).toISOString(),
+    },
+    engine: {
+      mode: engineMode,
+      buildVersion: engineMode === "embedded"
+        ? processBuildVersion
+        : engineInfo?.buildVersion ?? null,
+      pid: engineMode === "embedded" ? process.pid : engineInfo?.pid ?? null,
+      startedAt: engineMode === "embedded"
+        ? new Date(PROCESS_MODULE_LOADED_AT_MS).toISOString()
+        : engineInfo?.startedAt || null,
+      projectId: projectId ?? null,
+      checkedAt: new Date().toISOString(),
+    },
+  };
+}
+
 type DashboardExpressApp = ReturnType<typeof express> & {
   terminalWsServer?: WebSocketServer | null;
   badgeWsServer?: WebSocketServer | null;
@@ -1875,6 +1973,15 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
       : existsSync(join(__dirname, "..", "dist", "client"))
         ? join(__dirname, "..", "dist", "client")
         : join(__dirname, "..", "client");
+
+  /*
+  FNXC:BuildIdentity 2026-12-10-20:15:
+  This process's own build stamp, read ONCE at server creation from the client tree it will serve.
+  A redeploy rebuilds dist/ under a running process; re-reading per request would then describe the NEW
+  bytes while this process still executes the OLD ones, which is exactly the drift the footer chip must
+  expose rather than hide. The board and the engine host each resolve their own stamp this way.
+  */
+  const processBuildVersion = readBuildVersionFile(clientDir);
 
   let cachedIndexClientDir: string | null = null;
   let cachedIndexHtml: string | null = null;
@@ -2738,6 +2845,11 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
   app.get("/api/engine/status", async (req, res) => {
     const projectId = getProjectIdFromRequest(req);
     res.json(await buildEngineStatusPayload(projectId, options, store));
+  });
+
+  app.get("/api/build-info", async (req, res) => {
+    const projectId = getProjectIdFromRequest(req);
+    res.json(await buildBuildInfoPayload(projectId, options, processBuildVersion));
   });
 
   app.post("/api/engine/start", async (req, res) => {

@@ -8,9 +8,10 @@ import {
   STALE_HIGH_FANOUT_BLOCKER_AGE_THRESHOLD_MS,
   type Task,
 } from "@fusion/core";
-import { AlertTriangle, Clock, Folder, Pause, Play, Square, Zap } from "lucide-react";
+import { AlertTriangle, Clock, Folder, GitCommit, Pause, Play, Square, Zap } from "lucide-react";
 import { computeBlockerFanoutMap } from "../hooks/useBlockerFanout";
 import { useExecutorStats, type ExecutorColumnFlags } from "../hooks/useExecutorStats";
+import { useBuildInfo } from "../hooks/useBuildInfo";
 import { isLikelyTabSuspensionError } from "../hooks/visibilitySuspension";
 import { LoadingSpinner } from "./LoadingSpinner";
 import type { ExecutorState } from "../api";
@@ -110,6 +111,86 @@ function formatRelativeTime(timestamp: string | undefined, t: TFunction<"app">):
   if (minutes > 0) return t("executor.minutesAgo", "{{count}}m ago", { count: minutes });
   if (seconds > 10) return t("executor.secondsAgo", "{{count}}s ago", { count: seconds });
   return t("executor.justNow", "just now");
+}
+
+/**
+ * Short form of a build stamp: the git short SHA before the content-hash suffix
+ * (`5a44e77c2f-d6cf27eb` -> `5a44e77c2f`). Null stays null — the chip must render
+ * "unknown", never an empty string that reads as a match.
+ */
+function shortBuildSha(buildVersion: string | null | undefined): string | null {
+  if (!buildVersion) return null;
+  const sha = buildVersion.split("-")[0]?.trim();
+  return sha && sha.length > 0 ? sha : null;
+}
+
+/*
+FNXC:BuildIdentity 2026-12-10-20:15:
+Footer chip answering "which build is actually running?" at a glance: the serving process's startup-time
+build stamp next to the engine process's published stamp, colored by their relationship.
+  - match (success): both stamps equal — the split deployment converged.
+  - mismatch (error): the two processes run different builds — one side was not restarted after a deploy.
+  - unknown (muted): a stamp could not be read (no engine proven, or an engine build too old to publish).
+The component is declared at module scope on purpose: a component defined inside ExecutorStatusBar's
+render would be a new element type per render and remount its subtree (see the repo's nested-component
+rule). It owns its own polling via useBuildInfo and renders nothing until the first answer lands, so the
+footer chrome never reserves space for an identity it does not have.
+*/
+function BuildIdentitySegment({ projectId }: { projectId?: string }) {
+  const { t } = useTranslation("app");
+  const { info } = useBuildInfo(projectId);
+  if (!info) return null;
+
+  const serverSha = shortBuildSha(info.server.buildVersion);
+  const engineSha = shortBuildSha(info.engine.buildVersion);
+  let state: "match" | "mismatch" | "unknown";
+  if (!serverSha || info.engine.mode === "none" || !engineSha) {
+    state = "unknown";
+  } else {
+    state = serverSha === engineSha ? "match" : "mismatch";
+  }
+
+  const unknownLabel = t("executor.buildUnknown", "unknown");
+  const modeLabel = info.engine.mode === "embedded"
+    ? t("executor.engineModeEmbedded", "this process")
+    : info.engine.mode === "external"
+      ? t("executor.engineModeExternal", "separate process")
+      : t("executor.engineModeNone", "not running");
+  const formatInstant = (iso: string | null): string =>
+    iso ? new Date(iso).toLocaleString() : unknownLabel;
+
+  const title = t(
+    "executor.buildIdentityTitle",
+    "Build identity — UI {{ui}} (pid {{uiPid}}, since {{uiSince}}) · Engine {{engine}} ({{mode}}, pid {{enginePid}}, since {{engineSince}})",
+    {
+      ui: info.server.buildVersion ?? unknownLabel,
+      uiPid: String(info.server.pid),
+      uiSince: formatInstant(info.server.startedAt),
+      engine: info.engine.buildVersion ?? unknownLabel,
+      mode: modeLabel,
+      enginePid: info.engine.pid === null ? unknownLabel : String(info.engine.pid),
+      engineSince: formatInstant(info.engine.startedAt),
+    },
+  );
+
+  const displayText = state === "match"
+    ? serverSha as string
+    : state === "mismatch"
+      ? `${serverSha}/${engineSha}`
+      : `${serverSha ?? "?"}·${engineSha ?? "?"}`;
+
+  return (
+    <div
+      className={`executor-status-bar__segment executor-status-bar__segment--build executor-status-bar__build--${state}`}
+      data-testid="executor-build-identity"
+      data-build-state={state}
+      title={title}
+      aria-label={title}
+    >
+      <GitCommit size={12} className="executor-status-bar__icon" aria-hidden="true" />
+      <span className="executor-status-bar__build-text">{displayText}</span>
+    </div>
+  );
 }
 
 /**
@@ -432,6 +513,13 @@ export function ExecutorStatusBar({ tasks, projectId, columnFlagsByTaskId: suppl
 
       {/* Spacer */}
       <div className="executor-status-bar__spacer" />
+
+      {/*
+       * FNXC:BuildIdentity 2026-12-10-20:15:
+       * Sits in the right-hand group next to the time and the engine state badge: "what is running"
+       * and "on which build" are read together, and the chip must survive every stats refresh.
+       */}
+      <BuildIdentitySegment projectId={projectId} />
 
       {showTerminalLauncher && (
         <>
