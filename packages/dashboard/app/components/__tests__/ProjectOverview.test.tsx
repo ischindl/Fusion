@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ProjectOverview } from "../ProjectOverview";
 import * as api from "../../api";
-import type { ProjectHealth, ProjectInfoWithSource } from "../../api";
+import type { ProjectHealth, ProjectInfoWithSource, NodeInfo } from "../../api";
 
 vi.mock("../../api", () => ({
   fetchProjectHealth: vi.fn(),
@@ -97,5 +97,80 @@ describe("ProjectOverview health hydration", () => {
     });
 
     expect(screen.getByText("Project p6")).toBeTruthy();
+  });
+});
+
+/*
+FNXC:ProjectListDedupe 2026-12-11-20:10 (RUFU-1429):
+The merge layer (project-list-merge.ts) folds a mirrored project's remote availability into the
+surviving row's `nodeMappings`. This pins the render-side half of the invariant: one card per
+project entry, and the "All Nodes" filter still matching the surviving entries — a dedupe that
+silently matched nothing after folding would be a regression, not a fix.
+*/
+describe("ProjectOverview node availability filtering", () => {
+  function createNode(id: string, name: string, type: NodeInfo["type"]): NodeInfo {
+    return {
+      id,
+      name,
+      type,
+      status: "online",
+      maxConcurrent: 4,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+  }
+
+  it("renders one card per project and keeps the node filter functional across folded mappings", async () => {
+    mockFetchProjectHealth.mockImplementation(async (projectId: string) => createHealth(projectId));
+
+    const projects: ProjectInfoWithSource[] = [
+      {
+        ...createProject("p1"),
+        nodeMappings: [
+          { nodeId: "node-mirror", nodeName: "mirror-01", path: "/workspace/p1", available: true },
+        ],
+      },
+      {
+        ...createProject("p2"),
+        nodeMappings: [
+          { nodeId: "node-local", nodeName: "local", path: "/workspace/p2", available: true },
+          { nodeId: "node-mirror", nodeName: "mirror-01", path: "/workspace/p2", available: true },
+        ],
+      },
+    ];
+
+    render(
+      <ProjectOverview
+        projects={projects}
+        nodes={[
+          createNode("node-local", "local", "local"),
+          createNode("node-mirror", "mirror-01", "remote"),
+        ]}
+        onSelectProject={vi.fn()}
+        onAddProject={vi.fn()}
+        onPauseProject={vi.fn()}
+        onResumeProject={vi.fn()}
+        onRemoveProject={vi.fn()}
+      />,
+    );
+
+    // One card per project entry, regardless of how many nodes report it.
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: "Open project" })).toHaveLength(2);
+    });
+
+    const nodeSelect = screen.getByRole("combobox", { name: "Filter by node" });
+    // Both nodes are offered, each with the count of projects it reports.
+    expect(nodeSelect.querySelectorAll("option")).toHaveLength(3);
+
+    // The mirror node reports both projects: selecting it keeps every card.
+    fireEvent.change(nodeSelect, { target: { value: "node-mirror" } });
+    expect(screen.getAllByRole("button", { name: "Open project" })).toHaveLength(2);
+
+    // The local node reports only p2: selecting it narrows to the projects it carries.
+    fireEvent.change(nodeSelect, { target: { value: "node-local" } });
+    expect(screen.getAllByRole("button", { name: "Open project" })).toHaveLength(1);
+    expect(screen.getByText("Project p2")).toBeTruthy();
+    expect(screen.queryByText("Project p1")).toBeNull();
   });
 });

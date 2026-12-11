@@ -37,6 +37,7 @@ import {
   acrossNodesTtlMs,
   createProjectListCoalescer,
 } from "./project-list-coalescer.js";
+import { mergeProjectListAcrossNodes } from "./project-list-merge.js";
 import { getOrCreateProjectStore, evictProjectStore } from "../project-store-resolver.js";
 import { computeCodebaseMetrics } from "../lib/codebase-metrics.js";
 import type { ApiRouteRegistrar } from "./types.js";
@@ -556,8 +557,17 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
         }
       });
 
-      // Merge local and remote projects
-      const mergedProjects = [...localProjects, ...remoteProjects];
+      // Merge local and remote projects, deduplicated by project identity.
+      /*
+      FNXC:ProjectListDedupe 2026-12-11-20:10 (RUFU-1429):
+      The naive `[...localProjects, ...remoteProjects]` concatenation emitted one entry per REPORTER:
+      a remote node mirroring this registry (workhorse-01, shared central DB) re-reported every project
+      id, so the dashboard rendered every project twice (TOTAL 52 over 26 projects). The merge now
+      keeps one entry per project `id` — the local row wins — and folds each remote report's (node,
+      path) availability into the survivor's `nodeMappings`, so node chips and the "All Nodes" filter
+      keep matching. See project-list-merge.ts for the full invariant.
+      */
+      const mergedProjects = mergeProjectListAcrossNodes(localProjects, remoteProjects);
 
       /*
       FNXC:ProjectRuntimeOff 2026-11-07-20:24 (RUFU-871):
