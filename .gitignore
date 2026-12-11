@@ -174,3 +174,15 @@ fusion-pg-*.dump
 # RUFU-825: per-package overlay configs and buildinfo written by scripts/check-changed-test-types.mjs
 .tsconfig.test-check-changed.json
 .tsbuildinfo-test-check-changed
+
+# FNXC:RepoHygiene 2026-12-11-17:28 (RUFU-1002):
+# Merge leftovers must never be tracked. Proven vector: ea1072339c
+# "fix(sync): post-merge integration repairs" committed two stale `.orig`
+# copies of a live dashboard component and its test (both later removed by
+# 0017a0738d and 700c638660). This repo decides gates from token censuses over
+# tracked files (see the RUFU-546 `is*ColumnRole(` call-count gate), so a hit
+# inside a dead diverged copy is counted together with hits in live code.
+# `*.rej` joins with no observed sample: `git apply --reject` writes it in the
+# same incident class. Guard the pattern, not just the two named paths.
+*.orig
+*.rej

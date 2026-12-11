@@ -308,6 +308,19 @@ FNXC:TestInfrastructure 2026-10-31-22:53 (RUFU-330 merge): RUFU-330 restored thi
 - `check-tool-result-authority-drift`
 <!-- pretest-validators:end -->
 
+`scripts/check-tracked-merge-artifacts.mjs` is the blocking guard against tracked merge leftovers: any
+tracked path ending in `.orig` or `.rej` (case-insensitive) hard-fails with the `git rm <path>` remedy
+printed, and a `git ls-files` read that cannot answer fails closed instead of passing silently. It exists
+because the merger's bare `git add -A` staging sites let a sync commit capture stale copies (measured:
+`ea1072339c` committed two diverged `.orig` copies of a live dashboard component and its test), and this
+repo decides gates from token censuses over tracked files, so a hit inside a dead copy is counted together
+with hits in live code. `.gitignore` refuses `*.orig` and `*.rej`, but an ignore rule does not un-track a
+path already in the index; this validator is the index-side half. It is a `test:gate:static` member reached
+locally through `pnpm test:gate` and in CI through the `gate` job, and it is deliberately ABSENT from
+`pretest`, `pretest:full`, and `verify:fast` (following the `check-inert-sync-lane-conversions`
+precedent): the census is one cheap `git ls-files` per run, and the leftover class it refuses only becomes
+real once a sync or conflict-resolution session is about to merge.
+
 `scripts/check-bearer-token-sink.mjs` is the blocking structural guard for the global dashboard bearer credential. It reads
 tracked production sources (`packages/*/src`, `scripts/`, excluding tests and the `packages/dashboard/app`
 browser transport) and reports three structural rules: **R1** raw credential material inside a log sink's call

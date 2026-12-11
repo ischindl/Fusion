@@ -220,6 +220,21 @@ const EXPECTED_GATE_CHECKS = [
   RUFU-257/265/266/324 pinned theirs.
   */
   check("engine-test-lint-coverage"),
+  /*
+  FNXC:RepoHygiene 2026-12-11-17:34 (RUFU-1002):
+  Appends the 32nd validator, check-tracked-merge-artifacts, at the end of the blocking chain
+  (the 31 members before it ended at tool-result-authority-drift and engine-test-lint-coverage,
+  which main had appended since earlier pins were written). Measured vector: ea1072339c "fix(sync): post-merge integration
+  repairs" committed two stale .orig copies of a live dashboard component and its test through the
+  merger's bare `git add -A` staging sites, and this repo decides gates from token censuses over
+  tracked files (RUFU-546's is*ColumnRole( call-count gate), so a hit inside a dead diverged copy
+  is counted together with hits in live code. .gitignore now refuses *.orig and *.rej, but an
+  ignore rule does not un-track a path already in the index, so this validator is the index-side
+  half. It appends (never inserts) so the contiguous validator prefix keeps the order package.json
+  declares, which the deep-equal mirror above compares positionally, and it is pinned on its own
+  below for the reason RUFU-257/265/266/324 pinned theirs.
+  */
+  check("tracked-merge-artifacts"),
 ];
 
 function createFixture() {
@@ -488,5 +503,21 @@ test("blocking gate chain enforces engine test lint coverage", () => {
   assert.ok(
     checks.includes(check("engine-test-lint-coverage")),
     "scripts/check-engine-test-lint-coverage.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:RepoHygiene 2026-12-11-17:34 (RUFU-1002):
+Same membership-pin reasoning as the validators above: the deep-equal mirror is updated by the very
+reshuffle that would drop a validator, so blocking membership is asserted on its own. With zero
+tracked leftovers the validator prints one ok line, so the cheapest way to make a future chain
+reshuffle quiet is to drop it - and nothing else in lint, typecheck, build, or the gate reads the
+index for merge leftovers.
+*/
+test("blocking gate chain enforces tracked merge-artifact refusal", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("tracked-merge-artifacts")),
+    "scripts/check-tracked-merge-artifacts.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });
