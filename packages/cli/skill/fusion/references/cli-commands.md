@@ -26,7 +26,14 @@ fn task move FN-001 todo                  # Move task to column
 fn task merge FN-001                      # Merge in-review task to main
 fn task duplicate FN-001                  # Copy task to triage
 fn task refine FN-001 --feedback "..."    # Create follow-up task
-fn task delete FN-001 [--force]           # Soft delete (recoverable via DB)
+fn task delete FN-001 [--force] [--allow-resurrection] \
+                        [--clear-lineage-references] [--clear-dependency-references]
+                                          # Soft delete (recoverable via DB); --force clears
+                                          # only the reference class the store refused (asks
+                                          # yes/N per class otherwise); unlinking a lineage
+                                          # parent also clears children's plan-approval
+                                          # evidence; removing dependency refs replans the
+                                          # dependent (status -> needs-replan)
 fn task retry FN-001                      # Retry failed task → todo
 fn task comment FN-001 "text"             # Add general comment
 fn task comments FN-001                   # List task comments

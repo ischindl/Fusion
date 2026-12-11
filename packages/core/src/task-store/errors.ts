@@ -18,7 +18,15 @@ export class TaskHasDependentsError extends Error {
   constructor(taskId: string, dependentIds: string[]) {
     super(
       `Cannot delete task ${taskId}: still referenced as a dependency by ${dependentIds.join(", ")}. ` +
-        `Rewrite or remove these dependencies before deleting.`,
+        /*
+        FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+        The remedy sentence must name a surface that EXISTS. It used to say "Rewrite or remove
+        these dependencies before deleting", which no CLI flag could do; now it names the command
+        that forwards the store option and the programmatic option itself. The FIRST sentence is
+        frozen byte-identical: CLI and dashboard fixtures match it.
+        */
+        `Run \`fn task delete ${taskId} --force\` to remove these dependency edges (this replans the dependents), ` +
+        `or pass { removeDependencyReferences: true } programmatically.`,
     );
     this.name = "TaskHasDependentsError";
     this.taskId = taskId;
@@ -123,7 +131,15 @@ export class TaskHasLineageChildrenError extends Error {
   constructor(taskId: string, childIds: string[]) {
     super(
       `Cannot delete task ${taskId}: still referenced as a lineage parent by ${childIds.join(", ")}. ` +
-        `Pass { removeLineageReferences: true } to clear these references before deleting.`,
+        /*
+        FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+        Same contract as TaskHasDependentsError: the second sentence names the CLI command that
+        now works and the programmatic option; the first sentence stays byte-identical because
+        CLI and dashboard fixtures match it, and the class name / id fields drive the HTTP 409
+        mapping (classification is on err.name).
+        */
+        `Run \`fn task delete ${taskId} --force\` to unlink these children (this also clears their stored ` +
+        `plan-approval evidence), or pass { removeLineageReferences: true } programmatically.`,
     );
     this.name = "TaskHasLineageChildrenError";
     this.taskId = taskId;

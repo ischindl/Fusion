@@ -1275,7 +1275,16 @@ fn task archive FN-001
 fn task archive FN-001 --force
 fn task unarchive FN-001
 fn task delete FN-001 --force
+fn task delete FN-001 --clear-lineage-references
+fn task delete FN-001 --clear-dependency-references
 ```
+
+Delete flags:
+
+- `fn task delete <id>` soft-deletes a card (recoverable). When the card is still referenced as a lineage parent or as a dependency prerequisite by other live cards, the store refuses and the CLI names the holders. With no flag beyond `--force`, the CLI asks one yes/N per refused class before clearing it, naming the holders and the consequence; a declined prompt exits 1 and clears nothing.
+- `--force` skips the yes/N prompt and authorizes both reference-clearing classes — but it clears only the class the store actually refused, so a card held by dependents alone never has its lineage pointers touched.
+- `--clear-lineage-references` / `--clear-dependency-references` authorize exactly that one class for scripts, without `--force`. Unlinking a lineage parent sets the children's parent pointer to NULL — the children stay live in their own lanes with unchanged lane, status, content, and dependencies — but it also clears each child's stored plan-approval evidence (`approvedPlanFingerprint` / `awaitingApprovalReason`) and runs its spec-drift reconciliation. Removing dependency references replans the dependent: its status becomes `needs-replan`, stale `blockedBy` state is cleared, plan-review evidence is superseded, and unclaimed continuations are cancelled.
+- `--allow-resurrection` is a separate authority (tombstone-ID reuse) and never clears references; combine it with the reference flags only when both are intended.
 
 Notes:
 

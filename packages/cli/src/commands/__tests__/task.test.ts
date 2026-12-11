@@ -1824,7 +1824,9 @@ describe("project-aware task command behavior", () => {
       store: { getTask, deleteTask } as unknown as TaskStore,
     });
 
-    await runTaskDelete("FN-123", true, "demo-project");
+    // FNXC:TaskDeletion 2026-12-10-22:30 (RUFU-866): the projectName belongs in the fourth
+    // slot; it previously sat in the allowResurrection slot (positional slip).
+    await runTaskDelete("FN-123", true, false, "demo-project");
 
     expect(getTask).toHaveBeenCalledWith("FN-123");
     expect(deleteTask).toHaveBeenCalledWith("FN-123", expect.objectContaining({
@@ -3841,6 +3843,9 @@ describe("runTaskDelete", () => {
   });
 
   it("exits with error when deleteTask fails", async () => {
+    // FNXC:TaskDeletion 2026-12-10-22:30 (RUFU-866): a GENERIC (non-typed) error must terminate
+    // after exactly ONE deleteTask call - this is the guard that classification is by err.name,
+    // never by message text. The message here is dependency-flavoured on purpose.
     mockDeleteTask.mockRejectedValueOnce(new Error("Task has dependencies"));
     const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {}) as (code?: number) => never);
 
@@ -3848,8 +3853,134 @@ describe("runTaskDelete", () => {
 
     expect(errorSpy).toHaveBeenCalledWith("✗ Failed to delete FN-001: Task has dependencies");
     expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(mockDeleteTask).toHaveBeenCalledOnce();
 
     exitSpy.mockRestore();
+  });
+
+  /*
+  FNXC:TaskDeletion 2026-12-10-22:30 (RUFU-866):
+  The bounded refusal ladder. The option set is cumulative across attempts and each clearing flag
+  enters it only AFTER the store refused that class; classification is by err.name only.
+  The ladder mutates ONE options object across attempts, so per-call assertions must snapshot the
+  options at call time - a recorded reference would always show the final state.
+  */
+  function makeTypedRefusal(name: "TaskHasLineageChildrenError" | "TaskHasDependentsError", ids: string[]): Error {
+    const err = new Error(name === "TaskHasLineageChildrenError"
+      ? `Cannot delete task FN-001: still referenced as a lineage parent by ${ids.join(", ")}. Pass { removeLineageReferences: true } to clear these references before deleting.`
+      : `Cannot delete task FN-001: still referenced as a dependency by ${ids.join(", ")}. Pass { removeDependencyReferences: true } to remove these dependencies before deleting.`);
+    err.name = name;
+    if (name === "TaskHasLineageChildrenError") {
+      (err as unknown as { childIds: string[] }).childIds = ids;
+    } else {
+      (err as unknown as { dependentIds: string[] }).dependentIds = ids;
+    }
+    return err;
+  }
+
+  /** Scripted deleteTask: each entry either rejects with the given error or resolves; options
+   *  are snapshotted per call so cumulative-mutation assertions stay honest. */
+  function scriptedDeleteTask(results: Array<Error | undefined>): Array<Record<string, unknown>> {
+    const snapshots: Array<Record<string, unknown>> = [];
+    const queue = [...results];
+    mockDeleteTask.mockImplementation(async (_id: string, opts: Record<string, unknown>) => {
+      snapshots.push({ ...opts });
+      const next = queue.shift();
+      if (next) throw next;
+      return undefined;
+    });
+    return snapshots;
+  }
+
+  it("--force + lineage refusal: second deleteTask carries removeLineageReferences and output names the children", async () => {
+    const snapshots = scriptedDeleteTask([makeTypedRefusal("TaskHasLineageChildrenError", ["FN-002", "FN-003"]), undefined]);
+
+    await runTaskDelete("FN-001", true);
+
+    expect(mockDeleteTask).toHaveBeenCalledTimes(2);
+    // Attempt 1 carries no clearing flag; attempt 2 carries exactly the refused class.
+    expect(snapshots[0]).not.toHaveProperty("removeLineageReferences");
+    expect(snapshots[1]).toHaveProperty("removeLineageReferences", true);
+    expect(snapshots[1]).not.toHaveProperty("removeDependencyReferences");
+    // No interactive prompt: --force authorized the class.
+    expect(mockRlQuestion).not.toHaveBeenCalled();
+    const successLine = logSpy.mock.calls.find((call) => typeof call[0] === "string" && call[0].includes("✓ Deleted"));
+    expect(successLine).toBeDefined();
+    const report = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(report).toContain("unlinked lineage parent reference on FN-002, FN-003");
+  });
+
+  it("--force + both classes: ladder converges in at most 3 calls and names both sets", async () => {
+    // Store refuses lineage first, then dependency (gate order in archive-lifecycle-2.ts).
+    const snapshots = scriptedDeleteTask([
+      makeTypedRefusal("TaskHasLineageChildrenError", ["FN-002"]),
+      makeTypedRefusal("TaskHasDependentsError", ["FN-004"]),
+      undefined,
+    ]);
+
+    await runTaskDelete("FN-001", true);
+
+    expect(mockDeleteTask).toHaveBeenCalledTimes(3);
+    // Cumulative option set: attempt 3 carries BOTH flags (dropping lineage would refuse again).
+    expect(snapshots[2]).toHaveProperty("removeLineageReferences", true);
+    expect(snapshots[2]).toHaveProperty("removeDependencyReferences", true);
+    const report = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(report).toContain("unlinked lineage parent reference on FN-002");
+    expect(report).toContain("removed dependency references from FN-004");
+  });
+
+  it("an explicit flag authorizes only its own class", async () => {
+    // --clear-lineage-references authorizes lineage; the dependency refusal must still be asked.
+    scriptedDeleteTask([
+      makeTypedRefusal("TaskHasLineageChildrenError", ["FN-002"]),
+      makeTypedRefusal("TaskHasDependentsError", ["FN-004"]),
+    ]);
+    // First answer: the main delete confirm (force=false). Second: the per-class consent, declined.
+    mockRlQuestion.mockResolvedValueOnce("y").mockResolvedValue("n");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {}) as (code?: number) => never);
+
+    await runTaskDelete("FN-001", false, false, undefined, { clearLineageReferences: true, clearDependencyReferences: false });
+
+    expect(mockDeleteTask).toHaveBeenCalledTimes(2);
+    expect(mockDeleteTask).toHaveBeenNthCalledWith(2, "FN-001", expect.objectContaining({
+      removeLineageReferences: true,
+    }));
+    // Two prompts total: the main confirm plus the unauthorized class's consent.
+    expect(mockRlQuestion).toHaveBeenCalledTimes(2);
+    const consentPrompt = String(mockRlQuestion.mock.calls[1][0]);
+    expect(consentPrompt).toContain("dependency");
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("✗ Failed to delete FN-001"));
+    expect(exitSpy).toHaveBeenCalledWith(1);
+
+    exitSpy.mockRestore();
+  });
+
+  it("declined per-class consent exits 1 with no clearing", async () => {
+    const snapshots = scriptedDeleteTask([makeTypedRefusal("TaskHasLineageChildrenError", ["FN-002"])]);
+    mockRlQuestion.mockResolvedValueOnce("y").mockResolvedValue("n");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {}) as (code?: number) => never);
+
+    await runTaskDelete("FN-001", false);
+
+    expect(mockDeleteTask).toHaveBeenCalledOnce();
+    expect(snapshots[0]).not.toHaveProperty("removeLineageReferences");
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("still referenced as a lineage parent by FN-002"));
+    expect(exitSpy).toHaveBeenCalledWith(1);
+
+    exitSpy.mockRestore();
+  });
+
+  it("per-class consent 'y' clears the refused class and succeeds", async () => {
+    const snapshots = scriptedDeleteTask([makeTypedRefusal("TaskHasLineageChildrenError", ["FN-002"]), undefined]);
+    mockRlQuestion.mockResolvedValue("y");
+
+    await runTaskDelete("FN-001", false);
+
+    expect(mockDeleteTask).toHaveBeenCalledTimes(2);
+    expect(snapshots[1]).toHaveProperty("removeLineageReferences", true);
+    const report = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(report).toContain("✓ Deleted FN-001");
+    expect(report).toContain("unlinked lineage parent reference on FN-002");
   });
 });
 

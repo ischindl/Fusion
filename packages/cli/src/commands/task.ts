@@ -3849,7 +3849,46 @@ export async function runTaskRetry(id: string, projectName?: string) {
   }
 }
 
-export async function runTaskDelete(id: string, force?: boolean, allowResurrection?: boolean, projectName?: string) {
+/*
+FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+Classify a `deleteTask` refusal by the typed error NAME with duck-typed id arrays - the same
+shape the dashboard HTTP route uses (register-task-workflow-routes.ts). Never by message text:
+a dependency-flavoured prose match would turn every unrelated error into a retry loop. Each
+refusal names exactly one reference class and the holders of it.
+*/
+type TaskDeleteReferenceClass = "lineage" | "dependency";
+
+function classifyDeleteReferenceRefusal(err: unknown): { class: TaskDeleteReferenceClass; holderIds: string[] } | null {
+  if (!err || typeof err !== "object") return null;
+  const candidate = err as { name?: unknown; childIds?: unknown; dependentIds?: unknown };
+  if (candidate.name === "TaskHasLineageChildrenError" && Array.isArray(candidate.childIds)) {
+    return { class: "lineage", holderIds: candidate.childIds as string[] };
+  }
+  if (candidate.name === "TaskHasDependentsError" && Array.isArray(candidate.dependentIds)) {
+    return { class: "dependency", holderIds: candidate.dependentIds as string[] };
+  }
+  return null;
+}
+
+/*
+FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+Three requirements shaped this command:
+1. An accepted parameter must be forwarded. `--force` used to be parsed, received, and dropped
+   before the `deleteTask` call, so its own refusal text routed the operator to an option the CLI
+   could not supply and the card sat in its lane forever.
+2. `--force` stays minimally destructive: it authorizes both reference classes but the option set
+   is EVIDENCE-LED and CUMULATIVE - a clearing flag enters the options only after the store
+   actually refused that class, and once set it is never dropped (dropping the lineage flag on the
+   third attempt would make the store refuse lineage again). At most three `deleteTask` calls.
+3. Every refusal this command emits must name a surface that exists.
+*/
+export async function runTaskDelete(
+  id: string,
+  force?: boolean,
+  allowResurrection?: boolean,
+  projectName?: string,
+  referenceClearing?: { clearLineageReferences?: boolean; clearDependencyReferences?: boolean },
+) {
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): MULTI-STEP mutation
   // (existence check, interactive confirm prompt, delete). Resolution and
   // the existence check are retried together; the interactive confirm
@@ -3883,26 +3922,119 @@ export async function runTaskDelete(id: string, force?: boolean, allowResurrecti
     }
   }
 
-  try {
-    await retryBoardCall(context, id, "delete task", () => context.store.deleteTask(id, {
-      allowResurrection: allowResurrection === true,
-      auditContext: {
-        // FNXC:TaskDeleteAttribution 2026-07-26-14:30: `fn task delete` prompts a human for
-        // confirmation at a terminal, so it is an operator surface, not unattributed automation.
-        agentId: "cli",
-        runId: `synthetic-cli-delete-${id}-${Date.now()}`,
-        callerKind: "operator-cli",
-      },
-    }));
-    console.log();
-    console.log(`  ✓ Deleted ${id}`);
-    console.log();
-    await closeProjectStore(context);
-  } catch (err) {
-    console.error(`✗ Failed to delete ${id}: ${err instanceof Error ? err.message : String(err)}`);
+  /*
+  FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+  Authorization map. `--force` authorizes both reference classes; each explicit flag authorizes
+  exactly its own class; `--allow-resurrection` is orthogonal tombstone-reuse authority and is
+  forwarded unchanged - it never clears references.
+  */
+  const lineageAuthorized = force === true || referenceClearing?.clearLineageReferences === true;
+  const dependencyAuthorized = force === true || referenceClearing?.clearDependencyReferences === true;
+
+  const deleteOptions: {
+    allowResurrection: boolean;
+    removeLineageReferences?: boolean;
+    removeDependencyReferences?: boolean;
+    auditContext: { agentId: string; runId: string; callerKind: "operator-cli" };
+  } = {
+    allowResurrection: allowResurrection === true,
+    auditContext: {
+      // FNXC:TaskDeleteAttribution 2026-07-26-14:30: `fn task delete` prompts a human for
+      // confirmation at a terminal, so it is an operator surface, not unattributed automation.
+      agentId: "cli",
+      runId: `synthetic-cli-delete-${id}-${Date.now()}`,
+      callerKind: "operator-cli",
+    },
+  };
+
+  // Holders named by each refusal the ladder answered with a clearing flag (reported on success).
+  const clearedLineageHolderIds: string[] = [];
+  const clearedDependencyHolderIds: string[] = [];
+
+  let deleted = false;
+  // Cap: plain attempt + at most one re-attempt per refused class = three `deleteTask` calls.
+  for (let attempt = 0; attempt < 3 && !deleted; attempt++) {
+    try {
+      await retryBoardCall(context, id, "delete task", () => context.store.deleteTask(id, deleteOptions));
+      deleted = true;
+    } catch (err) {
+      const refusal = classifyDeleteReferenceRefusal(err);
+      const message = err instanceof Error ? err.message : String(err);
+      if (!refusal) {
+        console.error(`✗ Failed to delete ${id}: ${message}`);
+        await closeBoardContextAndExit(context, 1);
+        return;
+      }
+      const flagKey = refusal.class === "lineage" ? "removeLineageReferences" : "removeDependencyReferences";
+      if (deleteOptions[flagKey] === true) {
+        // The store refused a class this ladder already authorized and set; re-clearing cannot
+        // help (the clear runs in the delete's own transaction), so terminate as before.
+        console.error(`✗ Failed to delete ${id}: ${message}`);
+        await closeBoardContextAndExit(context, 1);
+        return;
+      }
+      /*
+      FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+      Interactive consent for a class neither --force nor the class's own explicit flag authorized.
+      This is the CLI equivalent of the dashboard's force-delete confirm: one yes/N per refused
+      class, naming the holders and the honest consequence. A declined prompt exits 1 with the
+      store's refusal text and clears nothing (the refused attempt committed no write). Deliberate
+      divergence from the dashboard: its confirm retries with BOTH options at once, while this
+      ladder clears only the class the store actually refused - the required parity is the effect
+      (the delete completes and every affected card is named), not the retry shape; the narrower
+      rule keeps --force minimally destructive.
+      */
+      const classAuthorized = refusal.class === "lineage" ? lineageAuthorized : dependencyAuthorized;
+      if (!classAuthorized) {
+        const consequence = refusal.class === "lineage"
+          ? `Unlinking also clears each child's stored plan-approval evidence (approvedPlanFingerprint, awaitingApprovalReason) and runs its spec-drift reconciliation.`
+          : `Removing the dependency replans the dependent (status "needs-replan", stale blockedBy cleared, plan-review evidence superseded, unclaimed continuations cancelled).`;
+        console.log(
+          `  ${id} is still ${refusal.class === "lineage" ? "a lineage parent of" : "a dependency prerequisite of"}: ${refusal.holderIds.join(", ")}`,
+        );
+        console.log(`  ${consequence}`);
+        const rl = createInterface({ input: process.stdin, output: promptOutputStream() });
+        const answer = await rl.question(`Clear these ${refusal.class} references and delete ${id}? [y/N] `);
+        rl.close();
+        const trimmed = answer.trim().toLowerCase();
+        if (trimmed !== "y" && trimmed !== "yes") {
+          console.error(`✗ Failed to delete ${id}: ${message}`);
+          await closeBoardContextAndExit(context, 1);
+          return;
+        }
+      }
+      // Evidence-led: the flag enters the (cumulative) option set only now, because the store
+      // just refused this class. The refusal text names the holders for the success report.
+      deleteOptions[flagKey] = true;
+      if (refusal.class === "lineage") clearedLineageHolderIds.push(...refusal.holderIds);
+      else clearedDependencyHolderIds.push(...refusal.holderIds);
+    }
+  }
+
+  if (!deleted) {
+    console.error(`✗ Failed to delete ${id}: reference clearing did not converge`);
     await closeBoardContextAndExit(context, 1);
     return;
   }
+
+  console.log();
+  console.log(`  ✓ Deleted ${id}`);
+  /*
+  FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+  Report what was unlinked and the honest consequence of each class. Unlinking is NOT harmless:
+  it clears the child's plan-approval evidence and dependency removal replans the dependent, so
+  the output says so instead of claiming nothing else changed.
+  */
+  if (clearedLineageHolderIds.length > 0) {
+    console.log(`  - unlinked lineage parent reference on ${clearedLineageHolderIds.join(", ")}`);
+    console.log(`    (unlinking also cleared each child's stored plan-approval evidence and ran its spec-drift reconciliation)`);
+  }
+  if (clearedDependencyHolderIds.length > 0) {
+    console.log(`  - removed dependency references from ${clearedDependencyHolderIds.join(", ")}`);
+    console.log(`    (removal replanned each dependent: status "needs-replan", stale blockedBy cleared, plan-review evidence superseded, unclaimed continuations cancelled)`);
+  }
+  console.log();
+  await closeProjectStore(context);
 }
 
 export async function runTaskImportGitHubInteractive(

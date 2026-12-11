@@ -453,8 +453,11 @@ Usage:
   fn task refine <id> [opts]          Create a refinement task from done/in-review
   fn task archive <id> [--force]      Archive a task; --force permits live-worktree removal
   fn task unarchive <id>              Unarchive an archived task
-  fn task delete <id> [--force] [--allow-resurrection]
-                                      Delete a task (use --force to skip confirmation; --allow-resurrection permits intentional ID recreation)
+  fn task delete <id> [--force] [--allow-resurrection] [--clear-lineage-references] [--clear-dependency-references]
+                                      Delete a task (--force skips confirmation and clears only the
+                                      reference class the store refused; --clear-lineage-references /
+                                      --clear-dependency-references authorize exactly that class;
+                                      --allow-resurrection permits intentional ID recreation)
   fn task attach <id> <file>          Attach a file to a task
   fn task pause <id>                  Pause a task (stops all automation)
   fn task unpause <id>                Unpause a task (resumes automation)
@@ -2171,10 +2174,26 @@ export async function main() {
           }
           case "delete": {
             const id = args[2];
-            if (!id) { console.error("Usage: fn task delete <id> [--force] [--allow-resurrection]"); process.exit(1); }
+            if (!id) {
+              console.error(
+                "Usage: fn task delete <id> [--force] [--allow-resurrection] [--clear-lineage-references] [--clear-dependency-references]",
+              );
+              process.exit(1);
+            }
             const force = args.includes("--force");
             const allowResurrection = args.includes("--allow-resurrection");
-            await runTaskDelete(id, force, allowResurrection, projectName);
+            /*
+            FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866):
+            The per-class flags authorize exactly one reference-clearing class each; --force
+            authorizes both. They are forwarded to runTaskDelete, which applies them only when the
+            store actually refuses that class (evidence-led, cumulative ladder).
+            */
+            const clearLineageReferences = args.includes("--clear-lineage-references");
+            const clearDependencyReferences = args.includes("--clear-dependency-references");
+            await runTaskDelete(id, force, allowResurrection, projectName, {
+              clearLineageReferences,
+              clearDependencyReferences,
+            });
             break;
           }
           case "attach": {

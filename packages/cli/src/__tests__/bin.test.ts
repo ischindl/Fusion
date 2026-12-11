@@ -1354,12 +1354,37 @@ describe("bin command routing and fallbacks", () => {
 
   it("routes task delete with allow-resurrection flag", async () => {
     await runBin(["task", "delete", "FN-1", "--force", "--allow-resurrection"]);
-    expect(commandMocks.runTaskDelete).toHaveBeenCalledWith("FN-1", true, true, undefined);
+    // FNXC:TaskDeletion 2026-12-10-22:00 (RUFU-866): the fifth argument carries the per-class
+    // reference-clearing authorization; --force authorizes both classes, the explicit flags
+    // authorize exactly their own.
+    expect(commandMocks.runTaskDelete).toHaveBeenCalledWith("FN-1", true, true, undefined, {
+      clearLineageReferences: false,
+      clearDependencyReferences: false,
+    });
   });
 
   it("routes task delete default allow-resurrection=false", async () => {
     await runBin(["task", "delete", "FN-1", "--force"]);
-    expect(commandMocks.runTaskDelete).toHaveBeenCalledWith("FN-1", true, false, undefined);
+    expect(commandMocks.runTaskDelete).toHaveBeenCalledWith("FN-1", true, false, undefined, {
+      clearLineageReferences: false,
+      clearDependencyReferences: false,
+    });
+  });
+
+  it("routes task delete with per-class reference-clearing flags", async () => {
+    await runBin(["task", "delete", "FN-1", "--clear-lineage-references", "--clear-dependency-references"]);
+    expect(commandMocks.runTaskDelete).toHaveBeenCalledWith("FN-1", false, false, undefined, {
+      clearLineageReferences: true,
+      clearDependencyReferences: true,
+    });
+  });
+
+  it("routes task delete with only --clear-lineage-references", async () => {
+    await runBin(["task", "delete", "FN-1", "--clear-lineage-references"]);
+    expect(commandMocks.runTaskDelete).toHaveBeenCalledWith("FN-1", false, false, undefined, {
+      clearLineageReferences: true,
+      clearDependencyReferences: false,
+    });
   });
 
   it("routes desktop flags to runDesktop", async () => {
