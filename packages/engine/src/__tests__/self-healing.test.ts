@@ -61,7 +61,49 @@ vi.mock("node:child_process", async () => {
    
   execFileFn[utilPromisify.custom] = (file: string, args?: any, opts?: any) =>
     (execFn[utilPromisify.custom] as any)([file, ...(Array.isArray(args) ? args : [])].join(" "), opts);
-  return { execSync: execSyncFn, exec: execFn, execFile: execFileFn };
+  /*
+  FNXC:ReviewInputProofSpawn 2026-12-11-00:40 (RUFU-993):
+  The review fingerprint probe streams `git diff --binary` through spawn (RUFU-445's bounded stdout
+  hash), so a mock that stops at execSync/exec/execFile leaves the descriptor `unavailable`
+  (`git-diff-failed`) and every stale-content assertion below silently measures a declined card instead
+  of a re-seeded one. The stub mirrors the execFile delegate: same programming surface (`execSyncFn`
+  answers the joined command string), streamed as one stdout chunk then a close(0), so the probe
+  computes a real fingerprint of the programmed diff text. A command the test did not program throws
+  through execSyncFn and closes non-zero, which is the same `git-diff-failed` unavailable state an
+  absent spawn produced before.
+  */
+  const spawnFn: any = vi.fn((file: string, args: any) => {
+    const cmd = [file, ...(Array.isArray(args) ? args : [])].join(" ");
+    const dataListeners: Array<(chunk: Buffer) => void> = [];
+    const listeners: Record<string, Array<(...cbArgs: any[]) => void>> = {};
+    const child: any = {
+      stdout: {
+        on(event: string, cb: (chunk: Buffer) => void) {
+          if (event === "data") dataListeners.push(cb);
+          return child;
+        },
+      },
+      on(event: string, cb: (...cbArgs: any[]) => void) {
+        (listeners[event] ||= []).push(cb);
+        return child;
+      },
+      kill() {
+        (listeners["close"] ?? []).forEach((cb) => cb(137));
+      },
+    };
+    queueMicrotask(() => {
+      try {
+        const out = execSyncFn(cmd);
+        const stdout = out === undefined ? "" : out.toString();
+        if (stdout) dataListeners.forEach((cb) => cb(Buffer.from(stdout)));
+        (listeners["close"] ?? []).forEach((cb) => cb(0));
+      } catch {
+        (listeners["close"] ?? []).forEach((cb) => cb(128));
+      }
+    });
+    return child;
+  });
+  return { execSync: execSyncFn, exec: execFn, execFile: execFileFn, spawn: spawnFn };
 });
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -2094,7 +2136,13 @@ describe("SelfHealingManager", () => {
       const result = await managerWithRecovery.recoverCompletedTasks();
 
       expect(result).toBe(1);
-      expect(store.listTasks).toHaveBeenCalledWith({ column: "in-progress", slim: true });
+      /*
+      FNXC:ListTasksExcludeLog 2026-12-11-00:50 (RUFU-993):
+      RUFU-615 made the recovery sweeps read the board log-free: `recoverCompletedTasks` passes
+      `excludeLog: true` on its resolved-column read, so the exact call-shape expectation carries it.
+      The projection contract is part of the sweep's observable behavior, not an optional detail.
+      */
+      expect(store.listTasks).toHaveBeenCalledWith({ column: "in-progress", slim: true, excludeLog: true });
       expect(recoverFn).toHaveBeenCalledWith(
         expect.objectContaining({ id: "FN-001" }),
       );
@@ -2792,8 +2840,12 @@ describe("SelfHealingManager", () => {
 
       The behavioral assertions below are the ones that matter and are unchanged:
       one qualifying card, promoted exactly once. Only the query shape moved.
+
+      FNXC:ListTasksExcludeLog 2026-12-11-00:50 (RUFU-993):
+      RUFU-615's log-free projection contract now rides this read too - `recoverStrandedCompletedTodoTasks`
+      passes `excludeLog: true`, and the exact expectation records the argument set the product actually asks for.
       */
-      expect(store.listTasks).toHaveBeenCalledWith({ slim: true, includeArchived: false });
+      expect(store.listTasks).toHaveBeenCalledWith({ slim: true, includeArchived: false, excludeLog: true });
       expect(recoverFn).toHaveBeenCalledTimes(1);
       expect(recoverFn).toHaveBeenCalledWith(expect.objectContaining({ id: "FN-101" }));
 
@@ -6856,7 +6908,12 @@ describe("SelfHealingManager", () => {
       const result = await managerWithRecovery.recoverReviewTasksWithFailedPreMergeSteps();
 
       expect(result).toBe(0);
-      expect(store.listTasks).toHaveBeenCalledWith({ column: "in-review", slim: true });
+      /*
+      FNXC:ListTasksExcludeLog 2026-12-11-00:50 (RUFU-993):
+      RUFU-615's log-free board read: the failed-pre-merge-step sweep hydrates slim rows without log
+      payloads, so the exact call-shape expectation carries `excludeLog: true`.
+      */
+      expect(store.listTasks).toHaveBeenCalledWith({ column: "in-review", slim: true, excludeLog: true });
       expect(store.getTask).toHaveBeenCalledWith("FN-1572");
       expect(recoverFn).not.toHaveBeenCalled();
       expect(store.updateTask).not.toHaveBeenCalled();
