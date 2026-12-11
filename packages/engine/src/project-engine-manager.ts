@@ -17,6 +17,10 @@ import { existsSync, realpathSync } from "node:fs";
 import { resolve as pathResolve } from "node:path";
 import {
   createTaskStoreForBackend,
+  // FNXC:ChatStaleSweepPause 2026-12-10-22:16 (RUFU-510): the pause-time sweep consumes the ONE
+  // shared core sweep module and the project-scoped ChatStore built from the engine's PG layer.
+  ChatStore,
+  sweepStaleInFlightChatGenerations,
   resolveEffectiveConcurrency,
   // FNXC:DelegationNodeIdentity 2026-12-10-01:16: boot-scope filter for remote nodes (see filterBootableProjects).
   resolveConfiguredNodeName,
@@ -492,6 +496,18 @@ export class ProjectEngineManager {
     // Stop the engine if running
     const engine = this.engines.get(projectId);
     if (engine) {
+      /*
+      FNXC:ChatStaleSweepPause 2026-12-10-22:16 (RUFU-510):
+      Pause is the last moment this project's engine-owned ChatStore is reachable, so the stale
+      in-flight generation sweep (RUFU-144's 30-minute floor, shared core body) runs here before
+      `engine.stop()`. After a pause no SelfHealingManager pass exists for the project, so any
+      over-floor flag left behind would only be cleared by a later host opening the store - this
+      pass clears it at the pause boundary itself. Best-effort by contract: a sweep failure is
+      logged and never fails the pause, and NO auto-continue is wired (running an AI continuation
+      on a project being paused contradicts pause semantics). Audit attribution is this caller's
+      (agentId "project-engine-manager"); the shared module emits nothing itself.
+      */
+      await this.sweepStaleInFlightChatGenerationsOnPause(projectId, engine);
       await engine.stop();
       this.engines.delete(projectId);
       runtimeLog.log(`Stopped engine for paused project ${projectId}`);
@@ -501,6 +517,75 @@ export class ProjectEngineManager {
     this.abandonAttempt(projectId);
 
     await this.releaseSingleton(projectId);
+  }
+
+  /**
+   * FNXC:ChatStaleSweepPause 2026-12-10-22:16 (RUFU-510):
+   * Best-effort stale in-flight chat generation sweep at the pause boundary. Runs over a
+   * `ChatStore` built from the engine's TaskStore PG layer (every clear flows through the
+   * project-scoped store, RLS partition intact); NO `onMaterialized` callback is passed, so the
+   * engine lane stays the only auto-continue authority. A throwing store, a missing layer, or a
+   * failed audit emit are logged through `runtimeLog` and never propagate: the pause's CentralCore
+   * writes and `releaseSingleton` order must not depend on the sweep.
+   */
+  private async sweepStaleInFlightChatGenerationsOnPause(
+    projectId: string,
+    engine: ProjectEngine,
+  ): Promise<void> {
+    try {
+      const store = engine.getTaskStore();
+      const asyncLayer = store?.asyncLayer;
+      if (!asyncLayer) {
+        // Chat persistence is PostgreSQL-only; a store without a layer has nothing to sweep.
+        return;
+      }
+      const chatStore = new ChatStore(asyncLayer);
+      const sweep = await sweepStaleInFlightChatGenerations({
+        chatStore,
+        log: {
+          warn: (message) => runtimeLog.warn(`[chat-in-flight-pause] ${projectId}: ${message}`),
+          debug: (message) => runtimeLog.log(`[chat-in-flight-pause] ${projectId}: ${message}`),
+        },
+      });
+      const clearedSessionIds = sweep.clearedSessionIds;
+      if (clearedSessionIds.length > 0) {
+        /* Count-only metadata, same keys as the engine and store-open emitters: materializedCount
+           (interrupted rows materialized) may legitimately be lower than count. */
+        await emitBoundedRunAudit(store, {
+          agentId: "project-engine-manager",
+          runId: "chat-in-flight-generation-reconcile",
+          domain: "database",
+          mutationType: "chat:stale-in-flight-generation-cleared",
+          target: "chat-sessions",
+          metadata: {
+            count: clearedSessionIds.length,
+            sessionIds: clearedSessionIds.slice(0, 20),
+            outcome: "cleared",
+            materializedCount: sweep.materializedCount,
+          },
+        }, { log: runtimeLog });
+        runtimeLog.log(
+          `Paused project ${projectId}: cleared ${clearedSessionIds.length} stale in-flight chat generation flag(s) ` +
+          `(${sweep.materializedCount} materialized)`,
+        );
+        return;
+      }
+      if (sweep.candidateCount > 0) {
+        await emitBoundedRunAudit(store, {
+          agentId: "project-engine-manager",
+          runId: "chat-in-flight-generation-reconcile",
+          domain: "database",
+          mutationType: "chat:stale-in-flight-generation-no-action",
+          target: "chat-sessions",
+          metadata: { count: 0, outcome: "no-action" },
+        }, { log: runtimeLog });
+      }
+    } catch (error) {
+      runtimeLog.warn(
+        `Chat in-flight generation sweep failed while pausing project ${projectId}: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**

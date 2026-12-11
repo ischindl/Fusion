@@ -9,6 +9,9 @@ import { emitBoundedRunAudit, emitBoundedRunAuditWithOutcome, type RunAuditLogge
  * instance as its first parameter and performs byte-identical work.
  */
 import {TaskStore, storeLog, RECONCILE_ORPHAN_TASK_DIR_MAX_AGE_MS, WORKFLOW_COMPILED_STEP_TEMPLATE_PREFIX} from "../store.js";
+/* FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510): the engine-free stale in-flight chat generation sweep. */
+import {ChatStore} from "../chat/chat-store.js";
+import {sweepStaleInFlightChatGenerations} from "../chat/reconcile-stale-in-flight-generations.js";
 import {planLegacyAdoption} from "../db/legacy-adoption.js";
 import { repairDoubleEncodedTaskLogsAsync } from "./async/async-task-log-shape.js";
 import {and, eq, sql} from "drizzle-orm";
@@ -106,6 +109,45 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     async store API (listTasks/updateTask), so it is PG-safe.
     */
     await adoptLegacyTaskRowsOnOpen(store);
+    /*
+    FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510):
+    Engine-free sweep of stale in-flight chat generations. The engine's RUFU-144 sweep only runs
+    where a project engine exists, so a project paused (or otherwise never loaded) leaves its
+    `in_flight_generation` rows unswept forever - measured 2026-10-02: four rows aged 7 weeks to
+    3 months sitting in paused projects while the loaded-project pass honestly reported
+    {"count":0}. Store open is the host-agnostic seam the operator named: every host that serves
+    the project (dashboard, CLI, engine) opens the store, so the pass runs here with the SAME
+    shared classifier, ordering, and evidence rules as the engine sweep - and the engine's own
+    sweep then honestly sees no candidates on its next pass (whichever host opens first wins;
+    every write is idempotent).
+
+    Deliberate exclusions, both warn-degraded conveniences in the RUFU-275 posture:
+    - Light-boot opens (BOTH `skipArchiveReintegration` AND `skipPatchnodeReconcile` set) skip the
+      pass: `listChatSessions` is a whole-project SELECT with no LIMIT, and RUFU-275 exists because
+      a >30 s store-open boot broke the agent-tool lane. The gap stays closed because the
+      dashboard boots every served project store with a FULL init, and the pause-time pass plus
+      the engine's own startup sweep cover the engine side.
+    - A store without a PG layer (`asyncLayer` null/undefined: a test double, a non-PG host) does
+      nothing at all - chat persistence is PostgreSQL-only.
+
+    NO auto-continue here: the engine lane is the only auto-continue authority, and running an AI
+    continuation on a paused/unloaded project contradicts pause semantics. The module emits no
+    audit itself; this caller owns the bounded audit with `agentId: "task-store"` and the same
+    mutation types and metadata keys as the engine emitter. An absent or rejecting audit sink
+    cannot fail init (bounded seam, warn-and-swallow), and a sweep failure degrades like archive
+    reintegration: logged, never blocking.
+    */
+    try {
+      const lightBootOnly = options?.skipArchiveReintegration === true && options?.skipPatchnodeReconcile === true;
+      if (store.asyncLayer && !lightBootOnly) {
+        await sweepStaleInFlightChatGenerationsOnStoreOpen(store);
+      }
+    } catch (error) {
+      storeLog.warn("Chat in-flight generation sweep failed during backend init", {
+        phase: "init:chat-in-flight-sweep",
+        error: getErrorMessage(error),
+      });
+    }
     /*
     FNXC:TaskArchiveReintegration 2026-09-06-08:00:
     Legacy status adoption must finish before the cooperative archive drain. Run the same idempotent
@@ -227,6 +269,60 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     }, { log: storeOpenAuditLog });
     return;
 }
+
+/*
+FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510):
+Store-open sweep body. Runs the shared module over a project-scoped ChatStore built from the
+store's own PG layer (RLS partition intact - no cross-project raw SQL over chat tables), then
+records the caller-owned bounded audit with the SAME mutation types and metadata keys the engine
+emitter uses (`chat:stale-in-flight-generation-cleared` / `-no-action`, ids/counts/outcomes only).
+No-action is emitted at most once per open and only when candidates existed; there is no dedupe
+flag across opens because a fresh open re-evaluates from the rows themselves. This path NEVER
+auto-continues: the engine lane is the only auto-continue authority.
+*/
+async function sweepStaleInFlightChatGenerationsOnStoreOpen(store: TaskStore): Promise<void> {
+  const chatStore = new ChatStore(store.asyncLayer!);
+  const sweep = await sweepStaleInFlightChatGenerations({
+    chatStore,
+    log: {
+      warn: (message) => storeLog.warn(message, { phase: "init:chat-in-flight-sweep" }),
+      debug: (message) => storeLog.debug(message, { phase: "init:chat-in-flight-sweep" }),
+    },
+  });
+
+  const clearedSessionIds = sweep.clearedSessionIds;
+  if (clearedSessionIds.length > 0) {
+    await emitBoundedRunAudit(store, {
+      agentId: "task-store",
+      runId: "chat-in-flight-generation-reconcile",
+      domain: "database",
+      mutationType: "chat:stale-in-flight-generation-cleared",
+      target: "chat-sessions",
+      /* Count-only metadata: materializedCount (interrupted rows materialized) may be lower than count. */
+      metadata: {
+        count: clearedSessionIds.length,
+        sessionIds: clearedSessionIds.slice(0, 20),
+        outcome: "cleared",
+        materializedCount: sweep.materializedCount,
+      },
+    }, { log: storeOpenChatSweepAuditLog });
+    return;
+  }
+  if (sweep.candidateCount > 0) {
+    await emitBoundedRunAudit(store, {
+      agentId: "task-store",
+      runId: "chat-in-flight-generation-reconcile",
+      domain: "database",
+      mutationType: "chat:stale-in-flight-generation-no-action",
+      target: "chat-sessions",
+      metadata: { count: 0, outcome: "no-action" },
+    }, { log: storeOpenChatSweepAuditLog });
+  }
+}
+
+const storeOpenChatSweepAuditLog: RunAuditLogger = {
+  warn: (message) => storeLog.warn(message, { phase: "init:chat-in-flight-sweep" }),
+};
 
 /*
 FNXC:StoreOpenProvenance 2026-10-31-22:15 (RUFU-344):

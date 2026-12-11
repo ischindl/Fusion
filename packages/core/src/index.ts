@@ -4508,6 +4508,16 @@ export type {
 } from "./chat/chat-types.js";
 export { ChatStore } from "./chat/chat-store.js";
 export type { ChatStoreEvents } from "./chat/chat-store.js";
+/* FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510): the shared engine-free stale in-flight sweep body. */
+export {
+  sweepStaleInFlightChatGenerations,
+} from "./chat/reconcile-stale-in-flight-generations.js";
+export type {
+  StaleInFlightChatStoreLike,
+  SweepStaleInFlightChatGenerationsDeps,
+  SweepStaleInFlightChatGenerationsLog,
+  SweepStaleInFlightChatGenerationsResult,
+} from "./chat/reconcile-stale-in-flight-generations.js";
 /*
 FNXC:ChatSidebarLiveness 2026-09-24-05:55 (RUFU-220):
 The shared generation-liveness classifier (floor constant + reference resolver + derivation).

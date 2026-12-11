@@ -3745,6 +3745,21 @@ export type {
 export { ChatStore } from "./chat/chat-store.js";
 export type { ChatStoreEvents } from "./chat/chat-store.js";
 /*
+FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510):
+Mirrored from `index.ts` per this file's maintenance rule: the engine's sweep delegates to the
+shared core body, so the gate's transitive closure reaches this module and narrowing it out
+would fail the bundle at import time.
+*/
+export {
+  sweepStaleInFlightChatGenerations,
+} from "./chat/reconcile-stale-in-flight-generations.js";
+export type {
+  StaleInFlightChatStoreLike,
+  SweepStaleInFlightChatGenerationsDeps,
+  SweepStaleInFlightChatGenerationsLog,
+  SweepStaleInFlightChatGenerationsResult,
+} from "./chat/reconcile-stale-in-flight-generations.js";
+/*
 FNXC:ChatSidebarLiveness 2026-09-24-05:55 (RUFU-220):
 Mirrored from `index.ts` per this file's maintenance rule. This is NOT barrel growth the gate never
 touches: `SelfHealingManager.reconcileStaleInFlightChatGenerations` now resolves a claim's

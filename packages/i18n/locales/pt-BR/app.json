@@ -8909,6 +8909,11 @@
     "editMode": "Editar"
   },
   "executor": {
+    "buildIdentityTitle": "",
+    "buildUnknown": "",
+    "engineModeEmbedded": "",
+    "engineModeExternal": "",
+    "engineModeNone": "",
     "todoStatus": "a fazer",
     "hoursAgo_one": "{{count}}h atrás",
     "engineControlsClose": "Fechar controles do motor",

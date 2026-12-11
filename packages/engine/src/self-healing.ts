@@ -59,8 +59,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 FNXC:SelfHealing 2026-08-24-14:38 (merge origin/main 4475342145 → main):
 Import = union of both sides: upstream's renamed resolveExplicitDuplicateMarker +
 getMergeConfirmedFinalizationBlocker (beta.8 merge-boundary feature), plus the two local
-type imports (ChatSession, ChatInFlightGenerationState) that the post-merge body still
-uses. parseExplicitDuplicateMarker survives only in an FNXC history comment — every
+type imports (ChatInFlightGenerationState) that the post-merge body still
+uses; the RUFU-510 shared sweep removed the last ChatSession consumer. parseExplicitDuplicateMarker survives only in an FNXC history comment — every
 call site uses the renamed resolver. */
 import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLanes, resolveColumnFlags, IN_REVIEW_STALL_DEADLOCK_LOG_PREFIX, IN_REVIEW_STALL_LOG_PREFIX, IN_REVIEW_STALL_TERMINAL_LOG_PREFIX, allowsAutoMergeProcessing, hasUserAutoMergeHold, hasSharedBranchMemberAutoMergeHold, resolveEffectiveAutoMerge, WEDGE_RENOTIFY_COOLDOWN_MS, countPriorStallDeadlockParks, countRecentIdenticalStallEntries,
   /* FNXC:SelfHealing 2026-09-10-23:14 (merge origin/main 2026-09-10): upstream's stall-deadlock
@@ -73,7 +73,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   isStaleContentApprovalBlocker, isPreMergeStepsNotRunBlocker, isPreMergeGateFailedBlocker,
   /* FNXC:ReviewRevisionWait 2026-09-29-14:12 (RUFU-280): the stall ladder and the bounded park repair
      both consume the authored-REVISE-with-pending-remediation predicate from its single core seam. */
-  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatSession, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
+  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
   resolveNearDuplicateCanonicalFlags,
   LEGACY_COLUMN_IDS_BY_ROLE,
   TERMINAL_ROLES,
@@ -195,9 +195,10 @@ planConfirmedMergeChecklistReconciliation, the evolved FN-180/FN-9193 shape) own
 body's two auto-recovery call sites, so this import carries that API plus
 resolveRequiredPreMergeStepIds. getMergeConfirmedFinalizationBlocker was unreferenced from this file
 until the FNXC:LandedContentRecovery sweep above re-introduced a call site (2026-10-05 merge), so the
-import now carries it again. The RUFU-144 local type imports
-(ChatSession, ChatInFlightGenerationState) are still used by the in-flight
-chat-generation sweep.
+import now carries it again. The RUFU-144 local type import
+(ChatInFlightGenerationState) is still used by the in-flight
+chat-generation sweep delegate; RUFU-510 moved the sweep body to the shared core module and
+dropped the now-unused ChatSession type import.
 
 /*
 FNXC:SelfHealing 2026-09-02-06:04 (fusion/rufu-176):
@@ -224,7 +225,7 @@ browser-safe types-only leaf. The engine would resolve that subpath only after a
 because Vite's string aliases match by prefix and `@fusion/core` already names a FILE here.
 */
 /* FNXC:StaleReviewCallbackWaiver 2026-10-01-15:20 (upstream FN-9429): the pending-code-review sweep derives the waiver attempt id through core's single resolver, so the audit row and the receipt share one identity. */
-import { deriveStaleReviewCallbackAttemptId, finalizePlanningSegment, isLegacyWorkspaceWorktreeLayout, resolveWorkspaceTaskWorktreeDir, chatInFlightReferenceMs } from "@fusion/core";
+import { deriveStaleReviewCallbackAttemptId, finalizePlanningSegment, isLegacyWorkspaceWorktreeLayout, resolveWorkspaceTaskWorktreeDir, chatInFlightReferenceMs, sweepStaleInFlightChatGenerations } from "@fusion/core";
 /*
 FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
 The path classifier and the durable teardown register, imported rather than restated. The classifier performs
@@ -957,7 +958,6 @@ import {
   PAUSE_ABORT_PARK_ERROR_MARKER,
   PAUSE_ABORT_PARK_OPERATOR_MARKER,
   MAX_TRANSIENT_MERGE_RECOVERIES,
-  CHAT_IN_FLIGHT_GENERATION_STALE_MS,
 } from "./healing/self-healing-constants.js";
 export { isBranchAheadOfBase } from "./healing/self-healing-branch.js";
 import { isBranchAheadOfBase } from "./healing/self-healing-branch.js";
@@ -13144,102 +13144,40 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
    * deliberately not consulted: it is empty right after a restart, which is exactly the
    * bug this sweep fixes. One listSessions pass, one setInFlightGeneration(null) per
    * confirmed stale row; per-row failures are logged and do not stop the sweep.
+   *
+   * FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510):
+   * The sweep BODY moved to the shared core module
+   * `sweepStaleInFlightChatGenerations` (`packages/core/src/chat/reconcile-stale-in-flight-generations.ts`),
+   * so the engine-free store-open and pause-time passes consume the SAME classifier, ordering,
+   * and evidence rules instead of a second body that could drift. This engine lane keeps the
+   * three things it uniquely owns: the audit attribution (agentId/runId/metadata shape, byte-
+   * identical), the `inFlightChatGenerationNoActionAudited` dedupe flag, and the one-shot
+   * auto-continue handoff - the ONLY auto-continue authority in the repo, passed to the shared
+   * module as `onMaterialized` and fired per materialized session exactly as before.
    */
   async reconcileStaleInFlightChatGenerations(): Promise<number> {
     const chatStore = this.options.chatStore;
     if (!chatStore) return 0;
 
-    let sessions: ChatSession[];
-    try {
-      sessions = await chatStore.listSessions();
-    } catch (err: unknown) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
-      log.warn(`reconcileStaleInFlightChatGenerations: failed to list chat sessions: ${errorMessage}`);
-      return 0;
-    }
-
-    const now = Date.now();
-    const clearedSessionIds: string[] = [];
-    const materializedSessionIds: string[] = [];
-    let candidateCount = 0;
-
-    for (const session of sessions) {
-      const inFlight = session.inFlightGeneration;
-      if (!inFlight || typeof inFlight !== "object" || inFlight.status !== "generating") continue;
-      candidateCount += 1;
-      const referenceMs = this.chatInFlightGenerationReferenceMs(inFlight, session.updatedAt);
-      // Unknown age (no parseable startedAt AND no parseable updated_at): never clear.
-      if (referenceMs === null) continue;
-      if (now - referenceMs <= CHAT_IN_FLIGHT_GENERATION_STALE_MS) continue;
-      /*
-      FNXC:ChatInterruptedRecovery 2026-09-17-16:48:
-      A dashboard restart mid-generation (a deploy, an OOM) orphans the generation: the pi
-      runtime kept streaming into its own JSONL while the DB persisted nothing, so clearing the
-      stale flag left the transcript SILENT - no assistant row, no interrupted notice, no Retry
-      (test_banks chat-c4fdfc64: 72 runtime rows, zero persisted; killed by a deploy restart).
-      The streamed checkpoint payload is already durable in `in_flight_generation`, so a stale
-      row with evidence of work materializes the same `interrupted` assistant row an explicit
-      Stop persists - the shared notice + auto-expanded Thinking + Retry then appear and the
-      operator resumes with one click. Evidence = any streamed text, thinking, or completed
-      tool call; a payload with none stays a plain clear (nothing to resume).
-      */
-      const completedToolCalls = (Array.isArray(inFlight.toolCalls) ? inFlight.toolCalls : [])
-        .filter((call) => call?.status === "completed")
-        .map((call) => ({ toolName: call.toolName, args: call.args, isError: call.isError, result: call.result }));
-      const streamedText = typeof inFlight.streamingText === "string" ? inFlight.streamingText : "";
-      const streamedThinking = typeof inFlight.streamingThinking === "string" ? inFlight.streamingThinking : "";
-      const hasWorkEvidence = streamedText.trim().length > 0
-        || streamedThinking.trim().length > 0
-        || completedToolCalls.length > 0;
-      try {
-        // Clear first, materialize second: a crash between the two must not duplicate the
-        // recovered row on the next sweep - the honest degraded case is today's silence, not a
-        // double "interrupted" message.
-        await chatStore.setInFlightGeneration(session.id, null);
-        clearedSessionIds.push(session.id);
-        if (hasWorkEvidence) {
-          try {
-            await chatStore.addMessage(session.id, {
-              role: "assistant",
-              content: streamedText,
-              thinkingOutput: streamedThinking || undefined,
-              metadata: {
-                interrupted: true,
-                recoveredFromStaleGeneration: true,
-                ...(completedToolCalls.length > 0 ? { toolCalls: completedToolCalls } : {}),
-              },
-            });
-            materializedSessionIds.push(session.id);
-            /*
-            FNXC:ChatRestartAutoContinue 2026-09-17-21:05:
-            Fire the dashboard-injected continuation after the row is durable. A failing or
-            absent handler must never alter the recovery sweep: the recovered row already stands
-            on its own, with or without the auto-continue.
-            */
-            try {
-              await this.options.onChatGenerationRecoveredFromStaleInFlight?.(session.id);
-            } catch (handlerErr: unknown) {
-              const handlerMessage = handlerErr instanceof Error ? handlerErr.message : String(handlerErr);
-              log.warn(`reconcileStaleInFlightChatGenerations: auto-continue handler failed for session ${session.id}: ${handlerMessage}`);
-            }
-            log.debug(
-              `reconcileStaleInFlightChatGenerations: materialized interrupted row for chat session ${session.id} ` +
-              `(text ${streamedText.length} chars, thinking ${streamedThinking.length} chars, ${completedToolCalls.length} completed tool calls)`,
-            );
-          } catch (err: unknown) {
-            const errorMessage = err instanceof Error ? err.message : String(err);
-            log.warn(`reconcileStaleInFlightChatGenerations: stale flag cleared but interrupted row could not be persisted for session ${session.id}: ${errorMessage}`);
-          }
-        }
-        log.debug(
-          `reconcileStaleInFlightChatGenerations: cleared stale in-flight generation for chat session ${session.id} ` +
-          `(reference ${new Date(referenceMs).toISOString()}, age ${Math.round((now - referenceMs) / 60000)} min)`,
-        );
-      } catch (err: unknown) {
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        log.warn(`reconcileStaleInFlightChatGenerations: failed to clear session ${session.id}: ${errorMessage}`);
-      }
-    }
+    /*
+    FNXC:ChatInterruptedRecovery 2026-09-17-16:48 (contract now carried by the shared module):
+    A dashboard restart mid-generation (a deploy, an OOM) orphans the generation: the pi runtime
+    kept streaming into its own JSONL while the DB persisted nothing, so clearing the stale flag
+    left the transcript SILENT - no assistant row, no interrupted notice, no Retry. The streamed
+    checkpoint payload is already durable in `in_flight_generation`, so a stale row with evidence
+    of work materializes the same `interrupted` assistant row an explicit Stop persists. The
+    engine's unique contribution here is the auto-continue: the dashboard-injected continuation
+    fires after the row is durable, and a failing or absent handler never alters the recovery
+    sweep (the shared module swallows handler failures with a warn).
+    */
+    const sweep = await sweepStaleInFlightChatGenerations({
+      chatStore,
+      log: { warn: (message) => log.warn(message), debug: (message) => log.debug(message) },
+      onMaterialized: async (sessionId: string) => {
+        await this.options.onChatGenerationRecoveredFromStaleInFlight?.(sessionId);
+      },
+    });
+    const clearedSessionIds = sweep.clearedSessionIds;
 
     if (clearedSessionIds.length > 0) {
       this.inFlightChatGenerationNoActionAudited = false;
@@ -13247,12 +13185,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         agentId: "self-healing", runId: "chat-in-flight-generation-reconcile", domain: "database",
         mutationType: "chat:stale-in-flight-generation-cleared", target: "chat-sessions",
         /* FNXC:ChatInterruptedRecovery 2026-09-17-16:48: `materializedCount` counts rows recovered as interrupted assistant messages (count-only metadata). */
-        metadata: { count: clearedSessionIds.length, sessionIds: clearedSessionIds.slice(0, 20), outcome: "cleared", materializedCount: materializedSessionIds.length },
+        metadata: { count: clearedSessionIds.length, sessionIds: clearedSessionIds.slice(0, 20), outcome: "cleared", materializedCount: sweep.materializedCount },
       }, { log });
       return clearedSessionIds.length;
     }
     /* FNXC:ChatInFlightRecovery 2026-08-20-20:17 (RUFU-144): one deduped no-action row when candidates exist but none are stale yet. */
-    if (candidateCount > 0 && !this.inFlightChatGenerationNoActionAudited) {
+    if (sweep.candidateCount > 0 && !this.inFlightChatGenerationNoActionAudited) {
       this.inFlightChatGenerationNoActionAudited = true;
       await emitBoundedRunAudit(this.store, {
         agentId: "self-healing", runId: "chat-in-flight-generation-reconcile", domain: "database",
