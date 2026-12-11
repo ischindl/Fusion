@@ -160,6 +160,13 @@ export async function blockOuterDispatchWhenFileScopeLeaseHeld(
     // RUFU-425: a lane leg that cannot be measured must be named on the holder's card, not only in
     // the engine log, because the outcome of this pass is a file-scope lease release.
     store: deps.store,
+    /*
+    FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+    The outer dispatch gate is a `dispatch` ask: the short 10 s bound, never the dormant long window.
+    Class-locked with the scheduler's admission pass and the gridlock detector so all three reach the
+    same verdict for the same holder.
+    */
+    freshnessClass: "dispatch",
   });
   for (const { holder, roles, handoffAccepted } of roleResolvedHolders) {
     // A receipt changes admission, so resolve its current normalized scope before classification.

@@ -182,8 +182,15 @@ export async function hasStepWorkEvidence(
   const integrationBranch = settings
     ? await resolveIntegrationBranch(rootDir, settings, {}).catch((): string | null => null)
     : null;
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  The granting ladder's ask declares `freshnessClass: "granting"`: it NEVER reads the cache, because
+  there `occupied` is what GRANTS and an aged grant burns a bounded budget. A stale cached `empty`
+  is likewise not consumed as evidence. The same class reaches the merge re-entry ladder through
+  this one function (merge-rearm.ts consumes it), so both granting ladders share one enforcement.
+  */
   const proofs = await prover
-    .proveTask(task, { integrationBranch })
+    .proveTask(task, { integrationBranch, freshnessClass: "granting" })
     .catch((): Map<string, CheckoutEmptinessVerdict> => new Map());
   const collected: string[] = [];
   for (const entry of entries) {

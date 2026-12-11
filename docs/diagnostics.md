@@ -1215,3 +1215,24 @@ The observable asymmetry, pinned: the first caller of a tool whose store boot fa
 named, while the cooldown entry that serves the next caller stays the raw Drizzle shell. If a future
 change "fixes" that inconsistency, `leaves the cooldown's stored error raw` in the cause-chain suite is
 the test that fails, and it fails for the reason above.
+
+## Checkout-emptiness proof cadence counters (`GET /api/system-stats`, RUFU-487)
+
+`GET /api/system-stats` carries a `checkoutEmptiness` block with three cumulative counters, aggregated
+over the engine's per-root prover registry since process start:
+
+- `provenCount` — real proofs completed (git ran and the verdict was remembered). **This is the idle
+  proof cost.** Growth in `provenCount` between two reads of the endpoint IS the cost the cadence split
+  was meant to remove, so "is the idle board still re-proving resting checkouts?" becomes a query, not a
+  re-profile: read the block, wait one idle window, read again.
+- `reusedCount` — cache hits served to a cache-reading class. This is what the proof cache absorbed on
+  your behalf; a healthy idle board shows `reusedCount` growing and `provenCount` flat.
+- `invalidatedCount` — cache entries dropped by an invalidation seam (card moves, deletions,
+  checkout-destroying surfaces). This is the checkout-mutating traffic the cadence safety depends on.
+
+The read performs no git and constructs no prover: on a host with no prover registered (or one whose
+project context failed) the block answers zeros, which is the honest "nothing has been proven here".
+The fields are cumulative ids/counts only — no paths, no verdicts, no checkout content. The per-pass
+shape (which pass reused what, and why anything was re-proven) lives in the
+`worktree:emptiness-proof-cadence` run-audit rows — see `docs/run-audit.md` — while this block is the
+cheap cumulative answer for an operator who is not querying the audit store.

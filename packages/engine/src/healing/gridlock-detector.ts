@@ -206,6 +206,13 @@ export class GridlockDetector {
       rootDir: () => this.store.getRootDir(),
       settings,
       candidates: dormantProofCandidates,
+      /*
+      FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+      `dispatch` class-locks this detector with the scheduler's admission pass: both must reach the
+      SAME lease verdict for the same holder (the RUFU-200/RUFU-201 agreement invariant), so both sit
+      behind the same short bound and neither can read an entry the other would refuse.
+      */
+      freshnessClass: "dispatch",
     });
 
     const schedulingDependencyOptions = {

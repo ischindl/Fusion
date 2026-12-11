@@ -543,10 +543,22 @@ FNXC:GitProofForkAccounting 2026-11-08-02:20 (RUFU-871):
 The freshness contract this fork reduction deliberately did NOT touch, pinned so it cannot drift
 silently while subprocess counts are being argued about.
 
-The emptiness cache is keyed by (checkout path, trusted identity set, branch ref) with a 10 000 ms TTL,
-and it holds no tip SHA and no tree fingerprint. Adding either is not free: the key is what a lookup is
-computed FROM, so a tip-secure key needs a `git rev-parse` on every read — a fork on the path the whole
-change exists to empty. What the design actually guarantees is narrower and must stay written down:
+The emptiness cache is keyed by (checkout path, trusted identity set, branch ref) and holds no tip
+SHA and no tree fingerprint. Adding either is not free: the key is what a lookup is computed FROM, so
+a tip-secure key needs a `git rev-parse` on every read — a fork on the path the whole change exists
+to empty.
+
+FNXC:EmptinessCadence 2026-12-11-16:03 (RUFU-487):
+Since RUFU-487 the freshness bound is split BY PURPOSE, and the split must be read together with the
+sentence below rather than replacing it. Dispatch/admission/capacity asks keep the original 10 000 ms
+bound (CHECKOUT_EMPTINESS_PROOF_TTL_MS) exactly; dormant/resting-card asks get a doubling backoff
+capped at CHECKOUT_EMPTINESS_DORMANT_MAX_AGE_MS (300 000 ms), because a resting card's proof is worth
+re-proving on a schedule that stretches, not on the admission cadence; destructive (reclaim) and
+granting (re-arm, merge re-entry) asks never read the cache at all. The staleness bound quoted below
+is therefore the bound OF THE ASKING LANE: 10 s for a dispatch ask, the backoff for a dormant ask —
+and for the destructive and granting lanes the bound is zero, because those asks re-prove every time.
+
+What the design actually guarantees is narrower and must stay written down:
 `empty` is downgrade-only, and `invalidateEmptinessProofsForTask` is the seam that attributes a lifecycle
 mutation to the checkouts it can dirty and drops exactly those verdicts. Between a bare working-tree edit
 and the next pass, the bound on staleness is the TTL — and when in doubt this lane re-proves rather than
@@ -590,5 +602,51 @@ describe("proof-cache freshness contract (unchanged by the fork reduction)", () 
 
     expect((await prover.proveTask(card)).get("")).toBe("empty");
     expect(seam.countMatching(PROOF_PREFIXES)).toBeGreaterThan(0);
+  }, 60_000);
+
+  /*
+  FNXC:EmptinessCadence 2026-12-11-16:03 (RUFU-487):
+  A NEW case — the fork-ratchet rule forbids editing the expectations above, so the long-window
+  figures live here as their own measured case. The dormant long window serves an entry aged past
+  the dispatch bound for ZERO proof forks, while a dispatch ask at the SAME age re-proves: the long
+  window buys proof/fork counts on the resting lanes only, and the dispatch lane's cost stays
+  exactly where the RUFU-871 measurements left it.
+  */
+  it("serves a dormant ask an entry aged past the dispatch bound for zero forks, while a dispatch ask at the same age re-proves", async () => {
+    const fx = await setupFixture("cadence-dormant-window");
+    const { emptiness } = await loadProduct();
+    const card = await fx.makeCard("RUFU-CADENCE", "at-base");
+    let clock = 1_000_000;
+    const prover = new emptiness.CheckoutEmptinessProver({
+      rootDir: fx.rootDir,
+      settings: { integrationBranch: "main" },
+      now: () => clock,
+    });
+
+    // Cold dormant proof: 2 trusted-ref identity forks + 2 proof forks (the STEP-1 at-base shape).
+    expect((await prover.proveTask(card, { freshnessClass: "dormant" })).get("")).toBe("empty");
+    expect(seam.countMatching(TRUSTED_REF_PREFIXES)).toBe(2);
+    expect(seam.countMatching(PROOF_PREFIXES)).toBe(2);
+
+    // A dormant reuse five seconds later: inside both bounds, zero forks.
+    clock += 5_000;
+    seam.reset();
+    await prover.proveTask(card, { freshnessClass: "dormant" });
+    expect(seam.gitCount()).toBe(0);
+
+    // Twelve seconds after the cold proof: past the dispatch bound (10 s), inside the dormant
+    // backoff (stage 1 -> 20 s). The dormant ask is served for ZERO forks — the long-window number.
+    clock += 7_000;
+    seam.reset();
+    await prover.proveTask(card, { freshnessClass: "dormant" });
+    expect(seam.gitCount()).toBe(0);
+
+    // The dispatch ask at the SAME age re-proves: exactly the two proof forks and zero identity
+    // forks (the trusted-ref identity memo is real-time TTL'd in branch-conflicts.ts, still warm).
+    seam.reset();
+    const dispatchVerdict = await prover.proveTask(card);
+    expect(dispatchVerdict.get("")).toBe("empty");
+    expect(seam.countMatching(PROOF_PREFIXES)).toBe(2);
+    expect(seam.countMatching(TRUSTED_REF_PREFIXES)).toBe(0);
   }, 60_000);
 });

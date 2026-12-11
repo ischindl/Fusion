@@ -1,6 +1,7 @@
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
 import {
   getCurrentRepo,
+  WEDGE_RENOTIFY_COOLDOWN_MS,
   isWorkflowPrincipalEligible,
   computeBlockerFanoutMap,
   compareTasksByQueueOrder,
@@ -40,7 +41,14 @@ import {
   type CapacityEmptinessProof,
 } from "./concurrency/concurrency.js";
 import { planTaskWorktreePath, resolveTaskWorkingBranch } from "./worktree/worktree-names.js";
-import { invalidateEmptinessProofsForTask, proveDormantCheckoutEmptiness } from "./worktree/checkout-emptiness.js";
+import {
+  claimEmptinessCadenceWindow,
+  dominantEmptinessReprovenReason,
+  EMPTINESS_CADENCE_AUDIT_TARGET,
+  invalidateEmptinessProofsForTask,
+  proveDormantCheckoutEmptiness,
+  readCheckoutEmptinessCadenceCounters,
+} from "./worktree/checkout-emptiness.js";
 import { schedulerLog } from "./logger.js";
 import { ExecuteHandoffLedger } from "./scheduler/execute-handoffs.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
@@ -3746,6 +3754,8 @@ export class Scheduler {
             && !isTerminalColumnTask(task)
             && taskHoldsUnmergedCheckout(task))
         : [];
+      const cadenceRootDir = this.store.getRootDir();
+      const cadenceBefore = readCheckoutEmptinessCadenceCounters(cadenceRootDir);
       const checkoutEmptinessByTaskId = await proveDormantCheckoutEmptiness({
         rootDir: () => this.store.getRootDir(),
         settings,
@@ -3753,7 +3763,43 @@ export class Scheduler {
         // RUFU-425: admission reads these verdicts, so a leg that is not its own repository is named
         // on the holder's card instead of only lowering the pass's confidence.
         store: this.store,
+        /*
+        FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+        Admission classification is a `dispatch` ask: the short 10 s bound, never the dormant long
+        window. Class-locked with the gridlock detector so both cannot disagree on one holder.
+        */
+        freshnessClass: "dispatch",
       });
+      /*
+      FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+      One bounded cadence row per candidate-bearing admission pass. The prover owns the counters;
+      this lane only snapshots around the fan-out and emits where a store exists (the prover holds
+      no store and cannot emit itself). No candidates, no row. The shared-core cooldown window bounds
+      a sustained candidate set to one row per window per (source, class). Sink health is the
+      FN-9175 bounded seam: an absent, throwing, rejecting, or hanging sink leaves proof, reuse, and
+      every classification decision identical.
+      */
+      if (dormantProofCandidates.length > 0) {
+        const cadenceAfter = readCheckoutEmptinessCadenceCounters(cadenceRootDir);
+        const cadenceNow = Date.now();
+        if (claimEmptinessCadenceWindow("scheduler:dispatch", cadenceNow)) {
+          void emitBoundedRunAudit(this.store, {
+            agentId: "scheduler",
+            runId: `checkout-emptiness-cadence:scheduler:dispatch:${Math.floor(cadenceNow / WEDGE_RENOTIFY_COOLDOWN_MS)}`,
+            domain: "git",
+            mutationType: "worktree:emptiness-proof-cadence",
+            target: EMPTINESS_CADENCE_AUDIT_TARGET,
+            metadata: {
+              candidates: dormantProofCandidates.length,
+              reusedCount: Math.max(0, cadenceAfter.reusedCount - cadenceBefore.reusedCount),
+              provenCount: Math.max(0, cadenceAfter.provenCount - cadenceBefore.provenCount),
+              backoffStage: cadenceAfter.maxBackoffStage,
+              reprovenReason: dominantEmptinessReprovenReason(cadenceBefore, cadenceAfter),
+              freshnessClass: "dispatch",
+            },
+          }, { log: schedulerLog });
+        }
+      }
 
       if (settings.groupOverlappingFiles) {
         for (let task of tasks) {

@@ -45,6 +45,17 @@ export {
   type TaskResetRetainedBranch,
 } from "./worktree/reset-branch-cleanup.js";
 export { ActiveSessionWorktreeRemovalError } from "./worktree/worktree-backend.js";
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+The cadence-counter read path the dashboard's `GET /api/system-stats` consumes, exported as a named
+symbol (the sibling registrars import from this barrel statically). Read-only: it never constructs a
+prover and never touches git, so the route answers "is the idle proof cost still costing us?" without
+a re-profile.
+*/
+export {
+  readCheckoutEmptinessCadenceCounters,
+  type CheckoutEmptinessCadenceCounters,
+} from "./worktree/checkout-emptiness.js";
 export {
   isFailedNoVerdictPreMergeReviewResult,
   openVerdictlessGateRerunEpisode,

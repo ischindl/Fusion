@@ -25,6 +25,14 @@ import {
   tryRemoveStaleLock,
 } from "./worktree-stale-lock.js";
 import { parseStaleRegistrationPath, recoverStaleRegistration } from "./worktree-stale-registration.js";
+/*
+FNXC:EmptinessPathInvalidation 2026-12-11-15:00 (RUFU-487 step 1):
+removeWorktree is the single chokepoint every checkout-destroying surface routes through (reclaim
+force-remove arms, task-worktree cleanup, archive/executor disposal), so the emptiness-proof cache is
+invalidated here rather than at each caller: a removed path must never answer from a cached `empty`
+verdict, and the deterministic checkout path is reacquired at the same cache key.
+*/
+import { invalidateEmptinessProofsForPath } from "./checkout-emptiness.js";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -1891,6 +1899,10 @@ export async function removeWorktree(input: {
     await backend.remove(removeInput);
     await recordIgnoredOnlyDiscard();
     await recordRegenerableDiscard();
+    // The checkout is gone: drop any cached emptiness verdict for this path before returning, so the
+    // next proof ask re-measures instead of serving a stale `empty` for a destroyed (and possibly
+    // reacquired) directory.
+    invalidateEmptinessProofsForPath(input.rootDir, input.worktreePath);
     if (input.audit) {
       await input.audit.git({
         type: backend.kind === "worktrunk" ? "worktree:worktrunk-remove" : "worktree:remove",
@@ -1923,6 +1935,7 @@ export async function removeWorktree(input: {
       await native.remove(removeInput);
       await recordIgnoredOnlyDiscard();
       await recordRegenerableDiscard();
+      invalidateEmptinessProofsForPath(input.rootDir, input.worktreePath);
       await input.audit?.git({ type: "worktree:remove", target: input.worktreePath });
       return { removed: true, classification: "removed" };
     } catch (nativeError) {

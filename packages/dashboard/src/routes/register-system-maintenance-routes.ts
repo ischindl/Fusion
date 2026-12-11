@@ -12,6 +12,14 @@ import {
   type VitestProcessInventory,
 } from "@fusion/core";
 import type { WorkflowIr } from "@fusion/core";
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+Static named import, as every sibling registrar does. The cadence counters answer the operator's
+"is the idle proof cost still costing us?" question from cumulative prover state WITHOUT a re-profile:
+`provenCount` growth per idle window is the cost, `reusedCount` is what the cache absorbed. The read
+performs no git and constructs no prover.
+*/
+import { readCheckoutEmptinessCadenceCounters } from "@fusion/engine";
 import { ApiError, notFound, rethrowAsApiError } from "../api-error.js";
 import { resolveHeapCeiling } from "../lib/heap-ceiling.js";
 import { fetchFromRemoteNode } from "./register-settings-sync-helpers.js";
@@ -135,6 +143,14 @@ const collectSystemStatsResponse = async (req: Request) => {
   const load = os.loadavg();
   const vitestInventory = await getVitestProcessInventory(req);
   const cpuPercent = getAppCpuPercent();
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  Cumulative checkout-emptiness cadence counters, aggregated over the engine's per-root prover
+  registry. Read BEFORE the project-context block because the counters are engine-process state, not
+  project state, and the read performs no git: on a host with no prover registered (or one whose
+  project context failed) it answers zeros, which is the honest "nothing has been proven here".
+  */
+  const checkoutEmptinessCadence = readCheckoutEmptinessCadenceCounters();
 
   let totalTasks = 0;
   let activeTasks = 0;
@@ -270,6 +286,18 @@ const collectSystemStatsResponse = async (req: Request) => {
       unattributedCount: vitestInventory.unattributedPids.length,
     },
     vitestLastAutoKillAt,
+    /*
+    FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+    The operator-visible answer to "is the idle board still re-proving resting checkouts?": growth in
+    `provenCount` between two reads of this endpoint IS the idle proof cost; `reusedCount` is what the
+    proof cache absorbed; `invalidatedCount` is the checkout-mutating seams' invalidation traffic.
+    Cumulative since process start, ids/counts only - no paths, no verdicts.
+    */
+    checkoutEmptiness: {
+      reusedCount: checkoutEmptinessCadence.reusedCount,
+      provenCount: checkoutEmptinessCadence.provenCount,
+      invalidatedCount: checkoutEmptinessCadence.invalidatedCount,
+    },
   };
 };
 

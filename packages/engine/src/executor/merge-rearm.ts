@@ -631,6 +631,13 @@ export async function attemptMergeRearm(
   shape. `empty` and `unknown` count as REFUSALS, which is the inverse polarity of every other prover
   consumer and the same one RUFU-308 documents: here `occupied` is the only verdict that grants, so a
   missing verdict can never author a re-entry.
+
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  The merge re-entry grant is covered by `hasStepWorkEvidence`'s `granting` freshness class: the ask
+  never reads the prover cache, so neither an aged `occupied` (a wrong grant burning the bounded
+  re-arm budget) nor an aged `empty` (a wrong refusal) can author a re-entry from cache. The polarity
+  is stated here as well as in execution-rearm.ts so a reader of this ladder sees which freshness
+  contract its evidence arrives under.
   */
   const evidence = await hasStepWorkEvidence({ store: deps.store, emptinessProver: deps.emptinessProver, now: deps.now }, task);
 

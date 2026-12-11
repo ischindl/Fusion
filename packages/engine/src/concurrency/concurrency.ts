@@ -858,7 +858,13 @@ async function provenCheckoutFreeTaskIds(
   }
   if (needGit.length === 0) return proven;
   try {
-    const emptinessByTaskId = await proveDormantCheckoutEmptiness({ ...proof, candidates: needGit });
+    /*
+    FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+    Capacity is a `dispatch` ask: the short 10 s bound, never the dormant long window. One fan-out
+    serves BOTH capacity dimensions (worktree holders and externally blocked cards) through the one
+    shared proof object, so the two dimensions cannot reach different verdicts for one card.
+    */
+    const emptinessByTaskId = await proveDormantCheckoutEmptiness({ ...proof, candidates: needGit, freshnessClass: "dispatch" });
     for (const task of needGit) {
       /* Fail-closed: no verdict map for the card, or any retained entry not proven `empty`, keeps
          it a holder. Only a full clean-and-behind proof across every retained repository releases. */

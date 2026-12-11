@@ -177,6 +177,19 @@ export function createEngineMock(overrides: AnyModule = {}): AnyModule {
     `const { task } = await createAgentTask(...)` threw. Default to a thin wrapper
     that uses the real store.createTask and reports wasDuplicate:false.
     */
+    /*
+    FNXC:EmptinessCadence 2026-12-11-18:05 (RUFU-487):
+    GET /api/system-stats reads cumulative checkout-emptiness cadence counters from this export on
+    EVERY request (the route answers zeros honestly when no prover is registered). The wholesale
+    engine mock's generic vi.fn() fallback returned undefined, and reading `.reusedCount` off it
+    turned a passing system-stats test into a 500 - the shared factory must carry the shaped
+    zeroed result, not improve it: cumulative counters start at zero in a fresh process too.
+    */
+    readCheckoutEmptinessCadenceCounters: vi.fn(() => ({
+      reusedCount: 0,
+      provenCount: 0,
+      invalidatedCount: 0,
+    })),
     createAgentTask: vi.fn(async (
       store: { createTask?: (input: unknown, options?: unknown) => Promise<unknown> },
       input: unknown,

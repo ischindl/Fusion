@@ -158,6 +158,21 @@ export type GitMutationType =
   delivery-pipeline catalogue; documented as prose in docs/run-audit.md.
   */
   | "worktree:lane-leg-refusal"
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  One bounded row per candidate-bearing proof pass of the checkout-emptiness prover. Metadata is
+  ids/counts/fixed enums only:
+  { candidates, reusedCount, provenCount, backoffStage, reprovenReason, freshnessClass } —
+  `reprovenReason` is one of the prover's closed re-prove reasons, `mixed` (several causes in one
+  pass), or `none` (everything reused); `backoffStage` is the high-water stable-reuse count any
+  entry reached. Paths, branch names, ref chains, error text, and checkout content NEVER enter this
+  row. Emitted with `domain: "git"` through `emitBoundedRunAudit` from the scheduler and
+  self-healing lanes only (the prover owns the counters but holds no store, so it cannot emit),
+  target is the fixed non-path literal `checkout-emptiness`, and the runId is a bucketed synthetic
+  id over the shared core wedge cooldown - never a copied literal. Deliberately outside the curated
+  delivery-pipeline catalogue; documented as prose in docs/run-audit.md.
+  */
+  | "worktree:emptiness-proof-cadence"
   /**
    * worktrunk run-audit metadata shape:
    *

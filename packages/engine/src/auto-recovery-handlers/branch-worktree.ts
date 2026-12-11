@@ -21,6 +21,9 @@ import { branchConflictRecoveryCounterPatch, branchConflictRecoveryCounterShould
 import type { AutoRecoveryContext, AutoRecoveryDecision, AutoRecoveryFailure } from "../healing/auto-recovery.js";
 import { activeSessionRegistry } from "../agents/active-session-registry.js";
 import { resolveIntegrationBranch } from "../merge/integration-branch.js";
+/* FNXC:EmptinessPathInvalidation 2026-12-11-15:00 (RUFU-487 step 1): drop the destroyed checkout's
+   cached emptiness verdict; read-only registry lookup, no cache state created as a side effect. */
+import { invalidateEmptinessProofsForPath } from "../worktree/checkout-emptiness.js";
 import { createLogger, type Logger } from "../logger.js";
 import { generateSyntheticRunId, type RunAuditor } from "../util/run-audit.js";
 
@@ -657,6 +660,16 @@ export class BranchWorktreeAutoRecoveryHandler {
               maxBuffer: GIT_MAX_BUFFER,
             });
             worktreeRemoved = true;
+            /*
+            FNXC:EmptinessPathInvalidation 2026-12-11-15:00 (RUFU-487 step 1):
+            The discard arm destroys the authoritative checkout at `livePath` outside the
+            removeWorktree chokepoint (it is a raw forced removal of a foreign-held worktree), so
+            the cached emptiness verdict for that path is dropped here: the requeued task is
+            re-acquired at the same deterministic path, and a stale `empty` would answer from a
+            directory that no longer exists. The helper is a read-only registry lookup and never
+            constructs cache state as a side effect.
+            */
+            invalidateEmptinessProofsForPath(repoDir, livePath);
           } catch (err) {
             this.logger.warn(`FN-4847 discard: worktree remove failed for ${livePath}: ${err instanceof Error ? err.message : String(err)}`);
           }

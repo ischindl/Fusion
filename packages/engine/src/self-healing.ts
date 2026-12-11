@@ -270,7 +270,13 @@ import {
   stallParkReleaseLogDedupeKey,
   stallParkReleaseLogLine,
 } from "./notification/stall-park-release-notice.js";
-import { proveDormantCheckoutEmptiness } from "./worktree/checkout-emptiness.js";
+import {
+  claimEmptinessCadenceWindow,
+  dominantEmptinessReprovenReason,
+  EMPTINESS_CADENCE_AUDIT_TARGET,
+  proveDormantCheckoutEmptiness,
+  readCheckoutEmptinessCadenceCounters,
+} from "./worktree/checkout-emptiness.js";
 /* RUFU-702: the census consumes the landing door's own measurement seam (integration-branch resolution
  * included) and its idempotent-notice key, so the census and the finalize gate cannot diverge about which
  * branch is the yardstick or how often the operator is told. */
@@ -891,7 +897,15 @@ store or git that cannot answer degrades to "no proof", which keeps the blocker 
 today's behavior. Letting the throw escape instead cancels the enclosing reconciliation sweep and
 withholds unrelated stale-`blockedBy` repairs, which is strictly worse than the verdict it protects.
 */
-async function dormantCheckoutEmptinessForBlocker(
+/*
+FNXC:EmptinessCadence 2026-12-11-16:03 (RUFU-487):
+Exported as a test seam so the FN-9175 sink-health matrix can drive THIS lane's cadence emit
+(`self-healing:dormant`) with hostile stores instead of only inspecting imports: a blocker ask that
+proves, reuses, and emits must return the identical proof and run the identical git calls whether the
+sink is absent, throwing, rejecting, or hanging. The export adds no new authority - the function
+already runs inside every maintenance pass.
+*/
+export async function dormantCheckoutEmptinessForBlocker(
   store: TaskStore,
   settings: Settings,
   blocker: Task,
@@ -907,6 +921,8 @@ async function dormantCheckoutEmptinessForBlocker(
     && taskHoldsUnmergedCheckout(blocker);
   if (onDormantPath) {
     try {
+      const cadenceRootDir = store.getRootDir();
+      const cadenceBefore = readCheckoutEmptinessCadenceCounters(cadenceRootDir);
       const proofs = await proveDormantCheckoutEmptiness({
         rootDir: () => store.getRootDir(),
         settings,
@@ -914,8 +930,44 @@ async function dormantCheckoutEmptinessForBlocker(
         // RUFU-425: this proof decides whether a dependency's lease may be released, so a leg that
         // cannot be measured is announced on that card.
         store,
+        /*
+        FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+        The dormancy-blocker ask is the ONLY class the long window reaches: it may reuse an entry
+        aged up to CHECKOUT_EMPTINESS_DORMANT_MAX_AGE_MS on the doubling backoff schedule. Every
+        dispatch/admission/capacity/granting/destructive ask keeps the 10 s bound. An aged `empty`
+        still may never release a lease: the downgrade is consumed only by the same classification
+        the short-bound consumers run.
+        */
+        freshnessClass: "dormant",
       });
       proof = proofs.get(blocker.id);
+      /*
+      FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+      One bounded cadence row per candidate-bearing blocker ask. The prover owns the counters; this
+      lane snapshots around the fan-out and emits where a store exists. The shared-core cooldown
+      window bounds a sustained blocker set to one row per window per (source, class). Sink health is
+      the FN-9175 bounded seam: every verdict above is already assigned and cannot be altered by the
+      telemetry.
+      */
+      const cadenceAfter = readCheckoutEmptinessCadenceCounters(cadenceRootDir);
+      const cadenceNow = Date.now();
+      if (claimEmptinessCadenceWindow("self-healing:dormant", cadenceNow)) {
+        void emitBoundedRunAudit(store, {
+          agentId: "self-healing",
+          runId: `checkout-emptiness-cadence:self-healing:dormant:${Math.floor(cadenceNow / WEDGE_RENOTIFY_COOLDOWN_MS)}`,
+          domain: "git",
+          mutationType: "worktree:emptiness-proof-cadence",
+          target: EMPTINESS_CADENCE_AUDIT_TARGET,
+          metadata: {
+            candidates: 1,
+            reusedCount: Math.max(0, cadenceAfter.reusedCount - cadenceBefore.reusedCount),
+            provenCount: Math.max(0, cadenceAfter.provenCount - cadenceBefore.provenCount),
+            backoffStage: cadenceAfter.maxBackoffStage,
+            reprovenReason: dominantEmptinessReprovenReason(cadenceBefore, cadenceAfter),
+            freshnessClass: "dormant",
+          },
+        });
+      }
     } catch {
       /* Deliberate fail-soft: absence of proof keeps the lease, never releases it. */
       proof = undefined;
@@ -8928,6 +8980,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           projects, so in those projects the Step 1-2 lease-classification change is the actual deadlock relief
           and this widening is housekeeping.
           */
+          /*
+          FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+          The reclaim candidacy widening is a `destructive` ask: it NEVER reads the cache, and the
+          fan-out forwards `force: true` so no aged answer can license a force-remove. The skip
+          predicate below stays conservative (`occupied`, `unknown`, a missing map, a thrown prover
+          each keep `continue`) whatever the cache holds.
+          */
+          const reclaimCadenceRootDir = this.options.rootDir;
+          const reclaimCadenceBefore = readCheckoutEmptinessCadenceCounters(reclaimCadenceRootDir);
           const emptinessByTask = await proveDormantCheckoutEmptiness({
             rootDir: this.options.rootDir,
             settings,
@@ -8935,7 +8996,34 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             // RUFU-425: this branch is about to reclaim a branch/worktree, so an unmeasurable leg is
             // announced on the card rather than silently read as "nothing to preserve".
             store: this.store,
+            freshnessClass: "destructive",
+            force: true,
           });
+          /*
+          FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+          One bounded cadence row per candidate-bearing reclaim ask, same contract as the scheduler
+          and dormant lanes: counters snapshot-diffed around the fan-out, fixed enums only, one row
+          per window per (source, class), and the FN-9175 bounded seam absorbs any sink health.
+          */
+          const reclaimCadenceAfter = readCheckoutEmptinessCadenceCounters(reclaimCadenceRootDir);
+          const reclaimCadenceNow = Date.now();
+          if (claimEmptinessCadenceWindow("self-healing-reclaim:destructive", reclaimCadenceNow)) {
+            void emitBoundedRunAudit(this.store, {
+              agentId: "self-healing",
+              runId: `checkout-emptiness-cadence:self-healing-reclaim:destructive:${Math.floor(reclaimCadenceNow / WEDGE_RENOTIFY_COOLDOWN_MS)}`,
+              domain: "git",
+              mutationType: "worktree:emptiness-proof-cadence",
+              target: EMPTINESS_CADENCE_AUDIT_TARGET,
+              metadata: {
+                candidates: 1,
+                reusedCount: Math.max(0, reclaimCadenceAfter.reusedCount - reclaimCadenceBefore.reusedCount),
+                provenCount: Math.max(0, reclaimCadenceAfter.provenCount - reclaimCadenceBefore.provenCount),
+                backoffStage: reclaimCadenceAfter.maxBackoffStage,
+                reprovenReason: dominantEmptinessReprovenReason(reclaimCadenceBefore, reclaimCadenceAfter),
+                freshnessClass: "destructive",
+              },
+            });
+          }
           const retainedProof = emptinessByTask.get(task.id);
           if (!retainedProof || taskHoldsUnmergedCheckout(task, retainedProof)) {
             log.debug(`[self-healing] skipping blocked todo task ${task.id} during self-owned branch reclaim (blockedBy=${task.blockedBy})`);

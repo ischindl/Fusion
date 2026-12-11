@@ -24,6 +24,7 @@ Design constraints that shaped this file:
 */
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
+import { WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
 import type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict } from "@fusion/core";
 import { inspectLaneLegLocal, REFUSAL_BY_CLASSIFICATION, type LaneLegClassification, type LaneLegLocalState } from "./lane-legs.js";
 import { recordLaneLegRefusal, type LaneLegRefusalNotice, type LaneLegRefusalStore } from "./lane-leg-refusal.js";
@@ -42,10 +43,102 @@ const execAsync = promisify(exec);
  */
 export const CHECKOUT_EMPTINESS_PROOF_TTL_MS = 10_000;
 
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+The ONLY long window in this file, and it reaches exactly one class: the dormancy-blocker asks behind
+`dormantCheckoutEmptinessForBlocker`. Every dispatch, admission, capacity, granting, and destructive
+ask stays inside `CHECKOUT_EMPTINESS_PROOF_TTL_MS` (10 s), which is deliberately never widened.
+
+The split is per-ask and not a second constructor knob because the registry hands out ONE prover per
+rootDir shared by every consumer: a second TTL would mean a second prover, hence a second cache that
+can disagree with the first - the exact failure the single registry exists to prevent. Only a class
+name can travel per ask, mapped by one helper (`isCacheEntryFresh`), so no class may ever pass a raw
+number.
+
+Accepted residual risk of the long window: between events an aged `empty` could license a downgrade
+on a tree dirtied out-of-band (an editor writing into a retained checkout without any Fusion mutation
+event). The risk is bounded, not open-ended: a card starting real work moves lanes and a move
+invalidates its proof entries; a dirtied tree is caught by the authoritative working-tree check inside
+`runProof` on the next real proof, so the backoff only delays WHEN the next real proof happens; and
+the bound is finite and named here, never widened.
+
+Considered and rejected: an "identity cache" that stored the trusted base chain on the entry and
+compared it on read. `proofCacheKey` already embeds the deduped chain, the base ref, and the branch
+ref, so a chain change is a different key and re-proves by construction; a comparison would be
+comparing a fact the lookup can never observe as different, and a second storage site for the same
+fact is a second way for the two to disagree.
+*/
+export const CHECKOUT_EMPTINESS_DORMANT_MAX_AGE_MS = 300_000;
+
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+The freshness class of one proof ask. Closed set; every ask in the Step 0 census declares one:
+- `dispatch` (the default for undeclared asks) - the scheduler's admission classification, the outer
+  dispatch gate, the gridlock detector, the worktree AND agent capacity counts (both dimensions
+  consume the one shared proof object), merge admission, the spawn gate, and the triage
+  throttle/holder reads. Served from cache ONLY within `CHECKOUT_EMPTINESS_PROOF_TTL_MS`; an entry
+  aged past that bound by backoff is NEVER served here, and a dispatch ask re-proves and refreshes
+  the entry. This is the operator's "dispatch keeps its short window".
+- `dormant` - the dormancy-blocker asks that reach the classification through
+  `dormantCheckoutEmptinessForBlocker`. May reuse an entry aged up to
+  `CHECKOUT_EMPTINESS_DORMANT_MAX_AGE_MS` on the doubling backoff schedule. The only lane the long
+  window reaches. A base-chain or branch change re-proves immediately, because the key changed.
+- `destructive` - the self-healing reclaim candidacy widening. NEVER reads the cache; the call site
+  also passes `force: true` through the widened fan-out forwarding, so no aged answer can license a
+  force-remove.
+- `granting` - `hasStepWorkEvidence`, and therefore both `attemptExecutionRearm` and the merge
+  re-entry. NEVER reads the cache: there `occupied` is what GRANTS and an aged grant burns a bounded
+  budget. It is deliberately NOT collapsed into `destructive` even though both never read the cache:
+  the polarities differ (a wrong removal destroys work; a wrong grant burns a budget), and merging
+  the two vocabularies would hide which harm a future change might introduce.
+
+Both polarities fail closed under every class: an aged `empty` may never release a lease, free a
+capacity slot, or widen reclaim; an aged `occupied` may never block a card, hold a worktree or agent
+slot, refuse dispatch, or grant a re-arm or a merge re-entry. Only a fresh proof or an
+invalidation-driven re-prove may change an outcome.
+*/
+export type CheckoutEmptinessFreshnessClass = "dispatch" | "dormant" | "destructive" | "granting";
+
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+Why a re-prove reason is reportable rather than aspirational: each value names a state the prover can
+observe at the seam that knows why the cache did not answer. `base-changed` is observable because a
+key miss with a same-path sibling entry means the base identity (or branch ref) embedded in the key
+changed - the same NUL-split scan `invalidatePath` uses. A reason that cannot be distinguished at the
+seam is dropped from this enum rather than emitted as a guess.
+*/
+export type CheckoutEmptinessReprovenReason =
+  | "absent"
+  | "aged"
+  | "backoff-expired"
+  | "forced"
+  | "base-changed";
+
+/** Cumulative proof-cadence counters owned by the prover; lanes snapshot-diff them for the audit row. */
+export interface CheckoutEmptinessCadenceCounters {
+  /** Cache hits served to a cache-reading class. Advances only on a cache hit. */
+  reusedCount: number;
+  /** Real proofs completed (git ran and the verdict was remembered). Advances only on a real proof. */
+  provenCount: number;
+  /** Cache entries dropped by an invalidation seam. */
+  invalidatedCount: number;
+  /** Cumulative re-prove reasons, keyed by the closed enum above. */
+  reprovenReasons: Record<string, number>;
+  /** High-water consecutive-stable-reuse count any entry has reached (the backoff stage). */
+  maxBackoffStage: number;
+}
+
 const GIT_COMMAND_TIMEOUT_MS = 5_000;
 const GIT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 const DEFAULT_PROOF_CONCURRENCY = 4;
 const DEFAULT_MAX_CACHED_PROOFS = 512;
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+Exponent clamp for the dormant backoff doubling: a long-lived entry can never produce a non-finite
+bound (`2 ** 40` already exceeds any cap at any sane `ttlMs`), and the cap is reached after a handful
+of doublings in practice, so the clamp is unreachable in the served range.
+*/
+const DORMANT_BACKOFF_EXPONENT_CAP = 40;
 
 /*
 FNXC:LaneLegGate 2026-11-11-23:15 (RUFU-425, W4):
@@ -153,6 +246,13 @@ export type CheckoutEmptinessExec = (
 export interface CheckoutEmptinessProveOptions {
   /** Bypass the cached verdict for this batch (used after an observed lifecycle mutation). */
   force?: boolean;
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  The freshness class of THIS ask (see the class contract above). Undeclared asks are `dispatch`:
+  the short bound, the safe default. Only a class name is accepted here - never a raw number -
+  because the registry shares one prover (hence one TTL) across every consumer.
+  */
+  freshnessClass?: CheckoutEmptinessFreshnessClass;
   /**
    * Overrides the prover's default base ref for THIS batch only. A scheduler pass that already read
    * `settings.integrationBranch` passes it here, so a registry-shared prover never answers from a base
@@ -187,6 +287,19 @@ export interface CheckoutEmptinessProverOptions {
 interface CachedProof {
   verdict: CheckoutEmptinessVerdict;
   at: number;
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  The reuse/backoff state the dormant lane needs. Reuse in ANY class counts as a stable reuse (a
+  card refreshed by a dispatch pass must not then be re-proven by the dormant ask); the counter
+  resets only on a real re-prove or an invalidation. The trusted base chain is deliberately NOT
+  stored here: `proofCacheKey` already embeds the deduped trusted chain, the base ref, and the
+  branch ref, so a chain change is a different key, re-proves by construction, and resets the
+  backoff automatically because the new key carries no entry. Per-candidate state lives inside the
+  cache entry, never in a module-scope Map. Losing this state to the entry-count eviction is
+  acceptable and costs one extra proof, never a stale read.
+  */
+  stableReuseCount: number;
+  nextEligibleAt: number;
 }
 
 /*
@@ -232,6 +345,17 @@ export class CheckoutEmptinessProver {
   private legRefusalStore: LaneLegRefusalStore | undefined;
   /** Path -> when its refusal was last announced, so a polled lane cannot write History per pass. */
   private readonly legRefusalAnnouncedAt = new Map<string, number>();
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  Cumulative cadence counters. The prover owns them (it is the only witness of cache hit vs real
+  proof); emitting lanes only snapshot-diff them around a fan-out. `provenCount` advances inside
+  `remember` - one real proof, one increment, never on an in-flight join or a skipped candidate.
+  */
+  private reusedCount = 0;
+  private provenCount = 0;
+  private invalidatedCount = 0;
+  private readonly reprovenReasonCounts = new Map<CheckoutEmptinessReprovenReason, number>();
+  private maxBackoffStage = 0;
 
   constructor(options: CheckoutEmptinessProverOptions) {
     this.rootDir = options.rootDir;
@@ -296,7 +420,7 @@ export class CheckoutEmptinessProver {
     const worker = async (): Promise<void> => {
       while (cursor < jobs.length) {
         const job = jobs[cursor++];
-        const verdict = await this.proveEntry(job.entry, options.force === true, job.taskId);
+        const verdict = await this.proveEntry(job.entry, options, job.taskId);
         result.get(job.taskId)?.set(job.key, verdict);
       }
     };
@@ -307,17 +431,27 @@ export class CheckoutEmptinessProver {
 
   /** Drop one path's cached verdicts (e.g. after a reclaim released it). */
   invalidatePath(path: string): void {
+    let dropped = 0;
     for (const cacheKey of [...this.cache.keys()]) {
-      if (cacheKey.split("\u0000")[0] === path) this.cache.delete(cacheKey);
+      if (cacheKey.split("\u0000")[0] === path) {
+        this.cache.delete(cacheKey);
+        dropped += 1;
+      }
     }
+    this.invalidatedCount += dropped;
   }
 
   /** Drop the whole cache; used by tests and by a caller that observed a lifecycle mutation. */
   invalidateAll(): void {
+    this.invalidatedCount += this.cache.size;
     this.cache.clear();
   }
 
-  private async proveEntry(entry: CheckoutEmptinessEntry, force: boolean, taskId = ""): Promise<CheckoutEmptinessVerdict> {
+  private async proveEntry(
+    entry: CheckoutEmptinessEntry,
+    options: CheckoutEmptinessProveOptions,
+    taskId = "",
+  ): Promise<CheckoutEmptinessVerdict> {
     const baseRef = entry.baseRef ?? await this.defaultBaseRef();
     if (!baseRef) return "unknown";
     /*
@@ -353,13 +487,53 @@ export class CheckoutEmptinessProver {
     const baseRefs = [...new Set([baseRef, chainAnchor, ...trusted])];
     const cacheKey = proofCacheKey(entry.path, baseRefs.join("\u0001"), entry.branchRef);
 
-    if (!force) {
+    /*
+    FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+    THE cache-read expression - the one place the freshness classes are enforced. Precedence:
+    - `force: true` deletes the entry and re-proves (an observed lifecycle mutation, or a
+      destructive ask whose call site also passes force).
+    - `destructive` and `granting` NEVER read the cache, in-flight join included: an aged answer
+      must never license a force-remove or a grant, so both always run a real proof.
+    - `dormant` reuses within max(ttlMs, backoffAge) capped at the dormant hard cap AND within the
+      entry's next-eligible time; `dispatch` (and every undeclared ask) only within `this.ttlMs`. An
+      entry aged past the short bound by backoff is NEVER served to a dispatch ask.
+    */
+    const freshnessClass = options.freshnessClass ?? "dispatch";
+    const readsCache = freshnessClass === "dispatch" || freshnessClass === "dormant";
+
+    if (options.force === true) {
+      this.cache.delete(cacheKey);
+    } else if (readsCache) {
       const cached = this.cache.get(cacheKey);
-      if (cached && this.now() - cached.at <= this.ttlMs) return cached.verdict;
+      if (cached && this.isCacheEntryFresh(cached, freshnessClass)) {
+        this.recordStableReuse(cached);
+        this.reusedCount += 1;
+        return cached.verdict;
+      }
       const pending = this.inFlight.get(cacheKey);
       if (pending) return pending;
+    }
+
+    /*
+    FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+    Re-prove reasons are classified here, at the seam that knows why the cache did not answer.
+    `base-changed` is the key-miss-with-same-path-sibling shape; `absent` is a first proof for this
+    path; `aged` is an entry past the effective bound; `backoff-expired` is the dormant-only case of
+    a within-cap entry whose backoff/next-eligible time passed; `forced` is a force or a
+    never-reads-cache class. In-flight joins return above and are never classified: no re-prove
+    happened.
+    */
+    if (options.force === true || !readsCache) {
+      this.recordReprovenReason("forced");
     } else {
-      this.cache.delete(cacheKey);
+      const stale = this.cache.get(cacheKey);
+      if (!stale) {
+        this.recordReprovenReason(this.hasOtherEntryForPath(entry.path) ? "base-changed" : "absent");
+      } else if (freshnessClass === "dormant" && this.now() - stale.at <= this.dormantHardCapMs()) {
+        this.recordReprovenReason("backoff-expired");
+      } else {
+        this.recordReprovenReason("aged");
+      }
     }
 
     const pending = this.runProof(entry, baseRefs, taskId)
@@ -416,7 +590,87 @@ export class CheckoutEmptinessProver {
       const oldest = this.cache.keys().next();
       if (!oldest.done) this.cache.delete(oldest.value);
     }
-    this.cache.set(cacheKey, { verdict, at: this.now() });
+    const now = this.now();
+    this.cache.set(cacheKey, {
+      verdict,
+      at: now,
+      /*
+      FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+      A real re-prove resets the backoff: the entry is young again and eligible after the floor.
+      This is the only reset besides invalidation, so a churned checkout re-enters the schedule at
+      stage 0 instead of inheriting a stale, long next-eligible time.
+      */
+      stableReuseCount: 0,
+      nextEligibleAt: now + this.ttlMs,
+    });
+    this.provenCount += 1;
+  }
+
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  The ONE helper mapping a class name to its effective freshness bound. The constructor's `ttlMs`
+  stays the floor for every class (the real-git suite constructs the prover with `ttlMs: 10_000`
+  explicitly), and the dormant bound is max(ttlMs, backoffAge) capped at the dormant hard cap, which
+  itself never falls below the constructor floor. An aged `empty` may never release and an aged
+  `occupied` may never block or grant - whatever the class - because this predicate is the only
+  cache-read gate in the file.
+  */
+  private isCacheEntryFresh(cached: CachedProof, freshnessClass: CheckoutEmptinessFreshnessClass): boolean {
+    const now = this.now();
+    if (freshnessClass === "dormant") {
+      return now - cached.at <= this.dormantBackoffAgeMs(cached.stableReuseCount)
+        && now <= cached.nextEligibleAt;
+    }
+    // `dispatch` is the only other cache-reading class: the short bound, unchanged and never widened.
+    return now - cached.at <= this.ttlMs;
+  }
+
+  /**
+   * The dormant backoff age: starts at `this.ttlMs` and doubles per stable reuse, capped at the
+   * dormant hard cap. The exponent is clamped (`DORMANT_BACKOFF_EXPONENT_CAP`) so a long-lived
+   * entry can never produce a non-finite bound.
+   */
+  private dormantBackoffAgeMs(stableReuseCount: number): number {
+    const exponent = Math.min(Math.max(0, stableReuseCount), DORMANT_BACKOFF_EXPONENT_CAP);
+    return Math.min(this.ttlMs * 2 ** exponent, this.dormantHardCapMs());
+  }
+
+  private dormantHardCapMs(): number {
+    return Math.max(CHECKOUT_EMPTINESS_DORMANT_MAX_AGE_MS, this.ttlMs);
+  }
+
+  private recordStableReuse(cached: CachedProof): void {
+    cached.stableReuseCount += 1;
+    cached.nextEligibleAt = this.now() + this.dormantBackoffAgeMs(cached.stableReuseCount);
+    this.maxBackoffStage = Math.max(this.maxBackoffStage, cached.stableReuseCount);
+  }
+
+  private recordReprovenReason(reason: CheckoutEmptinessReprovenReason): void {
+    this.reprovenReasonCounts.set(reason, (this.reprovenReasonCounts.get(reason) ?? 0) + 1);
+  }
+
+  /**
+   * True when the cache holds ANOTHER entry for the same path (a different key). That is the
+   * observable shape of a base-chain or branch change: the key embeds both, so a changed identity
+   * produces a miss here while the old entry survives under its own key. Bounded by maxEntries and
+   * only ever run on a cache miss.
+   */
+  private hasOtherEntryForPath(path: string): boolean {
+    for (const cacheKey of this.cache.keys()) {
+      if (cacheKey.split("\u0000")[0] === path) return true;
+    }
+    return false;
+  }
+
+  /** Snapshot of the cumulative cadence counters. Read-only: never triggers a proof, never touches git. */
+  getCadenceCounters(): CheckoutEmptinessCadenceCounters {
+    return {
+      reusedCount: this.reusedCount,
+      provenCount: this.provenCount,
+      invalidatedCount: this.invalidatedCount,
+      reprovenReasons: Object.fromEntries(this.reprovenReasonCounts),
+      maxBackoffStage: this.maxBackoffStage,
+    };
   }
 
   /*
@@ -526,10 +780,22 @@ export class CheckoutEmptinessProver {
 
 /*
 FNXC:OverlapScheduling 2026-09-08-19:50:
-One prover per project root so the scheduler's admission pass, the worktree-capacity count, the outer
-dispatch gate, and the self-healing reclaim all share ONE cache and one TTL window. Two provers would
-mean two git fan-outs for the same state and, worse, a window where admission said `empty` while the
-capacity count still said `occupied`.
+One prover per project root so every consumer shares ONE cache, ONE in-flight dedupe, and ONE
+base-ref resolution. The consumers and their freshness classes (RUFU-487 step 2 census):
+- `dispatch`: the scheduler's admission classification, the outer dispatch gate, the gridlock
+  detector, the worktree AND agent capacity counts, merge admission, the spawn gate, and the triage
+  throttle/holder reads - served from cache only within the 10 s short bound.
+- `dormant`: the dormancy-blocker asks behind `dormantCheckoutEmptinessForBlocker` - the only class
+  the long window reaches, on the doubling backoff schedule.
+- `destructive`: the self-healing reclaim candidacy widening - never reads the cache (force too).
+- `granting`: `hasStepWorkEvidence`, and therefore both `attemptExecutionRearm` and the merge
+  re-entry - never reads the cache, because there `occupied` is what grants.
+Both polarities fail closed under every class: an aged `empty` may never release a lease, free a
+capacity slot, or widen reclaim; an aged `occupied` may never block a card, hold a worktree or agent
+slot, refuse dispatch, or grant a re-arm or a merge re-entry.
+
+Two provers would mean two git fan-outs for the same state and, worse, a window where admission said
+`empty` while the capacity count still said `occupied`.
 */
 const proverByRootDir = new Map<string, CheckoutEmptinessProver>();
 
@@ -580,6 +846,25 @@ export function invalidateEmptinessProofsForTask(
   for (const path of paths) prover.invalidatePath(path);
 }
 
+/*
+FNXC:EmptinessPathInvalidation 2026-12-11-15:00 (RUFU-487 step 1):
+A checkout-destroying surface (a successful worktree removal, a recovery discard) must drop the proof
+entries for the destroyed path, because the deterministic checkout path is REACQUIRED at the same cache
+key: a stale `empty` would otherwise be served for a directory that no longer exists — or for a fresh
+one the reclaim has not measured yet. This helper is the read-only-registry arm of that seam: unlike
+`invalidateEmptinessProofsForTask` it never constructs a prover for a rootDir it has not seen, so a
+removal can never materialize cache state as a side effect. Every caller of `removeWorktree` (reclaim
+force-remove arms, task-worktree cleanup, archive/executor disposal) is covered through the
+worktree-backend chokepoint rather than per caller.
+*/
+export function invalidateEmptinessProofsForPath(rootDir: string, path: string): void {
+  const trimmed = path.trim();
+  if (!trimmed) return;
+  const prover = proverByRootDir.get(rootDir);
+  if (!prover) return;
+  prover.invalidatePath(trimmed);
+}
+
 export function resetCheckoutEmptinessProversForTesting(): void {
   for (const prover of proverByRootDir.values()) prover.invalidateAll();
   proverByRootDir.clear();
@@ -616,6 +901,20 @@ Why this is a repository-level fact and not a per-card one: `refs/remotes/origin
 in the repository's own `.git`, written by `git remote set-head` / `git clone`. Nothing a card does to
 its checkout moves it, so it is the same answer for every candidate in a pass — exactly the shape the
 per-rootDir prover registry above already assumes.
+
+Every ask that reaches this helper and its class (RUFU-487 step 2 census; the note previously claimed
+seven call sites, enumerated six, and omitted the direct `proveTask` asks entirely):
+- `scheduler.ts` admission classification - `dispatch`.
+- `healing/gridlock-detector.ts` - `dispatch` (class-locked with the scheduler: both must reach the
+  same lease verdict for the same holder, so both sit behind the same short bound).
+- `executor/file-scope-lease-dispatch-gate.ts` - `dispatch`.
+- `concurrency/concurrency.ts` `provenCheckoutFreeTaskIds` (the worktree AND agent capacity counts,
+  merge admission, the spawn gate, the triage throttle/holder reads) - `dispatch`.
+- `self-healing.ts` `dormantCheckoutEmptinessForBlocker` - `dormant`, the only long-window lane.
+- `self-healing.ts` reclaim candidacy widening - `destructive`, with `force: true` forwarded.
+- Direct `prover.proveTask` asks behind both granting ladders (`executor/execution-rearm.ts`
+  `hasStepWorkEvidence`, consumed by `attemptExecutionRearm` and by `executor/merge-rearm.ts`) -
+  `granting`, never reading the cache.
 
 Staleness accepted: `CHECKOUT_EMPTINESS_PROOF_TTL_MS` (10 s), the SAME window this file already
 publishes and documents, not a new one. Two reasons that window is the honest bound rather than a
@@ -666,6 +965,12 @@ export function invalidateIntegrationBranchMemo(rootDir?: string): void {
 /**
  * Resolve the base ref one proof pass should use: live settings first (free, never cached), then the
  * per-repository git-derived answer behind the file's existing 10 s proof TTL.
+ *
+ * FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+ * This memo deliberately keeps the SHORT bound (`CHECKOUT_EMPTINESS_PROOF_TTL_MS`) and is NOT widened
+ * by the `dormant` class: it answers the base-identity question for every class, including dispatch,
+ * and the RUFU-871 memo-isolation boundary cases pin that reading. The long window reaches proof
+ * verdicts only, never the integration-branch memo.
  */
 async function resolvePassIntegrationBranch(
   rootDir: string,
@@ -707,10 +1012,117 @@ export async function proveDormantCheckoutEmptiness(input: {
    * so the TTL boundary is testable by advancing a counter instead of waiting out 10 s.
    */
   now?: () => number;
+  /*
+  FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+  The freshness class and force flag of this fan-out, forwarded to the prover. Forwarding is the
+  enforcement point: without it the `destructive` class would be declared at the call site and
+  silently dropped here, and the never-reads-cache guarantee would be a comment, not a behavior.
+  */
+  freshnessClass?: CheckoutEmptinessFreshnessClass;
+  /** Bypass the cached verdict for this batch; the reclaim widening passes this with `destructive`. */
+  force?: boolean;
 }): Promise<ReadonlyMap<string, CheckoutEmptinessProofMap>> {
   if (input.candidates.length === 0) return new Map<string, CheckoutEmptinessProofMap>();
   const rootDir = typeof input.rootDir === "function" ? input.rootDir() : input.rootDir;
   const prover = input.prover ?? checkoutEmptinessProverFor(rootDir, { store: input.store });
   const integrationBranch = await resolvePassIntegrationBranch(rootDir, input.settings, input.now ?? Date.now);
-  return await prover.proveTasks(input.candidates, { integrationBranch });
+  return await prover.proveTasks(input.candidates, {
+    integrationBranch,
+    freshnessClass: input.freshnessClass,
+    force: input.force,
+  });
+}
+
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+The read path for the cadence counters. `GET /api/system-stats` answers "is the idle proof cost still
+costing us?" from these cumulative numbers WITHOUT a re-profile: `provenCount` growth per idle window
+is the cost, `reusedCount` is what the cache absorbed. Read-only by contract: it never constructs a
+prover for an unseen rootDir (the same discipline as `invalidateEmptinessProofsForPath`) and never
+touches git.
+*/
+export function readCheckoutEmptinessCadenceCounters(rootDir?: string): CheckoutEmptinessCadenceCounters {
+  if (rootDir !== undefined) {
+    const prover = proverByRootDir.get(rootDir);
+    return prover ? prover.getCadenceCounters() : emptyCadenceCounters();
+  }
+  const aggregate = emptyCadenceCounters();
+  const reasonTotals = new Map<string, number>();
+  for (const prover of proverByRootDir.values()) {
+    const counters = prover.getCadenceCounters();
+    aggregate.reusedCount += counters.reusedCount;
+    aggregate.provenCount += counters.provenCount;
+    aggregate.invalidatedCount += counters.invalidatedCount;
+    aggregate.maxBackoffStage = Math.max(aggregate.maxBackoffStage, counters.maxBackoffStage);
+    for (const [reason, count] of Object.entries(counters.reprovenReasons)) {
+      reasonTotals.set(reason, (reasonTotals.get(reason) ?? 0) + count);
+    }
+  }
+  aggregate.reprovenReasons = Object.fromEntries(reasonTotals);
+  return aggregate;
+}
+
+function emptyCadenceCounters(): CheckoutEmptinessCadenceCounters {
+  return { reusedCount: 0, provenCount: 0, invalidatedCount: 0, reprovenReasons: {}, maxBackoffStage: 0 };
+}
+
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+Pass-level aggregation shared by the two emitting lanes (scheduler.ts, self-healing.ts): the dominant
+re-prove reason of one pass, from two counter snapshots. A pass with more than one distinct reason
+reports `mixed` rather than guessing a winner; a pass that proved nothing reports `none`. The values
+are ids/counts/fixed enums only - no path, branch name, or ref chain can reach this return.
+*/
+export function dominantEmptinessReprovenReason(
+  before: CheckoutEmptinessCadenceCounters,
+  after: CheckoutEmptinessCadenceCounters,
+): CheckoutEmptinessReprovenReason | "mixed" | "none" {
+  const present: string[] = [];
+  let total = 0;
+  for (const [reason, afterCount] of Object.entries(after.reprovenReasons)) {
+    const delta = afterCount - (before.reprovenReasons[reason] ?? 0);
+    if (delta <= 0) continue;
+    total += delta;
+    present.push(reason);
+  }
+  if (total === 0) return "none";
+  if (present.length > 1) return "mixed";
+  return present[0] as CheckoutEmptinessReprovenReason;
+}
+
+/** The fixed non-path target literal for the cadence row; both emitting lanes quote this one export. */
+export const EMPTINESS_CADENCE_AUDIT_TARGET = "checkout-emptiness";
+
+/*
+FNXC:EmptinessCadence 2026-12-11-15:26 (RUFU-487):
+The due-window guard for the cadence rows, following `recordHoldReleasePassAudit`: bucket over the
+SHARED core `WEDGE_RENOTIFY_COOLDOWN_MS` (never a copied literal), prune-before-check, so a sustained
+candidate set stays bounded at one row per window per (source, class) key while a row still means "a
+candidate-bearing pass ran here" (no candidates, no claim, no row). The map is bounded by
+construction: keys are (source, class) pairs from a closed set and stale buckets are deleted on
+every claim. This is pass-level state, not per-candidate state, so it carries no retention risk.
+*/
+const emptinessCadenceWindows = new Map<string, number>();
+
+/** Claim this (source, class) window for `nowMs`; false when the window is already claimed. */
+export function claimEmptinessCadenceWindow(key: string, nowMs: number): boolean {
+  const bucket = Math.floor(nowMs / WEDGE_RENOTIFY_COOLDOWN_MS);
+  for (const [seenKey, seenBucket] of emptinessCadenceWindows) {
+    if (seenBucket !== bucket) emptinessCadenceWindows.delete(seenKey);
+  }
+  if (emptinessCadenceWindows.get(key) === bucket) return false;
+  emptinessCadenceWindows.set(key, bucket);
+  return true;
+}
+
+/*
+FNXC:EmptinessCadence 2026-12-11-16:03 (RUFU-487):
+Test-only reset for the pass-level windows. The sink-health matrix needs EVERY mode to reach the emit
+path (a window claimed by mode 1 would silence modes 2-4 and make the matrix compare four silent
+passes), so each case clears the windows the same way the prover registry is cleared. Production code
+never calls this: the prune-on-claim inside `claimEmptinessCadenceWindow` is what keeps the map
+bounded in a live process.
+*/
+export function resetEmptinessCadenceWindowsForTesting(): void {
+  emptinessCadenceWindows.clear();
 }
