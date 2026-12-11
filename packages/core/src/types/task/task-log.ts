@@ -54,11 +54,24 @@ export interface TaskStep {
   };
   /**
    * Step-inversion (KTD-11): 0-indexed persisted indices of steps this step depends on.
-   * Markdown `(depends:)` tokens are 1-based parsed-heading positions and translate
-   * here only after validation; JSON and plugin parser output already use these indices.
+   * A Markdown `(depends: N)` token names the authored heading label - the `### Step N` heading in the
+   * same document, not a position in any list. `parseStepHeadings` reads the numbering frame from the
+   * heading sequence (exactly `0..n-1`, or the legacy exact `1..n`; anything else is unreadable and
+   * refused only when a token needs it), translates the label into the persisted index, and validates
+   * the translated 0-based edges afterwards. A token of `0` names the first step and refuses only in
+   * the legacy fully-1-based frame; a token naming its own label states no prerequisite and collapses
+   * onto the preceding step, persisted explicitly. Legacy title-suffix annotations keep their stricter
+   * fully-ascending gate. JSON and plugin parser output already use these persisted indices.
+   * Authorities: `parseStepHeadings` in `packages/core/src/tasks/step-parsers.ts` and
+   * docs/workflow-steps.md.
    *
    * FNXC:WorkflowSteps 2026-06-29-17:52:
    * Absence and emptiness are different planner contracts. Absent means unannotated and therefore implicitly depends on the previous step; an explicit empty array means this step has no dependencies and may run as a parallel root.
+   *
+   * FNXC:StepDependencyValidation 2026-12-10-22:41 (RUFU-955):
+   * This comment must track the parser's coordinate. RUFU-545 made the authored heading label the
+   * authoritative dependency coordinate and removed the old position reading; this field's comment
+   * was the last tracked surface still teaching the removed one.
    */
   dependsOn?: number[];
   /**
