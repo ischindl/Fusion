@@ -1,5 +1,15 @@
 import { PLANNING_FAILED_EXHAUSTED_PREFIX, PLANNING_FENCE_PARK_ERROR_PREFIX } from "./refusal-park-tokens.js";
-import { isPlanReviewSatisfied, PlanningLifecycleLockTransportError, type Task, type TaskPlanningFenceRequirement, type TaskPlanningFailureState } from "@fusion/core";
+import {
+  isPlanReviewSatisfied,
+  PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE,
+  PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES,
+  PlanningLifecycleLockTransportError,
+  type Task,
+  type TaskPlanningFenceRequirement,
+  type TaskPlanningFailureState,
+} from "@fusion/core";
 
 export const LEGACY_NULL_PLAN_HANDOFF_STALE_MS = 30 * 60 * 1000;
 
@@ -13,12 +23,20 @@ export function isPlanningLifecycleLockTransportError(error: unknown): error is 
 /**
  * FNXC:PlanningLifecycleLock 2026-08-23-06:25:
  * Graph boundaries can flatten a typed transport rejection to text. Keep the
- * recovery fallback anchored to the lock's five canonical messages so a generic
- * timeout never changes executor retry classification.
+ * recovery fallback anchored to the producer's exported refusal vocabulary so a
+ * generic timeout never changes executor retry classification.
+ *
+ * FNXC:PlanningLifecycleLockMessageDrift 2026-12-11-20:06 (RUFU-014):
+ * The anchor set used to be five hardcoded message alternatives. RUFU-600 Step 2
+ * added phase-shaped refusals (`session setup timed out`, `hold exceeded`, the
+ * "could not ..." failure forms) that none of them matched, so the producer wrote
+ * a failure class the consumer never classified. The alternatives are now built
+ * from the SAME exported phrase arrays the producer builds its messages from;
+ * see PLANNING_LIFECYCLE_LOCK_ALTERNATIVES below.
  */
 export function isPlanningLifecycleLockTransportFailure(error: unknown, message: string): boolean {
   if (isPlanningLifecycleLockTransportError(error)) return true;
-  return /^Planning lifecycle lock (?:acquisition timed out after \d+ms|acquisition failed|cleanup timed out after \d+ms|cleanup failed|transport unavailable: .+)$/i.test(message);
+  return PLANNING_LIFECYCLE_LOCK_ANCHORED_PATTERN.test(message);
 }
 
 /**
@@ -36,8 +54,28 @@ export function isPlanningLifecycleLockTransportFailure(error: unknown, message:
 export const WORKFLOW_PRINCIPAL_FENCE_UNAVAILABLE_PREFIX = "workflow-principal-fence-unavailable";
 
 const WORKFLOW_PRINCIPAL_FENCE_PREFIX_PATTERN = /^workflow-principal-fence-unavailable(?::([A-Za-z0-9_-]+))?/;
-/** Contained (not anchored) form of the five canonical lock messages, for cause-detail text. */
-const PLANNING_LIFECYCLE_LOCK_TEXT_PATTERN = /Planning lifecycle lock (?:acquisition timed out after \d+ms|acquisition failed|cleanup timed out after \d+ms|cleanup failed|transport unavailable: [\s\S]+)/i;
+/*
+FNXC:PlanningLifecycleLockMessageDrift 2026-12-11-20:06 (RUFU-014):
+One alternatives source for both match forms. The producer (core's advisory-locks.ts)
+exports the phrase vocabulary it writes its refusals through; this consumer escapes
+each phrase into a regex alternative instead of restating the messages — a repeated
+string on the matching side is the drift that silently orphaned the `session setup
+timed out` class until this fix. `transport unavailable: ` is the one phrase carrying
+a dynamic `: <reason>` tail. `cleanup`-shaped entries are legacy: pre-RUFU-600 builds
+wrote them and persisted task/fence error text still carries them, so they stay
+classifiable.
+*/
+const escapeLockPhrase = (phrase: string): string => phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const PLANNING_LIFECYCLE_LOCK_ALTERNATIVES = [
+  ...PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES.map((phrase) => `${escapeLockPhrase(phrase)} timed out after \\d+ms`),
+  ...PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES.map((phrase) => `${escapeLockPhrase(phrase)} \\d+ms`),
+  ...PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES.map(escapeLockPhrase),
+  `${escapeLockPhrase(PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE)}[\\s\\S]+`,
+].join("|");
+/** Anchored whole-message form, consumed by isPlanningLifecycleLockTransportFailure. */
+const PLANNING_LIFECYCLE_LOCK_ANCHORED_PATTERN = new RegExp(`^Planning lifecycle lock (?:${PLANNING_LIFECYCLE_LOCK_ALTERNATIVES})$`, "i");
+/** Contained (not anchored) form of the producer's lock refusals, for cause-detail text. */
+const PLANNING_LIFECYCLE_LOCK_TEXT_PATTERN = new RegExp(`Planning lifecycle lock (?:${PLANNING_LIFECYCLE_LOCK_ALTERNATIVES})`, "i");
 const MAX_FENCE_CAUSE_DEPTH = 8;
 const FENCE_DETAIL_MAX_CHARS = 300;
 

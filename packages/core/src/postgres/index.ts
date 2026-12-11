@@ -54,6 +54,19 @@ export {
   PLANNING_LIFECYCLE_HOLDER_LABELS,
   PLANNING_LIFECYCLE_RELEASE_AGE_FLOOR_MS,
   PLANNING_LIFECYCLE_TEARDOWN_BUDGET_MS,
+  /*
+  FNXC:PlanningLifecycleLockMessageDrift 2026-12-11-20:06 (RUFU-014):
+  The refusal-message classifier vocabulary is exported because the engine consumer
+  (planning-handoff-recovery.ts) must build its match patterns from the SAME literals the
+  producer writes, never a restated copy.
+  */
+  PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE,
+  planningLifecycleLockTimeoutMessage,
+  planningLifecycleLockMillisecondMessage,
+  planningLifecycleLockRefusalMessage,
   clearPlanningLifecycleUnprovenTeardown,
   diagnosePlanningLifecycleAdvisoryKey,
   getPlanningLifecycleLiveSessionPids,
@@ -92,6 +105,8 @@ export type {
   PlanningLifecycleLockAcquireOptions,
   PlanningLifecycleUnprovenTeardown,
   PostgresBackendIdentity,
+  PlanningLifecycleLockTimeoutPhasePhrase,
+  PlanningLifecycleLockRefusalPhrase,
 } from "./advisory-locks.js";
 
 export {

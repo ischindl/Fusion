@@ -129,6 +129,65 @@ export class PlanningLifecycleLockTransportError extends Error {
   }
 }
 
+/*
+FNXC:PlanningLifecycleLockMessageDrift 2026-12-11-20:06 (RUFU-014):
+The planning-lifecycle-lock refusal messages are a classifier contract: the consumer
+(packages/engine/src/planning-handoff-recovery.ts) classifies them by text, and a message the
+consumer does not know is a failure class with no owner. RUFU-600 Step 2 added phase-shaped
+refusals (`session setup timed out`, `hold exceeded`, and the "could not ..." failure forms)
+that the consumer's five hardcoded alternatives never matched. These exported phrase arrays
+are the producer's side of that contract: every refusal message this module writes is built
+through the helpers below from these literals, and the consumer builds its match patterns
+from the SAME arrays. A new refusal shape must be added here in the same commit that starts
+writing it.
+*/
+
+/** Phrases whose refusal reads `<phase> timed out after <ms>ms`. `cleanup` is legacy: pre-RUFU-600 builds wrote it and persisted error text still carries it. */
+export const PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES = [
+  "session setup",
+  "backend identity check",
+  "holder identity",
+  "acquisition",
+  "cleanup",
+] as const;
+
+/** Phrases whose refusal reads `<phrase> <ms>ms` (the bounded-hold overrun). */
+export const PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES = [
+  "hold exceeded after",
+] as const;
+
+/** Refusals written verbatim as `Planning lifecycle lock <phrase>`. `cleanup failed` is legacy (pre-RUFU-600 builds). */
+export const PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES = [
+  "could not establish its dedicated session",
+  "could not stamp its holder identity",
+  "could not verify the resolved backend server identity",
+  "acquisition failed",
+  "cleanup failed",
+  "session selected an unexpected database",
+  "endpoint targets a different PostgreSQL server than the resolved backend",
+] as const;
+
+/** The one refusal carrying a dynamic tail (`: <reason>`); the classifier matches this phrase plus a reason. */
+export const PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE = "transport unavailable: ";
+
+export type PlanningLifecycleLockTimeoutPhasePhrase = (typeof PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES)[number];
+export type PlanningLifecycleLockRefusalPhrase = (typeof PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES)[number];
+
+/** Build a `<phase> timed out after <ms>ms` refusal. */
+export function planningLifecycleLockTimeoutMessage(phrase: PlanningLifecycleLockTimeoutPhasePhrase, totalMs: number): string {
+  return `Planning lifecycle lock ${phrase} timed out after ${totalMs}ms`;
+}
+
+/** Build a `<phrase> <ms>ms` refusal. */
+export function planningLifecycleLockMillisecondMessage(phrase: (typeof PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES)[number], ms: number): string {
+  return `Planning lifecycle lock ${phrase} ${ms}ms`;
+}
+
+/** Build a verbatim `Planning lifecycle lock <phrase>` refusal; the tailed phrase may carry a dynamic tail. */
+export function planningLifecycleLockRefusalMessage(phrase: string): string {
+  return `Planning lifecycle lock ${phrase}`;
+}
+
 /** Why an acquisition refused. Fixed enum: contention and transport need opposite remedies. */
 /** What a reclaim sweep may conclude about one server session it did not open. */
 export type PlanningLifecycleTerminateOutcome = "terminated" | "refused" | "failed";
@@ -370,8 +429,8 @@ async function stampPlanningLifecycleHolderLabel(
     client,
     budget,
     "holder identity",
-    `Planning lifecycle lock holder identity timed out after ${budget.totalMs}ms`,
-    "Planning lifecycle lock could not stamp its holder identity",
+    planningLifecycleLockTimeoutMessage("holder identity", budget.totalMs),
+    planningLifecycleLockRefusalMessage("could not stamp its holder identity"),
     async () => {
       await client`SELECT set_config('application_name', ${planningLifecycleApplicationName(label, taskId)}, false)`;
     },
@@ -393,7 +452,7 @@ async function runBoundedPlanningLifecycleHold<T>(callback: () => Promise<T>, ma
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           const heldMs = Math.max(1, Date.now() - startedAt);
-          reject(new PlanningLifecycleLockTransportError(`Planning lifecycle lock hold exceeded after ${heldMs}ms`, {
+          reject(new PlanningLifecycleLockTransportError(planningLifecycleLockMillisecondMessage("hold exceeded after", heldMs), {
             phase: "hold",
             reason: "hold-exceeded",
             heldMs,
@@ -547,7 +606,7 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
 ): Promise<T> {
   const availability = planningLifecycleLockTransportAvailability(input);
   if (!availability.available) {
-    throw new PlanningLifecycleLockTransportError(`Planning lifecycle lock transport unavailable: ${availability.reason}`, {
+    throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage(PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE + availability.reason), {
       phase: "transport",
       reason: "transport-unavailable",
     });
@@ -588,8 +647,8 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
       client,
       budget,
       "session setup",
-      `Planning lifecycle lock session setup timed out after ${budget.totalMs}ms`,
-      "Planning lifecycle lock could not establish its dedicated session",
+      planningLifecycleLockTimeoutMessage("session setup", budget.totalMs),
+      planningLifecycleLockRefusalMessage("could not establish its dedicated session"),
       async () => {
         const rows = await readPostgresBackendIdentity(client);
         await client`SELECT set_config('lock_timeout', ${`${Math.max(1, budget.remainingMs())}ms`}, false)`;
@@ -597,7 +656,7 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
       },
     );
     if (identity[0]?.database !== directDatabase) {
-      throw new PlanningLifecycleLockTransportError("Planning lifecycle lock session selected an unexpected database", {
+      throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage("session selected an unexpected database"), {
         phase: "session setup",
         reason: "transport-unavailable",
         budgetMs: budget.totalMs,
@@ -626,8 +685,8 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
           operationalClient,
           budget,
           "backend identity",
-          `Planning lifecycle lock backend identity check timed out after ${budget.totalMs}ms`,
-          "Planning lifecycle lock could not verify the resolved backend server identity",
+          planningLifecycleLockTimeoutMessage("backend identity check", budget.totalMs),
+          planningLifecycleLockRefusalMessage("could not verify the resolved backend server identity"),
           () => readPostgresBackendIdentity(operationalClient),
         );
         const expected = operationalIdentity[0];
@@ -637,7 +696,7 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
           || expected.host !== actual.host
           || expected.port !== actual.port
           || (expected.cluster && actual.cluster && expected.cluster !== actual.cluster)) {
-          throw new PlanningLifecycleLockTransportError("Planning lifecycle lock endpoint targets a different PostgreSQL server than the resolved backend", {
+          throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage("endpoint targets a different PostgreSQL server than the resolved backend"), {
             phase: "backend identity",
             reason: "transport-unavailable",
             budgetMs: budget.totalMs,
@@ -646,7 +705,7 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
         }
       } catch (error) {
         if (error instanceof PlanningLifecycleLockTransportError) throw error;
-        throw new PlanningLifecycleLockTransportError("Planning lifecycle lock could not verify the resolved backend server identity", {
+        throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage("could not verify the resolved backend server identity"), {
           phase: "backend identity",
           reason: "transport-unavailable",
           budgetMs: budget.totalMs,
@@ -670,8 +729,8 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
       client,
       budget,
       "acquisition",
-      `Planning lifecycle lock acquisition timed out after ${budget.totalMs}ms`,
-      "Planning lifecycle lock acquisition failed",
+      planningLifecycleLockTimeoutMessage("acquisition", budget.totalMs),
+      planningLifecycleLockRefusalMessage("acquisition failed"),
       async () => {
         await client`SELECT set_config('lock_timeout', ${`${Math.max(1, budget.remainingMs())}ms`}, false)`;
         await client`SELECT pg_advisory_lock(hashtext(${key}))`;
@@ -711,7 +770,7 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
   if (taskIds.length === 0) return callback();
   const availability = planningLifecycleLockTransportAvailability(input);
   if (!availability.available) {
-    throw new PlanningLifecycleLockTransportError(`Planning lifecycle lock transport unavailable: ${availability.reason}`, {
+    throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage(PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE + availability.reason), {
       phase: "transport",
       reason: "transport-unavailable",
     });
@@ -728,13 +787,13 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
   const dispatched: string[] = [];
   let selfPid: number | null = null;
   try {
-    const identity = await runBoundedTransportPhase(client, budget, "session setup", `Planning lifecycle lock session setup timed out after ${budget.totalMs}ms`, "Planning lifecycle lock could not establish its dedicated session", async () => {
+    const identity = await runBoundedTransportPhase(client, budget, "session setup", planningLifecycleLockTimeoutMessage("session setup", budget.totalMs), planningLifecycleLockRefusalMessage("could not establish its dedicated session"), async () => {
       const rows = await readPostgresBackendIdentity(client);
       await client`SELECT set_config('lock_timeout', ${`${Math.max(1, budget.remainingMs())}ms`}, false)`;
       return rows;
     });
     if (identity[0]?.database !== directDatabase) {
-      throw new PlanningLifecycleLockTransportError("Planning lifecycle lock session selected an unexpected database", {
+      throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage("session selected an unexpected database"), {
         phase: "session setup",
         reason: "transport-unavailable",
         budgetMs: budget.totalMs,
@@ -761,8 +820,8 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
           operationalClient,
           budget,
           "backend identity",
-          `Planning lifecycle lock backend identity check timed out after ${budget.totalMs}ms`,
-          "Planning lifecycle lock could not verify the resolved backend server identity",
+          planningLifecycleLockTimeoutMessage("backend identity check", budget.totalMs),
+          planningLifecycleLockRefusalMessage("could not verify the resolved backend server identity"),
           () => readPostgresBackendIdentity(operationalClient),
         );
         const expected = operationalIdentity[0];
@@ -772,7 +831,7 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
           || expected.host !== actual.host
           || expected.port !== actual.port
           || (expected.cluster && actual.cluster && expected.cluster !== actual.cluster)) {
-          throw new PlanningLifecycleLockTransportError("Planning lifecycle lock endpoint targets a different PostgreSQL server than the resolved backend", {
+          throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage("endpoint targets a different PostgreSQL server than the resolved backend"), {
             phase: "backend identity",
             reason: "transport-unavailable",
             budgetMs: budget.totalMs,
@@ -781,7 +840,7 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
         }
       } catch (error) {
         if (error instanceof PlanningLifecycleLockTransportError) throw error;
-        throw new PlanningLifecycleLockTransportError("Planning lifecycle lock could not verify the resolved backend server identity", {
+        throw new PlanningLifecycleLockTransportError(planningLifecycleLockRefusalMessage("could not verify the resolved backend server identity"), {
           phase: "backend identity",
           reason: "transport-unavailable",
           budgetMs: budget.totalMs,
@@ -794,7 +853,7 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
     await stampPlanningLifecycleHolderLabel(client, budget, input.holderLabel ?? "unknown", input.taskIds[0] ?? null);
     for (const key of keys) {
       dispatched.push(key);
-      await runBoundedTransportPhase(client, budget, "acquisition", `Planning lifecycle lock acquisition timed out after ${budget.totalMs}ms`, "Planning lifecycle lock acquisition failed", async () => {
+      await runBoundedTransportPhase(client, budget, "acquisition", planningLifecycleLockTimeoutMessage("acquisition", budget.totalMs), planningLifecycleLockRefusalMessage("acquisition failed"), async () => {
         await client`SELECT set_config('lock_timeout', ${`${Math.max(1, budget.remainingMs())}ms`}, false)`;
         await client`SELECT pg_advisory_lock(hashtext(${key}))`;
       });
