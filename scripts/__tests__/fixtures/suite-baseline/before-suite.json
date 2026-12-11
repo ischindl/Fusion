@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "phase": "before",
+  "capturedAt": "2026-12-11T09:00:00.000Z",
+  "command": "pnpm --filter @fusion/engine exec vitest run <evidence-lane> --reporter=json --outputFile.json=raw/base.json",
+  "revision": {
+    "sha": "1111111111111111111111111111111111111111",
+    "short": "1111111",
+    "branch": "main",
+    "dirty": false
+  },
+  "runs": {
+    "reportPaths": ["/scratch/raw/base.json"],
+    "testFileCount": 3,
+    "numTotalTests": 120,
+    "numFailedTests": 2,
+    "normalizedFailureCount": 2,
+    "countDelta": 0
+  },
+  "failures": [
+    {
+      "identity": "packages/engine/src/__tests__/reliability-interactions/in-review-stall-deadlock-disposition.test.ts\u0000in-review stall disposition > records a bounded stall park",
+      "file": "packages/engine/src/__tests__/reliability-interactions/in-review-stall-deadlock-disposition.test.ts",
+      "fullName": "in-review stall disposition > records a bounded stall park",
+      "signature": "this.store.workflowDefinitionEpoch is not a function"
+    },
+    {
+      "identity": "packages/engine/src/__tests__/unrun-pre-merge-gate-wedge.test.ts\u0000unrun pre-merge gate > reroutes an enabled gate with no result",
+      "file": "packages/engine/src/__tests__/unrun-pre-merge-gate-wedge.test.ts",
+      "fullName": "unrun pre-merge gate > reroutes an enabled gate with no result",
+      "signature": "TypeError: expected a park to be released"
+    }
+  ]
+}

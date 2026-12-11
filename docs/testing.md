@@ -2167,6 +2167,111 @@ pnpm --filter @fusion/core exec vitest run --config vitest.pg.config.ts \
   src/__tests__/postgres/dispatch-wake.pg.test.ts --silent=passed-only --reporter=dot
 ```
 
+## Suite baseline and red-test attribution
+
+<!-- FNXC:SuiteBaseline 2026-12-11-11:20:
+The "pretest output is not a baseline" sentence below corrects the conflation this transfer had to
+fix (STAS-369): a scratch lane carrying gates/pretest.txt proves nothing about the suite state at
+the base revision, because pretest.txt is the output of the pretest hook (a set of validators),
+not a run of the suite. The verdict and reason vocabularies are restated here because reviewers
+read this file, not the script. -->
+
+When a test run is red, the reviewer needs a mechanical answer to "was this red before my card
+touched anything, or did this card make it red?" Hand attribution (file overlap plus an error
+signature) either withholds clean cards or admits regressions. `scripts/suite-baseline.mjs`
+ships the procedure: capture a phase artifact at the base revision, capture one at the card
+revision, then attribute the reds from those two artifacts alone.
+
+**The `pretest` hook output is NOT a suite baseline.** `gates/pretest.txt` (or any
+`pretest-validators` output) is the result of the validator scripts in the `pretest` hook, not a
+run of the test suite at any revision. A scratch directory containing only pretest output and
+after-suite output has no baseline, and this tooling refuses to guess from it.
+
+### The three-command procedure
+
+The scratch directory defaults to `.fusion/suite-baseline/` at the repo root, which the
+repo-wide `.fusion/` ignore rule already covers - captured artifacts are evidence to attach,
+never source to track.
+
+```bash
+# 1. Capture the BEFORE half: run the lane at the base revision (a clean checkout on the
+#    integration branch), pointing the json reporter into the scratch directory.
+pnpm --filter @fusion/engine exec vitest run <lane-files> \
+  --silent=passed-only --reporter=dot --reporter=json \
+  --outputFile.json=.fusion/suite-baseline/<card>/raw/base.json
+
+node scripts/suite-baseline.mjs capture --phase before \
+  --scratch .fusion/suite-baseline/<card> \
+  --report .fusion/suite-baseline/<card>/raw/base.json \
+  --cwd <base-checkout> --command "<the lane command verbatim>"
+
+# 2. Capture the AFTER half: same lane command at the card revision (this card's worktree).
+pnpm --filter @fusion/engine exec vitest run <lane-files> \
+  --silent=passed-only --reporter=dot --reporter=json \
+  --outputFile.json=.fusion/suite-baseline/<card>/raw/card.json
+
+node scripts/suite-baseline.mjs capture --phase after \
+  --scratch .fusion/suite-baseline/<card> 
+  --report .fusion/suite-baseline/<card>/raw/card.json \
+  --cwd <card-worktree> --command "<the lane command verbatim>"
+
+# 3. Gate: attribute every red from the two artifacts plus the git diff between the two
+#    recorded revisions. No second suite run is needed for the intersection.
+node scripts/suite-baseline.mjs gate --scratch .fusion/suite-baseline/<card> --cwd <card-worktree>
+```
+
+The root script alias is `pnpm suite:baseline` (same arguments).
+
+### Artifacts
+
+- `before-suite.json` / `after-suite.json` - one per phase. Each carries `schemaVersion`, the
+  git identity of the checkout the suite actually ran on (`revision.sha`, `short`, `branch`,
+  `dirty` - read from git, never asserted), the run counters (`numTotalTests`, `numFailedTests`,
+  `normalizedFailureCount`, `countDelta`), the recorded `--command` provenance, and the sorted,
+  deduplicated red list with one first-line failure `signature` per red.
+- `attribution.json` - ALWAYS written by `gate`, even on refusal, before any verdict is
+  reported: the classification (`preExisting` / `newRegression` / `unattributed` / `fixed`),
+  the `signatureCounts` map (a repeated signature is a count, not a manual read), the resolved
+  `changedFiles`, and the partial evidence gathered.
+
+### The two vocabularies
+
+Verdicts are closed: `clean | regressions | refused`. There is **no `skipped` value** - a
+missing or malformed baseline is a hard refusal naming its reason code, never a silent pass and
+never a fallback that reads `after-suite.json` as the baseline. Exit code 0 only for `clean`;
+1 for `regressions` and for every refusal.
+
+Refusal reason codes (each printed as `SUITE_BASELINE_GATE: refused - <CODE> <path>`):
+
+1. `MISSING_BEFORE_SUITE` - the baseline artifact is absent (the original symptom this card fixes).
+2. `MISSING_AFTER_SUITE` - the after artifact is absent.
+3. `UNSUPPORTED_SCHEMA_VERSION` - the artifact declares a schema other than the current one; there is no legacy reader.
+4. `MALFORMED_ARTIFACT` - the artifact is unparsable or missing required fields.
+5. `REVISION_UNRESOLVED` - git returned no answer for the revision; a null git answer is unusable evidence, never an empty revision.
+6. `REPORT_MISSING` - a `--report` path does not exist (a report directory is scanned recursively, like the post-merge collector).
+7. `UNDERCOUNT` - the runner reported failures but zero normalized reds were captured; the artifact would contradict its own counters.
+8. `DIFF_UNAVAILABLE` - `git diff` between the two recorded revisions returned no answer. An unusable diff is never read as an empty diff, because an empty list would silently reclassify every own regression as `unattributed`.
+
+The honest-absence boundary: git returning `null` (unusable) always refuses; git returning an
+empty answer is a real empty state (a green run records `failures: []`; a genuine empty diff
+leaves every non-baseline red `unattributed`). A red list backed by zero counters is
+legitimate; a counter above zero with zero recorded failures refuses.
+
+### Classification semantics
+
+Per after-red identity: present in the baseline is `preExisting`; absent and its file is inside
+the diff between the two recorded revisions is `newRegression`; absent and outside the diff is
+`unattributed` (surfaced for review, never called a regression without diff evidence, and never
+folded into `preExisting`); baseline identities absent from the after artifact are `fixed`. A
+non-empty `unattributed` bucket means the run is not fully explained by the diff and must be
+read before merge. The diff-vs-red intersection is computable purely from the artifacts - the
+tracked fixtures under `scripts/__tests__/fixtures/suite-baseline/` pin the classification with
+no git and no suite run at all (`scripts/__tests__/suite-baseline.test.mjs`).
+
+This gate is invoked by the human or agent running the procedure. It is deliberately not wired
+into `pretest`, the merge gate, or CI: those runs carry no captured baseline and every run would
+refuse.
+
 ## Targeted commands
 
 ```bash

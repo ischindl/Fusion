@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "phase": "after",
+  "capturedAt": "2026-12-11T10:00:00.000Z",
+  "command": "pnpm --filter @fusion/engine exec vitest run <evidence-lane> --reporter=json --outputFile.json=raw/card.json",
+  "revision": {
+    "sha": "2222222222222222222222222222222222222222",
+    "short": "2222222",
+    "branch": "fusion/RUFU-952",
+    "dirty": false
+  },
+  "runs": {
+    "reportPaths": ["/scratch/raw/card.json"],
+    "testFileCount": 3,
+    "numTotalTests": 121,
+    "numFailedTests": 3,
+    "normalizedFailureCount": 3,
+    "countDelta": 0
+  },
+  "failures": [
+    {
+      "identity": "packages/engine/src/__tests__/merge-not-run-gate-wedge.test.ts\u0000merge not-run gate > wedges on a stale park",
+      "file": "packages/engine/src/__tests__/merge-not-run-gate-wedge.test.ts",
+      "fullName": "merge not-run gate > wedges on a stale park",
+      "signature": "this.store.workflowDefinitionEpoch is not a function"
+    },
+    {
+      "identity": "packages/engine/src/__tests__/reliability-interactions/in-review-stall-deadlock-disposition.test.ts\u0000in-review stall disposition > records a bounded stall park",
+      "file": "packages/engine/src/__tests__/reliability-interactions/in-review-stall-deadlock-disposition.test.ts",
+      "fullName": "in-review stall disposition > records a bounded stall park",
+      "signature": "this.store.workflowDefinitionEpoch is not a function"
+    },
+    {
+      "identity": "scripts/suite-baseline.mjs\u0000suite baseline > refuses a missing baseline",
+      "file": "scripts/suite-baseline.mjs",
+      "fullName": "suite baseline > refuses a missing baseline",
+      "signature": "AssertionError: expected verdict refused"
+    }
+  ]
+}

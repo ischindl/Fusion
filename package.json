@@ -68,6 +68,7 @@
     "test": "node scripts/test-changed.mjs",
     "verify:fast": "node scripts/verify-fast.mjs",
     "test:scripts": "node scripts/run-script-tests.mjs",
+    "suite:baseline": "node scripts/suite-baseline.mjs",
     "test:vitest-collection-guard": "node scripts/lib/vitest-collection-guard.mjs",
     "test:workflow-release-check": "node scripts/workflow-reliability-release-check.mjs",
     "fn:cache-stats": "node scripts/cache-stats.mjs",
