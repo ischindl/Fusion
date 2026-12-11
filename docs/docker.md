@@ -317,3 +317,26 @@ listener kept serving the host's `4040`.
 - `git` must be available in the container runtime. The mounted project volume must preserve `.git` metadata and repository history for worktree operations; Fusion initializes missing repositories during project registration.
 - The root `Dockerfile` installs with `pnpm install --frozen-lockfile` before copying full source, so every current workspace package/plugin manifest selected by `pnpm-workspace.yaml` must be covered by a builder-stage `COPY` before that install. Keep the manifest-only dependency-cache layer; the runner's intentionally filtered production install does not provide builder coverage.
 - `scripts/__tests__/dockerfile-workspace-manifests.test.mjs` expands the current workspace entries and rejects missing or duplicate builder pre-install COPY sources. Run it with `pnpm test:scripts -- scripts/__tests__/dockerfile-workspace-manifests.test.mjs` whenever workspace membership or Docker manifest copies change.
+
+## Upgrade a registry-managed node
+
+Remote compute nodes (e.g. a `workhorse` node managed by compose on the node machine) can be upgraded
+through the internal Docker registry instead of rebuilding on the node. The pattern, demonstrated by
+RUFU-1425:
+
+1. Resolve the newest `main` tip across the configured non-GitHub remotes and record the chosen sha.
+2. On the build host, build the root `Dockerfile` at that exact commit and tag it immutably:
+   `docker build -t registry.docker.dv.int.dsnet/fusion:main-<YYYYMMDD>-<shortsha> .` — never a moving
+   `latest` tag, so rollback is unambiguous.
+3. `docker push` the tag and record the digest. On `401`/`denied`, fix registry login first; never invent
+   credentials around it.
+4. On the node: `docker pull` the same tag and verify the pulled digest equals the pushed digest
+   (`docker image inspect --format '{{index .RepoDigests 0}}'`).
+5. Back up the node's compose file, then change ONLY the `image:` line to the exact new tag. Back up before
+   every edit; keep previous `.bak-*` files and the previous image on the box — they are the rollback path.
+6. `docker compose up -d`, then verify with measurements: the container's image id equals the pulled image
+   id, `/api/health` returns `ok` with `database.healthy: true`, and the log tail is a clean boot.
+
+Rollback caveat: the new image applies any pending schema migrations to the node's own embedded database
+volume on first boot, so rolling back to the old image is only safe while no forward-only migration has
+been applied. Re-point the compose `image:` line at the old reference and `docker compose up -d` again.
