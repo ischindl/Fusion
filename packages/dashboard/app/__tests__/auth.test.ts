@@ -298,3 +298,164 @@ describe("installAuthFetch", () => {
     expect(new Headers(fetchSpy.mock.calls[0]?.[1]?.headers).get("Authorization")).toBe("Bearer daemon-token");
   });
 });
+
+/*
+FNXC:AuthTokenRecovery 2026-12-11-23:24:
+Cold-start regression suite for the recovery-latch resolution seam. Measured defect (2026-12-11,
+headless Chrome, fresh profile, valid ?token= URL): a boot 401 latched the blocking recovery wall
+and no later authenticated success ever cleared it, so the wall outlived the failure while the
+session was fully authenticated. The invariant these tests pin: the wall closes exactly when a
+token-bearing same-origin /api/* response is ok — never on a token-less public success, never on
+a cross-origin response — and re-arms on the next protected 401.
+*/
+describe("recovery latch resolution (cold-start race)", () => {
+  const daemonAuth401 = () =>
+    new Response(
+      JSON.stringify({ error: "Unauthorized", message: "Valid bearer token required" }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    );
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState({}, "/", "/");
+    window.fetch = vi.fn();
+    delete (window as Window & { __fnAuthFetchInstalled?: boolean }).__fnAuthFetchInstalled;
+  });
+
+  it("clears a latched failure and announces resolution on a token-bearing authenticated success", async () => {
+    window.localStorage.setItem("fn.authToken", "daemon-token");
+    let calls = 0;
+    window.fetch = vi.fn(async () => {
+      calls += 1;
+      return calls === 1 ? daemonAuth401() : new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as unknown as typeof window.fetch;
+
+    const {
+      installAuthFetch,
+      hasDaemonAuthFailure,
+      AUTH_TOKEN_RECOVERY_REQUIRED_EVENT,
+      AUTH_TOKEN_RECOVERY_RESOLVED_EVENT,
+    } = await loadAuthModule();
+    installAuthFetch();
+
+    const required = vi.fn();
+    const resolved = vi.fn();
+    window.addEventListener(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, required);
+    window.addEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
+
+    await fetch("/api/tasks");
+    await vi.waitFor(() => {
+      expect(required).toHaveBeenCalledTimes(1);
+      expect(hasDaemonAuthFailure()).toBe(true);
+    });
+
+    await fetch("/api/tasks?page=2");
+    // The clear runs synchronously inside the patched fetch's then-chain, so the
+    // awaited fetch resolving is already the proof the latch is retired.
+    expect(hasDaemonAuthFailure()).toBe(false);
+    expect(resolved).toHaveBeenCalledTimes(1);
+
+    window.removeEventListener(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, required);
+    window.removeEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
+  });
+
+  it("does not clear the latch on a token-less public success (bare start stays walled)", async () => {
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return url.includes("/api/health")
+        ? new Response(JSON.stringify({ status: "ok" }), { status: 200 })
+        : daemonAuth401();
+    }) as unknown as typeof window.fetch;
+    window.fetch = fetchSpy;
+
+    const {
+      installAuthFetch,
+      hasDaemonAuthFailure,
+      AUTH_TOKEN_RECOVERY_REQUIRED_EVENT,
+      AUTH_TOKEN_RECOVERY_RESOLVED_EVENT,
+    } = await loadAuthModule();
+    installAuthFetch();
+
+    const required = vi.fn();
+    const resolved = vi.fn();
+    window.addEventListener(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, required);
+    window.addEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
+
+    await fetch("/api/tasks");
+    await vi.waitFor(() => {
+      expect(required).toHaveBeenCalledTimes(1);
+    });
+
+    await fetch("/api/health");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(hasDaemonAuthFailure()).toBe(true);
+    expect(resolved).not.toHaveBeenCalled();
+
+    window.removeEventListener(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, required);
+    window.removeEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
+  });
+
+  it("does not clear the latch on a cross-origin success", async () => {
+    window.localStorage.setItem("fn.authToken", "daemon-token");
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return url.startsWith("https://example.com")
+        ? new Response(JSON.stringify({ ok: true }), { status: 200 })
+        : daemonAuth401();
+    }) as unknown as typeof window.fetch;
+    window.fetch = fetchSpy;
+
+    const { installAuthFetch, hasDaemonAuthFailure } = await loadAuthModule();
+    installAuthFetch();
+
+    await fetch("/api/tasks");
+    await vi.waitFor(() => {
+      expect(hasDaemonAuthFailure()).toBe(true);
+    });
+
+    await fetch("https://example.com/api/tasks");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(hasDaemonAuthFailure()).toBe(true);
+  });
+
+  it("re-arms the recovery signal after a resolved latch meets a fresh protected 401", async () => {
+    window.localStorage.setItem("fn.authToken", "daemon-token");
+    let calls = 0;
+    window.fetch = vi.fn(async () => {
+      calls += 1;
+      if (calls === 2) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return daemonAuth401();
+    }) as unknown as typeof window.fetch;
+
+    const {
+      installAuthFetch,
+      hasDaemonAuthFailure,
+      AUTH_TOKEN_RECOVERY_REQUIRED_EVENT,
+      AUTH_TOKEN_RECOVERY_RESOLVED_EVENT,
+    } = await loadAuthModule();
+    installAuthFetch();
+
+    const required = vi.fn();
+    const resolved = vi.fn();
+    window.addEventListener(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, required);
+    window.addEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
+
+    await fetch("/api/tasks"); // 401 → latch
+    await vi.waitFor(() => {
+      expect(required).toHaveBeenCalledTimes(1);
+    });
+
+    await fetch("/api/tasks?p=2"); // 200 → resolve
+    expect(hasDaemonAuthFailure()).toBe(false);
+    expect(resolved).toHaveBeenCalledTimes(1);
+
+    await fetch("/api/tasks?p=3"); // 401 → re-latch
+    await vi.waitFor(() => {
+      expect(required).toHaveBeenCalledTimes(2);
+      expect(hasDaemonAuthFailure()).toBe(true);
+    });
+
+    window.removeEventListener(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, required);
+    window.removeEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
+  });
+});

@@ -38,6 +38,12 @@ let daemonAuthFailureSignaled = false;
  * indicating the current browser token is missing/invalid and user recovery is required.
  */
 export const AUTH_TOKEN_RECOVERY_REQUIRED_EVENT = "fn:auth-token-recovery-required";
+/**
+ * Browser event fired when a token-bearing authenticated success retires a
+ * previously latched daemon-auth failure, so the recovery wall closes itself
+ * instead of waiting for an operator action on the wall.
+ */
+export const AUTH_TOKEN_RECOVERY_RESOLVED_EVENT = "fn:auth-token-recovery-resolved";
 export const OAUTH_RELOGIN_SUCCESS_EVENT = "fusion:oauth-relogin-success";
 
 interface DaemonUnauthorizedPayload {
@@ -227,6 +233,32 @@ function emitDaemonAuthRecoverySignal(): void {
   window.dispatchEvent(new CustomEvent(AUTH_TOKEN_RECOVERY_REQUIRED_EVENT));
 }
 
+/*
+FNXC:AuthTokenRecovery 2026-12-11-23:24:
+A latched recovery failure is only trustworthy until the session proves itself healthy.
+Measured cold-start race (2026-12-11, headless Chrome on a fresh profile + a valid ?token=
+URL): a boot probe 401s before (or without) the captured bearer attached, the one-shot latch
+opens the blocking recovery wall, and every subsequent authenticated /api/* call returns 200
+— yet nothing ever cleared the latch, so the wall outlived the failure it announced while the
+session was fully authenticated (in-page fetches to /api/nodes and /api/settings/global: 200).
+setAuthToken/clearAuthToken clear the latch, but both are operator actions ON the wall itself;
+the automatic repair is this seam: a same-origin /api/* response that we attached the bearer to
+and that came back ok is proof the session authenticates, so clear the latch and announce
+resolution. The `token` leg is what keeps a bare start honest — with no token at all, a public
+2xx (e.g. /api/health) cannot lift the wall — and a genuinely stale token re-latches on its next
+protected 401, so a false close self-heals instead of persisting.
+*/
+function clearDaemonAuthFailure(): void {
+  if (!daemonAuthFailureSignaled) {
+    return;
+  }
+
+  daemonAuthFailureSignaled = false;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT));
+  }
+}
+
 async function detectDaemonAuthFailure(response: Response): Promise<void> {
   if (response.status !== 401) {
     return;
@@ -295,7 +327,13 @@ export function installAuthFetch(): void {
     }
 
     return originalFetch(input, { ...init, headers }).then((response) => {
-      void detectDaemonAuthFailure(response);
+      if (token && response.ok) {
+        // FNXC:AuthTokenRecovery 2026-12-11-23:24: an authenticated ok response
+        // retires a stale recovery latch (cold-start race); see clearDaemonAuthFailure.
+        clearDaemonAuthFailure();
+      } else {
+        void detectDaemonAuthFailure(response);
+      }
       return response;
     });
   };
