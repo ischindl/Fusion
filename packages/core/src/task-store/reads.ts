@@ -790,6 +790,44 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
       } catch (err) {
         storeLog.warn(`[task-detail] failed to read PROMPT.md for ${id}: ${err instanceof Error ? err.message : String(err)}`);
       }
+      /*
+      FNXC:SpecRenderFallback 2026-12-11-03:14 (RUFU-1422):
+      An approved plan must never render as "(not yet specified)" while the authoritative `plan`
+      task document still holds it. RUFU-367 (2026-12-10): the plan-review gate had passed,
+      7 steps were persisted, and the `plan` document (rev 7) carried the full plan, yet two
+      independent `fn_task_show` reads rendered the placeholder — the on-disk PROMPT.md was
+      transiently ABSENT (measured flapping present/absent across planning passes; the engine
+      journal shows no read failure and no product deletion for the card), and this hydration
+      degraded to "" with no fallback. All three agent render sites then printed
+      `task.prompt || "(not yet specified)"`, contradicting the same card's own gate and step rows.
+      Triage already treats the `plan` document as the authoritative fallback when PROMPT.md is
+      absent (triage.ts re-planning path), and `mirrorPlanToProjectDb` mirrors the authoritative
+      plan under the `plan` document key (engine PLAN_DOCUMENT_KEY = "plan"; core cannot import
+      engine, so the literal is repeated here deliberately).
+
+      Invariant: when the on-disk file yields NO usable content (absent, empty/whitespace, or the
+      read threw), and a non-empty `plan` document exists, the detail read returns the document
+      content. The file, when present and non-empty, always wins — a bootstrap stub is a
+      deliberate non-empty "unplanned" signal and file-based planning consumers
+      (`isBootstrapPromptStub`, `parseStepsFromPrompt`, triage todo-discovery) keep reading the
+      FILE directly and are untouched. Best-effort preserved: a failing document read degrades to
+      "" and never throws — `getTask` is the shared per-task API load and must not 500.
+      A card with no file and no document still reads "" (the placeholder stays truthful).
+      */
+      if (prompt.trim().length === 0) {
+        try {
+          // Duck-typed like every other consumer of this surface: engine mocks may not carry the method.
+          if (typeof store.getTaskDocument === "function") {
+            const planDocument = await store.getTaskDocument(id, "plan");
+            if (typeof planDocument?.content === "string" && planDocument.content.trim().length > 0) {
+              prompt = planDocument.content;
+            }
+          }
+        } catch (err) {
+          // Same resilience contract as the file read: degrade, never reject the detail load.
+          storeLog.warn(`[task-detail] failed to read the plan task document for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
       return { ...task, prompt };
 });
   }

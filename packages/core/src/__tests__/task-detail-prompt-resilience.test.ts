@@ -118,6 +118,165 @@ pgDescribe("getTask PROMPT.md read resilience (task-write-API 500 regression)", 
   });
 });
 
+/*
+FNXC:SpecRenderFallback 2026-12-11-03:14 (RUFU-1422):
+Symptom verification for the RUFU-367 incident: two independent `fn_task_show` reads rendered
+`PROMPT.md: (not yet specified)` while the plan-review gate had passed, 7 steps were persisted, and
+the authoritative `plan` task document (rev 7) carried the approved plan. The lying surface was
+`getTaskImpl`'s prompt hydration: on a transiently file-less read it degraded `prompt` to "" with no
+fallback to the `plan` document, and all three render sites then printed the placeholder.
+
+Original symptom: approved plan rendered as "(not yet specified)".
+Exact reproduction: file ABSENT (the state two independent Plan Review passes measured on the
+evidence folder) or unreadable (EISDIR-directory trick below), `plan` document present, then
+`getTask` — the pre-fix observable is `prompt === ""`.
+Assertion it is gone: `getTask(...).prompt` carries the approved plan text, never "", in every
+file-less/unusable-file state; the file, when present and non-empty, always wins; a document read
+that throws degrades to "" and never rejects; no file and no document stays "" (placeholder
+truthful). The bootstrap-stub control pins that a deliberate non-empty stub is still a file signal
+and is not replaced by a document.
+*/
+pgDescribe("spec-render fallback: an approved plan never renders as (not yet specified) (RUFU-1422)", () => {
+  let harness: PgTestHarness | null = null;
+
+  async function makeHarness(): Promise<PgTestHarness> {
+    harness = await createTaskStoreForTest({ prefix: "fusion_spec_render_fallback" });
+    return harness;
+  }
+
+  async function teardown(): Promise<void> {
+    if (harness) {
+      await harness.teardown();
+      harness = null;
+    }
+  }
+
+  const PLAN_BODY = "# Task: RUFU-T - Approved plan\n\n## Mission\n\nThe full approved plan body.\n";
+
+  function promptPathFor(h: PgTestHarness, taskId: string): string {
+    return join(h.rootDir, ".fusion", "tasks", taskId, "PROMPT.md");
+  }
+
+  it("(a) file ABSENT + plan document present -> getTask returns the document content", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ description: "file-less approved plan" });
+      rmSync(promptPathFor(h, task.id), { force: true });
+      await store.upsertTaskDocument(task.id, { key: "plan", content: PLAN_BODY, author: "agent" });
+
+      const detail = await store.getTask(task.id);
+      expect(detail.prompt).toBe(PLAN_BODY);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("(b) file unreadable (EISDIR) + plan document present -> document content", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ description: "unreadable spec file" });
+      const promptPath = promptPathFor(h, task.id);
+      rmSync(promptPath, { force: true });
+      mkdirSync(promptPath, { recursive: true }); // readFile now raises EISDIR
+      await store.upsertTaskDocument(task.id, { key: "plan", content: PLAN_BODY, author: "agent" });
+
+      const detail = await store.getTask(task.id);
+      expect(detail.prompt).toBe(PLAN_BODY);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("(c) file absent + no plan document -> prompt stays empty (placeholder truthful)", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ description: "genuinely unplanned" });
+      rmSync(promptPathFor(h, task.id), { force: true });
+
+      const detail = await store.getTask(task.id);
+      expect(detail.prompt).toBe("");
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("(d) full file + plan document present -> file bytes win", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ description: "file is authoritative" });
+      const promptPath = promptPathFor(h, task.id);
+      const FILE_BODY = "# Task: RUFU-T - File spec\n\nFile wins over the document.\n";
+      await writeFile(promptPath, FILE_BODY, "utf-8");
+      await store.upsertTaskDocument(task.id, { key: "plan", content: PLAN_BODY, author: "agent" });
+
+      const detail = await store.getTask(task.id);
+      expect(detail.prompt).toBe(FILE_BODY);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("(e) document read throws -> prompt degrades to empty and getTask never rejects", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ description: "hostile document store" });
+      rmSync(promptPathFor(h, task.id), { force: true });
+      const original = store.getTaskDocument;
+      (store as unknown as { getTaskDocument: unknown }).getTaskDocument = async () => {
+        throw new Error("simulated document-store outage");
+      };
+      try {
+        // The 500-resilience contract: a failing document read must not reject the detail load.
+        await expect(store.getTask(task.id)).resolves.toMatchObject({ id: task.id });
+        const detail = await store.getTask(task.id);
+        expect(detail.prompt).toBe("");
+      } finally {
+        (store as unknown as { getTaskDocument: unknown }).getTaskDocument = original;
+      }
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("(f) file present but whitespace-only + plan document present -> document content", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ description: "empty spec file" });
+      await writeFile(promptPathFor(h, task.id), "   \n\n", "utf-8");
+      await store.upsertTaskDocument(task.id, { key: "plan", content: PLAN_BODY, author: "agent" });
+
+      const detail = await store.getTask(task.id);
+      expect(detail.prompt).toBe(PLAN_BODY);
+    } finally {
+      await teardown();
+    }
+  });
+
+  it("control: a non-empty bootstrap stub file beats the document (stub is a deliberate unplanned signal)", async () => {
+    const h = await makeHarness();
+    try {
+      const store = h.store;
+      const task = await store.createTask({ title: "Fresh idea", description: "First intake text." });
+      const stub = await readFile(promptPathFor(h, task.id), "utf-8");
+      expect(stub).toBe(buildBootstrapPrompt(task.id, "Fresh idea", "First intake text."));
+      await store.upsertTaskDocument(task.id, { key: "plan", content: PLAN_BODY, author: "agent" });
+
+      const detail = await store.getTask(task.id);
+      // The file-based planning consumers (isBootstrapPromptStub, triage todo-discovery) read the
+      // FILE directly; getTask must not mask the stub with the document either.
+      expect(detail.prompt).toBe(stub);
+    } finally {
+      await teardown();
+    }
+  });
+});
+
 // Keep `describe` referenced so the import is not flagged as unused if the
 // pgDescribe.skip path is taken in CI (no PG available).
 void describe;

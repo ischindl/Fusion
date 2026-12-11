@@ -255,3 +255,47 @@ describe("fn_task_show canonical gate/merge evidence (RUFU-606)", () => {
     expect(text).toContain("supersededReason=respecify");
   });
 });
+
+/*
+FNXC:SpecRenderFallback 2026-12-11-03:14 (RUFU-1422):
+Renderer-surface assertion for the planning-board `fn_task_show`, the third render site printing
+`task.prompt || "(not yet specified)"`. The hydration fallback lives in core's `getTaskImpl` (proven
+end-to-end in the core pg harness); this pins this surface's half of the invariant: a
+fallback-hydrated approved plan renders its body, and the placeholder stays reachable only in the
+genuinely-unplanned state.
+*/
+describe("planning-board fn_task_show renders a fallback-hydrated approved plan (RUFU-1422)", () => {
+  function boardCard(overrides: Partial<Task> = {}): Task {
+    return {
+      id: "RUFU-T",
+      description: "Spec-render fallback surface check",
+      column: "todo",
+      dependencies: [],
+      prompt: "",
+      enabledWorkflowSteps: ["plan-review"],
+      workflowStepResults: [],
+      ...overrides,
+    } as Task;
+  }
+
+  async function showBoardText(task: Task): Promise<string> {
+    const store = createStoreMock({ getTask: vi.fn(async () => task) as TaskStore["getTask"] });
+    const result = await createPlanningBoardTools(store)
+      .find((tool) => tool.name === "fn_task_show")!
+      .execute("c-render", { id: task.id });
+    return result.content[0]?.text ?? "";
+  }
+
+  it("prints the plan body recovered from the plan document, never the placeholder", async () => {
+    const text = await showBoardText(boardCard({
+      prompt: "# Task: RUFU-T - Approved plan\n\nThe full approved plan body.\n",
+    }));
+    expect(text).toContain("The full approved plan body.");
+    expect(text).not.toContain("(not yet specified)");
+  });
+
+  it("negative control: a genuinely unplanned card (empty prompt) still prints the placeholder", async () => {
+    const text = await showBoardText(boardCard());
+    expect(text).toContain("(not yet specified)");
+  });
+});

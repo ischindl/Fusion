@@ -1242,3 +1242,19 @@ bullets are unchanged.
 - **Why recorded rather than quarantined:** quarantine is file-level and would evict the two sibling cases that pin the essential-segment walk and the cursor-rotation arithmetic (the whole RUFU-1232 invariant), over a `Date.now()` resolution race in one case. No timeout widened, no retry added, no assertion relaxed or deleted, no `.skip`.
 - **Not in the merge gate:** the file is absent from the `engine-core` include allow-list in `packages/engine/vitest.config.ts`, so `pnpm test:gate` is unaffected.
 - **What a second sighting should do:** make the budget deterministically spent before the loop starts — e.g. `vi.spyOn(Date, "now")` returning a fixed clock that jumps past `batchBudgetMs` after `batchStartedAt`, or a first rotating step whose `fn` itself advances the fake clock — keeping the count-of-calls assertions intact. Only if it still reproduces after that, add the `scripts/lib/test-quarantine.json` row plus the matching vitest `exclude`.
+
+<!--
+FNXC:FlakeRegister 2026-12-11-18:10 (RUFU-1422):
+First sighting recorded during RUFU-1422 Step 3 verification, in a file the card EXTENDED (not
+authored) - the new spec-render fallback cases and the pre-existing resilience cases share one pg
+harness. The single red run carried no captured assertion message (the summary reporter frame was
+not retained), so the exact assertion is recorded as unconfirmed rather than invented.
+-->
+
+## Entry: task-detail-prompt-resilience EISDIR-case single red under load (first sighting)
+
+- **File:** `packages/core/src/__tests__/task-detail-prompt-resilience.test.ts` (11 cases; 1 red, 10 green)
+- **Exact case:** the error frame points at `getTask PROMPT.md read resilience (task-write-API 500 regression) > returns the task detail (and mutations still work) when PROMPT.md cannot be read` (around `:50`); the assertion message itself was NOT captured (the failing invocation piped through `tail`), so this is recorded with the frame evidence only.
+- **Observed tree/SHA:** RUFU-1422 worktree at `6c81814923`, observed 2026-12-11 ~18:05 local: one invocation reported `Tests 1 failed | 10 passed (11)`; the immediately following identical invocation (18:06) reported `11 passed (11)`, and an earlier package-scoped run at 17:5x also exited 0. Same bytes both ways - non-deterministic, load-correlated (two other verification runs had just finished on the host).
+- **Why recorded rather than quarantined:** first sighting; the file holds 11 cases including the RUFU-1422 symptom-verification suite, and file-level quarantine would evict all of them over one unconfirmed red. No timeout widened, no retry added, no assertion relaxed or deleted, no `.skip`.
+- **What a second sighting should do:** capture the full failure output first (`--reporter=verbose` or no `tail` filter) before touching anything; if it reproduces, attribute it to the shared pg harness (two `describe` blocks each build and tear down their own harness in one file) rather than to either case's assertions.

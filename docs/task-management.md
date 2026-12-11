@@ -906,6 +906,15 @@ After planning, each task gets a structured `PROMPT.md` with sections like:
 
 This file is the contract for execution and review.
 
+### Task-detail prompt hydration (RUFU-1422)
+
+The per-task detail read (`getTask`, `packages/core/src/task-store/reads.ts`) hydrates `task.prompt` from the on-disk `PROMPT.md` and degrades to an empty string on any file-read failure (absent, unreadable, empty) — the detail load must never 500. Since RUFU-1422 the degradation is no longer the last word: when the file yields **no usable content**, the read falls back to the authoritative `plan` task document and returns its content instead, because an approved plan (passed plan-review gate, persisted steps, `plan` document) must never render as "(not yet specified)" at the agent show surfaces — the RUFU-367 incident. Precedence and limits, pinned by `packages/core/src/__tests__/task-detail-prompt-resilience.test.ts`:
+
+- The file, when present and non-empty, always wins — a bootstrap stub is a deliberate non-empty "unplanned" signal and is never replaced by a document.
+- A failing document read degrades to `""` like a failing file read; `getTask` never rejects.
+- No file and no document keeps `""` — the placeholder stays truthful for genuinely unplanned cards.
+- File-based planning consumers (`isBootstrapPromptStub`, `parseStepsFromPrompt`, triage todo-discovery) keep reading the FILE directly and are untouched by the fallback; the fallback lives strictly in the `getTask` enrichment read.
+
 ## Task Comments vs Steering Comments
 
 - **Task comments** (`fn task comment`) are general collaboration notes.
