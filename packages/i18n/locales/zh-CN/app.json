@@ -8951,7 +8951,12 @@
     "queued": "已排队",
     "daysAgo_one": "",
     "running": "运行中",
-    "overlapQueue": "重叠队列"
+    "overlapQueue": "重叠队列",
+    "buildIdentityTitle": "",
+    "buildUnknown": "",
+    "engineModeEmbedded": "",
+    "engineModeExternal": "",
+    "engineModeNone": ""
   },
   "commandCenter": {
     "area": {

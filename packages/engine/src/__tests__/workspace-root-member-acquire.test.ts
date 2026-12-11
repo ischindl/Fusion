@@ -104,10 +104,15 @@ async function createRootRepoFixture(taskId: string, member: string) {
 
 describeIfGit("acquireWorkspaceRepoWorktree — a member that is the workspace root repository", { timeout: 60_000 }, () => {
   let fixture: Awaited<ReturnType<typeof createRootRepoFixture>> | undefined;
+  let extraDirs: string[] = [];
 
   afterEach(() => {
     fixture?.cleanup();
     fixture = undefined;
+    for (const dir of extraDirs) {
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best-effort temp cleanup */ }
+    }
+    extraDirs = [];
   });
 
   it("classifies a plain directory inside the root repository as the root repository, and a real repository as its own", async () => {
@@ -200,5 +205,44 @@ describeIfGit("acquireWorkspaceRepoWorktree — a member that is the workspace r
     // The root-member rewrite never fires for a healthy member.
     expect(logs.some((line) => line.includes("is the workspace root repository"))).toBe(false);
     expect(readFileSync(join(result.worktreePath, "README.md"), "utf8")).toContain("# sub");
+  });
+
+  /*
+  FNXC:WorkspaceRootMember 2026-12-10-23:40 (RUFU-568):
+  The saneca shapes the toplevel-only probe could not see: a REAL submodule keeps its own registry
+  (member-repository) once initialized, and resolves THROUGH the parent (workspace-root-repository
+  with the root's common-dir) when it is not. Both must stay classifiable before acquisition may
+  repoint a member claim instead of refusing.
+  */
+  it("classifies an initialized submodule as member-repository and an uninitialized one as resolving through the parent", async () => {
+    fixture = await createRootRepoFixture("FN-9103", "saneca");
+    // A local source repository for the submodule; the file protocol needs an explicit allow.
+    const sourceDir = await mkdtemp(join(tmpdir(), "fusion-sub-source-"));
+    extraDirs.push(sourceDir);
+    git(sourceDir, "git init -b main");
+    git(sourceDir, "git config user.email test@example.com");
+    git(sourceDir, "git config user.name Test");
+    writeFileSync(join(sourceDir, "FILE.md"), "# sub source\n", "utf8");
+    git(sourceDir, "git add FILE.md && git commit -m 'seed sub source'");
+
+    git(fixture.rootDir, `git -c protocol.file.allow=always submodule add ${JSON.stringify(sourceDir)} submod`);
+    git(fixture.rootDir, "git add .gitmodules && git commit -m 'register submodule'");
+    const submodDir = join(fixture.rootDir, "submod");
+
+    // Initialized: own toplevel inside the root, its own common-dir, NOT the root's.
+    const initialized = await resolveWorkspaceRootMembership(submodDir, fixture.rootDir);
+    expect(initialized).toMatchObject({ kind: "member-repository", sharesRootCommonDir: false });
+    if (initialized.kind !== "member-repository") throw new Error("expected member-repository");
+    expect(await realpath(initialized.toplevel)).toBe(await realpath(submodDir));
+    expect(initialized.gitCommonDir).toBeDefined();
+    const rootCommonDir = git(fixture.rootDir, "git rev-parse --path-format=absolute --git-common-dir");
+    expect(await realpath(initialized.gitCommonDir!)).not.toBe(await realpath(rootCommonDir));
+
+    // Uninitialized: the member directory resolves through the parent, so its common-dir IS the root's.
+    git(fixture.rootDir, "git submodule deinit -f submod");
+    rmSync(submodDir, { recursive: true, force: true });
+    mkdirSync(submodDir, { recursive: true });
+    const uninitialized = await resolveWorkspaceRootMembership(submodDir, fixture.rootDir);
+    expect(uninitialized).toMatchObject({ kind: "workspace-root-repository", sharesRootCommonDir: true });
   });
 });

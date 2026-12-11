@@ -8951,7 +8951,12 @@
     "queued": "대기 중",
     "daysAgo_one": "",
     "running": "실행 중",
-    "overlapQueue": "중복 대기열"
+    "overlapQueue": "중복 대기열",
+    "buildIdentityTitle": "",
+    "buildUnknown": "",
+    "engineModeEmbedded": "",
+    "engineModeExternal": "",
+    "engineModeNone": ""
   },
   "commandCenter": {
     "area": {

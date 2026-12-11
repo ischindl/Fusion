@@ -2043,8 +2043,16 @@ the operator, so the run-audit row must stay ids/outcomes-only and never echo th
 <!--
 FNXC:WorkspaceRootMember 2026-09-28-08:41 (RUFU-390): documents the reuse event emitted when a
 configured workspace member resolves to the workspace root repository.
+
+FNXC:WorkspaceRootMember 2026-12-11-09:37 (RUFU-568): the same reuse event gained a second fixed outcome value.
+A workspace member that is a git submodule of the root (its own repository/toplevel) or that shares the
+root's git common-dir because the submodule is not initialized in the task worktree falls through the
+toplevel-only probe to `git worktree add`, which refuses when the task branch is already registered live
+at the primary checkout's submodule path. The member-claim arm now repoints the persisted workspace
+worktree entry at the live holder instead, and reports that reuse with `outcome: "reused-member-claim"`;
+the root arm keeps `reused-registered-worktree`. Both arms share the same metadata contract.
 -->
-`worktree:workspace-root-member-reused` records one workspace acquisition in which the configured member directory resolved to the workspace root repository (git walked up from `<root>/<member>` to `<root>`), so the member entry was repointed at the registered worktree that already holds the task branch instead of creating a second worktree of the same repository and branch. Metadata is ids and a fixed outcome only (`taskId`, `repoRelPath`, `outcome`); the reused path and branch name live on the task row and the task log, never in this row. The emit uses the FN-9175 bounded seam, so telemetry cannot alter or delay the acquisition.
+`worktree:workspace-root-member-reused` records one workspace acquisition in which the configured member directory resolved to the workspace root repository (git walked up from `<root>/<member>` to `<root>`), or resolved to a submodule member (own repository/toplevel, or sharing the root's git common-dir because the submodule is uninitialized in the task worktree) whose task branch was already registered live in the member's resolved registry, so the member entry was repointed at the registered worktree that already holds the task branch instead of creating a second worktree of the same repository and branch. Metadata is ids and a fixed outcome only (`taskId`, `repoRelPath`, `outcome`), where `outcome` is `reused-registered-worktree` (the RUFU-390 root arm: the member resolved to the workspace root repository) or `reused-member-claim` (RUFU-568's member-claim arm: a submodule-member or shared-common-dir shape repointed to a live holder at the member's resolved repository); a registered holder whose path no longer exists is never repointed here (dead-registration adoption is a separate recovery's scope). The reused path and branch name live on the task row and the task log, never in this row. The emit uses the FN-9175 bounded seam, so telemetry cannot alter or delay the acquisition.
 
 ### Cross-project handoff
 

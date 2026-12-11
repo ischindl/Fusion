@@ -578,6 +578,13 @@ export function extractAttributedTaskId(subject: string, body: string): string {
 interface TaskAttributionSummary {
   ownCount: number;
   foreignCount: number;
+  /**
+   * FNXC:BranchAttribution 2026-12-10-23:52 (RUFU-568):
+   * Deduped card ids the branch's foreign commits belong to. Additive: the counting basis of
+   * ownCount/foreignCount is unchanged, so the `reclaimable` decision never sees a different
+   * number — only the recommended-action sentence can read this list.
+   */
+  foreignTaskIds: string[];
 }
 
 async function summarizeTaskAttributedCommits(repoDir: string, range: string, taskId: string): Promise<TaskAttributionSummary> {
@@ -587,14 +594,15 @@ async function summarizeTaskAttributedCommits(repoDir: string, range: string, ta
   try {
     output = await runGit(repoDir, `git log --format=%H%x00%s%x00%b ${quoteShellArg(range)}`);
   } catch {
-    return { ownCount: 0, foreignCount: 0 };
+    return { ownCount: 0, foreignCount: 0, foreignTaskIds: [] };
   }
-  if (!output) return { ownCount: 0, foreignCount: 0 };
+  if (!output) return { ownCount: 0, foreignCount: 0, foreignTaskIds: [] };
 
   const normalizedTaskId = taskId.toUpperCase();
   const tokens = output.split("\u0000");
   let ownCount = 0;
   let foreignCount = 0;
+  const foreignTaskIds: string[] = [];
   for (let i = 0; i + 2 < tokens.length; i += 3) {
     const subject = tokens[i + 1] ?? "";
     const body = tokens[i + 2] ?? "";
@@ -605,10 +613,76 @@ async function summarizeTaskAttributedCommits(repoDir: string, range: string, ta
     const attributedTaskId = extractAttributedTaskId(subject, body);
     if (attributedTaskId && attributedTaskId !== normalizedTaskId) {
       foreignCount += 1;
+      if (!foreignTaskIds.includes(attributedTaskId)) foreignTaskIds.push(attributedTaskId);
     }
   }
 
-  return { ownCount, foreignCount };
+  return { ownCount, foreignCount, foreignTaskIds };
+}
+
+/*
+FNXC:BranchAttribution 2026-12-10-23:52 (RUFU-568):
+A collision report must never present a purge as the default remedy for a branch that carries
+real task-attributed work. The saneca SANE-480 evidence: a branch holding 22 task-attributed
+commits (including the requesting card's own safety fix) was reported with the generic
+"discard"-offering tail, and operator-facing surfaces built on that sentence recommended
+purging the only copy of the work. The builder classifies by the commits the branch CARRIES:
+  - own-attributed count > 0 -> name the count and the requesting card id, state preservation
+    is safer; the word "discard" never appears (mixed own+foreign also lists the foreign count
+    and deduped ids);
+  - own == 0 but foreign-attributed > 0 -> name the foreign count and ids, preservation is safer;
+  - zero attribution -> the site's current generic sentence survives BYTE-IDENTICAL, because
+    honest stale-branch cleanup is exactly what the generic wording is for.
+Sites pass their generic sentence as `genericAction`; hoisting the literal into this builder is
+fine, rewording it is not — existing refusal-recognition tests quote those sentences as stored
+park text.
+*/
+interface CollisionAttributionFacts {
+  ownCount: number;
+  foreignCount: number;
+  /** Deduped foreign card ids, empty when unknown (fail-closed attribution). */
+  foreignTaskIds: string[];
+  unattributedCount: number;
+}
+
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+function buildCollisionRecommendedAction(
+  facts: CollisionAttributionFacts,
+  requestingTaskId: string,
+  genericAction: string,
+): string {
+  if (facts.ownCount === 0 && facts.foreignCount === 0) return genericAction;
+  const parts: string[] = [];
+  if (facts.ownCount > 0) {
+    parts.push(`${plural(facts.ownCount, "commit")} attributed to ${requestingTaskId}`);
+  }
+  if (facts.foreignCount > 0) {
+    const idList = facts.foreignTaskIds.length > 0 ? ` (${facts.foreignTaskIds.join(", ")})` : "";
+    parts.push(`${plural(facts.foreignCount, "commit")} attributed to other cards${idList}`);
+  }
+  if (facts.unattributedCount > 0) {
+    parts.push(`${plural(facts.unattributedCount, "commit")} with no card attribution`);
+  }
+  return `This branch carries ${parts.join(" and ")}. Preservation is safer: recovering without destroying this work keeps every listed card's commits intact; inspect the commits before choosing any recovery action.`;
+}
+
+/** Own count for a report: subject-own commits carry the trailer or not — both are the requesting card's. */
+function collisionFactsFromReport(
+  report: BranchAttributionReport,
+): CollisionAttributionFacts {
+  const foreignTaskIds: string[] = [];
+  for (const entry of report.foreign) {
+    if (!foreignTaskIds.includes(entry.foreignTaskId)) foreignTaskIds.push(entry.foreignTaskId);
+  }
+  return {
+    ownCount: report.ownTrailed + report.ownUntrailed.length,
+    foreignCount: report.foreign.length,
+    foreignTaskIds,
+    unattributedCount: report.unattributed.length,
+  };
 }
 
 export interface BranchAttributionReport {
@@ -1430,6 +1504,21 @@ export async function inspectBareBranchCollision(
   const uniqueCommitResult = await listUniqueBranchCommits(input.repoDir, integrationRef, input.branchName);
 
   if (livePath && existsSync(livePath)) {
+    /*
+    FNXC:BranchAttribution 2026-12-10-23:52 (RUFU-568):
+    The live-external throw used to classify every claimed branch by one generic sentence.
+    Attribution now runs over the already-listed unique commits BEFORE the throw; it fails
+    closed to an empty report, so an attribution failure leaves the generic sentence in place.
+    */
+    const liveAttribution = collisionFactsFromReport(
+      await reportBranchAttribution(
+        input.repoDir,
+        input.branchName,
+        uniqueCommitResult.mainRef,
+        input.requestingTaskId,
+        uniqueCommitResult.commits.map((commit) => commit.sha),
+      ),
+    );
     return {
       kind: "live-foreign",
       tipSha,
@@ -1440,7 +1529,11 @@ export async function inspectBareBranchCollision(
         existingTipSha: tipSha,
         strandedCommits: uniqueCommitResult.commits,
         startPoint: uniqueCommitResult.mainRef,
-        recommendedAction: "Inspect the live conflicting worktree before retrying.",
+        recommendedAction: buildCollisionRecommendedAction(
+          liveAttribution,
+          input.requestingTaskId,
+          "Inspect the live conflicting worktree before retrying.",
+        ),
       }),
     };
   }
@@ -1522,7 +1615,11 @@ export async function inspectBareBranchCollision(
       existingTipSha: tipSha,
       strandedCommits: uniqueCommitResult.commits,
       startPoint: uniqueCommitResult.mainRef,
-      recommendedAction: "Preserve this unregistered branch and inspect its foreign or unattributed commits before retrying.",
+      recommendedAction: buildCollisionRecommendedAction(
+        collisionFactsFromReport(attribution),
+        input.requestingTaskId,
+        "Preserve this unregistered branch and inspect its foreign or unattributed commits before retrying.",
+      ),
       collisionKind: "foreign-unmerged",
     }),
   };
@@ -1674,7 +1771,18 @@ export async function inspectBranchConflict(
       existingTipSha,
       strandedCommits: uniqueCommitResult.commits,
       startPoint: uniqueCommitResult.mainRef,
-      recommendedAction: "Inspect/reclaim or discard the conflicting local branch/worktree with git tooling before retrying.",
+      recommendedAction: buildCollisionRecommendedAction(
+        {
+          ownCount: attribution.ownCount,
+          foreignCount: attribution.foreignCount,
+          foreignTaskIds: attribution.foreignTaskIds,
+          // summarizeTaskAttributedCommits does not count unattributed commits; absence is
+          // honest here — the sentence only names what attribution actually proved.
+          unattributedCount: 0,
+        },
+        input.requestingTaskId,
+        "Inspect/reclaim or discard the conflicting local branch/worktree with git tooling before retrying.",
+      ),
     }),
   };
 }

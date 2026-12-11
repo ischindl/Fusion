@@ -2166,7 +2166,14 @@ export async function acquireWorkspaceRepoWorktree(
       When NOTHING holds the branch the ordinary creation path below runs untouched, and every member
       that is its own repository takes neither branch — byte-identical to today.
       */
-      if ((await resolveWorkspaceRootMembership(repoAbsPath, workspaceRootDir)).kind === "workspace-root-repository") {
+      /*
+      FNXC:WorkspaceRootMember 2026-12-10-23:50 (RUFU-568):
+      The membership probe is now awaited once and shared by both reuse arms below: the RUFU-390
+      root arm and the new member-claim arm classify the same member, so one probe keeps them from
+      disagreeing and costs the creation path nothing extra.
+      */
+      const membership = await resolveWorkspaceRootMembership(repoAbsPath, workspaceRootDir);
+      if (membership.kind === "workspace-root-repository") {
         const workingBranch = resolveTaskWorkingBranchWithOrigin(task).branch;
         const holderPath = await findWorktreeHoldingBranch(workspaceRootDir, workingBranch);
         if (holderPath) {
@@ -2193,6 +2200,67 @@ export async function acquireWorkspaceRepoWorktree(
           });
           logger?.warn(
             `${task.id}: workspace member ${repoRelPath} resolves to the workspace root repository; reusing ${holderPath} (${workingBranch})`,
+          );
+          return {
+            worktreePath: holderPath,
+            branch: workingBranch,
+            baseCommitSha: existing?.baseCommitSha,
+            alreadyAcquired: true,
+          };
+        }
+      }
+      /*
+      FNXC:WorkspaceRootMember 2026-12-10-23:50 (RUFU-568):
+      A member that is a submodule (or otherwise carries a gitdir pointer) can hold the task's
+      working branch as a LIVE registered worktree at the primary checkout's submodule path — the
+      saneca SANE-480 evidence shows that claim carrying 22 task-attributed commits. RUFU-390's
+      root arm cannot see it (the member is not the root repository), so `git worktree add` used
+      to refuse with "Branch fusion/<id> is already checked out at <submodule path>" and the
+      refusal framed the lane as unregistered foreign residue. One branch lives in exactly one
+      worktree: ask the member's own resolved registry (the submodule's when initialized, the
+      parent's when the member resolves through it) which live worktree already holds the branch,
+      and repoint the member entry there — an idempotent reuse with no `git worktree add`.
+
+      The existsSync filter is deliberate: a registered path that is gone is RUFU-561's stale-
+      registration adoption case, never repointed here. When this arm declines (no holder, dead
+      path, probe failure) the creation path below runs byte-identical to before.
+      */
+      if (
+        membership.kind === "member-repository" ||
+        (membership.kind === "workspace-root-repository" && membership.sharesRootCommonDir)
+      ) {
+        const workingBranch = resolveTaskWorkingBranchWithOrigin(task).branch;
+        const holderPath = await findWorktreeHoldingBranch(repoAbsPath, workingBranch);
+        if (holderPath && existsSync(holderPath)) {
+          const supersededLanePath =
+            opts.worktreePath ??
+            resolveWorkspaceRepoWorktreePath(
+              resolveWorkspaceTaskWorktreeDir(workspaceRootDir, settings, task.id),
+              repoRelPath,
+            );
+          await store.mergeWorkspaceWorktreeEntry(task.id, repoRelPath, {
+            worktreePath: holderPath,
+            branch: workingBranch,
+          });
+          await safeObserve(async () => {
+            await store.logEntry(
+              task.id,
+              `Workspace member ${repoRelPath} is a member repository whose task branch ${workingBranch} is already claimed by a live worktree (${holderPath}): repointing the member entry from the superseded lane path ${supersededLanePath} instead of refusing acquisition`,
+              undefined,
+              runContext,
+            );
+            await emitBoundedRunAudit(store, {
+              taskId: task.id,
+              agentId: runContext?.agentId ?? "workspace-acquire",
+              runId: runContext?.runId ?? generateSyntheticRunId("workspace-acquire", task.id),
+              domain: "git",
+              mutationType: "worktree:workspace-root-member-reused",
+              target: repoRelPath,
+              metadata: { taskId: task.id, repoRelPath, outcome: "reused-member-claim" },
+            });
+          });
+          logger?.warn(
+            `${task.id}: workspace member ${repoRelPath} holds a live lane claim under a member repository; reusing ${holderPath} (${workingBranch})`,
           );
           return {
             worktreePath: holderPath,

@@ -8951,7 +8951,12 @@
     "queued": "Na fila",
     "daysAgo_one": "{{count}}d atrás",
     "running": "Em execução",
-    "overlapQueue": "Fila de sobreposição"
+    "overlapQueue": "Fila de sobreposição",
+    "buildIdentityTitle": "",
+    "buildUnknown": "",
+    "engineModeEmbedded": "",
+    "engineModeExternal": "",
+    "engineModeNone": ""
   },
   "commandCenter": {
     "area": {

@@ -52,6 +52,7 @@ import { existsSync } from "node:fs";
 import {
   BranchConflictError,
   assertCleanBranchAtBase,
+  inspectBareBranchCollision,
   inspectBranchConflict,
   listUniqueBranchCommits,
   reportBranchAttribution,
@@ -353,7 +354,15 @@ describe("branch-conflicts", () => {
     }
     expect(result.error).toBeInstanceOf(BranchConflictError);
     expect(result.error.message).toContain("1 stranded commit since main");
-    expect(result.error.message).toContain("Inspect/reclaim or discard the conflicting local branch/worktree");
+    /*
+    FNXC:BranchAttribution 2026-12-10-23:52 (RUFU-568):
+    The single stranded commit is attributed to FN-9999 while FN-4068 requests, so the refusal
+    must name the foreign card and state preservation is safer — never offer a purge as the
+    default remedy for a branch that carries real task-attributed work.
+    */
+    expect(result.error.message).toContain("1 commit attributed to other cards (FN-9999)");
+    expect(result.error.message).toContain("Preservation is safer");
+    expect(result.error.message.toLowerCase()).not.toContain("discard");
   });
 
   it("lists zero unique commits when git cherry has no plus entries", async () => {
@@ -518,6 +527,271 @@ describe("branch-conflicts", () => {
       setupLog([]);
       const r = await reportBranchAttribution("/tmp/repo", "fusion/fn-1", "main", "FN-1");
       expect(r).toEqual({ ownTrailed: 0, ownUntrailed: [], foreign: [], unattributed: [] });
+    });
+  });
+
+  /*
+  FNXC:BranchAttribution 2026-12-10-23:52 (RUFU-568):
+  Collision reports must classify by the commits the branch CARRIES: any task-attributed count
+  (own or foreign) produces a preserve-safer sentence naming counts and owning card ids and never
+  the word "discard"; only a branch with zero attribution keeps the site's generic sentence, which
+  must survive byte-identical at each of the three production sites (bare live-external, bare
+  foreign-unmerged, registered live-external). The saneca SANE-480 shape — mixed own + foreign —
+  names own first and still lists the foreign count and deduped ids.
+  */
+  describe("RUFU-568 attribution-aware recommendedAction sentences", () => {
+    const ATTRIBUTION_RECORD_SEP = "\u001e";
+    const ATTRIBUTION_FIELD_SEP = "\u001f";
+
+    function bareCollisionMocks(options: {
+      liveBranchPath: string | null;
+      cherryShas: string[];
+      attributionRecords: string;
+      attributionCommand: string;
+    }): (cmd: string | string[]) => Buffer {
+      return (cmd: string | string[]) => {
+        const command = typeof cmd === "string" ? cmd : cmd[0];
+        if (command === "git worktree prune") return Buffer.from("");
+        if (command === "git worktree list --porcelain") {
+          if (!options.liveBranchPath) return Buffer.from("");
+          return Buffer.from(
+            ["worktree /tmp/existing-wt", "HEAD 2222222", "branch refs/heads/fusion/fn-4068", ""].join("\n"),
+          );
+        }
+        if (command.includes("git rev-parse --verify 'refs/heads/fusion/fn-4068^{commit}'")) {
+          return Buffer.from("abc123def456\n");
+        }
+        if (command.includes("git rev-parse --verify 'fusion/fn-4068^{commit}'")) {
+          return Buffer.from("abc123def456\n");
+        }
+        if (command.includes("git rev-parse --verify 'main^{commit}'")) {
+          return Buffer.from("mainsha\n");
+        }
+        if (command === "git merge-base 'main' 'fusion/fn-4068'") {
+          return Buffer.from("base123\n");
+        }
+        if (command === `git cherry 'main' 'fusion/fn-4068' 'base123'`) {
+          return Buffer.from(options.cherryShas.map((sha) => `+ ${sha}`).join("\n") + "\n");
+        }
+        for (const sha of options.cherryShas) {
+          if (command.includes(`git rev-parse --verify '${sha}^{commit}'`)) return Buffer.from(`${sha}\n`);
+          if (command === `git log -1 --format=%s '${sha}'`) return Buffer.from("some commit\n");
+        }
+        if (command.includes(options.attributionCommand)) {
+          return Buffer.from(options.attributionRecords);
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      };
+    }
+
+    function mixedAttributionRecords(): string {
+      // own: aaa111 (trailer FN-4068); foreign: bbb222 (trailer FN-9999) + ccc333 (trailer FN-9999).
+      return [
+        ["aaa111", "feat(FN-4068): preserve", "Fusion-Task-Id: FN-4068"].join(ATTRIBUTION_FIELD_SEP),
+        ["bbb222", "feat(FN-9999): foreign one", "Fusion-Task-Id: FN-9999"].join(ATTRIBUTION_FIELD_SEP),
+        ["ccc333", "fix(FN-9999): foreign two", "Fusion-Task-Id: FN-9999"].join(ATTRIBUTION_FIELD_SEP),
+      ].join(ATTRIBUTION_RECORD_SEP);
+    }
+
+    const MIXED_CHERRY = ["aaa111", "bbb222", "ccc333"];
+    const NO_WALK_CMD = "git log --no-walk=unsorted";
+
+    it("bare live-external: names the foreign card and never offers a discard", async () => {
+      mockedExecSync.mockImplementation(bareCollisionMocks({
+        liveBranchPath: "/tmp/existing-wt",
+        cherryShas: MIXED_CHERRY,
+        attributionRecords: mixedAttributionRecords(),
+        attributionCommand: NO_WALK_CMD,
+      }));
+
+      const result = await inspectBareBranchCollision({
+        repoDir: "/tmp/repo",
+        branchName: "fusion/fn-4068",
+        conflictingWorktreePath: "/tmp/desired-wt",
+        requestingTaskId: "FN-4068",
+        integrationRef: "main",
+      });
+
+      expect(result.kind).toBe("live-foreign");
+      if (result.kind !== "live-foreign") throw new Error("expected live-foreign");
+      expect(result.error.message).toContain("1 commit attributed to FN-4068");
+      expect(result.error.message).toContain("2 commits attributed to other cards (FN-9999)");
+      expect(result.error.message).toContain("Preservation is safer");
+      expect(result.error.message.toLowerCase()).not.toContain("discard");
+    });
+
+    it("bare live-external: zero attribution keeps the generic sentence byte-identical", async () => {
+      mockedExecSync.mockImplementation(bareCollisionMocks({
+        liveBranchPath: "/tmp/existing-wt",
+        cherryShas: ["aaa111", "bbb222"],
+        attributionRecords:
+          ["aaa111", "chore: housekeeping", ""].join(ATTRIBUTION_FIELD_SEP) +
+          ATTRIBUTION_RECORD_SEP +
+          ["bbb222", "chore: more housekeeping", ""].join(ATTRIBUTION_FIELD_SEP),
+        attributionCommand: NO_WALK_CMD,
+      }));
+
+      const result = await inspectBareBranchCollision({
+        repoDir: "/tmp/repo",
+        branchName: "fusion/fn-4068",
+        conflictingWorktreePath: "/tmp/desired-wt",
+        requestingTaskId: "FN-4068",
+        integrationRef: "main",
+      });
+
+      expect(result.kind).toBe("live-foreign");
+      if (result.kind !== "live-foreign") throw new Error("expected live-foreign");
+      expect(result.error.message).toContain("Inspect the live conflicting worktree before retrying.");
+    });
+
+    it("bare foreign-unmerged: mixed attribution names own and foreign counts, keeps collisionKind", async () => {
+      mockedExecSync.mockImplementation(bareCollisionMocks({
+        liveBranchPath: null,
+        cherryShas: MIXED_CHERRY,
+        attributionRecords: mixedAttributionRecords(),
+        attributionCommand: NO_WALK_CMD,
+      }));
+
+      const result = await inspectBareBranchCollision({
+        repoDir: "/tmp/repo",
+        branchName: "fusion/fn-4068",
+        conflictingWorktreePath: "/tmp/desired-wt",
+        requestingTaskId: "FN-4068",
+        integrationRef: "main",
+      });
+
+      expect(result.kind).toBe("foreign-unmerged");
+      if (result.kind !== "foreign-unmerged") throw new Error("expected foreign-unmerged");
+      expect(result.error.collisionKind).toBe("foreign-unmerged");
+      expect(result.error.message).toContain("1 commit attributed to FN-4068");
+      expect(result.error.message).toContain("2 commits attributed to other cards (FN-9999)");
+      expect(result.error.message).toContain("Preservation is safer");
+      expect(result.error.message.toLowerCase()).not.toContain("discard");
+      // The prefix stays byte-identical and the bare shape names no live checkout.
+      expect(result.error.message.startsWith("Branch fusion/fn-4068 is refused: it is not checked out in any live worktree")).toBe(true);
+    });
+
+    it("bare foreign-unmerged: zero attribution keeps the generic sentence byte-identical", async () => {
+      mockedExecSync.mockImplementation(bareCollisionMocks({
+        liveBranchPath: null,
+        cherryShas: ["aaa111"],
+        attributionRecords: ["aaa111", "chore: housekeeping", ""].join(ATTRIBUTION_FIELD_SEP),
+        attributionCommand: NO_WALK_CMD,
+      }));
+
+      const result = await inspectBareBranchCollision({
+        repoDir: "/tmp/repo",
+        branchName: "fusion/fn-4068",
+        conflictingWorktreePath: "/tmp/desired-wt",
+        requestingTaskId: "FN-4068",
+        integrationRef: "main",
+      });
+
+      expect(result.kind).toBe("foreign-unmerged");
+      if (result.kind !== "foreign-unmerged") throw new Error("expected foreign-unmerged");
+      expect(result.error.message).toContain(
+        "Preserve this unregistered branch and inspect its foreign or unattributed commits before retrying.",
+      );
+    });
+
+    it("registered live-external: zero attribution keeps the generic sentence byte-identical", async () => {
+      mockedExecSync.mockImplementation((cmd: string | string[]) => {
+        const command = typeof cmd === "string" ? cmd : cmd[0];
+        if (command === "git worktree prune") return Buffer.from("");
+        if (command === "git worktree list --porcelain") {
+          return Buffer.from(["worktree /tmp/existing-wt", "HEAD 2222222", "branch refs/heads/fusion/fn-4068", ""].join("\n"));
+        }
+        if (command.includes("git rev-parse --verify 'refs/heads/fusion/fn-4068^{commit}'")) {
+          return Buffer.from("abc123def456\n");
+        }
+        if (command.includes("git rev-parse --verify 'fusion/fn-4068^{commit}'")) {
+          return Buffer.from("abc123def456\n");
+        }
+        if (command.includes("git rev-parse --verify 'main^{commit}'")) {
+          return Buffer.from("mainsha\n");
+        }
+        if (command === "git merge-base 'main' 'fusion/fn-4068'") {
+          return Buffer.from("base123\n");
+        }
+        if (command === "git cherry 'main' 'fusion/fn-4068' 'base123'") {
+          return Buffer.from("+ aaa111\n");
+        }
+        if (command.includes("git rev-parse --verify 'aaa111^{commit}'")) {
+          return Buffer.from("aaa111\n");
+        }
+        if (command === "git log -1 --format=%s 'aaa111'") {
+          return Buffer.from("chore: housekeeping\n");
+        }
+        if (command.includes("git log --format=%H%x00%s%x00%b 'main..fusion/fn-4068'")) {
+          return Buffer.from("aaa111\u0000chore: housekeeping\u0000");
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      });
+
+      const result = await inspectBranchConflict({
+        repoDir: "/tmp/repo",
+        branchName: "fusion/fn-4068",
+        // A DIFFERENT requested path and a different requesting card keep this off the
+        // reclaimable arm (own==0 and not self-owned) so the live-foreign return is reached.
+        conflictingWorktreePath: "/tmp/desired-wt",
+        requestingTaskId: "FN-7000",
+        startPoint: "main",
+      });
+
+      expect(result.kind).toBe("live-foreign");
+      if (result.kind !== "live-foreign") throw new Error("expected live-foreign");
+      expect(result.error.message).toContain(
+        "Inspect/reclaim or discard the conflicting local branch/worktree with git tooling before retrying.",
+      );
+    });
+
+    it("registered live-external: foreign attribution names the card and never offers a discard", async () => {
+      mockedExecSync.mockImplementation((cmd: string | string[]) => {
+        const command = typeof cmd === "string" ? cmd : cmd[0];
+        if (command === "git worktree prune") return Buffer.from("");
+        if (command === "git worktree list --porcelain") {
+          return Buffer.from(["worktree /tmp/existing-wt", "HEAD 2222222", "branch refs/heads/fusion/fn-4068", ""].join("\n"));
+        }
+        if (command.includes("git rev-parse --verify 'refs/heads/fusion/fn-4068^{commit}'")) {
+          return Buffer.from("abc123def456\n");
+        }
+        if (command.includes("git rev-parse --verify 'fusion/fn-4068^{commit}'")) {
+          return Buffer.from("abc123def456\n");
+        }
+        if (command.includes("git rev-parse --verify 'main^{commit}'")) {
+          return Buffer.from("mainsha\n");
+        }
+        if (command === "git merge-base 'main' 'fusion/fn-4068'") {
+          return Buffer.from("base123\n");
+        }
+        if (command === "git cherry 'main' 'fusion/fn-4068' 'base123'") {
+          return Buffer.from("+ aaa111\n");
+        }
+        if (command.includes("git rev-parse --verify 'aaa111^{commit}'")) {
+          return Buffer.from("aaa111\n");
+        }
+        if (command === "git log -1 --format=%s 'aaa111'") {
+          return Buffer.from("feat(FN-9999): foreign\n");
+        }
+        if (command.includes("git log --format=%H%x00%s%x00%b 'main..fusion/fn-4068'")) {
+          return Buffer.from("aaa111\u0000feat(FN-9999): foreign\u0000Fusion-Task-Id: FN-9999\u0000");
+        }
+        throw new Error(`Unexpected command: ${command}`);
+      });
+
+      const result = await inspectBranchConflict({
+        repoDir: "/tmp/repo",
+        branchName: "fusion/fn-4068",
+        conflictingWorktreePath: "/tmp/desired-wt",
+        requestingTaskId: "FN-7000",
+        startPoint: "main",
+      });
+
+      expect(result.kind).toBe("live-foreign");
+      if (result.kind !== "live-foreign") throw new Error("expected live-foreign");
+      expect(result.error.message).toContain("1 commit attributed to other cards (FN-9999)");
+      expect(result.error.message).toContain("Preservation is safer");
+      expect(result.error.message.toLowerCase()).not.toContain("discard");
     });
   });
 

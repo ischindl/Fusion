@@ -8951,7 +8951,12 @@
     "queued": "En attente",
     "daysAgo_one": "",
     "running": "En cours",
-    "overlapQueue": "File de chevauchement"
+    "overlapQueue": "File de chevauchement",
+    "buildIdentityTitle": "",
+    "buildUnknown": "",
+    "engineModeEmbedded": "",
+    "engineModeExternal": "",
+    "engineModeNone": ""
   },
   "commandCenter": {
     "area": {
