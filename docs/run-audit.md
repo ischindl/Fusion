@@ -1884,6 +1884,24 @@ payload is spread unchanged and two new keys ride beside it: `snapshotStale: tru
 (the snapshot's age in ms, `null` when the age is not finite). A monitor that only reads the pre-existing
 fields sees exactly what it saw before; the staleness facts never replace them.
 
+||||||| d7fa8058c3
+## The agent-text charset warning the plan lane saves instead of refusing (RUFU-886)
+
+RUFU-307 added an explicitly enumerated agent-text allowlist (printable ASCII, CR/LF, and the Slovak diacritics) and wired refusal-or-warn at every agent-tool surface that writes operator-visible prose. Every refusing surface answers with a tool result naming the offending code points as `U+XXXX` and persists nothing. The single exception is the PROMPT.md write lane (`fn_task_prompt_write`), and the exception is a lifecycle decision, not softness: the plan's `## Original Description` block is copied verbatim from the stored card description, so a guard that refused there would make any card carrying disallowed code points un-plannable forever - the planner cannot rewrite text the plan contract requires it to preserve, the write fails every attempt, and the card dead-locks. The locked contract is therefore save-with-warning: the content persists, the tool response appends a `WARNING:` sentence naming every offending code point, and `task:agent-text-charset-warned` makes the retained text queryable instead of silent.
+
+The event is emitted from `packages/engine/src/agent-tools.ts` through `emitBoundedRunAudit` (the FN-9175 bounded seam, awaited after the write), so a dead or hanging audit sink cannot alter, delay, or fail the published plan. Metadata is the closed key set `{ source: "fn_task_prompt_write", field: "content", disallowedCodePointCount, disallowedCodePoints, persisted }` with `disallowedCodePoints` capped at 20 entries and every code point recorded as `U+XXXX` notation - never the raw characters, which would put the contamination back in front of the operator who has to read the row. The row's `run_id` is the caller's run context when one exists and a synthetic `prompt-write-charset` id otherwise, because `run_id` is a NOT NULL column with no writer-side default (RUFU-1025: before that fix this event carried no `runId` for its whole life and the database refused every row, leaving 2,905,434 audit rows with zero of this mutation type).
+
+This event is deliberately **outside** the curated delivery-pipeline catalogue in `packages/engine/src/run-audit/run-audit-catalogue.ts`: it is plan-authoring telemetry with no delivery surface, and the catalogue is locked table-for-table against this document's table rows by `run-audit-catalogue.test.ts`. It is declared in the engine's `DatabaseMutationType` union (`packages/engine/src/util/run-audit.ts`) and documented here as prose, the same exclusion shape RUFU-462's `runtime:heap-ceiling` and RUFU-313's intake-hygiene events carry. `packages/engine/src/__tests__/agent-text-charset-audit-contract.test.ts` pins the union declaration, this documentation, the catalogue exclusion, and the bounded-seam emit construct together, so the vocabulary, the doc, and the emit site cannot drift apart.
+
+```sql
+-- Which plans were saved with disallowed code points, and how many offenders each carried?
+SELECT task_id, metadata->>'disallowedCodePointCount' AS offenders,
+       metadata->'disallowedCodePoints' AS code_points, timestamp
+  FROM project.run_audit_events
+ WHERE mutation_type = 'task:agent-text-charset-warned'
+ ORDER BY timestamp DESC;
+```
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

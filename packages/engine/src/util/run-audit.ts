@@ -802,6 +802,29 @@ export type DatabaseMutationType =
   | "task:create"
   | "task:update"
   | "task:move"
+  /*
+  FNXC:AgentTextCharsetAudit 2026-12-09-01:11 (RUFU-886):
+  The PROMPT.md write lane (fn_task_prompt_write) is the ONE guarded agent-text surface that SAVES instead
+  of refusing: a refusing guard there dead-locks any card whose stored description carries disallowed code
+  points, because the plan contract requires the planner to preserve that text verbatim. So the content
+  persists, the tool response appends a WARNING naming every offending code point, and this row makes the
+  retained text queryable instead of silent. Emitted from agent-tools.ts through emitBoundedRunAudit (the
+  FN-9175 bounded seam, never a direct recordRunAuditEvent), so a dead or hanging audit sink cannot alter
+  the published plan.
+
+  Metadata key set, exactly as the emit site writes it:
+    { source: "fn_task_prompt_write", field: "content",
+      disallowedCodePointCount: number, disallowedCodePoints: string[] (capped at 20), persisted: true }
+  Code points are recorded ONLY as `U+XXXX` notation - never the raw characters, which would put the
+  contamination back in front of the operator who has to read the row.
+
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue: this is plan-authoring telemetry with no
+  delivery surface, and the catalogue is locked table-for-table against docs/run-audit.md by
+  run-audit-catalogue.test.ts. It is documented as prose there instead, and pinned by
+  __tests__/agent-text-charset-audit-contract.test.ts so the union, the doc, the catalogue exclusion, and
+  the emit seam cannot drift apart.
+  */
+  | "task:agent-text-charset-warned"
   | "task:log-entry"
   | "task:comment:add"
   | "task:steering-comment:add"
