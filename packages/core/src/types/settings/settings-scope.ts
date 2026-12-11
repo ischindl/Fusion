@@ -600,6 +600,17 @@ export interface GlobalSettings {
    *  Used to determine which project to operate on when not in a project directory.
    *  Set via `fn project set-default <name>`. */
   defaultProjectId?: string;
+  /*
+  FNXC:PlatformHandoff 2026-12-10-14:40 (RUFU-227):
+  The global setting names the project that develops Fusion itself. When an agent in ANY project
+  discovers a defect in Fusion, it files the card here (the creation-time `platformDefect` flag on
+  the task-creation tools copies the card through the RUFU-203 handoff machinery). EMPTY means
+  today's behaviour exactly: no copy, no badge, no new failure surface. The destination is NEVER
+  agent-chosen - the tool takes no project id, only the operator's configured value. Global-only by
+  design: which project owns the platform is one install-wide decision, and `defaultProjectId`
+  semantics are deliberately untouched (RUFU-574 owns any later reconciliation of the two).
+  */
+  platformProjectId?: string;
   /** Whether the first-run setup wizard has been completed.
    *  Set to true when the user completes the multi-project setup process.
    *  Default: false (undefined until setup is completed). */

@@ -348,6 +348,25 @@ export function getWithheldFollowUpToolGuidance(
   );
 }
 
+/*
+FNXC:PlatformHandoff 2026-12-10-19:22:
+The executor lane structurally withholds the task-creation tool (isAgentTaskCreateToolAvailable
+returns false for lane "task-execution" unconditionally), so it can never file a platform-defect
+card itself. When the root cause of a bug is in Fusion itself, the operator wants it routed to the
+global `platformProjectId` project instead of worked around inside the consuming repo — but only
+lanes that register the task-creation tool can do that filing. This section is guidance-only: the
+executor records the defect in the task log and completion summary so a planner, heartbeat, chat,
+or operator agent can file it. It is appended in getExecutorSystemPrompt (not baked into the
+EXECUTOR_SYSTEM_PROMPT constant) because resolveAgentPrompt resolves the core built-in template
+first and the constant is only a fallback — a section baked there would never render. This text
+must never name the platformDefect flag as callable; the tool is not in this session's list.
+*/
+function getPlatformDefectGuidance(): string {
+  return `## Fusion platform defects
+
+If you find that the root cause of a bug is in Fusion itself (the product or platform), do not work around it in this repository. You cannot file platform-defect cards from this session; instead record the defect and its evidence in the task log and the completion summary so a planner, heartbeat, chat, or operator agent can file it as a platform defect.`;
+}
+
 /**
  * Resolve the executor system prompt from settings, falling back to the hardcoded constant.
  *
@@ -379,6 +398,7 @@ export function getExecutorSystemPrompt(settings: Settings): string {
   const sections = [
     basePrompt,
     isResearchToolSurfaceEnabled(settings) ? getResearchGuidanceForSurface("executor") : "",
+    getPlatformDefectGuidance(),
     getCompletionRecommendationGuidance(maximumRecommendations, requireTaskRecommendations),
   ].filter((section) => section?.trim());
   return sections.join("\n\n");

@@ -4,6 +4,12 @@
 
 In **Settings → General**, workspace projects also show a **Workspace repositories** card. It lists registered members, offers detected direct-child Git repositories and a free-text entry, and adds a validated member without restarting the engine. Projects without workspace configuration do not show the card.
 
+### Platform project (Fusion product defects)
+
+**Settings → General → Platform project** names the project that develops Fusion. The picker lists registered projects only (it reuses the standard project selector; empty is a valid, and the default, choice). When it is empty, nothing changes anywhere: no card is ever copied between projects by an agent, no badge appears, and no new failure surface exists.
+
+When it is set, an agent that discovers a defect in Fusion itself can flag the card at creation time (`platformDefect`), and Fusion copies the card into the configured platform project automatically — through the same machinery as the human **Transfer to project…** action (see [task-management.md](./task-management.md)): the target card carries the platform project's own task prefix and a description that includes the source dependency list as plain text, and both cards carry the handoff pointers. The card on the discovering project's board is parked with the pause reason `platform-handoff` (it never moves to `done` by itself, because `done` is a delivery claim and the card must stay live so the platform project's answer can come back), and its **Transferred to** badge keeps showing the twin's live status. An unresolvable or cross-node platform project refuses the handoff with a named reason instead of silently doing nothing, and every repeat creation attempt reuses the same idempotency claim so a second handoff never duplicates the target card.
+
 ### Workspace landing progress
 
 Task Detail's **Details** tab lists each acquired workspace repository as pending, landed, or failed. A landed entry shows its recorded landing SHA; a structured environment failure names the affected resource and the recovery action without exposing raw Git stderr. After the operator repairs that environment, use the existing in-review **Retry** action: landed repositories remain intact and only unresolved repositories are considered. Automatic, retry, and human-requested merge attempts share this progress view; repeated observations of the same failure should not require a second workspace-specific control.

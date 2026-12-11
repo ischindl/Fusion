@@ -308,6 +308,12 @@ export const DEFAULT_GLOBAL_SETTINGS = {
   notificationProviders: [],
   customProviders: [],
   defaultProjectId: undefined,
+  /*
+  FNXC:PlatformHandoff 2026-12-10-14:40 (RUFU-227):
+  Present-but-undefined so GLOBAL_SETTINGS_KEYS derivation (Object.keys of this object) covers the
+  new global setting key. Empty default = today's behaviour: no platform project, no handoff.
+  */
+  platformProjectId: undefined,
   setupComplete: undefined,
   cliOnboardingCompletedAt: undefined,
   githubStarPromptDismissedAt: undefined,

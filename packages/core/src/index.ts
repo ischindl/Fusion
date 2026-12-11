@@ -5252,3 +5252,58 @@ engine gate bundle (Vite aliases match by prefix, so the broad `@fusion/core` ke
 widening the index with it cannot drag a Node-only dependency toward the browser bundle.
 */
 export * from "./retention-host-sources.js";
+
+/*
+FNXC:PlatformHandoff 2026-12-10-15:40 (RUFU-227):
+The cross-project handoff core lives in @fusion/core (relocated from
+packages/dashboard/src/routes/task-transfer.ts, which is now a re-export shim) so the engine
+factory, planner, and pi-extension lanes all reach the SINGLE copy implementation through the
+shared package. Dashboard keeps re-exporting every previously-public name, so no consumer import
+path breaks; the audit agentId attribution is a parameter defaulting to "dashboard-api" and GUI
+run-audit rows stay byte-identical.
+*/
+export {
+  CROSS_NODE_REFUSAL,
+  HANDOFF_AUDIT_EVENT,
+  HANDOFF_AUDIT_FAILED_EVENT,
+  TARGET_UNRESOLVABLE_REASON,
+  DEFAULT_HANDOFF_AUDIT_AGENT_ID,
+  isTaskTransferDisposition,
+  handoffProposalClaimId,
+  parseTransferredTo,
+  parseHandoffFrom,
+  withCentralRegistry,
+  emitHandoffAudit,
+  emitHandoffFailureAudit,
+  buildTransferredDescription,
+  transferTaskToProject,
+  resolveHandoffStatuses,
+} from "./handoff/task-transfer.js";
+export type {
+  HandoffFailureReason,
+  TaskTransferDisposition,
+  TaskTransferResponse,
+  TaskHandoffStatusEntry,
+  TaskTransferDeps,
+  HandoffStatusContext,
+} from "./handoff/task-transfer.js";
+
+/*
+FNXC:PlatformHandoff 2026-12-10-16:05 (RUFU-227):
+The platform-defect creation service and its target-store capability contract. Every wired
+creation surface (engine factory, planner, pi extension) imports `handOffTaskToPlatformProject`
+from @fusion/core and installs its resolver through the ambient install/read/reset seam; a lane
+without an installed resolver refuses with a named code instead of booting a store per call.
+*/
+export {
+  PLATFORM_HANDOFF_PAUSE_REASON,
+  installPlatformTargetResolver,
+  getPlatformTargetResolver,
+  __clearPlatformTargetResolverForTests,
+  handOffTaskToPlatformProject,
+} from "./handoff/platform-handoff.js";
+export type {
+  PlatformTargetResolver,
+  PlatformHandoffRequest,
+  PlatformHandoffResult,
+} from "./handoff/platform-handoff.js";

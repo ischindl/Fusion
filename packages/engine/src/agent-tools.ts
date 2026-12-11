@@ -57,6 +57,7 @@ RUFU-485 rule that a fingerprint two lanes compute differently is a lane that di
 input changed.
 */
 import { computeSpecFingerprint } from "./healing/deterministic-spec-rejection.js";
+import { runPlatformDefectHandoff } from "./util/platform-handoff-resolver.js";
 import { fetchWebContent, WebFetchError } from "./util/web-fetch.js";
 import type { RunAuditor } from "./util/run-audit.js";
 /*
@@ -127,6 +128,24 @@ export const taskCreateParams = Type.Object({
     }),
   ),
   mission_lineage: Type.Optional(missionLineageParams),
+  /*
+  FNXC:PlatformHandoff 2026-12-10-16:51 (RUFU-227):
+  The platform-defect creation trigger. When the defect being filed is in Fusion ITSELF and the
+  operator configured the global `platformProjectId` setting, this flag performs the copy into
+  the platform project inside the SAME creation operation (through the single RUFU-203 handoff
+  machinery) and parks the local card — it is never a later manual step. Empty setting means
+  today's behaviour exactly: the flag only acts when a platform project is configured, and it
+  takes NO project id — the destination comes only from the operator's setting (no privilege
+  widening). Every unreachable case refuses with a named code and never reports success.
+  */
+  platformDefect: Type.Optional(Type.Boolean({
+    description:
+      "Set when the defect being filed is in Fusion itself (the platform), not in the consuming " +
+      "project. Only acts when the operator has configured a global platform project: the card is " +
+      "filed there automatically and the local card is parked with a platform-handoff reason. " +
+      "Never takes a project id — the destination comes only from the operator's setting. " +
+      "Refuses with a named code when no platform project is configured.",
+  })),
 });
 
 /*
@@ -2168,7 +2187,10 @@ export function createTaskCreateTool(
       "Pass title to name the card in your own words; omitted, the label is derived from the first " +
       "sentence of the description. " +
       "mission_lineage is optional on every surface; pass it only when linking to an " +
-      "approved Feature → Slice → Mission.",
+      "approved Feature → Slice → Mission. " +
+      "When the defect is in Fusion itself, set platformDefect: the card is filed into the " +
+      "operator-configured platform project automatically; do not work around a Fusion product " +
+      "defect inside the consuming repo.",
     parameters: taskCreateParams,
     execute: async (_id: string, params: Static<typeof taskCreateParams>) => {
       try {
@@ -2251,6 +2273,61 @@ export function createTaskCreateTool(
             ...(lineage ? { sourceMetadata: { missionLineage: lineage } } : {}),
           },
         }, options);
+        /*
+        FNXC:PlatformHandoff 2026-12-10-16:51 (RUFU-227):
+        The platform-defect branch. The local card already exists (createAgentTask above), so a
+        refused handoff is reported HONESTLY: the card is in this project only, with the named
+        refusal code — never a silent local-only success and never a fabricated cross-project
+        result. On success the details keep `taskId` so the heartbeat tracking wrapper's
+        `resultJson.tasksCreated` accounting stays correct, and the returned text names the
+        target card and the park state (a park failure after a successful copy is reported as
+        copy-succeeded-plus-named-failure, never plain success).
+        */
+        if (params.platformDefect === true) {
+          const auditAgentId = provenance?.sourceAgentId ?? options?.sourceAgentId ?? fusionCore.DEFAULT_HANDOFF_AUDIT_AGENT_ID;
+          const outcome = await runPlatformDefectHandoff({
+            sourceStore: store,
+            sourceTask: task,
+            auditAgentId,
+          });
+          if (outcome.status === "completed") {
+            const parkNote = outcome.sourceParked
+              ? "The local card is parked with reason platform-handoff and tracks the twin's live status."
+              : `WARNING: the copy succeeded but parking the local card failed (${outcome.parkError ?? "unknown"}).`;
+            return {
+              content: [{
+                type: "text" as const,
+                text: outcome.response.deduped
+                  ? `Platform handoff replayed: ${task.id} is already filed in platform project ${outcome.response.targetProjectName} as ${outcome.response.targetTaskId}. ${parkNote}`
+                  : `Created ${task.id} and filed it to platform project ${outcome.response.targetProjectName} as ${outcome.response.targetTaskId}. ${parkNote}`,
+              }],
+              details: {
+                taskId: task.id,
+                wasDuplicate,
+                platformHandoff: {
+                  status: "completed",
+                  targetTaskId: outcome.response.targetTaskId,
+                  targetProjectId: outcome.response.targetProjectId,
+                  deduped: outcome.response.deduped,
+                  sourceParked: outcome.sourceParked,
+                },
+              },
+            };
+          }
+          const detail = outcome.refusalDetail ? `: ${outcome.refusalDetail}` : "";
+          return {
+            content: [{
+              type: "text" as const,
+              text: `ERROR: Created ${task.id}, but the platform handoff was refused (${outcome.refusalCode})${detail}. The card exists in this project only; no cross-project copy was made.`,
+            }],
+            details: {
+              taskId: task.id,
+              wasDuplicate,
+              platformHandoff: { status: "refused", refusalCode: outcome.refusalCode },
+            },
+            isError: true,
+          };
+        }
         const deps = task.dependencies.length ? ` (depends on: ${task.dependencies.join(", ")})` : "";
         const workflow = workflowId ? ` (workflow: ${workflowId})` : "";
         /*

@@ -3122,6 +3122,25 @@ describe("executor base prompt runtime self-awareness", () => {
     expect(lower).toContain("standalone artifact the user runs themselves");
   });
 
+  /*
+  FNXC:PlatformHandoff 2026-12-10-19:22:
+  The executor lane is the one creation surface that structurally cannot file platform-defect cards
+  (isAgentTaskCreateToolAvailable withholds the tool for execution sessions), so the base prompt must
+  tell it to record Fusion product defects instead of working around them - and must not point it at
+  a flag it cannot call.
+  */
+  it("guides the executor to record Fusion product defects instead of working around them", async () => {
+    const { getExecutorSystemPrompt } = await import("../executor.js");
+    const prompt = getExecutorSystemPrompt({ agentPrompts: undefined } as any);
+    expect(prompt).toContain("## Fusion platform defects");
+    expect(prompt).toContain("root cause of a bug is in Fusion itself");
+    expect(prompt).toContain("do not work around it in this repository");
+    expect(prompt).toContain("record the defect and its evidence in the task log and the completion summary");
+    // The platformDefect flag lives only on the surfaces that register fn_task_create; the executor
+    // lane never gets the tool, so the guidance must not name it as callable.
+    expect(prompt).not.toContain("platformDefect");
+  });
+
   it("stays byte-identical with the core EXECUTOR_PROMPT_TEXT mirror at the shared preamble", async () => {
     /*
     FNXC:CodeOrganization 2026-08-03-08:00:

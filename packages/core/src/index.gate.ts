@@ -4085,3 +4085,56 @@ export {
   classifyMergeDetailKey,
   mergeDetailsCarriesMergeEvidence,
 } from "./tasks/merge-details-evidence.js";
+
+/*
+FNXC:PlatformHandoff 2026-12-10-15:40 (RUFU-227):
+Gate-barrel mirror of the index.ts handoff-core export above. The engine-core merge-gate project
+aliases @fusion/core to this file, and the engine lanes wired in RUFU-227 (task-creation tool
+factory, planner tool, platform-handoff resolver) import these symbols through @fusion/core — a
+barrel-only omission here is invisible to typecheck while the merge gate goes red.
+*/
+export {
+  CROSS_NODE_REFUSAL,
+  HANDOFF_AUDIT_EVENT,
+  HANDOFF_AUDIT_FAILED_EVENT,
+  TARGET_UNRESOLVABLE_REASON,
+  DEFAULT_HANDOFF_AUDIT_AGENT_ID,
+  isTaskTransferDisposition,
+  handoffProposalClaimId,
+  parseTransferredTo,
+  parseHandoffFrom,
+  withCentralRegistry,
+  emitHandoffAudit,
+  emitHandoffFailureAudit,
+  buildTransferredDescription,
+  transferTaskToProject,
+  resolveHandoffStatuses,
+} from "./handoff/task-transfer.js";
+export type {
+  HandoffFailureReason,
+  TaskTransferDisposition,
+  TaskTransferResponse,
+  TaskHandoffStatusEntry,
+  TaskTransferDeps,
+  HandoffStatusContext,
+} from "./handoff/task-transfer.js";
+
+/*
+FNXC:PlatformHandoff 2026-12-10-16:05 (RUFU-227):
+Gate-barrel mirror of the platform-handoff service export above. The engine lanes wired in
+RUFU-227 (task-creation tool factory, planner tool) and their gate-visible tests import these
+symbols through @fusion/core; a barrel-only omission here is invisible to typecheck while the
+merge gate goes red.
+*/
+export {
+  PLATFORM_HANDOFF_PAUSE_REASON,
+  installPlatformTargetResolver,
+  getPlatformTargetResolver,
+  __clearPlatformTargetResolverForTests,
+  handOffTaskToPlatformProject,
+} from "./handoff/platform-handoff.js";
+export type {
+  PlatformTargetResolver,
+  PlatformHandoffRequest,
+  PlatformHandoffResult,
+} from "./handoff/platform-handoff.js";

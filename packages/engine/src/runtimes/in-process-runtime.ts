@@ -94,6 +94,7 @@ import {
   type WorktreeHolderHost,
 } from "../project/isolation-transition-blockers.js";
 import { runtimeLog } from "../logger.js";
+import { installEnginePlatformTargetResolver } from "../util/platform-handoff-resolver.js";
 import { getActiveNotificationService } from "../util/notifier.js";
 import { StuckTaskDetector } from "../healing/stuck-task-detector.js";
 import { UsageLimitPauser } from "../errors/usage-limit-detector.js";
@@ -1959,6 +1960,16 @@ export class InProcessRuntime
           `TaskStore initialized on PostgreSQL (${backendBoot.backend.mode}) for project ${this.config.projectId}`,
         );
       }
+
+      /*
+      FNXC:PlatformHandoff 2026-12-10-16:51 (RUFU-227):
+      Composition-root install of the platform-defect target-store capability. Installing here
+      makes the resolver reachable from BOTH heartbeat fn_task_create registration sites (no-task
+      patrol and task-scoped) through the shared tool factory, and idempotent by design: every
+      project runtime converges on one cached engine resolver (globalThis ambient seam), so a
+      multi-project host never fights over ownership and no tool call boots a store (FN-7956).
+      */
+      installEnginePlatformTargetResolver();
 
       /*
       FNXC:ProviderRateLimitIsolation 2026-07-19-19:10:

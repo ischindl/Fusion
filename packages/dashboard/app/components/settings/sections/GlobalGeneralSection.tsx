@@ -3,6 +3,7 @@ import { SettingsToggleRow } from "../SettingsToggleRow";
 import { SettingsNumberRow } from "../SettingsNumberRow";
 import { SettingsSelectRow } from "../SettingsSelectRow";
 import { SettingsHelpTip } from "../SettingsHelpTip";
+import { GlobalSettingsPlatformProject } from "../../GlobalSettingsPlatformProject";
 import type { SectionBaseProps } from "./context";
 import { useTranslation } from "react-i18next";
 import { normalizeChatSubmitOnEnterMode } from "../../../context/ChatSubmitOnEnterContext";
@@ -20,6 +21,16 @@ export function GlobalGeneralSection({ form, setForm }: GlobalGeneralSectionProp
     const { t } = useTranslation("app");
     return (<>
       <h4 className="settings-section-heading">{t("settings.globalGeneral.general", "General")}</h4>
+      {/*
+      FNXC:PlatformHandoff 2026-12-10-14:55 (RUFU-227):
+      The platform-project picker leads the global General section: it is an install-wide routing
+      decision (where Fusion product defects land), not a per-project preference. Empty = today's
+      behaviour exactly; the picker reuses ProjectSelector, never a second dropdown.
+      */}
+      <GlobalSettingsPlatformProject
+        value={form.platformProjectId}
+        onChange={(projectId) => setForm((f) => ({ ...f, platformProjectId: projectId }))}
+      />
       {/*
         FNXC:SourceControl 2026-07-15-20:30:
         The global GitLab disclosure and the global default tracking repo moved to "Source Control · Global" (SourceControlGlobalSection.tsx), paired with the project source-control section under the Integrations nav group. They are forge integration settings, not general app preferences.

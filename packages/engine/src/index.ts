@@ -1620,3 +1620,16 @@ export {
   type ResolvedCliExecutorConfig,
   type LaunchCliTaskSessionOptions,
 } from "./cli-agent/task-session.js";
+
+// FNXC:PlatformHandoff 2026-12-10-16:51 (RUFU-227): engine-side platform-handoff capability +
+// shared wiring helper. The dashboard command and the pi extension import these through
+// @fusion/engine to install the cached target-store resolver at their own composition root and
+// to run the platform-defect handoff on their creation surfaces.
+export {
+  createEnginePlatformTargetResolver,
+  installEnginePlatformTargetResolver,
+  runPlatformDefectHandoff,
+  __resetPlatformHandoffResolverStateForTests,
+  __setPlatformHandoffCentralCoreForTests,
+  type PlatformDefectHandoffInput,
+} from "./util/platform-handoff-resolver.js";

@@ -1,5 +1,9 @@
 import type { VoiceInputSettings, ProjectSettings } from "../types.js";
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { GlobalSettingsStore } from "../config/global-settings.js";
 import {
   DEFAULT_GLOBAL_SETTINGS,
   DEFAULT_PROJECT_SETTINGS,
@@ -153,6 +157,47 @@ describe("settings key parity", () => {
     expect(isGlobalSettingsKey("validatorGlobalThinkingLevel")).toBe(true);
     expect(isGlobalSettingsKey("titleSummarizerGlobalThinkingLevel")).toBe(true);
     expect(isGlobalSettingsKey("mergerGlobalThinkingLevel")).toBe(true);
+  });
+
+  /*
+  FNXC:PlatformHandoff 2026-12-10-14:45 (RUFU-227):
+  `platformProjectId` classifies as GLOBAL-ONLY — no project-level twin exists. The operator names
+  the platform project once per install; a per-project override would let a consuming project
+  redirect platform defects into itself. Round-trip and null-as-delete are proven here against a
+  real temp-dir store because the handoff service reads this key back through it.
+  */
+  it("classifies platformProjectId as a global-only setting with an empty default", () => {
+    expect(DEFAULT_GLOBAL_SETTINGS.platformProjectId).toBeUndefined();
+    expect(isGlobalSettingsKey("platformProjectId")).toBe(true);
+    expect(isProjectSettingsKey("platformProjectId")).toBe(false);
+    expect(isGlobalOnlySettingsKey("platformProjectId")).toBe(true);
+    expect(GLOBAL_SETTINGS_KEYS).toContain("platformProjectId");
+    expect(PROJECT_SETTINGS_KEYS).not.toContain("platformProjectId");
+  });
+
+  it("round-trips and clears platformProjectId through GlobalSettingsStore", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rufu-227-platform-project-"));
+    try {
+      const store = new GlobalSettingsStore(dir);
+      await store.init();
+
+      const unset = await store.getSettings();
+      expect(unset.platformProjectId).toBeUndefined();
+
+      const updated = await store.updateSettings({ platformProjectId: "proj-platform" });
+      expect(updated.platformProjectId).toBe("proj-platform");
+
+      // A fresh store instance reads the persisted value back from disk.
+      const reread = new GlobalSettingsStore(dir);
+      expect((await reread.getSettings()).platformProjectId).toBe("proj-platform");
+
+      // Null-as-delete clears the key entirely (the empty-means-off contract).
+      const cleared = await store.updateSettings({ platformProjectId: null as unknown as undefined });
+      expect(cleared.platformProjectId).toBeUndefined();
+      expect("platformProjectId" in (await store.readRaw())).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("defaults persisted thinking logs to disabled", () => {

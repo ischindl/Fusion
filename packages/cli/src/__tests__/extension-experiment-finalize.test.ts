@@ -90,6 +90,18 @@ vi.mock("@fusion/dashboard", () => ({
 
 vi.mock("@fusion/engine", () => ({
   isFailedNoVerdictPreMergeReviewResult: vi.fn(() => false),
+  /*
+  FNXC:PlatformHandoff 2026-12-11-19:20 (RUFU-227):
+  The extension lane now imports the platform-defect handoff seam, so the isolated mock must carry
+  the names too. The defaults are faithful, not convenient: the resolver is never installed in these
+  tests, so a platformDefect create must answer the uninstalled-lane refusal instead of a fabricated
+  success.
+  */
+  installEnginePlatformTargetResolver: vi.fn(),
+  runPlatformDefectHandoff: vi.fn(async () => ({
+    status: "refused" as const,
+    refusalCode: "platform-handoff-unsupported-lane" as const,
+  })),
   // STAS-258: the lane imports this composer to format attempted-write failures, so the isolated mock must export
   // the name too. The contract (text, code, flag) lives in packages/engine/src/tool-store-errors.ts.
   storeErrorResult: vi.fn((what: string, error: unknown) => ({

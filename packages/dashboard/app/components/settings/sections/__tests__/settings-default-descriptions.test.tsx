@@ -67,6 +67,8 @@ function resolveCanonicalDefault(settingKey: string): unknown {
  * English description states that setting's default value.
  */
 const SETTING_DESCRIPTION_KEYS: Record<string, string> = {
+  // GlobalGeneralSection — platform-defect routing target (RUFU-227); canonical default undefined.
+  platformProjectId: "globalGeneral.platformProjectHelp",
   githubNativeAutoMerge: "merge.githubNativeAutoMergeHelp",
   requiredChecks: "merge.requiredChecksHelp",
   // AuthenticationSection — Anthropic dual-credential precedence (default api-key)
@@ -466,6 +468,17 @@ const NOT_SURFACED_ALLOWLIST: Record<string, string> = {
   SETTING_DESCRIPTION_KEYS — the guard's normal lifecycle.
   */
   postMergeCiRepo: "RUFU-375 schema-only CI-evidence repository slug read by the post-merge Full Suite gate; no Settings UI row yet",
+  /*
+  FNXC:DashboardRecycleGuard 2026-12-11-19:11 (RUFU-227 verification finding):
+  RUFU-460 (3a1151a5a3) landed `dashboardRecycle` into DEFAULT_SETTINGS with no mapping and no allowlist
+  entry, so this FN-7505 guard has been red on `main` since that merge — the same landed-without-a-row
+  shape as the RUFU-1203 aftermath entries above. Nothing renders it: grep over `packages/dashboard/app`
+  (non-test files) answers zero hits, and the key is a nested object edited via settings file / env
+  (FUSION_DASHBOARD_RECYCLE). Allowlisted here so an unrelated card's verification run stops reporting
+  it; whether it deserves a Settings row is RUFU-460's owner's open question, and this entry makes no
+  decision on its behalf.
+  */
+  dashboardRecycle: "RUFU-460 schema-only nested recycle object (default off); opt-in via settings file or FUSION_DASHBOARD_RECYCLE, no rendered Settings field",
   // Moved to workflow settings (U4) — see MOVED_SETTINGS_KEYS in `packages/core/src/config/settings-schema.ts`.
   workflowStepTimeoutMs: "moved to workflow settings (U4)",
   workflowStepScopeEnforcement: "moved to workflow settings (U4)",

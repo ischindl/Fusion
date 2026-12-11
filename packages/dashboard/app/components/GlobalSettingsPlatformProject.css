@@ -1,0 +1,49 @@
+/*
+FNXC:PlatformHandoff 2026-12-10-14:52 (RUFU-227):
+Scoped styles for the global "Platform project" settings row. Design tokens only — no hardcoded
+pixels or colors; layout rides the existing form-group primitive from styles.css.
+*/
+
+.platform-project-row__current {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.platform-project-row__current-name {
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-text);
+}
+
+.platform-project-row__current-empty {
+  color: var(--color-text-muted);
+}
+
+.platform-project-row__picker {
+  margin-top: var(--space-2);
+}
+
+.platform-project-row__error {
+  margin-top: var(--space-2);
+  color: var(--color-error);
+}
+
+/*
+FNXC:PlatformHandoff 2026-12-10-15:05 (RUFU-227):
+Re-show the reused ProjectSelector inside this settings row against the two global mobile hides in
+ProjectSelector.css (`@media (max-width: 768px) { .project-selector { display: none } }` and
+`html[data-viewport-mode="mobile"] .project-selector`). The header replaces the selector with the
+mobile project switch there, but a settings row has no mobile switch replacing it — without this
+override the platform-project picker is invisible and unconfigurable on phones (the same trap
+RUFU-211 hit inside TaskTransferModal). Specificity: `.platform-project-row__picker .project-selector`
+(0,2,0) outranks the bare class hide; the viewport-mode arm (0,3,1) outranks (0,2,1). Anchored to
+line start so a variant selector tail cannot satisfy the guard.
+*/
+.platform-project-row__picker .project-selector {
+  display: inline-flex;
+}
+
+html[data-viewport-mode="mobile"] .platform-project-row__picker .project-selector {
+  display: inline-flex;
+}

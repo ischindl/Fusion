@@ -106,6 +106,8 @@ import {
   dependencyDomainRefusal,
   dependencyRefusalResult,
   recordDependencyRefusal,
+  installEnginePlatformTargetResolver,
+  runPlatformDefectHandoff,
 } from "@fusion/engine";
 import * as dashboard from "@fusion/dashboard";
 import { resolve, relative, isAbsolute, sep, basename, extname, join } from "node:path";
@@ -2037,6 +2039,16 @@ const workflowExtensionToolSpecs: Array<{
 
 export default function kbExtension(pi: ExtensionAPI) {
   /*
+  FNXC:PlatformHandoff 2026-12-10-18:00 (RUFU-227):
+  Install the engine's cached platform-handoff target-store resolver at the extension composition
+  root. Idempotent: the dashboard command and the engine runtime install the same equivalently-
+  cached resolver, so every root converges on one cached resolver and no tool call ever boots a
+  fresh store (FN-7956 hang class). The extension's own getStore discipline (bounded boot,
+  in-flight coalescing, failure cooldown, host-injected store reuse) is unchanged — this resolver
+  only ever addresses the TARGET project, never the source store getStore already owns.
+  */
+  installEnginePlatformTargetResolver();
+  /*
   FNXC:MergeQueue 2026-07-15-11:15:
   Intercept every registerTool so all fn_* executes share one timeout/abort budget.
   Without this, only hand-wrapped tools fail closed; FN-7956 hung on an unwrapped secondary-store path during merge review.
@@ -2158,11 +2170,20 @@ export default function kbExtension(pi: ExtensionAPI) {
       "file scope, and acceptance criteria. Optionally pass workflow_id to select " +
       "a workflow at creation time; use fn_workflow_list to discover valid IDs. " +
       "Optionally pass title to name the card in your own words; omitted, the label is derived from " +
-      "the first sentence of the description.",
+      "the first sentence of the description. " +
+      "When the defect is in Fusion itself, set platformDefect: the card is filed into the " +
+      "operator-configured platform project automatically; do not work around a Fusion product " +
+      "defect inside the consuming repo.",
     promptSnippet: "Create a task on the Fusion AI-orchestrated task board",
     promptGuidelines: [
       "Use fn_task_create for task tracking — be descriptive so the planning agent can write a good plan.",
       "Include the problem AND desired outcome. For bugs, describe current vs expected behavior.",
+      /*
+      FNXC:PlatformHandoff 2026-12-10-18:00 (RUFU-227):
+      One line of guidance so the setting can be USED, not merely present. It never tells this lane
+      to do anything it cannot: the flag is declared on this tool's own parameter schema below.
+      */
+      "When a bug is in Fusion itself (the platform), do not work around it locally: set platformDefect on fn_task_create so the card is filed into the platform project when one is configured.",
     ],
     parameters: Type.Object({
       /*
@@ -2208,6 +2229,25 @@ export default function kbExtension(pi: ExtensionAPI) {
           description:
             "\"owner/repo\" override for the GitHub tracking issue's repository. " +
             "Omit to use the project/global default repo.",
+        }),
+      ),
+      /*
+      FNXC:PlatformHandoff 2026-12-10-18:00 (RUFU-227):
+      The pi extension is the hand-rolled create surface interactive/coding sessions use (Surface
+      Enumeration). Same contract as every other wired surface: the flag only acts when the
+      operator configured the global `platformProjectId` setting, takes NO project id, and every
+      unreachable case refuses with a named code instead of reporting success. The existing
+      denyTaskCreationForTaskExecutionPrincipal guard above is untouched — executor principals
+      stay denied the tool, so the flag opens no new exposure.
+      */
+      platformDefect: Type.Optional(
+        Type.Boolean({
+          description:
+            "Set when the defect being filed is in Fusion itself (the platform), not in the consuming " +
+            "project. Only acts when the operator has configured a global platform project: the card is " +
+            "filed there automatically and the local card is parked with a platform-handoff reason. " +
+            "Never takes a project id — the destination comes only from the operator's setting. " +
+            "Refuses with a named code when no platform project is configured.",
         }),
       ),
     }),
@@ -2343,6 +2383,60 @@ export default function kbExtension(pi: ExtensionAPI) {
               ? { enabled: false }
               : undefined,
         }, { rootDir: ctx.cwd, sourceAgentId: fnCtx.agentId, sourceTaskId: fnCtx.taskId });
+
+        /*
+        FNXC:PlatformHandoff 2026-12-10-18:00 (RUFU-227):
+        The platform-defect branch, mirroring the engine factory: the local card already exists, so
+        a refused handoff is reported HONESTLY — the card is in this project only, with the named
+        refusal code; never a silent local-only success. On success the details keep `taskId` and the
+        existing duplicate reporting shape, and a park failure after a successful copy is reported as
+        copy-succeeded-plus-named-failure, never plain success.
+        */
+        if (params.platformDefect === true) {
+          const outcome = await runPlatformDefectHandoff({
+            sourceStore: store,
+            sourceTask: task,
+            auditAgentId: fnCtx.agentId ?? "pi-extension",
+          });
+          if (outcome.status === "completed") {
+            const parkNote = outcome.sourceParked
+              ? "The local card is parked with reason platform-handoff and tracks the twin's live status."
+              : `WARNING: the copy succeeded but parking the local card failed (${outcome.parkError ?? "unknown"}).`;
+            return {
+              content: [{
+                type: "text",
+                text: outcome.response.deduped
+                  ? `Platform handoff replayed: ${task.id} is already filed in platform project ${outcome.response.targetProjectName} as ${outcome.response.targetTaskId}. ${parkNote}`
+                  : `Created ${task.id} and filed it to platform project ${outcome.response.targetProjectName} as ${outcome.response.targetTaskId}. ${parkNote}`,
+              }],
+              details: {
+                taskId: task.id,
+                wasDuplicate,
+                column: task.column,
+                platformHandoff: {
+                  status: "completed",
+                  targetTaskId: outcome.response.targetTaskId,
+                  targetProjectId: outcome.response.targetProjectId,
+                  deduped: outcome.response.deduped,
+                  sourceParked: outcome.sourceParked,
+                },
+              },
+            };
+          }
+          const detail = outcome.refusalDetail ? `: ${outcome.refusalDetail}` : "";
+          return {
+            content: [{
+              type: "text",
+              text: `ERROR: Created ${task.id}, but the platform handoff was refused (${outcome.refusalCode})${detail}. The card exists in this project only; no cross-project copy was made.`,
+            }],
+            details: {
+              taskId: task.id,
+              wasDuplicate,
+              platformHandoff: { status: "refused", refusalCode: outcome.refusalCode },
+            },
+            isError: true,
+          };
+        }
 
         /*
         FNXC:TaskTitleHygiene 2026-09-26-02:28 (RUFU-295): the confirmation echoed a raw 80-char slice of the
@@ -4126,7 +4220,13 @@ export default function kbExtension(pi: ExtensionAPI) {
       }
 
       const store = await getStore(ctx.cwd);
-      const existingTasks = await store.listTasks({ slim: false });
+      /*
+      FNXC:FrozenListCopy 2026-12-11-19:22 (RUFU-227 verification finding, pre-existing RUFU-201 defect):
+      RUFU-201 (74163cab02) freezes the memoized `listTasks` result once at fill time, so pushing a
+      freshly created task into that array throws "Cannot add property 0, object is not extensible" on
+      the FIRST import. Copy the list before mutating so the dedupe-within-import loop keeps working.
+      */
+      const existingTasks = [...(await store.listTasks({ slim: false }))];
       const importedIssueGithubTracking = await resolveImportedIssueGithubTracking(store);
       const createdTasks: Array<{ id: string; title: string }> = [];
 
@@ -4379,7 +4479,12 @@ export default function kbExtension(pi: ExtensionAPI) {
 
   async function importGitLabItems(ctx: { cwd: string }, resourceType: dashboard.GitLabResourceType, target: string, items: Array<dashboard.GitLabIssue | dashboard.GitLabMergeRequest>) {
     const { store, client } = await createGitLabClient(ctx);
-    const existingTasks = await store.listTasks({ slim: false, includeArchived: false });
+    /*
+    FNXC:FrozenListCopy 2026-12-11-19:22 (RUFU-227 verification finding, pre-existing RUFU-201 defect):
+    Same frozen-memo contract as the GitHub import lane above: `listTasks` may return a frozen
+    memoized array, so copy before the dedupe-within-import pushes.
+    */
+    const existingTasks = [...(await store.listTasks({ slim: false, includeArchived: false }))];
     const createdTasks: Array<{ id: string; title: string }> = [];
     for (const item of items) {
       const provenance = dashboard.buildGitLabTaskProvenance({ auth: client.auth, resourceType, item, projectInput: resourceType !== "group_issue" ? target : undefined, groupInput: resourceType === "group_issue" ? target : undefined });

@@ -44,7 +44,7 @@ still pass them. Asserting on the tools the executor actually hands the model is
 */
 async function captureExecutorSession(
   policy?: "allow" | "upon_validation" | "deny",
-): Promise<{ toolNames: string[]; systemPrompt: string }> {
+): Promise<{ toolNames: string[]; systemPrompt: string; requestText: string }> {
   const store = createMockStore();
   store.getSettings.mockResolvedValue({
     maxConcurrent: 2,
@@ -55,8 +55,18 @@ async function captureExecutorSession(
     ...(policy ? { ephemeralAgentTaskCreationPolicy: policy } : {}),
   });
 
-  mockedCreateFnAgent.mockImplementation((async () =>
-    ({ session: { prompt: vi.fn().mockResolvedValue(undefined), dispose: vi.fn() } })) as never);
+  /*
+  FNXC:EphemeralAgentTaskCreation 2026-12-11-00:00 (RUFU-227):
+  The withheld-tool notice rides the REQUEST TAIL since RUFU-267 (byte-stable serialized prompt head),
+  so the harness must capture the session's prompt calls, not only the createFnAgent system prompt.
+  requestText is the stringified arguments of every prompt call on the captured session.
+  */
+  let capturedSessions: Array<{ prompt: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }> = [];
+  mockedCreateFnAgent.mockImplementation((async () => {
+    const session = { prompt: vi.fn().mockResolvedValue(undefined), dispose: vi.fn() };
+    capturedSessions.push(session);
+    return { session };
+  }) as never);
 
   const executor = new TaskExecutor(store, "/tmp/test", {
     agentStore: createWorkflowRoutingAgentStore(store, { ephemeral: true }).agentStore,
@@ -79,6 +89,7 @@ async function captureExecutorSession(
   return {
     toolNames: (implementation.customTools ?? []).map((tool) => tool.name),
     systemPrompt: implementation.systemPrompt ?? "",
+    requestText: JSON.stringify(capturedSessions.map((session) => session.prompt.mock.calls)),
   };
 }
 
@@ -214,14 +225,25 @@ describe("executor session tool list (behavioral)", () => {
   the session prompt must state the absence and name the fallback.
   */
   it("tells the agent the tool is withheld by policy and what to do instead", async () => {
-    const { systemPrompt } = await captureExecutorSession("deny");
-    expect(systemPrompt).toContain("Follow-up task creation is disabled for this session");
-    expect(systemPrompt).toContain("completion recommendation route");
-    expect(systemPrompt).toContain("recommendations: []");
+    const { systemPrompt, requestText } = await captureExecutorSession("deny");
+    /*
+    FNXC:EphemeralAgentTaskCreation 2026-12-11-00:00 (RUFU-227):
+    The withheld guidance moved from the serialized system prompt to the request tail (RUFU-267:
+    per-session policy must not fork the cached prompt prefix). The behavioral contract is unchanged
+    - the session is told precisely which tools it lacks and which route replaces them - so the
+    assertions now pin head + request tail, the prompt the model actually receives.
+    */
+    expect(requestText).toContain("Follow-up task creation is disabled for this session");
+    expect(requestText).toContain("completion recommendation route");
+    expect(requestText).toContain("recommendations: []");
+    // Ratchet: the byte-stable head must not regain per-session withheld-tool wording.
+    expect(systemPrompt).not.toContain("Follow-up task creation is disabled for this session");
   });
 
   it("adds withheld-tool guidance even when policy allows creation", async () => {
-    const { systemPrompt } = await captureExecutorSession("allow");
-    expect(systemPrompt).toContain("Follow-up task creation is disabled for this session");
+    // The task-execution lane withholds the tools unconditionally, so the tail notice fires even
+    // under an allow policy - the policy governs nothing this session can call.
+    const { requestText } = await captureExecutorSession("allow");
+    expect(requestText).toContain("Follow-up task creation is disabled for this session");
   });
 });

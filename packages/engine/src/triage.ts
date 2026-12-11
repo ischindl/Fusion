@@ -556,6 +556,13 @@ import {
   getResearchGuidanceForSurface,
   isResearchToolSurfaceEnabled,
 } from "./execution/tool-availability.js";
+/*
+FNXC:PlatformHandoff 2026-12-10-17:30 (RUFU-227):
+Shared wiring helper for the planner session's platform-defect branch. Import from the module,
+not the barrel: one cached resolver per process, installed at the engine composition roots
+(Step 4), and the triage planner reaches the core handoff service through it.
+*/
+import { runPlatformDefectHandoff } from "./util/platform-handoff-resolver.js";
 import { runGhostBugPreflight, type ExecResult, type ProbeExec } from "./triage-domain/triage-preflight.js";
 import { runConfiguredCommand } from "./executor/configured-command.js";
 import {
@@ -6314,6 +6321,23 @@ export class TriageProcessor {
           description: "Set true for investigation/audit/decision tasks that produce no code changes.",
         }),
       ),
+      /*
+      FNXC:PlatformHandoff 2026-12-10-17:30 (RUFU-227):
+      The planner session registers its OWN local `taskCreateParams` schema and its own execute
+      (Surface Enumeration: the engine schema change does not reach this surface), so the
+      platform-defect trigger must be declared here explicitly. Same contract as the shared
+      factory: the flag only acts when the operator configured the global `platformProjectId`
+      setting, takes NO project id (the destination comes only from the operator's setting), and
+      every unreachable case refuses with a named code instead of reporting success.
+      */
+      platformDefect: Type.Optional(Type.Boolean({
+        description:
+          "Set when the defect being filed is in Fusion itself (the platform), not in the consuming " +
+          "project. Only acts when the operator has configured a global platform project: the card is " +
+          "filed there automatically and the local card is parked with a platform-handoff reason. " +
+          "Never takes a project id — the destination comes only from the operator's setting. " +
+          "Refuses with a named code when no platform project is configured.",
+      })),
     });
 
     const taskList: ToolDefinition = {
@@ -6504,6 +6528,58 @@ export class TriageProcessor {
           reported back to the planner as `## …` — the same junk the board would have shown. Echo the stored
           title when there is one, otherwise the shared derivation at this site's existing 60-char length.
           */
+          /*
+          FNXC:PlatformHandoff 2026-12-10-17:30 (RUFU-227):
+          The platform-defect branch, mirroring the shared factory (`agent-tools.ts`): the local card
+          already exists, so a refused handoff is reported HONESTLY — the card is in this project
+          only, with the named refusal code; never a silent local-only success. On success the
+          details keep `taskId` so downstream accounting stays correct, and a park failure after a
+          successful copy is reported as copy-succeeded-plus-named-failure, never plain success.
+          */
+          if (params.platformDefect === true) {
+            const outcome = await runPlatformDefectHandoff({
+              sourceStore: store,
+              sourceTask: newTask,
+              auditAgentId: "triage",
+            });
+            if (outcome.status === "completed") {
+              const parkNote = outcome.sourceParked
+                ? "The local card is parked with reason platform-handoff and tracks the twin's live status."
+                : `WARNING: the copy succeeded but parking the local card failed (${outcome.parkError ?? "unknown"}).`;
+              return {
+                content: [{
+                  type: "text" as const,
+                  text: outcome.response.deduped
+                    ? `Platform handoff replayed: ${newTask.id} is already filed in platform project ${outcome.response.targetProjectName} as ${outcome.response.targetTaskId}. ${parkNote}`
+                    : `Created ${newTask.id} and filed it to platform project ${outcome.response.targetProjectName} as ${outcome.response.targetTaskId}. ${parkNote}`,
+                }],
+                details: {
+                  taskId: newTask.id,
+                  wasDuplicate,
+                  platformHandoff: {
+                    status: "completed",
+                    targetTaskId: outcome.response.targetTaskId,
+                    targetProjectId: outcome.response.targetProjectId,
+                    deduped: outcome.response.deduped,
+                    sourceParked: outcome.sourceParked,
+                  },
+                },
+              };
+            }
+            const detail = outcome.refusalDetail ? `: ${outcome.refusalDetail}` : "";
+            return {
+              content: [{
+                type: "text" as const,
+                text: `ERROR: Created ${newTask.id}, but the platform handoff was refused (${outcome.refusalCode})${detail}. The card exists in this project only; no cross-project copy was made.`,
+              }],
+              details: {
+                taskId: newTask.id,
+                wasDuplicate,
+                platformHandoff: { status: "refused", refusalCode: outcome.refusalCode },
+              },
+              isError: true,
+            };
+          }
           const createdLabel = newTask.title?.trim()
             || fusionCore.deriveTaskLabelFromDescription(newTask.description, 60);
           return { content: [{ type: "text" as const, text: `${wasDuplicate ? "Linked existing task" : "Created independent task"} ${newTask.id}: ${createdLabel}` }], details: { taskId: newTask.id } };

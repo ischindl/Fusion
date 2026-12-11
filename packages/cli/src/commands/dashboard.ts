@@ -160,6 +160,7 @@ import {
   startCloudLinkPresence,
   stopCloudLinkPresence,
   reconcileUnownedStaleMergeStamp,
+  installEnginePlatformTargetResolver,
 } from "@fusion/engine";
 import { setHostTaskStore, clearHostTaskStores } from "../extension.js";
 import { DefaultPackageManager, SettingsManager, discoverAndLoadExtensions, createExtensionRuntime } from "@earendil-works/pi-coding-agent";
@@ -2542,6 +2543,15 @@ let dashboardListener: import("node:http").Server | null = null;
   }
 
   if (tui) tui.setLoadingStatus(DASHBOARD_STARTUP_STATUS.startingEngine);
+  /*
+  FNXC:PlatformHandoff 2026-12-10-16:51 (RUFU-227):
+  Dashboard-command install of the platform-defect target-store capability. The dashboard hosts
+  the chat planning toolset regardless of engine state, so the resolver is installed even under
+  --no-engine: a chat-session platformDefect create must reach the same cached resolver the
+  engine lanes use, never boot one per call (FN-7956). InProcessRuntime.start() installs the
+  same equivalently-cached resolver idempotently for engine-only processes.
+  */
+  installEnginePlatformTargetResolver();
   if (!noEngine) {
     // ── ProjectEngineManager: uniform engine lifecycle for all projects ──
     //
