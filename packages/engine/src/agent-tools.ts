@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
 /*
@@ -4003,6 +4003,30 @@ export function createTaskPromptWriteTool(
         if (stagedCommit) await clearPromptStagingBuffer(store, taskId);
       };
       /*
+      FNXC:SpecHeaderOwnership 2026-12-10-23:20 (RUFU-910):
+      The store-owned `**Created:**` header is stamped HERE, before the write, so every consumer
+      downstream of this point — the shape-refusal ladder, `store.updateTask`/`updateTaskUnlocked`,
+      `mirrorPlanToProjectDb`, and the `persisted?.prompt !== content` read-back — reasons about the
+      same canonical bytes. Comparing the read-back against the raw submission while the store holds
+      a corrected header would kill every corrected write as `prompt-read-back-mismatch`. The row
+      read is best-effort: an unreadable row (or an absent/unparseable `createdAt`) leaves the
+      submission untouched and un-warned, mirroring the store seam's never-invent rule. A corrected
+      value stays a SUCCESS plus a warning (the AgentTextCharset warn-not-refuse precedent): a
+      planner that was never given the date must not be able to dead-lock its own card.
+      */
+      let specHeaderStampNotice: string | null = null;
+      try {
+        const row = await store.getTask(taskId);
+        const stamped = applySpecCreatedHeader(content, row?.createdAt);
+        if (stamped !== content) {
+          const stampedDate = /^\*\*Created:\*\*\s*(\d{4}-\d{2}-\d{2})$/m.exec(stamped)?.[1] ?? "";
+          specHeaderStampNotice = ` The \`**Created:**\` header is store-owned: it was stamped to ${stampedDate} from this card's creation date and is not an authored field. Keep it verbatim in future revisions.`;
+          content = stamped;
+        }
+      } catch {
+        // Best-effort: a row read failure must not refuse a valid plan write.
+      }
+      /*
       FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307):
       This is the ONE guarded surface that SAVES instead of refusing, and the reason is a lifecycle trap,
       not softness about contaminated text. PROMPT.md's `## Original Description` block is copied verbatim
@@ -4213,18 +4237,19 @@ export function createTaskPromptWriteTool(
           return {
             content: [{
               type: "text" as const,
-              text: `Updated PROMPT.md for ${taskId}. WARNING: ${fusionCore.formatAgentTextRejection("content", promptCharsetFindings).replace(/^Agent text rejected: /, "Saved with disallowed code points: ")} The plan was published as written; rewrite these code points in your next revision.`,
+              text: `Updated PROMPT.md for ${taskId}. WARNING: ${fusionCore.formatAgentTextRejection("content", promptCharsetFindings).replace(/^Agent text rejected: /, "Saved with disallowed code points: ")} The plan was published as written; rewrite these code points in your next revision.${specHeaderStampNotice ?? ""}`,
             }],
             details: {
               charsetWarning: true,
               disallowedCodePoints: promptCharsetFindings.map((f) => f.codePoint),
+              ...(specHeaderStampNotice ? { specHeaderStampNotice: true } : {}),
             },
           };
         }
         await clearStagedCommitBuffer();
         return {
-          content: [{ type: "text" as const, text: `Updated PROMPT.md for ${taskId}.` }],
-          details: {},
+          content: [{ type: "text" as const, text: `Updated PROMPT.md for ${taskId}.${specHeaderStampNotice ?? ""}` }],
+          details: specHeaderStampNotice ? { specHeaderStampNotice: true } : {},
         };
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } catch (err: any) {

@@ -85,6 +85,8 @@ import {
   detectImageMimeFromBytes,
   applyFrontendUxCriteria,
   applyOriginalDescription,
+  applySpecCreatedHeader,
+  utcDateOfStoreStamp,
   extractEffectiveWriteScopeFromPrompt,
   ApprovalRequestStore,
   AWAITING_APPROVAL_PAUSE_REASON,
@@ -7669,6 +7671,14 @@ export class TriageProcessor {
       const originalDescription = await this.resolveOriginalDescriptionBody(task);
       let nextPrompt = applyOriginalDescription(written, originalDescription);
       nextPrompt = applyFrontendUxCriteria(nextPrompt, parsedFileScope);
+      /*
+      FNXC:SpecCreatedHeader 2026-12-10-23:07 (RUFU-910):
+      The `**Created:**` header is a store-owned field. The hygiene chain rewrites the document
+      outside `updateTask`, so the stamp runs here too: a planner that emitted a lying header
+      (the measured board census found 158 future-dated cards, max +22 days) must not have its
+      invention reach the final bytes. Idempotent, and a no-op for headerless documents.
+      */
+      nextPrompt = applySpecCreatedHeader(nextPrompt, task.createdAt);
       if (nextPrompt !== written) {
         /*
         FNXC:PromptSpecIntegrity 2026-11-11-07:05 (RUFU-536):
@@ -7703,6 +7713,31 @@ export class TriageProcessor {
           }
         }
       }
+    }
+
+    /*
+    FNXC:SpecCreatedHeader 2026-12-10-23:07 (RUFU-910):
+    Defensive stamp for every path that reaches the mirror/evidence capture WITHOUT the hygiene
+    chain having stamped (the hygiene write failed, or `preservePromptContent` skipped it). The
+    DB mirror and the spec-lock evidence must never see a header the disk does not keep, and a
+    truthful header must never be withheld from them because an earlier write failed. When the
+    hygiene chain already stamped and persisted, this is a no-op; when a preserved-content path
+    forbids the disk rewrite, the in-memory copy is still corrected for mirror and evidence.
+    */
+    const stampedPrompt = applySpecCreatedHeader(written, task.createdAt);
+    if (stampedPrompt !== written) {
+      if (!options.preservePromptContent) {
+        const promptPath = join(this.rootDir, ".fusion", "tasks", task.id, "PROMPT.md");
+        try {
+          if (!await this.runIfStillPlanningUnderTaskLock(task, async () => {
+            await writeFile(promptPath, stampedPrompt, "utf-8");
+          })) return;
+        } catch (error: unknown) {
+          const message = error instanceof Error ? error.message : String(error);
+          planLog.warn(`${task.id}: failed to stamp Created header on PROMPT.md (${message})`);
+        }
+      }
+      written = stampedPrompt;
     }
 
     /*
@@ -8546,6 +8581,7 @@ You are revising an existing task specification based on Plan Review or user fee
 - Preserve wording, steps, file scope, and acceptance criteria the feedback does not criticize.
 - Do not expand scope, invent new deliverables, or churn File Scope to "improve" an otherwise approved plan.
 - Treat every item in the cumulative ledger as a durable review decision unless a later entry explicitly supersedes it. Preserve resolved items, address every unresolved item, and do not regress an earlier correction while fixing the latest feedback.
+- Header metadata is store-owned: keep \`**Created:**\` exactly as the Task block states it and never inherit the previous document's value (FNXC:SpecCreatedHeader, RUFU-910).
 - After editing, rerun the full Mandatory Planning Completeness Procedure against the entire revised specification — not only the latest feedback — so a subsequent Plan Review can evaluate all remaining blockers in one pass.
 
 ## Existing Specification
@@ -8573,6 +8609,17 @@ ${feedback}
 Persist the complete fresh PROMPT.md with \`fn_task_prompt_write\`.`;
   }
 
+  /*
+  FNXC:SpecCreatedHeader 2026-12-10-23:07 (RUFU-910):
+  The planner is never handed the card's creation date, which is why it invented one: the measured
+  board census found 279 of 788 planned PROMPT.md headers disagreeing with their own task.json
+  `createdAt` (158 future-dated, max +22 days), with the same wrong constant reappearing on cards
+  created days apart. The truthful per-card value now rides in the user turn's `## Task` block —
+  a per-card value, never the serialized system prompt (RUFU-267 byte-stability) — and the three
+  triage templates instruct the planner to copy it verbatim instead of authoring a date.
+  */
+  const createdHeaderDate = utcDateOfStoreStamp(task.createdAt);
+
   const subtaskSection = "\n\n## One-task planning\nKeep this task intact regardless of complexity. Write a complete, detailed plan with focused implementation steps, realistic scope, risks, and quality gates; do not create tasks to decompose or replace it.";
 
   /*
@@ -8588,6 +8635,7 @@ The authoritative artifact will be stored at \`${promptPath}\`. Do not use the g
 ## Task
 - **ID:** ${task.id}
 - **Title:** ${resolveSpecificationPromptTitle(task)}
+- **Created (store, UTC date, copy verbatim):** ${createdHeaderDate ?? "(unknown — do not invent a Created date; the store will stamp it)"}
 - **Description (current user context):** ${task.description}
 ${planInput ? `\n## Planning Mode plan.md\n\nTreat this validated lean plan as the primary specification input. Expand it into the full executor-ready PROMPT.md; plan.md is not PROMPT.md.\n\n\`\`\`markdown\n${planInput}\n\`\`\`\n` : ""}
 ## Original Request

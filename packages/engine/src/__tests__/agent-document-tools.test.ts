@@ -318,6 +318,70 @@ describe("task_prompt_write tool", () => {
     expect(getText(result)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
   });
 
+  /*
+  FNXC:SpecHeaderOwnership 2026-12-11-00:10 (RUFU-910):
+  The agent-tool seam stamps the store-owned `**Created:**` header BEFORE the write, so the
+  read-back comparison sees the canonical bytes and a corrected header is a SUCCESS plus a
+  warning, never a `prompt-read-back-mismatch` refusal. The card row below was born
+  2026-11-04; the submission carries the shared lying constant 2026-11-09 the census measured.
+  */
+  it("stamps a lying Created header from the row and succeeds with a warning", async () => {
+    const submitted = "# Task: RUFU-910\n\n**Created:** 2026-11-09\n**Size:** L\n\n## Mission\n\nBody.\n";
+    const stamped = "# Task: RUFU-910\n\n**Created:** 2026-11-04\n**Size:** L\n\n## Mission\n\nBody.\n";
+    const getTask = vi.fn()
+      .mockResolvedValueOnce({ id: TASK_ID, createdAt: "2026-11-04T09:00:00.000Z" })
+      .mockResolvedValue({ id: TASK_ID, prompt: stamped });
+    const updateTask = vi.fn().mockResolvedValue({ id: TASK_ID, prompt: stamped });
+    const store = { updateTask, getTask } as unknown as TaskStore;
+
+    const result = await runTool(createTaskPromptWriteTool(store, TASK_ID), "call-stamp", { content: submitted });
+
+    expect(updateTask).toHaveBeenCalledWith(TASK_ID, { prompt: stamped }, undefined);
+    const text = getText(result);
+    expect(text).toContain(`Updated PROMPT.md for ${TASK_ID}.`);
+    expect(text).toContain("store-owned");
+    expect(text).toContain("2026-11-04");
+  });
+
+  it("passes a truthful header through byte-identically with no warning", async () => {
+    const truthful = "# Task: RUFU-910\n\n**Created:** 2026-11-04\n**Size:** L\n\n## Mission\n\nBody.\n";
+    const getTask = vi.fn()
+      .mockResolvedValueOnce({ id: TASK_ID, createdAt: "2026-11-04T09:00:00.000Z" })
+      .mockResolvedValue({ id: TASK_ID, prompt: truthful });
+    const updateTask = vi.fn().mockResolvedValue({ id: TASK_ID, prompt: truthful });
+    const store = { updateTask, getTask } as unknown as TaskStore;
+
+    const result = await runTool(createTaskPromptWriteTool(store, TASK_ID), "call-truthful", { content: truthful });
+
+    expect(updateTask).toHaveBeenCalledWith(TASK_ID, { prompt: truthful }, undefined);
+    expect(getText(result)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
+  });
+
+  it("leaves the submission untouched when the row read fails or has no createdAt", async () => {
+    const content = "# Task: RUFU-910\n\n**Created:** 2026-11-09\n\n## Mission\n\nBody.\n";
+    // No createdAt on the row: the stamp is a no-op and the write proceeds un-warned.
+    const getTask = vi.fn()
+      .mockResolvedValueOnce({ id: TASK_ID })
+      .mockResolvedValue({ id: TASK_ID, prompt: content });
+    const updateTask = vi.fn().mockResolvedValue({ id: TASK_ID, prompt: content });
+    const store = { updateTask, getTask } as unknown as TaskStore;
+
+    const result = await runTool(createTaskPromptWriteTool(store, TASK_ID), "call-norow", { content });
+
+    expect(updateTask).toHaveBeenCalledWith(TASK_ID, { prompt: content }, undefined);
+    expect(getText(result)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
+
+    // A throwing row read must not refuse a valid plan write either.
+    const throwingStore = {
+      updateTask: vi.fn().mockResolvedValue({ id: TASK_ID, prompt: content }),
+      getTask: vi.fn()
+        .mockRejectedValueOnce(new Error("store unavailable"))
+        .mockResolvedValue({ id: TASK_ID, prompt: content }),
+    } as unknown as TaskStore;
+    const result2 = await runTool(createTaskPromptWriteTool(throwingStore, TASK_ID), "call-throw", { content });
+    expect(getText(result2)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
+  });
+
   it.each([
     ["missing", null],
     ["empty", { id: TASK_ID, prompt: "" }],

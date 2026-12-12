@@ -249,6 +249,7 @@ export type { NearDuplicateCanonicalState } from "./duplicates/near-duplicate-ca
 export * from "./tasks/frontend-ux-policy.js";
 export * from "./tasks/terminal-failure-auto-recovery.js";
 export * from "./tasks/original-description-policy.js";
+export * from "./tasks/spec-header-policy.js";
 export * from "./planner/planning-plan-md.js";
 export * from "./tasks/file-scope-classification.js";
 export {

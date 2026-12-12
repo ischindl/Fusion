@@ -53,7 +53,16 @@ Key fields stored in the `tasks` table:
 
 ## PROMPT.md Specification Format
 
-The AI triage agent generates this file with the following structure:
+The AI triage agent generates this file with the following structure. The `**Created:**` header is store-owned: it is stamped deterministically from the card row's own `createdAt` (UTC date) at every durable write, so a spec author copies that value verbatim and never authors a date.
+
+<!--
+FNXC:SpecCreatedHeader 2026-12-11-23:53 (RUFU-910):
+The **Created:** line in the example below is a store-stamped value, not an authored one.
+applySpecCreatedHeader rewrites it from task.createdAt at every publishing seam (store prompt
+write, fn_task_prompt_write, planning finalizer, duplicate re-publish); the planning templates
+instruct the model to copy the Task block's Created value verbatim. Do not re-introduce a
+{YYYY-MM-DD} authoring placeholder in any prompt template.
+-->
 
 <!--
 FNXC:DependencyProjection 2026-11-13-19:11 (RUFU-750):

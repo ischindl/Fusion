@@ -34,6 +34,7 @@ import {validateFileScopeInPromptContent} from "../task-store/file-scope.js";
 import {__setTaskActivityLogLimitsForTesting, isBootstrapPromptStub, rewriteHeadingLine} from "../task-store/comments.js";
 import {replaceTaskLogEntries, taskLogProjectId} from "./task-log-entries.js";
 import {applyOriginalDescription} from "../tasks/original-description-policy.js";
+import {applySpecCreatedHeader} from "../tasks/spec-header-policy.js";
 import {normalizeTaskReviewState} from "../task-store/review-state.js";
 import {hasOwnDeclaredSymbols, normalizeDeclaredSymbols, extractDeclaredSymbolsFromPrompt, resolveTaskSymbolsForTask} from "../tasks/task-symbol-resolution.js";
 import {assertValidProviderInstanceId} from "../provider-instance.js";
@@ -1461,6 +1462,18 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
       while the old durable scope is still visible to review, completion, or land readers.
       */
       const promptPath = join(dir, "PROMPT.md");
+      /*
+      FNXC:SpecHeaderOwnership 2026-12-10-23:05 (RUFU-910):
+      One canonical string per submission: the store-owned `**Created:**` header is stamped from
+      this row's `createdAt` BEFORE any consumer runs, and EVERY consumer below (scope validation,
+      publishability, shrink guard, step re-derivation, the atomic write, prompt hydration,
+      declared symbols, plan evidence) reasons about these exact bytes. A stamp that covered only
+      the write would leave validation and evidence comparing bytes that never reach disk. The
+      renderer is idempotent and returns bootstrap stubs / headerless documents byte-identical.
+      */
+      const canonicalPrompt = updates.prompt !== undefined
+        ? applySpecCreatedHeader(updates.prompt, task.createdAt)
+        : undefined;
       if (updates.prompt !== undefined) {
         /*
         FNXC:FileScopeOperatorQuote 2026-12-09-19:45 (RUFU-846):
@@ -1469,7 +1482,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         as a scope entry nor reported as a duplicated section. The description is the proof input;
         an unprovable region keeps the pre-RUFU-846 scan (no-guess rule).
         */
-        const validation = validateFileScopeInPromptContent(updates.prompt, task.description);
+        const validation = validateFileScopeInPromptContent(canonicalPrompt as string, task.description);
         if (validation.invalid.length > 0) {
           throw new InvalidFileScopeError(id, validation.invalid);
         }
@@ -1493,7 +1506,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         `## Plan Premises` section this card would refuse forever is rejected here, before the row commit,
         instead of publishing a ready-looking card whose refusal only appears hours later.
         */
-        assertPromptDocumentPublishable(id, updates.prompt, { originalDescription: task.description });
+        assertPromptDocumentPublishable(id, canonicalPrompt as string, { originalDescription: task.description });
         await mkdir(dir, { recursive: true });
         if (existsSync(promptPath) && (await stat(promptPath)).isDirectory()) {
           throw new Error(`Cannot write PROMPT.md for ${id}: destination is a directory`);
@@ -1510,7 +1523,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         */
         await assertNoAuthoritativePromptShrink({
           promptPath,
-          nextContent: updates.prompt,
+          nextContent: canonicalPrompt as string,
           allowShrink: updates.promptShrinkAuthorized === true,
           label: `updateTask ${id}`,
         });
@@ -1544,7 +1557,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         if (updates.steps === undefined) {
           const stepParser = getStepParser(PROMPT_STEP_PARSER_ID);
           if (!stepParser) throw new Error(`Step parser '${PROMPT_STEP_PARSER_ID}' is not registered`);
-          const reDerived = mergeReDerivedSteps(task.steps ?? [], stepParser.parse(updates.prompt).steps);
+          const reDerived = mergeReDerivedSteps(task.steps ?? [], stepParser.parse(canonicalPrompt as string).steps);
           task.steps = reDerived.steps;
           const reDerivationNotes: string[] = [];
           if (reDerived.droppedStepNames.length > 0) {
@@ -1641,7 +1654,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         The write runs inside the planning lifecycle lock (updateTaskImpl wraps the task lock in it), which
         closes the residual compensation window that cosmetic unlocked writers could otherwise interleave.
         */
-        await writePromptFileAtomic(promptPath, updates.prompt, { verifyLanded: true, compensateOnMismatch: true, label: `updateTask ${id}` });
+        await writePromptFileAtomic(promptPath, canonicalPrompt as string, { verifyLanded: true, compensateOnMismatch: true, label: `updateTask ${id}` });
         /*
         FNXC:PromptReadBack 2026-09-04-05:45:
         The PG tasks row has no prompt column, so the row re-read never hydrates task.prompt.
@@ -1649,9 +1662,9 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         an unwritten revision through the in-memory task, watcher cache, or fallback hydration.
         The prompt-write tool's read-back check still verifies against this returned value.
         */
-        task.prompt = updates.prompt;
+        task.prompt = canonicalPrompt as string;
         if (persistPromptDerivedSymbols) {
-          const normalized = normalizeDeclaredSymbols(extractDeclaredSymbolsFromPrompt(updates.prompt));
+          const normalized = normalizeDeclaredSymbols(extractDeclaredSymbolsFromPrompt(canonicalPrompt as string));
           task.declaredSymbols = normalized.length ? normalized : undefined;
         }
       }
@@ -1680,7 +1693,7 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         and row in one success boundary and lets that repair path run.
         */
         try {
-          await store.captureCurrentPlanEvidenceWhilePlanningLocked(task.id, updates.prompt, Date.now(), task);
+          await store.captureCurrentPlanEvidenceWhilePlanningLocked(task.id, canonicalPrompt as string, Date.now(), task);
         } catch (error) {
           storeLog.warn(`[spec-lock] deferred current-plan evidence capture for ${id}: ${error instanceof Error ? error.message : String(error)}`);
         }

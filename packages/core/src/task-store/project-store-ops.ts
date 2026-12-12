@@ -48,6 +48,7 @@ import {readTaskRowInTransaction} from "./async/async-persistence.js";
 import {withTaskWorkflowSerialization} from "./async/async-workflow-workitems.js";
 import {recordActivityLogEntry as recordActivityLogEntryAsync} from "./async/async-audit.js";
 import {applyOriginalDescription} from "../tasks/original-description-policy.js";
+import {utcDateOfStoreStamp, applySpecCreatedHeader} from "../tasks/spec-header-policy.js";
 import {isPlanReviewSatisfied} from "../planner/plan-approval.js";
 import {createCurrentPlanEvidence} from "../planner/spec-lock.js";
 import {appendPlanEvidenceInTransaction} from "./plan-evidence.js";
@@ -454,8 +455,16 @@ export async function duplicateTaskImpl(
         if (sanitizedPrompt.dropped.length > 0) {
           storeLog.log(`[file-scope-sanitize] duplicate ${newId} from ${id}: dropped=[${sanitizedPrompt.dropped.join(",")}]`);
         }
+        /*
+        FNXC:SpecHeaderOwnership 2026-12-10-23:05 (RUFU-910):
+        A duplicate is a DIFFERENT card born today: restamp the parent's header with this row's
+        own createdAt before publishing. Without this the copy carries its parent's `**Created:**`
+        byte-identical onto a fresh `createdAt: now` row, which is the second code-authored
+        generator of the mismatch (the first is the model-authored template placeholder).
+        */
+        const stampedPrompt = applySpecCreatedHeader(sanitizedPrompt.sanitized, newTask.createdAt);
         await mkdir(newDir, { recursive: true });
-        await writePromptFileAtomic(join(newDir, "PROMPT.md"), sanitizedPrompt.sanitized);
+        await writePromptFileAtomic(join(newDir, "PROMPT.md"), stampedPrompt);
 
         if (store.isWatching) store.taskCache.set(newId, { ...newTask });
         store.emit("task:created", newTask);
@@ -1220,7 +1229,7 @@ export function generateSpecifiedPromptImpl(store: TaskStore, task: Task): strin
     const heading = task.title ? `${task.id}: ${task.title}` : task.id;
     const base = `# ${heading}
 
-**Created:** ${task.createdAt.split("T")[0]}
+**Created:** ${utcDateOfStoreStamp(task.createdAt) ?? ""}
 **Size:** M
 
 ## Mission

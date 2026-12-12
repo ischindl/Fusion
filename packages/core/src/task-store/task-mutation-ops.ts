@@ -72,6 +72,7 @@ name-shape predicate whether a stored name may be re-emitted as a heading; a loc
 anti-pattern that produced the first remnant class.
 */
 import { classifyStepName } from "../tasks/step-parsers.js";
+import { utcDateOfStoreStamp } from "../tasks/spec-header-policy.js";
 import { TaskAtomicPersistGuardRefusedError, type TaskAtomicPersistFence } from "./project-store-ops.js";
 import { STALE_REVIEW_CALLBACK_WAIVER_ACTOR, STALE_REVIEW_CALLBACK_WAIVER_POLICY_VERSION, STALE_REVIEW_CALLBACK_WAIVER_REASON, type StaleReviewCallbackWaiverReceipt } from "../merge/pre-merge-approval.js";
 import { deriveStaleReviewCallbackAttemptId } from "../workflows/workflow-step-results.js";
@@ -2156,7 +2157,7 @@ export function generatePromptFromArchiveEntryImpl(store: TaskStore, entry: impo
 
     return `# ${heading}
 
-**Created:** ${entry.createdAt.split("T")[0]}
+**Created:** ${utcDateOfStoreStamp(entry.createdAt) ?? ""}
 ${entry.size ? `**Size:** ${entry.size}` : "**Size:** M"}
 
 ## Mission
