@@ -46,17 +46,19 @@
 import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createMemoryBackupManager, memoryLongTermPath, MEMORY_ARCHIVE_PREAMBLE_LINES } from "@fusion/core";
-import type { ProjectSettings } from "@fusion/core";
+import { createMemoryBackupManager, isMemoryBackupCapacityRefusal, memoryLongTermPath, MEMORY_ARCHIVE_PREAMBLE_LINES } from "@fusion/core";
+import type { ProjectSettings, UnmanagedMemoryCopyFinding } from "@fusion/core";
 import {
   MEMORY_LONG_TERM_BYTE_BUDGET,
   MEMORY_LONG_TERM_HOT_TARGET_BYTES,
   MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES,
   archiveMemoryFileName,
   countMemoryEntries,
+  evaluateLongTermMemoryWrite,
   parseMemoryFile,
   renderMemoryFile,
   type LongTermMemoryScope,
+  type LongTermMemoryWriteDecision,
   type MemorySection,
 } from "./memory-budget.js";
 /** Run-audit event names owned by this module (declared in `util/run-audit.ts`). */
@@ -469,15 +471,26 @@ export function discoverLongTermMemoryTargets(rootDir: string): LongTermMemoryTa
   return targets;
 }
 
+/*
+ * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+ * `disk-space` joined the failure stages: a backup refusal whose cause is the HOST's disk (the capacity
+ * module's typed refusal, ENOSPC, or EDQUOT) is a different operator question from a generic backup
+ * failure, and this enum is the only durable surface where that distinction lives. The set is declared
+ * as a const array so it is enumerable at runtime (the stage-enum closure test), not just compile-time.
+ */
+export const LONG_TERM_MEMORY_FAILURE_STAGES = [
+  "read",
+  "too-large",
+  "backup",
+  "disk-space",
+  "backup-scope",
+  "concurrent-write",
+  "write",
+  "verify",
+] as const;
+
 /** Fixed-enum failure stage for `memory:long-term-consolidation-failed`. */
-export type LongTermMemoryFailureStage =
-  | "read"
-  | "too-large"
-  | "backup"
-  | "backup-scope"
-  | "concurrent-write"
-  | "write"
-  | "verify";
+export type LongTermMemoryFailureStage = (typeof LONG_TERM_MEMORY_FAILURE_STAGES)[number];
 
 /** Receipt shape consumed from `MemoryBackupManager.createBackup()` — only its scope matters here. */
 export type LongTermMemoryBackupReceipt = { scope?: string };
@@ -559,6 +572,30 @@ export type LongTermMemoryMaintenanceResult = {
    * board surface reads run-audit, so the verdict needed a caller that can reach an operator.
    */
   nonConvergentFindings: LongTermMemoryNonConvergentFinding[];
+  /**
+   * FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+   * Files the production write predicate refuses to accept even the smallest append into, while this
+   * pass neither rewrote nor already announced them as non-convergent. Routed through the existing
+   * one-shot Mailbox seam (a union member of `LongTermMemoryNoticeFinding`); it carries NO run-audit key:
+   * the `memory:*` metadata sets are locked closed sets and this is a caller-routed finding, not an event.
+   */
+  writeCeilingFindings: LongTermMemoryWriteCeilingFinding[];
+  /**
+   * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+   * Whether this pass created a snapshot. On the real-manager path a snapshot is TARGETED (only the
+   * files this pass rewrites) and is not created at all when an existing snapshot already holds every
+   * planned rewrite byte-identically (`skipped-already-covered` at the engine level); the injected
+   * `createBackup` seam never sets this field because the injection owns the snapshot half.
+   */
+  createdSnapshot: boolean;
+  /** Snapshot-relative paths an existing snapshot already held byte-identically before this pass wrote. */
+  snapshotCoveredFiles: string[];
+  /**
+   * AC7 census: memory copies found outside the retention inventory. Populated only when the hourly
+   * retention sweep ran (the no-pending arm, real-manager path); otherwise empty. The census reports,
+   * it never deletes.
+   */
+  unmanagedMemoryCopies: UnmanagedMemoryCopyFinding[];
 };
 
 /** Default cooldown between identical over-budget findings: 6 hours. */
@@ -610,6 +647,32 @@ function backupCoversScope(receipt: LongTermMemoryBackupReceipt, scope: LongTerm
   return false;
 }
 
+/*
+ * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+ * The snapshot-relative path of a target's MEMORY.md under the backup root, mirroring the layout
+ * `MemoryBackupManager.collectSources` writes (`project/` and `agents/<id>/`). The coverage probe and
+ * the targeted create must address the same file, so the mapping lives in one place. Exported for the
+ * stage/census tests that assert the addressed path without staging a real snapshot.
+ */
+export function snapshotRelPathForTarget(target: LongTermMemoryTarget): string {
+  return target.scope === "agent" && target.agentId
+    ? join("agents", target.agentId, "MEMORY.md")
+    : join("project", "MEMORY.md");
+}
+
+/*
+ * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+ * Whether a backup failure's cause is the HOST's disk rather than the backup code. Three shapes, one
+ * answer: the capacity module's typed refusal (matched through the realm-safe `isMemoryBackupCapacityRefusal`,
+ * so an instanceof miss across a bundle boundary still classifies), ENOSPC, and EDQUOT. Everything else
+ * stays the generic "backup" stage: a refusal whose cause is not the disk must not be labelled as one.
+ */
+export function isDiskSpaceFailure(error: unknown): boolean {
+  if (isMemoryBackupCapacityRefusal(error)) return true;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOSPC" || code === "EDQUOT";
+}
+
 function auditTargetFor(target: LongTermMemoryTarget): string {
   return target.scope === "agent" ? `agent:${target.agentId ?? "?"}` : "project";
 }
@@ -651,6 +714,42 @@ export type LongTermMemoryNonConvergentFinding = {
   /** True when the file is above `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` and cannot even be opened. */
   tooLarge: boolean;
 };
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+A named route for the 48 KiB write ceiling. The ceiling (RUFU-965) currently ends in an operator-visible
+sentence only when the file is ALSO non-convergent, so a durable file that is unwritable for appends but
+still convergent reported nothing while its appends silently landed in the dated daily layer the wake
+prompt never injects. This finding is that missing report. The condition is DERIVED from
+`evaluateLongTermMemoryWrite()` — the one predicate `fn_memory_append` refuses on — never a restated
+`bytes >= ceiling` that could drift from the refusal it describes.
+*/
+export type LongTermMemoryWriteCeilingFinding = {
+  /** Discriminator: the notice union keys on this, and the run-audit family stays untouched. */
+  kind: "write-ceiling";
+  scope: LongTermMemoryScope;
+  agentId?: string;
+  path: string;
+  /** Measured bytes of the durable file at read time (one `stat`, never a parse). */
+  bytes: number;
+  /** The working budget the pass measured against, so the notice never re-derives it. */
+  budgetBytes: number;
+  /** The write ceiling the predicate refused against. */
+  ceilingBytes: number;
+  /** `ceilingBytes - bytes`; may be negative when the file already sits past the ceiling. */
+  headroomBytes: number;
+  /** Always the file-size refusal: this finding exists only for that condition. */
+  refusal: "file-over-ceiling";
+};
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+The probe is the SMALLEST append the write wrapper can express (one content byte), evaluated through the
+production predicate. A refusal here means ANY non-empty note refuses: the durable layer is unwritable,
+not merely close. Passing the pass's own `budgetBytes` keeps the verdict identical to what
+`fn_memory_append` would decide for the same file under the same budget.
+*/
+export const WRITE_CEILING_PROBE_INCOMING_BYTES = 1;
 
 type PendingRewrite = {
   target: LongTermMemoryTarget;
@@ -778,6 +877,10 @@ export async function runLongTermMemoryMaintenance(
     failures: 0,
     snapshotsPruned: 0,
     nonConvergentFindings: [],
+    writeCeilingFindings: [],
+    createdSnapshot: false,
+    snapshotCoveredFiles: [],
+    unmanagedMemoryCopies: [],
   };
 
   async function emitFinding(input: {
@@ -854,12 +957,34 @@ export async function runLongTermMemoryMaintenance(
   }
 
   const pending: PendingRewrite[] = [];
+  const writeCeilingCandidates: Array<{
+    target: LongTermMemoryTarget;
+    bytes: number;
+    decision: LongTermMemoryWriteDecision;
+  }> = [];
 
   for (const target of targets) {
     result.scanned += 1;
     try {
       const size = await stat(target.path).then((st) => st.size).catch(() => -1);
       if (size < 0) continue; // vanished between discovery and stat
+
+      /*
+      FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+      The write-ceiling probe runs for EVERY target this pass can read, before any plan decision: the
+      condition it reports (unwritable for appends) is independent of whether this pass rewrites the
+      file. Candidates whose condition this pass resolves (they are pending, so the rewrite lands the
+      file back under the ceiling) or already announces (a non-convergent finding exists for the path)
+      are filtered out below, so the standing finding is exactly the silent case AC9 exists for.
+      */
+      const ceilingDecision = evaluateLongTermMemoryWrite({
+        currentBytes: size,
+        incomingBytes: WRITE_CEILING_PROBE_INCOMING_BYTES,
+        budgetBytes,
+      });
+      if (!ceilingDecision.accepted && ceilingDecision.refusal === "file-over-ceiling") {
+        writeCeilingCandidates.push({ target, bytes: size, decision: ceilingDecision });
+      }
 
       if (size > maxBytes) {
         // Cost bound: report the breach, refuse to parse it. This is a deliberate skip, not a failure.
@@ -948,28 +1073,128 @@ export async function runLongTermMemoryMaintenance(
     }
   }
 
+  /*
+  FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+  Two suppressions, both named: a target this pass rewrites (it is in `pending`, so the rewrite lands
+  the file back under the ceiling in this same pass) and a target the pass already announced as
+  non-convergent (the RUFU-965 notice is that file's named route). What survives is the silent case:
+  unwritable for appends, still convergent, nothing rewritten, no existing notice.
+  */
+  const pendingPaths = new Set(pending.map((item) => item.target.path));
+  const announcedPaths = new Set(result.nonConvergentFindings.map((finding) => finding.path));
+  result.writeCeilingFindings = writeCeilingCandidates
+    .filter((candidate) => !pendingPaths.has(candidate.target.path) && !announcedPaths.has(candidate.target.path))
+    .map((candidate) => ({
+      kind: "write-ceiling" as const,
+      scope: candidate.target.scope,
+      ...(candidate.target.agentId ? { agentId: candidate.target.agentId } : {}),
+      path: candidate.target.path,
+      bytes: candidate.bytes,
+      budgetBytes,
+      ceilingBytes: candidate.decision.ceilingBytes,
+      headroomBytes: candidate.decision.ceilingBytes - candidate.bytes,
+      refusal: "file-over-ceiling" as const,
+    }));
+
   if (pending.length === 0) {
     /*
     FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
     This is the arm that used to freeze a snapshot directory forever. See the block above the seam for the
     measured 31-against-14 state it produced; the floor is why this is not a directory walk every 5 min.
     */
-    if (snapshotRetentionDue(options.rootDir, now())) await runSnapshotRetention();
+    if (snapshotRetentionDue(options.rootDir, now())) {
+      await runSnapshotRetention();
+      /*
+       * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+       * The unmanaged-copy census (AC7) rides the HOURLY retention sweep, not every rewrite pass: it is
+       * a bounded walk (500 entries, depth 3, symlink-free) whose findings change on the order of days,
+       * and the no-pending arm is the only one that runs when the project has stopped rewriting. It is
+       * gated on the real-manager path because RUFU-441 forbids calling the real manager behind an
+       * injected seam, and best-effort: a census failure must not fail the pass.
+       */
+      if (!options.createBackup) {
+        const census = await snapshotManager.findUnmanagedMemoryCopies().catch(() => null);
+        if (census) result.unmanagedMemoryCopies = census.findings;
+      }
+    }
     return result;
   }
 
-  // No rewrite without a backup taken in this same sweep, after the planned bytes were read.
-  // The manager instance is held, not discarded, because the same object owns the eviction below.
+  /*
+   * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+   * No rewrite without a backup COVERING THAT FILE, taken in this sweep or proven already covered.
+   * The scope-level `backupCoversScope` check RUFU-441 relied on is a lie at per-file granularity: a
+   * snapshot "covering the whole tree" is inferred from directory layout, so a tree holding project/
+   * and agents/ directories but not the one file about to be rewritten still reads as covered. The
+   * real-manager path now proves coverage per file (byte-identical content at the snapshot's relative
+   * path, newest snapshot wins) and creates a TARGETED snapshot holding exactly the uncovered files -
+   * never a whole-tree copy, which on a 1.6 GB tree was 1.6 GB of I/O to protect one rewritten file.
+   * An injected `createBackup` keeps the whole-tree contract untouched: the injection owns both halves
+   * (RUFU-441), and the real manager is never called behind it.
+   */
   let receipt: LongTermMemoryBackupReceipt | null = null;
-  try {
-    if (options.createBackup) {
+  let failureStage: LongTermMemoryFailureStage | null = null;
+  const coveredRelPaths = new Set<string>();
+  const targetedRelPaths = new Set<string>();
+
+  if (options.createBackup) {
+    try {
       receipt = await options.createBackup();
-    } else {
-      receipt = await snapshotManager.createBackup();
+    } catch (error) {
+      options.log?.warn?.(`long-term memory maintenance skipped ${pending.length} rewrite(s): backup failed (${describe(error)})`);
+      failureStage = isDiskSpaceFailure(error) ? "disk-space" : "backup";
     }
-  } catch (error) {
-    options.log?.warn?.(`long-term memory maintenance skipped ${pending.length} rewrite(s): backup failed (${describe(error)})`);
-    receipt = null;
+  } else {
+    const uncovered: PendingRewrite[] = [];
+    for (const item of pending) {
+      const relPath = snapshotRelPathForTarget(item.target);
+      const covering = await snapshotManager
+        .findCoveringSnapshot([{ relPath, content: Buffer.from(item.original, "utf8") }])
+        .catch((error: unknown) => {
+          options.log?.warn?.(`long-term memory coverage probe failed for ${relPath}: ${describe(error)}`);
+          return null;
+        });
+      if (covering) coveredRelPaths.add(relPath);
+      else uncovered.push(item);
+    }
+    result.snapshotCoveredFiles = [...coveredRelPaths].sort();
+    if (uncovered.length === 0) {
+      // Every file this pass rewrites is already covered by an existing snapshot: create nothing.
+      receipt = { scope: undefined };
+    } else {
+      try {
+        await snapshotManager.createTargetedBackup(
+          uncovered.map((item) => ({
+            sourcePath: item.target.path,
+            snapshotRelPath: snapshotRelPathForTarget(item.target),
+          })),
+        );
+        result.createdSnapshot = true;
+        for (const item of uncovered) targetedRelPaths.add(snapshotRelPathForTarget(item.target));
+        receipt = { scope: undefined };
+      } catch (error) {
+        options.log?.warn?.(`long-term memory maintenance skipped ${uncovered.length} rewrite(s): targeted backup failed (${describe(error)})`);
+        failureStage = isDiskSpaceFailure(error) ? "disk-space" : "backup";
+      }
+    }
+  }
+
+  if (failureStage) {
+    for (const item of pending) {
+      result.failures += 1;
+      await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
+        target: auditTargetFor(item.target),
+        metadata: {
+          ...identityOf(item.target),
+          stage: failureStage,
+          bytes: item.bytesBefore,
+          duplicateSectionsCollapsed: item.planned.duplicateSectionsCollapsed,
+          conflictsRetained: item.planned.conflictsRetained,
+        },
+      });
+    }
+    await runSnapshotRetention();
+    return result;
   }
 
   if (!receipt) {
@@ -1026,7 +1251,17 @@ export async function runLongTermMemoryMaintenance(
 
   for (const item of pending) {
     const identity = identityOf(item.target);
-    if (!backupCoversScope(receipt, item.target.scope)) {
+    /*
+     * FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+     * Coverage is judged per file on the real-manager path (the covered set above, or the targeted
+     * snapshot this pass created). The scope-level check stays the contract for the injected seam,
+     * where the injection owns the snapshot half and `backup-scope` remains its only refusal stage.
+     */
+    const relPath = snapshotRelPathForTarget(item.target);
+    const covered = options.createBackup
+      ? backupCoversScope(receipt, item.target.scope)
+      : coveredRelPaths.has(relPath) || targetedRelPaths.has(relPath);
+    if (!covered) {
       result.failures += 1;
       await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
         target: auditTargetFor(item.target),

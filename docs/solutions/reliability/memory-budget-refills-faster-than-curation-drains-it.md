@@ -210,7 +210,10 @@ and its callers - the file that owns the drain, which is why the write-side boun
 
 1. **Operator knob, today.** `memoryDreamsEnabled` off removes one of the two automated writers outright.
    `memoryBackupRetention` (14) and `memoryBackupScope` (`all`) bound what the drain's backup precondition
-   costs. `maintenanceIntervalMs` (300,000) bounds how often the drain runs. Nothing here is a size limit, and
+   costs. (RUFU-1162 correction: the precondition is now a per-file targeted snapshot of exactly the files a
+   rewriting pass will rewrite, and its cost is bounded by the copy count AND a code-owned 1 GiB retained-set
+   ceiling plus a free-space preflight - the operator knobs bound the retained set, not the per-pass copy.)
+   `maintenanceIntervalMs` (300,000) bounds how often the drain runs. Nothing here is a size limit, and
    none of the four constants that would be size limits (`MEMORY_LONG_TERM_BYTE_BUDGET`,
    `MEMORY_LONG_TERM_HOT_TARGET_BYTES`, `MAX_INDEX_BYTES` = 800, `MAX_MEMORY_LENGTH` = 50,000 chars) is a
    settings surface.

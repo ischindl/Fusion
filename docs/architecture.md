@@ -1274,6 +1274,22 @@ that briefly exists in two places; a failed archive write leaves the hot file by
 pass is backup-first: no hot rewrite and no archive write happen unless a backup covering that file
 succeeded earlier in the same pass.
 
+**The backup that authorizes a rewrite is per file, bounded by bytes, and preflighted for space (RUFU-1162).**
+"Covering that file" is a per-file proof with content identity, not a scope-level claim: the snapshot must
+hold the target's memory-root-relative path AND the exact bytes about to be overwritten, otherwise the pass
+takes a targeted snapshot of just the affected files. A pass that rewrites nothing writes no snapshot, and a
+second consecutive pass for already-covered targets creates no directory - the retention sweep and the
+abandoned-staging reclaim still run on their own cadences, so "no snapshot" never means "no maintenance".
+Retention is bound by the copy count AND `MEMORY_BACKUP_RETENTION_MAX_BYTES` (a code-owned 1 GiB ceiling,
+never a settings knob): the count is a floor inside a byte-bounded set, eviction is oldest-first by byte
+weight, the newest snapshot is always kept, and a projection that cannot fit even after eviction refuses by
+name (`retention-over-bytes`). Before any copy, free space on the volume hosting the resolved backup root is
+preflighted against `MEMORY_BACKUP_MIN_FREE_BYTES`; a refusal carries the `disk-space` maintenance stage and
+the shared `memory-backup-refused-disk-space` token, and an unmeasurable `statfs` refuses rather than
+passing. Memory-shaped copies outside retention's declared scan roots - and non-snapshot files inside the
+managed backup root - are named findings with path, size, and entry count, and are never deleted by the
+census: they hold unique history.
+
 Two properties make the cold tier a destination rather than a second working set. It is **never a
 maintenance target** — discovery lists `MEMORY.md` files only — because retiring into a file the same sweep
 measures would simply move the byte ceiling onto the archive. And it is **read-only through every memory

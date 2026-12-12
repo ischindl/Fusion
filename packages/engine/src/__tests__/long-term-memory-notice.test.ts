@@ -245,7 +245,13 @@ describe("the notice is best-effort", () => {
       expect(notice.input.metadata).toMatchObject({ kind: "memory-long-term-notice" });
       // Ids/counts/fixed enums in metadata: no path and no author text ever rides along.
       expect(JSON.stringify(notice.input.metadata)).not.toContain(".fusion/");
-      expect(notice.key).toMatch(/^system:memory-long-term-notice:(project|agent):[a-z0-9-]+:w\d+$/);
+      /*
+      FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+      The key gained a kind segment when the write-ceiling finding joined the union, so the two findings
+      never share an idempotency lane. The invariant this regex guards is unchanged: owner identity only,
+      no path and no author text.
+      */
+      expect(notice.key).toMatch(/^system:memory-long-term-notice:(non-convergent|write-ceiling):(project|agent):[a-z0-9-]+:w\d+$/);
     }
     // The destination is the dashboard operator's inbox, same as every other system notice.
     expect(sent[0].input.metadata?.scope).toBe("project");

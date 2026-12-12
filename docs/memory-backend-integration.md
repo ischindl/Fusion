@@ -496,6 +496,20 @@ budget is a code constant, not a settings knob, and a file above `MEMORY_LONG_TE
 (8 MiB) is still reported but deliberately left unwritten, so one pathological file cannot make every
 maintenance pass re-parse megabytes.
 
+**The snapshot that protects a maintenance rewrite is per file, not per tree (RUFU-1162).** A maintenance
+pass is backup-first: before it rewrites a long-term memory file, a snapshot must cover that file - and
+coverage is now proven **per file with content identity** (the snapshot holds the exact bytes about to be
+overwritten), not by a scope-level claim that a whole-tree copy exists. A pass that rewrites nothing
+writes no snapshot at all; a pass whose rewrites are already covered by an existing snapshot takes no
+second copy; a pass that genuinely rewrites takes a **targeted** snapshot containing exactly the files it
+rewrites. Retention is bound by a copy count AND a byte ceiling (`MEMORY_BACKUP_RETENTION_MAX_BYTES`,
+code-owned, no settings knob), and every snapshot is preceded by a free-space preflight
+(`MEMORY_BACKUP_MIN_FREE_BYTES`) that refuses by a named stage (`disk-space` in the maintenance stage
+vocabulary) and a named refusal token (`memory-backup-refused-disk-space`) before any bytes are written;
+an unmeasurable `statfs` refuses rather than passing. Memory copies the retention system does not manage -
+staging debris outside the declared scan roots, or non-snapshot files inside the managed backup root - are
+reported by path as named findings and are **never deleted** by the census.
+
 **Check the 32 KiB budget first for a growth report.** A report of the shape "a memory save grew one file
 forever" is a growth question, and growth is what the memory budget measures; the 1 MiB cap guards a
 different store and is relevant only when the content goes through the notes table. The arithmetic is the

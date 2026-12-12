@@ -13101,11 +13101,19 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
      * The notice is fire-and-report: it may add a Mailbox row and it may fail, and neither may change what
      * this sweep returned. Awaits are bounded inside `sendMessageOnce`, and every rejection is caught in the
      * notice module, so a hostile or absent mailbox cannot turn a completed maintenance pass into a failure.
+     *
+     * FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+     * The write-ceiling findings ride the SAME one-shot seam as the non-convergent ones — the notice
+     * module's union is the extension point, never a second notifier — so a durable file that is
+     * unwritable for appends but still convergent finally reaches an operator instead of silently
+     * routing its appends to the dated daily layer. Still awaited directly, still with the injected
+     * messageStore (RUFU-349): no `void ... .catch()` wrapper is added around this call.
      */
-    if (result.nonConvergentFindings.length > 0) {
+    const operatorFindings = [...result.nonConvergentFindings, ...result.writeCeilingFindings];
+    if (operatorFindings.length > 0) {
       await notifyLongTermMemoryNonConvergence({
         messageStore: this.options.messageStore,
-        findings: result.nonConvergentFindings,
+        findings: operatorFindings,
         log: (message) => log.warn(message),
       });
     }

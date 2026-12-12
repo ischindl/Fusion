@@ -3,6 +3,15 @@ import {
   runMemoryBackupCommand,
   type ProjectSettings,
 } from "@fusion/core";
+// FNXC:MemoryBackupShape 2026-12-12-07:05 (RUFU-1162, AC10):
+// The health readout is a LIST-path-only surface, and @fusion/engine's barrel is a heavy source graph
+// in a CLI test/source checkout. A static import would charge every `fn memory-backup create/restore`
+// invocation (and every CLI test that loads this module) the engine barrel's load cost for a block the
+// create/restore paths never print. The type-only import stays static (erased at compile time, zero
+// runtime cost); the value is loaded lazily inside printMemoryHealthBlock, whose try/catch already
+// degrades the block to an "unavailable" sentence when the load or the measurement fails.
+import type { MemoryStorageHealth } from "@fusion/engine";
+import { dirname } from "node:path";
 import { resolveProject, createLocalStore, closeProjectStore, asLocalProjectContext, type ProjectContext } from "../project-context.js";
 import { retryOnLock, LockRetryExhaustedError } from "../lock-retry.js";
 
@@ -107,6 +116,13 @@ export async function runMemoryBackupList(projectName?: string): Promise<void> {
 
     if (backups.length === 0) {
       console.log("No memory backups found.");
+      /*
+      FNXC:MemoryBackupShape 2026-12-12-06:40 (RUFU-1162, AC10):
+      The health block prints on the EMPTY path too. Appending it after the listing would print nothing
+      exactly when the managed set is empty while an unmanaged 1.6 GB copy exists - the precise case the
+      three-question readout exists to catch. Best-effort: a health failure never hides the listing.
+      */
+      await printMemoryHealthBlock(fusionDir, settings);
       return;
     }
 
@@ -126,6 +142,7 @@ export async function runMemoryBackupList(projectName?: string): Promise<void> {
 
     console.log("-".repeat(80));
     console.log(`Total: ${formatBytes(totalSize)}`);
+    await printMemoryHealthBlock(fusionDir, settings);
   } catch (error) {
     if (error instanceof LockRetryExhaustedError) {
       await failMemoryBackupCommand(error, context);
@@ -175,4 +192,66 @@ function formatBytes(bytes: number): string {
   const sizes = ["B", "KB", "MB", "GB"];
   const i = Math.floor(Math.log(bytes) / Math.log(k));
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
+}
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:40 (RUFU-1162, AC10):
+One readout answering the three memory-health questions at once, because a single file size cannot:
+working size versus budget, distance to the write ceiling that makes a file unwritable for appends, and
+per-set volume including the copies retention does not manage. The engine module derives every number
+from the production predicates; this function only prints, reusing the file's private formatBytes().
+No new CLI flags are added here - the `--prune`/`--json` surface belongs to RUFU-988.
+*/
+async function printMemoryHealthBlock(fusionDir: string, settings: ProjectSettings): Promise<void> {
+  let health: MemoryStorageHealth;
+  try {
+    /*
+    FNXC:MemoryBackupShape 2026-12-12-07:12 (RUFU-1162, AC10):
+    The engine barrel is loaded lazily with a LITERAL specifier: this is a list-path-only surface (create/
+    restore never print the block, yet a static import charges them the engine barrel's load cost), and
+    the CLI test lane resolves @fusion/engine to its SOURCE graph, so a statically imported barrel is
+    dragged into every fresh instance of this module (the bin.test.ts rescue documents the same
+    signature: ~6s of transform cost against a 5s test budget). A literal dynamic import stays statically
+    analyzable - the AGENTS.md anti-pattern is the identifier-joined `engineModule` trick, not this - and
+    the catch below already degrades the block to an "unavailable" sentence when the load fails.
+    */
+    const { measureMemoryStorageHealth } = await import("@fusion/engine");
+    // The manager address is `<root>/.fusion`; the health module takes the project root and rebuilds it.
+    health = await measureMemoryStorageHealth({ rootDir: dirname(fusionDir), settings });
+  } catch (error) {
+    console.log(`\nMemory health: unavailable (${(error as Error).message})`);
+    return;
+  }
+  console.log("\nMemory health (working size vs budget, write-ceiling distance, per-set volume):");
+  console.log("1) Long-term memory files:");
+  if (health.files.length === 0) {
+    console.log("   (no long-term memory files found)");
+  }
+  for (const file of health.files) {
+    const owner = file.scope === "agent" ? `agent ${file.agentId ?? "?"}` : "project";
+    const ceilingNote = file.writeRefusable
+      ? `UNWRITABLE for appends - past the ${formatBytes(file.writeDecision.ceilingBytes)} write ceiling`
+      : `${formatBytes(Math.max(0, file.headroomBytes))} headroom to the ${formatBytes(file.writeDecision.ceilingBytes)} write ceiling`;
+    console.log(
+      `   ${owner}: ${formatBytes(file.bytes)} (${file.budgetPercent}% of the ${formatBytes(file.budgetBytes)} budget); ${ceilingNote}`,
+    );
+  }
+  console.log("2) Retention sets (managed snapshots and unmanaged copies):");
+  if (health.retentionSets.length === 0) {
+    console.log("   (none)");
+  }
+  for (const set of health.retentionSets) {
+    const label = set.managed ? "snapshot" : "UNMANAGED";
+    console.log(`   ${label} ${set.name}: ${set.entryCount} entries, ${formatBytes(set.bytes)}`);
+  }
+  if (health.unmanagedScanTruncated) {
+    console.log("   (census truncated at the entry cap - the unmanaged list may be incomplete)");
+  }
+  const ceilingNote = health.overByteCeiling
+    ? ` OVER the ${formatBytes(health.retentionMaxBytes)} byte ceiling`
+    : "";
+  console.log(
+    `   Retained: ${health.retainedCount} snapshot(s), ${formatBytes(health.retainedBytes)}${ceilingNote}; ` +
+      `free space on the volume: ${health.freeBytes === null ? "unmeasurable" : formatBytes(health.freeBytes)}`,
+  );
 }

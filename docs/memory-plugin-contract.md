@@ -46,6 +46,10 @@ Fusion currently has two related but distinct memory systems:
 | `MEMORY_LONG_TERM_HOT_TARGET_BYTES` | `24576` (24 KiB, `floor(budget * 0.75)`) — the drain's landing size: the roll-up retires the oldest whole `## ` sections into `ARCHIVE-YYYY-MM-DD.md` until the hot file sits under this target, so a re-run cannot immediately re-breach the budget | `packages/engine/src/memory/memory-budget.ts` |
 | `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` | `49152` (48 KiB, `floor(budget * 1.5)`) — the **write** ceiling: past it, `fn_memory_append` refuses a long-term append loss-free (RUFU-965, invariant 7) | `packages/engine/src/memory/memory-budget.ts` |
 | `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` | `8388608` (8 MiB) — above this the sweep reports the file and refuses to parse it at all | `packages/engine/src/memory/memory-budget.ts` |
+| `MEMORY_BACKUP_RETENTION_MAX_BYTES` | `1073741824` (1 GiB) — the retained-snapshot-set byte ceiling that acts beside the copy-count retention floor (RUFU-1162, invariant 7): a set over this size evicts oldest-first by byte weight, and a projection that cannot fit even after eviction refuses by name | `packages/core/src/memory/memory-backup-capacity.ts` |
+| `MEMORY_BACKUP_MIN_FREE_BYTES` | `536870912` (512 MiB) — free-space floor on the volume hosting the backup root, preflighted BEFORE any snapshot copy; an unmeasurable `statfs` refuses rather than passing | `packages/core/src/memory/memory-backup-capacity.ts` |
+| `MEMORY_BACKUP_REFUSAL_TOKEN` | `memory-backup-refused-disk-space` — the one exported literal the refusal error, the automation output, the CLI output, and the tests all consume, so no second copy of the sentence can drift | `packages/core/src/memory/memory-backup-capacity.ts` |
+| `MEMORY_BACKUP_PROJECTION_SAFETY_PERCENT` | `10` — headroom percent applied to the retention projection, so an under-estimate becomes a refusal rather than a full disk | `packages/core/src/memory/memory-backup-capacity.ts` |
 | `MAX_MEMORY_LENGTH` | `50000` characters (UTF-16 code units, not bytes) | `packages/engine/src/agents/memory-limits.ts` (re-exported from `packages/engine/src/agents/agent-instructions.ts`; also imported by `packages/engine/src/agent-tools.ts`) |
 
 ### 1.3 Exported Surface (Post-Migration)
@@ -123,8 +127,17 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
    built-in provisioning seeds disabled. It collapses only `## ` sections that are exact duplicates,
    counts same-heading/different-body conflicts instead of choosing between them, and refuses every write
    unless a memory backup covering that file succeeded in the same pass after the bytes were read.
-   Within-budget files are never rewritten. See `docs/run-audit.md` → *Long-term memory budget
-   maintenance* for the `memory:long-term-*` rows this emits.
+   Within-budget files are never rewritten. The backup that protects a rewrite is **per file, not per tree**
+   (RUFU-1162): coverage is proven per file with content identity, a pass that rewrites nothing writes no
+   snapshot, and a genuinely rewriting pass takes a targeted snapshot of exactly the files it rewrites.
+   Retention is bound by copy count AND the code-owned byte ceiling `MEMORY_BACKUP_RETENTION_MAX_BYTES`
+   (invariant 7's rule applies to it too: not a settings knob), every snapshot is preflighted against
+   `MEMORY_BACKUP_MIN_FREE_BYTES` and refuses by the named `disk-space` stage and
+   `MEMORY_BACKUP_REFUSAL_TOKEN` when free space is below the reserve or unmeasurable, and retention
+   declares its scan roots (`retentionScanRoots()`, built from the RESOLVED backup dir): memory-shaped
+   copies outside those roots, and non-snapshot files inside the managed backup root, are reported by path
+   as named findings and are **never deleted** by the census. See `docs/run-audit.md` → *Long-term memory
+   budget maintenance* for the `memory:long-term-*` rows this emits.
 9. **The budget, the write ceiling, the injection clamp, and the session cap are four different numbers on four different surfaces.**
    `MEMORY_LONG_TERM_BYTE_BUDGET` (32 KiB) is the **write-time** working-set budget: `fn_memory_append`
    reports against it and `reconcile-long-term-memory-budget` consolidates against it. `MAX_MEMORY_LENGTH`

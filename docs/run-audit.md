@@ -2418,11 +2418,17 @@ Metadata is ids/counts/fixed enums only: `scope` (`project`/`agent`) with `agent
 agent, measured `bytes`, `budgetBytes`, `overByBytes`, `entryCount`, booleans `duplicatesFound`,
 `conflictsFound`, `tooLarge`, `overBudget`, `stillOverBudget`, counts `duplicateSectionsCollapsed` and
 `conflictsRetained`, and the fixed `stage` enum
-`read`/`too-large`/`backup`/`backup-scope`/`concurrent-write`/`write`/`verify`. Because the rewrite is
-backup-first and loss-free, a `consolidated` row is also proof that a memory backup covering that file
-was created in the same pass; `bytesBefore`/`bytesAfter` and `entryCountBefore`/`entryCountAfter` name
-both sides of the change. Entry headings, entry text, diff text, file paths, and error messages are
-never recorded — the durable memory content is precisely what an operator would have to redact.
+`read`/`too-large`/`backup`/`disk-space`/`backup-scope`/`concurrent-write`/`write`/`verify`. `disk-space`
+(RUFU-1162) is the snapshot preflight's own refusal stage: a pass that cannot measure free space on the
+volume hosting the backup root, or that measures it below the code-owned reserve, refuses BEFORE any copy
+and says so under this name - never as a plain `write` failure and never as a silent pass. Because the
+rewrite is backup-first and loss-free, a `consolidated` row is also proof that a memory snapshot covering
+THAT FILE was verified in the same pass - the coverage proof is per file with content identity (RUFU-1162:
+the snapshot must hold the exact bytes about to be overwritten, or the pass takes a targeted snapshot of
+just the affected files first), not proof that a whole-tree sweep exists; `bytesBefore`/`bytesAfter` and
+`entryCountBefore`/`entryCountAfter` name both sides of the change. Entry headings, entry text, diff text,
+file paths, and error messages are never recorded - the durable memory content is precisely what an
+operator would have to redact.
 
 **The cold tier adds no new event, only keys** (RUFU-665). An over-budget file whose sections are all
 distinct used to be unfixable by any legal rewrite, so `stillOverBudget: true` was a permanent state and

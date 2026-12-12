@@ -11,7 +11,10 @@ import { DASHBOARD_USER_ID } from "@fusion/core";
 import type { MessageCreateInput, MessageStore } from "@fusion/core";
 import { MEMORY_ARCHIVE_FILENAME_PREFIX } from "@fusion/core";
 import { LONG_TERM_MEMORY_OVER_BUDGET_AUDIT_COOLDOWN_MS } from "./long-term-consolidation.js";
-import type { LongTermMemoryNonConvergentFinding } from "./long-term-consolidation.js";
+import type {
+  LongTermMemoryNonConvergentFinding,
+  LongTermMemoryWriteCeilingFinding,
+} from "./long-term-consolidation.js";
 
 /**
  * The mailbox surface this notice needs, narrowed to the one method it calls — the same seam
@@ -29,11 +32,20 @@ export interface LongTermMemoryNoticeMailbox {
 }
 
 /**
- * One file the maintenance pass proved it cannot converge. The shape is the sweep's own — this module
- * adds no field to it, so a caller can hand the maintenance result straight over, and the contract that
- * the finding carries ids/counts plus one path rather than any author text is owned at the source.
+ * One file the maintenance pass proved it cannot converge, OR one file the production write predicate
+ * refuses to accept even the smallest append into (RUFU-1162 AC9). The union is the ONLY extension point:
+ * a second notice module would fork the one-shot idiom, the window bucket, and the best-effort contract.
+ * The write-ceiling arm carries its own `kind` discriminator so callers and the idempotency key can
+ * tell the two findings apart without a parallel byte comparison that could drift from the predicate.
  */
-export type LongTermMemoryNoticeFinding = LongTermMemoryNonConvergentFinding;
+export type LongTermMemoryNoticeFinding =
+  | LongTermMemoryNonConvergentFinding
+  | LongTermMemoryWriteCeilingFinding;
+
+/** Narrowing helper: the discriminator exists only on the write-ceiling arm, by construction. */
+function isWriteCeilingFinding(finding: LongTermMemoryNoticeFinding): finding is LongTermMemoryWriteCeilingFinding {
+  return "kind" in finding && finding.kind === "write-ceiling";
+}
 
 /** Prefix on the idempotency id; the stable first segment the one-shot reader filters by. */
 const NOTICE_ID_PREFIX = "system:memory-long-term-notice";
@@ -67,11 +79,19 @@ export function buildLongTermMemoryNoticeId(
 ): string {
   const bucket = Math.floor(nowMs / bucketMs);
   const owner = finding.scope === "agent" ? finding.agentId ?? "unknown-agent" : "project";
-  return `${NOTICE_ID_PREFIX}:${finding.scope}:${owner}:w${bucket}`;
+  /*
+  FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+  The kind segment keeps the two findings in separate idempotency lanes: a non-convergent notice for an
+  owner must never suppress a write-ceiling notice for the same owner in the same window (and vice
+  versa), because they name different remedies for different conditions.
+  */
+  const kind = isWriteCeilingFinding(finding) ? "write-ceiling" : "non-convergent";
+  return `${NOTICE_ID_PREFIX}:${kind}:${finding.scope}:${owner}:w${bucket}`;
 }
 
 /** The message body: which file, how far over, why nothing automatic applies, what would work. */
 export function buildLongTermMemoryNoticeBody(finding: LongTermMemoryNoticeFinding): string {
+  if (isWriteCeilingFinding(finding)) return buildWriteCeilingNoticeBody(finding);
   const owner = finding.scope === "agent" ? `agent \`${finding.agentId ?? "unknown-agent"}\`` : "the project";
   const why = finding.tooLarge
     ? "It is above the size maintenance will even open, so no automated remedy parses it: the roll-up "
@@ -107,6 +127,43 @@ export function buildLongTermMemoryNoticeBody(finding: LongTermMemoryNoticeFindi
       + "sections into the same file with no cap, and it is a different owner "
       + "(`packages/engine/src/memory/memory-dreams.ts`). A file re-breached within one pass of a "
       + "consolidation was refilled by that writer or by `fn_memory_append` after a refusal, not by this verdict.",
+  ].join("\n");
+}
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+The write-ceiling body says exactly what the intake requires and nothing more: the durable layer is
+unwritable, the refused append landed in the dated daily file which the wake prompt does not inject, and
+the named remedy is consolidate-under-ceiling or accept the daily layer as the source of truth. It must
+NOT tell the operator to raise the ceiling — the ceiling is code-owned by the same rule that protects
+the budget (invariant 7, docs/memory-plugin-contract.md), and a notice that taught raising it would
+undermine the bound it reports.
+*/
+function buildWriteCeilingNoticeBody(finding: LongTermMemoryWriteCeilingFinding): string {
+  const owner = finding.scope === "agent" ? `agent \`${finding.agentId ?? "unknown-agent"}\`` : "the project";
+  const pastCeiling = finding.headroomBytes < 0;
+  return [
+    `**The durable memory layer is unwritable for appends: ${owner}**`,
+    "",
+    `- File: \`${finding.path}\``,
+    `- Size: ${humanBytes(finding.bytes)} against a ${humanBytes(finding.budgetBytes)} working budget; ` +
+      `the write ceiling is ${humanBytes(finding.ceilingBytes)} and the file has ` +
+      `${pastCeiling ? `${humanBytes(-finding.headroomBytes)} of headroom used` : `${humanBytes(finding.headroomBytes)} of headroom left`}.`,
+    "",
+    "The write guard refuses even the smallest append into this file. A refused note does not vanish — it "
+      + "lands in the PREVIOUS calendar day's dated daily file — but that file is NOT injected into the "
+      + "agent's wake prompt; it is only findable through `fn_memory_search`. Durable rules recorded here "
+      + "stop behaving as durable rules: the same mistake repeats because the next session never sees them.",
+    "",
+    "What this needs — both moves are operator decisions; the automatic pass cannot take either:",
+    "1. **Consolidate** - rewrite the retained sections (or move whole sections into an "
+      + `\`${MEMORY_ARCHIVE_FILENAME_SHAPE}\` sibling) until the file is back under the write ceiling.`,
+    "2. **Accept the daily layer** - decide explicitly that for the rules this file was holding, the "
+      + "dated daily file (search-reachable, not prompt-injected) is the source of truth, and stop "
+      + "appending to this file.",
+    "",
+    "Do NOT raise the ceiling: it is a code-owned constant that exists to protect the budget, and the "
+      + "sweep's own convergence is the intended remedy.",
   ].join("\n");
 }
 
@@ -154,15 +211,25 @@ export async function notifyLongTermMemoryNonConvergence(input: {
           // enums, so it carries no file path and no author text — the path an operator must act on is in
           // the body, where a human reads it.
           content: buildLongTermMemoryNoticeBody(finding),
-          metadata: {
-            kind: "memory-long-term-notice",
-            scope: finding.scope,
-            ...(finding.agentId ? { agentId: finding.agentId } : {}),
-            bytes: finding.bytes,
-            budgetBytes: finding.budgetBytes,
-            entryCount: finding.entryCount,
-            tooLarge: finding.tooLarge,
-          },
+          metadata: isWriteCeilingFinding(finding)
+            ? {
+                kind: "memory-long-term-notice",
+                scope: finding.scope,
+                ...(finding.agentId ? { agentId: finding.agentId } : {}),
+                bytes: finding.bytes,
+                budgetBytes: finding.budgetBytes,
+                ceilingBytes: finding.ceilingBytes,
+                refusal: finding.refusal,
+              }
+            : {
+                kind: "memory-long-term-notice",
+                scope: finding.scope,
+                ...(finding.agentId ? { agentId: finding.agentId } : {}),
+                bytes: finding.bytes,
+                budgetBytes: finding.budgetBytes,
+                entryCount: finding.entryCount,
+                tooLarge: finding.tooLarge,
+              },
         },
         buildLongTermMemoryNoticeId(finding, nowMs),
       );

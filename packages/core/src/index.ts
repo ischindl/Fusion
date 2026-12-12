@@ -3261,7 +3261,27 @@ export {
   syncMemoryBackupAutomation,
   syncMemoryBackupRoutine,
 } from "./memory/memory-backup.js";
-export type { MemoryBackupInfo, MemoryBackupOptions } from "./memory/memory-backup.js";
+export type {
+  MemoryBackupInfo,
+  MemoryBackupOptions,
+  TargetedBackupFile,
+  RetentionScanRoots,
+  UnmanagedMemoryCopyFinding,
+  UnmanagedMemoryCopiesReport,
+  SnapshotCoverageResult,
+} from "./memory/memory-backup.js";
+export {
+  MEMORY_BACKUP_RETENTION_MAX_BYTES,
+  MEMORY_BACKUP_MIN_FREE_BYTES,
+  MEMORY_BACKUP_REFUSAL_TOKEN,
+  MEMORY_BACKUP_PROJECTION_SAFETY_PERCENT,
+  MemoryBackupCapacityRefusalError,
+  estimateProjectedRetentionBytes,
+  measureBackupFreeBytes,
+  preflightMemoryBackupCapacity,
+  isMemoryBackupCapacityRefusal,
+} from "./memory/memory-backup-capacity.js";
+export type { MemoryBackupCapacityReason, MemoryBackupCapacityVerdict } from "./memory/memory-backup-capacity.js";
 export * from "./knowledge-graph/index.js";
 export {
   exportSettings,

@@ -126,14 +126,14 @@ so the engine-core gate lane resolves them through THIS barrel. RUFU-1430 added 
 without mirroring the exports here, and every engine-core test that transitively imports the
 classifier died at import with `Cannot read properties of undefined (reading 'map')`. Mirrored from
 index.ts; keep both in sync.
+
+FNXC:GateBarrelPlanLockPhrases 2026-12-12-09:40 (RUFU-1162 merge reconciliation):
+the standalone five-export block that carried these symbols was REMOVED during the RUFU-1162
+squash merge: this branch's full postgres value-export mirror (mirrored below via
+./postgres/index.js, which re-exports ./advisory-locks.js) carries the same five identifiers,
+and a second root export of the same name is a duplicate-identifier error, not a shadow. The
+RUFU-1019 repair remains satisfied by the full mirror.
 */
-export {
-  PlanningLifecycleLockTransportError,
-  PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES,
-  PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES,
-  PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES,
-  PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE,
-} from "./postgres/advisory-locks.js";
 export { redactSecrets } from "./secrets/redact-secrets.js";
 /*
 FNXC:BearerTokenSink 2026-11-23-11:10 (RUFU-687):
@@ -2683,7 +2683,27 @@ export {
   syncMemoryBackupAutomation,
   syncMemoryBackupRoutine,
 } from "./memory/memory-backup.js";
-export type { MemoryBackupInfo, MemoryBackupOptions } from "./memory/memory-backup.js";
+export type {
+  MemoryBackupInfo,
+  MemoryBackupOptions,
+  TargetedBackupFile,
+  RetentionScanRoots,
+  UnmanagedMemoryCopyFinding,
+  UnmanagedMemoryCopiesReport,
+  SnapshotCoverageResult,
+} from "./memory/memory-backup.js";
+export {
+  MEMORY_BACKUP_RETENTION_MAX_BYTES,
+  MEMORY_BACKUP_MIN_FREE_BYTES,
+  MEMORY_BACKUP_REFUSAL_TOKEN,
+  MEMORY_BACKUP_PROJECTION_SAFETY_PERCENT,
+  MemoryBackupCapacityRefusalError,
+  estimateProjectedRetentionBytes,
+  measureBackupFreeBytes,
+  preflightMemoryBackupCapacity,
+  isMemoryBackupCapacityRefusal,
+} from "./memory/memory-backup-capacity.js";
+export type { MemoryBackupCapacityReason, MemoryBackupCapacityVerdict } from "./memory/memory-backup-capacity.js";
 export {
   exportSettings,
   importSettings,
@@ -4155,3 +4175,160 @@ export type {
   PlatformHandoffRequest,
   PlatformHandoffResult,
 } from "./handoff/platform-handoff.js";
+/*
+FNXC:EngineTests 2026-12-12-07:25 (RUFU-1162):
+The engine-core gate project aliases @fusion/core to THIS file (via packages/core/.gate-bundle/core.mjs,
+built from this barrel). RUFU-1430 (b77482a78f, on main 2026-12-11) added the planning-lifecycle lock
+phrase vocabulary to index.ts and made engine production code (planning-handoff-recovery.ts,
+concurrency.ts) consume it from "@fusion/core"; this barrel never carried the postgres value-export
+block, so every gate fork resolved those names to undefined and 25 gate test files failed at import
+time - a pre-existing divergence, measured on this base, fixed here because the merge gate is a hard
+completion criterion. Mirrored per this file's maintenance rule (mirror ordinary index.ts changes);
+value exports only - the gate barrel is runtime-only, type exports are erased before it is read.
+*/
+export {
+  resolveBackend,
+  resolveBackendWithOptions,
+  looksLikePoolerUrl,
+  poolerWarning,
+  describeBackendForLog,
+  DATABASE_URL_ENV,
+  DATABASE_MIGRATION_URL_ENV,
+  POOLER_PREPARED_STATEMENT_WARNING,
+  /*
+  FNXC:HostDotenvBackendGuard 2026-12-07-21:03:
+  Backend-key policy (BACKEND_ENV_KEYS / isBackendEnvKey / DOTENV_BACKEND_OPT_IN_ENV /
+  isDotenvBackendOptIn / ignoredBackendEnvNotice) is re-exported from the root barrel so the CLI
+  consumes it through the same static import surface as the resolver constants.
+  */
+  BACKEND_ENV_KEYS,
+  isBackendEnvKey,
+  DOTENV_BACKEND_OPT_IN_ENV,
+  isDotenvBackendOptIn,
+  ignoredBackendEnvNotice,
+  createConnectionSet,
+  createConnectionSetFromUrl,
+  /*
+  FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):
+  The project-isolation session contract, reachable from the root barrel the same way `poolerWarning`
+  is: both are connection facts whose absence produces a plausible empty answer rather than an error.
+  `postgres-isolation-docs.test.ts` imports the two GUC constants from here to prove the operator
+  documentation names what the code actually sets.
+  */
+  FUSION_PROJECT_ID_GUC,
+  FUSION_PROJECT_BYPASS_GUC,
+  PROJECT_ISOLATION_BINDING_PROBE_BUDGET_MS,
+  probeProjectIsolationBinding,
+  formatProjectIsolationBindingNotice,
+  type ProjectIsolationBinding,
+  type ProjectIsolationBindingHandle,
+  type ProjectIsolationBindingState,
+  verifyConnection,
+  DatabaseConnectionError,
+  redactUrlPassword,
+  redactKeywordPassword,
+  redactConnectionString,
+  redactCredentialsFromMessage,
+  REDACTED_PASSWORD_PLACEHOLDER,
+  createAsyncDataLayer,
+  recordRunAuditEvent,
+  recordRunAuditEventWithinTransaction,
+  checkPostgresHealth,
+  detectSchemaDrift,
+  healSchemaDrift,
+  validateAndHealSchema,
+  vacuumAnalyze,
+  detectTaskIdIntegrityAnomaliesAsync,
+  /*
+  FNXC:TaskIdIntegrityCanary 2026-10-18-22:31 (RUFU-333):
+  `TaskIdIntegrityMeasurementError` is no longer listed in this PostgreSQL block. The class moved to
+  `tasks/task-id-integrity.ts` (its definition site) and is root-exported from there, so listing it here
+  too would be a duplicate root export — a SyntaxError, not a shadow. `./postgres/index.ts` still names it,
+  which is what preserves `@fusion/core/postgres` for RUFU-301's shipped callers.
+  */
+  /*
+  FNXC:TaskIdIntegrityCanary 2026-09-26-02:10 (RUFU-301):
+  The dashboard probe caller and the PostgreSQL health transport live in different
+  packages but must agree on one budget: the transport's server-side statement cap
+  is derived from the same constant the caller enforces as a client deadline. Root
+  barrel exposure keeps that agreement importable instead of duplicated.
+  */
+  DEFAULT_HEALTH_PROBE_BUDGET_MS,
+  HEALTH_SESSION_STATEMENT_SAFETY_MARGIN_MS,
+  healthSessionStatementTimeoutMs,
+  EXPECTED_PROJECT_COLUMNS,
+  // FNXC:SqliteRemoval 2026-06-25-00:00:
+  // SQLite migrator (U9) exports. The dual-read cutover harness (U10) has been
+  // removed — it was a transitional operator tool that should not ship to end
+  // users. The upgrade path is auto-migrate + keep the SQLite file as a backup.
+  PgBackupManager,
+  PROJECT_BACKUP_SCHEMAS,
+  CENTRAL_BACKUP_SCHEMAS,
+  migrateSqliteToPostgres,
+  isSqliteMigrationComplete,
+  getSqliteMigrationState,
+  completeSqliteMigration,
+  defaultMigrationSources,
+  formatMigrationProgress,
+  // FNXC:CentralProjectIdentity 2026-07-13-23:10:
+  // Post-migration project-partition stamping, shared by the startup-factory
+  // first-boot auto-migration and `fn db migrate` so migrated rows are re-keyed
+  // to the central-registry project id on BOTH cutover paths.
+  stampMigratedProjectRows,
+  lookupRegisteredProjectIdByPath,
+  rekeyFallbackProjectPartition,
+  ProjectPartitionRekeyError,
+  selectDegradedBindTarget,
+  applySchemaBaseline,
+  getAppliedMigrations,
+  SCHEMA_BASELINE_VERSION,
+  // FNXC:EngineTests 2026-12-12-07:30 (RUFU-1162): assertBinaryNotOlderThanDatabase is NOT re-listed
+  // here - this barrel already exports it from ./postgres/schema-applier.js further above, and a
+  // second root export of the same name is a SyntaxError, not a shadow.
+  // FNXC:BackendFlip 2026-06-26-14:30:
+  // Runtime startup factory (cutover milestone). Production construction sites
+  // (engine, dashboard, CLI serve/dashboard, desktop) consult this to boot
+  // against PostgreSQL. Post default-flip: embedded PG is the default when
+  // DATABASE_URL is unset; obsolete SQLite opt-out settings fail explicitly.
+  createTaskStoreForBackend,
+  createCentralBackendLayer,
+  shouldUsePostgresBackend,
+  isEmbeddedPgRequested,
+  isEmbeddedPgOptedOut,
+  EMBEDDED_PG_ENV,
+  NO_EMBEDDED_PG_ENV,
+  TEST_MODE_ENV,
+  TEST_DATABASE_URL_ENV,
+  TEST_DATABASE_MIGRATION_URL_ENV,
+  PlanningLifecycleLockTransportError,
+  withPlanningLifecycleAdvisoryLock,
+  PLANNING_LIFECYCLE_APPLICATION_NAME_PREFIX,
+  PLANNING_LIFECYCLE_HOLDER_LABELS,
+  PLANNING_LIFECYCLE_RELEASE_AGE_FLOOR_MS,
+  PLANNING_LIFECYCLE_TEARDOWN_BUDGET_MS,
+  PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE,
+  planningLifecycleLockTimeoutMessage,
+  planningLifecycleLockMillisecondMessage,
+  planningLifecycleLockRefusalMessage,
+  clearPlanningLifecycleUnprovenTeardown,
+  diagnosePlanningLifecycleAdvisoryKey,
+  getPlanningLifecycleLiveSessionPids,
+  getPlanningLifecycleUnprovenTeardowns,
+  isPlanningLifecycleSessionLive,
+  listPlanningLifecycleHolderSessions,
+  parsePlanningLifecycleApplicationName,
+  planningLifecycleApplicationName,
+  planningLifecycleLockKey,
+  planningLifecycleLockTransportAvailability,
+  OPERATOR_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS,
+  registerPlanningLifecycleSession,
+  releasePlanningLifecycleAdvisoryKey,
+  resolvePlanningLifecycleHolderLabel,
+  summarizeHolderRows,
+  terminatePlanningLifecycleSession,
+  unregisterPlanningLifecycleSession,
+  withPlanningLifecycleAdvisoryLocks,
+} from "./postgres/index.js";

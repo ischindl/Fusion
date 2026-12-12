@@ -14,7 +14,8 @@ import {
   type LongTermMemoryAuditEmit,
   type LongTermMemoryBackupReceipt,
 } from "../long-term-consolidation.js";
-import { MEMORY_LONG_TERM_HOT_TARGET_BYTES } from "../memory-budget.js";
+import { MEMORY_LONG_TERM_HOT_TARGET_BYTES, MEMORY_LONG_TERM_WRITE_CEILING_BYTES } from "../memory-budget.js";
+import { buildLongTermMemoryNoticeId, notifyLongTermMemoryNonConvergence } from "../long-term-memory-notice.js";
 
 /**
  * RUFU-279: the durable `MEMORY.md` files had no maintenance path at all. These tests own the two
@@ -1513,5 +1514,276 @@ describe("runLongTermMemoryMaintenance snapshot retention without a snapshot", (
     expect(result.rewritten).toBe(0);
     expect(result.failures).toBeGreaterThan(0);
     expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+});
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-04:24 (RUFU-1162):
+AC1/AC2 against the REAL manager (no injected createBackup). The pre-fix pass copied both whole memory
+trees on every rewriting sweep and judged coverage by which subdirectories EXISTED, so a snapshot with
+one agent file read as covering every target. These tests are the increment the injected-seam tests
+above cannot make: they prove the pass creates exactly one targeted snapshot holding exactly the
+rewritten file, that a second pass for already-covered targets creates no second directory, and that a
+pass with nothing pending creates no directory at all.
+*/
+describe("RUFU-1162 per-file coverage on the real manager path", () => {
+  const backupDirOf = (root: string): string => join(root, ".fusion", "backups", "memory");
+
+  /** Every entry in the backup root, staging debris included: a leaked `.tmp` fails the count. */
+  async function backupRootEntries(root: string): Promise<string[]> {
+    try {
+      return (await readdir(backupDirOf(root))).sort();
+    } catch {
+      return [];
+    }
+  }
+
+  it("rewrites an uncovered target after taking a TARGETED snapshot holding exactly that file", async () => {
+    const root = await makeTempProject();
+    // The project file is within budget; only the agent target breaches, so only it is pending.
+    await writeProjectMemory(root, "# T\n\n## A\nsmall durable note\n");
+    const agentPath = await writeAgentMemory(root, "agent-1", memoryContent(6, { duplicateOf: 3 }));
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+    });
+
+    expect(result.rewritten).toBe(1);
+    expect(result.createdSnapshot).toBe(true);
+    expect(result.snapshotCoveredFiles).toEqual([]);
+
+    const entries = await backupRootEntries(root);
+    // Exactly one entry: no `.tmp` debris left behind, and no second directory.
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatch(/^memory-\d{4}-\d{2}-\d{2}-\d{6}$/);
+    const snapDir = join(backupDirOf(root), entries[0]);
+    // The snapshot holds exactly the rewritten file: the pre-fix manager always produced `project/`,
+    // and a sibling agent directory would be a whole-tree copy in disguise.
+    expect(existsSync(join(snapDir, "project"))).toBe(false);
+    expect(await readdir(snapDir)).toEqual(["agents"]);
+    expect(await readdir(join(snapDir, "agents"))).toEqual(["agent-1"]);
+    const snapBytes = await readFile(join(snapDir, "agents", "agent-1", "MEMORY.md"), "utf8");
+    expect(snapBytes).toBe(memoryContent(6, { duplicateOf: 3 }));
+    // The rewrite landed: the hot file shrank under the bound.
+    expect((await readFile(agentPath, "utf8")).length).toBeLessThan(memoryContent(6, { duplicateOf: 3 }).length);
+  });
+
+  it("creates NO second snapshot when a second pass rewrites files an existing snapshot already covers byte-identically", async () => {
+    const root = await makeTempProject();
+    const original = memoryContent(6, { duplicateOf: 3 });
+    const agentPath = await writeAgentMemory(root, "agent-1", original);
+    resetSnapshotRetentionFloorForTests();
+
+    // Pass 1: uncovered -> targeted snapshot with the original bytes, then the rewrite.
+    const first = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+    });
+    expect(first.createdSnapshot).toBe(true);
+    const entriesAfterFirst = await backupRootEntries(root);
+    expect(entriesAfterFirst).toHaveLength(1);
+
+    // Restore the original bytes: the file breaches again, but the existing snapshot covers it exactly.
+    await writeFile(agentPath, original);
+    resetSnapshotRetentionFloorForTests();
+
+    const second = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 31),
+    });
+    // AC1: already covered -> create nothing; AC2: the coverage proof named the file.
+    expect(second.createdSnapshot).toBe(false);
+    expect(second.snapshotCoveredFiles).toEqual([join("agents", "agent-1", "MEMORY.md")]);
+    expect(second.rewritten).toBe(1);
+    expect(await backupRootEntries(root)).toEqual(entriesAfterFirst);
+  });
+
+  it("creates no snapshot directory at all when the pass rewrites nothing (AC1 no-pending arm, real manager)", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, "# T\n\n## A\nsmall durable note\n");
+    resetSnapshotRetentionFloorForTests();
+
+    const first = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+    });
+    expect(first.rewritten).toBe(0);
+    expect(first.createdSnapshot).toBe(false);
+    expect(await backupRootEntries(root)).toEqual([]);
+
+    // A second pass stays silent too: no directory appears from retention or the census arm.
+    const second = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 31),
+    });
+    expect(second.createdSnapshot).toBe(false);
+    expect(await backupRootEntries(root)).toEqual([]);
+  });
+});
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+The 48 KiB write ceiling ended in an operator-visible sentence only when the file was ALSO non-convergent.
+These tests own the missing route: the condition is derived from `evaluateLongTermMemoryWrite()` (never a
+restated byte comparison), it is suppressed when this pass rewrites the file or already announced it as
+non-convergent, and it reaches the operator through the EXISTING one-shot Mailbox seam with its own
+idempotency lane. The locked `nonConvergentFindings[0]` key-set assertions above are untouched: the new
+shape is never pushed into that array.
+*/
+describe("RUFU-1162 write-ceiling findings (AC9)", () => {
+  /** A preamble-only file: retirement can never reach it, so it is the non-convergent shape. */
+  function preambleOnlyMemory(targetBytes: number): string {
+    const lines = ["# Project Memory", ""];
+    while (Buffer.byteLength(lines.join("\n"), "utf8") < targetBytes) {
+      lines.push("- a bullet that is not under any heading");
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  /** A duplicate-rich file above the ceiling that the default-budget collapse alone converges. */
+  function ceilingButConvergentMemory(): string {
+    const body = `Body \u2014 a durable lesson about ${"padding ".repeat(6)}.`;
+    const lines = ["# Project Memory", ""];
+    for (let i = 0; i < 300; i++) lines.push(`## Entry ${i}`, body, "");
+    for (let i = 0; i < 300; i++) lines.push(`## ENTRY ${i} `, body, "");
+    return `${lines.join("\n")}\n`;
+  }
+
+  it("names a write-ceiling finding for a file at the ceiling that is within the working budget", async () => {
+    const root = await makeTempProject();
+    const header = "# T\n\n";
+    const content = header + "a".repeat(MEMORY_LONG_TERM_WRITE_CEILING_BYTES - Buffer.byteLength(header, "utf8"));
+    const path = await writeProjectMemory(root, content);
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      // Above the ceiling: the file is within the working budget, so collapse/roll-up/curation all no-op.
+      budgetBytes: MEMORY_LONG_TERM_WRITE_CEILING_BYTES + 10_000,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+    });
+
+    expect(result.withinBudget).toBe(1);
+    expect(result.rewritten).toBe(0);
+    expect(result.overBudget).toBe(0);
+    // The RUFU-965 route stays empty: this file is convergent, so the old notice never spoke of it.
+    expect(result.nonConvergentFindings).toEqual([]);
+    expect(result.writeCeilingFindings).toHaveLength(1);
+    const finding = result.writeCeilingFindings[0];
+    expect(finding.kind).toBe("write-ceiling");
+    expect(finding.refusal).toBe("file-over-ceiling");
+    expect(finding.scope).toBe("project");
+    expect(finding.path).toBe(path);
+    expect(finding.bytes).toBe(MEMORY_LONG_TERM_WRITE_CEILING_BYTES);
+    expect(finding.ceilingBytes).toBe(MEMORY_LONG_TERM_WRITE_CEILING_BYTES);
+    expect(finding.headroomBytes).toBe(0);
+    // The pass rewrote nothing: the file is byte-identical.
+    expect(await readFile(path, "utf8")).toBe(content);
+  });
+
+  it("suppresses the finding when the pass already announced the file as non-convergent", async () => {
+    const root = await makeTempProject();
+    // Above the ceiling AND non-convergent under the default budget: the RUFU-965 notice is that file's route.
+    await writeProjectMemory(root, preambleOnlyMemory(MEMORY_LONG_TERM_WRITE_CEILING_BYTES + 1_000));
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+      createBackup: async () => { throw new Error("backup intentionally unavailable in this test"); },
+    });
+
+    expect(result.nonConvergentFindings).toHaveLength(1);
+    expect(result.writeCeilingFindings).toEqual([]);
+  });
+
+  it("suppresses the finding when this pass rewrites the file back under the ceiling", async () => {
+    const root = await makeTempProject();
+    await writeProjectMemory(root, ceilingButConvergentMemory());
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+      createBackup: async () => ({ scope: "all" }),
+    });
+
+    // The rewrite resolves the condition in the same pass, so no standing finding is reported.
+    expect(result.rewritten).toBe(1);
+    expect(result.writeCeilingFindings).toEqual([]);
+  });
+
+  it("routes the finding through the existing one-shot Mailbox seam with its own idempotency lane", async () => {
+    const root = await makeTempProject();
+    const header = "# T\n\n";
+    await writeProjectMemory(root, header + "a".repeat(MEMORY_LONG_TERM_WRITE_CEILING_BYTES - Buffer.byteLength(header, "utf8")));
+    resetSnapshotRetentionFloorForTests();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: MEMORY_LONG_TERM_WRITE_CEILING_BYTES + 10_000,
+      audit: collectAudit().emit,
+      now: () => Date.UTC(2026, 8, 30),
+    });
+    expect(result.writeCeilingFindings).toHaveLength(1);
+
+    const sent: Array<{ key: string; content: string }> = [];
+    const messageStore = {
+      sendMessageOnce: async (input: { content: string }, key: string) => {
+        sent.push({ key, content: input.content });
+        return { inserted: sent.length > 1 ? false : true };
+      },
+    };
+    const NOW = Date.UTC(2026, 8, 30, 12, 0);
+
+    // First pass delivers; a second pass in the same window collapses on the SAME idempotency key.
+    const first = await notifyLongTermMemoryNonConvergence({ messageStore, findings: result.writeCeilingFindings, now: () => NOW });
+    const second = await notifyLongTermMemoryNonConvergence({ messageStore, findings: result.writeCeilingFindings, now: () => NOW + 60_000 });
+    expect(first.notified).toBe(1);
+    expect(second.suppressed).toBe(1);
+    expect(sent).toHaveLength(2);
+    expect(sent[1].key).toBe(sent[0].key);
+    expect(sent[0].key).toContain(":write-ceiling:");
+    // The body says what the intake requires: unwritable durable layer, the daily-layer destination,
+    // and the two named remedies - and it never tells the operator to raise the ceiling.
+    expect(sent[0].content).toContain("unwritable for appends");
+    expect(sent[0].content).toContain("daily file");
+    expect(sent[0].content).toContain("Do NOT raise the ceiling");
+
+    // The two findings never share an idempotency lane for the same owner and window.
+    const nonConvergent = {
+      scope: "project" as const,
+      path: ".fusion/memory/MEMORY.md",
+      bytes: 40_000,
+      budgetBytes: 32_768,
+      entryCount: 3,
+      tooLarge: false,
+    };
+    const ceiling = {
+      kind: "write-ceiling" as const,
+      scope: "project" as const,
+      path: ".fusion/memory/MEMORY.md",
+      bytes: 49_152,
+      budgetBytes: 32_768,
+      ceilingBytes: 49_152,
+      headroomBytes: 0,
+      refusal: "file-over-ceiling" as const,
+    };
+    expect(buildLongTermMemoryNoticeId(nonConvergent, NOW)).not.toBe(buildLongTermMemoryNoticeId(ceiling, NOW));
   });
 });

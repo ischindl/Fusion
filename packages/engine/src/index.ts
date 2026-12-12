@@ -1644,3 +1644,15 @@ export {
   __setPlatformHandoffCentralCoreForTests,
   type PlatformDefectHandoffInput,
 } from "./util/platform-handoff-resolver.js";
+
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:40 (RUFU-1162, AC10): the three-question memory health readout.
+Exported for the CLI `fn memory-backup --list` arm, which must answer working size versus budget,
+write-ceiling distance, and per-set volume (including unmanaged copies) in one output.
+*/
+export {
+  measureMemoryStorageHealth,
+  type MemoryStorageHealth,
+  type LongTermMemoryHealthFile,
+  type MemoryRetentionSetHealth,
+} from "./memory/memory-health.js";

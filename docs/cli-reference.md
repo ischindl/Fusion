@@ -1136,6 +1136,28 @@ global-scope settings live in the file-backed `GlobalSettingsStore`
 with no close and no lock-retry. All of the above honor the same
 `FUSION_CLI_LOCK_RETRY_MS` deadline override.
 
+RUFU-1162 changed what `fn memory-backup` reports, not which flags it
+accepts (no new flags): `--create` may now report
+`skipped-already-covered` when an existing snapshot already holds the
+target file's exact bytes instead of pretending a new copy exists, and a
+snapshot that cannot be written says so before it starts copying - a
+capacity refusal carries the resolved backup dir, the reason
+(`retention-over-bytes`, `insufficient-free-space`, or
+`statfs-unavailable`), and the bytes at stake, together with the shared
+`memory-backup-refused-disk-space` token, on both the CLI output and the
+`fn memory-backup --create` automation arms. `--list` keeps every existing
+listing line and appends a three-part memory health readout: (1) each
+long-term memory file's working size against the 32 KiB budget and its
+distance to the 48 KiB write ceiling (files past the ceiling are marked
+UNWRITABLE for appends), (2) one line per retention set - managed snapshots
+AND unmanaged memory copies - with entry count and bytes, and (3) the
+volume's free bytes against the retained total. The block prints on the
+empty path too (`No memory backups found.` still prints first), because an
+empty managed set with an unmanaged copy on disk is exactly the case the
+readout exists to catch; when the measurement itself fails the block
+degrades to `Memory health: unavailable (...)` and the listing is
+unaffected.
+
 The same class of fix (FN-7740) also covers `fn settings import`, `fn agent export`, `fn git *` (`status`/`fetch`/`pull`/`push`), and `fn project *` (`list`/`add`/`remove`/`show`/`set-default`/`detect`):
 
 - `fn git *` and `fn agent export` never write the board, so they are

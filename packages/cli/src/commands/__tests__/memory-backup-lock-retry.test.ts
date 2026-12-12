@@ -21,6 +21,17 @@ vi.mock("@fusion/core", async (importActual) => {
   };
 });
 
+/*
+FNXC:MemoryBackupShape 2026-12-12-06:40 (RUFU-1162, AC10):
+The `--list` arm now prints a memory health readout sourced from @fusion/engine. These tests own the
+store-close/lock-retry contract, not the health block, and loading the engine's real module graph
+inside a 5 s test is exactly the cost this mock removes: the health block degrades to its
+"unavailable" sentence, which the close-once assertions below are unaffected by.
+*/
+vi.mock("@fusion/engine", () => ({
+  measureMemoryStorageHealth: vi.fn(async () => { throw new Error("health intentionally unavailable in this test"); }),
+}));
+
 function makeStore(overrides: Record<string, unknown> = {}) {
   return {
     getSettings: vi.fn(async () => ({ memoryBackupSchedule: "0 3 * * *" })),
