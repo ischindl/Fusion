@@ -3465,8 +3465,40 @@ export class TriageProcessor {
       */
       const projectRoom = Math.max(0, maxConcurrent - claimed);
       const activeTaskLimit = resolveAgentCapacityLimit(settings);
+      /*
+      FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+      Planning sessions share the `maxConcurrent` semaphore through `pendingSpecifyCount` above, so a
+      planning front can consume the WHOLE project capacity and starve WIP releases to zero headroom
+      (measured 2026-12-12: 23 planning continuations + 4 persisted holders = 27/27, "project capacity
+      gate is full" for an hour while the board footer read 4/27). This cap bounds ONLY the planning
+      lane: `admissionRoom` is the MIN of the project room and the planning-lane room, so the remainder
+      of `maxConcurrent` stays reserved for WIP release and the review lane. The planning-session count
+      mirrors the claim the engine already makes: in-memory specify calls not yet stamped
+      (`pendingSpecifyCount`) plus durable `status:"planning"` rows that are not paused — the same two
+      populations `computeTopLevelConcurrencyClaimedFromStore` charges, so the cap can never admit a
+      session the claim predicate would not count.
+      */
+      const maxPlanningConcurrency = fusionCore.resolveMaxPlanningConcurrencySetting(settings);
+      /*
+      FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+      The durable population is the SAME one the continuation-admission cap counts (running planning
+      work items via `countRunningPlanningSessions`), plus the in-memory specify calls not yet stamped
+      (`pendingSpecifyCount`) — together they are the planning sessions this poll would add to or
+      already owns. When the durable count cannot be read, fall back to the persisted-status population
+      (fail-open for the cap; the project cap still binds underneath).
+      */
+      let planningConcurrency = pendingSpecifyCount;
+      try {
+        planningConcurrency += await fusionCore.countRunningPlanningSessions(this.store);
+      } catch {
+        for (const t of allTasks) {
+          if (t.status === "planning" && t.paused !== true && t.userPaused !== true) planningConcurrency += 1;
+        }
+      }
+      const planningRoom = Math.max(0, maxPlanningConcurrency - planningConcurrency);
+      const admissionRoom = Math.min(projectRoom, planningRoom);
 
-      if (projectRoom <= 0 && triageTasks.length > 0) {
+      if (admissionRoom <= 0 && triageTasks.length > 0) {
         const processingIds = [...this.processing].slice(0, 5);
         const eligibleTasks = triageTasks.slice(0, 5);
         const eligibleIds = eligibleTasks.map((t) => t.id);
@@ -3478,8 +3510,15 @@ export class TriageProcessor {
         the event's whole purpose (FN-8600) is answering "why did this card sit
         queued?", and a named reason answers it even when there is only one — while
         a payload with no reason field at all would read as "unknown".
+
+        FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+        The constant gained ONE sibling value. When the project cap still has room but the planning-lane
+        cap binds, the honest answer is the planning cap — naming the project cap would send the operator
+        to the wrong knob (the same trap RUFU-393 documents for the WIP-admission label). The project cap
+        keeps priority when BOTH bind: it is the harder gate. The value is part of the throttle signature
+        below (via `blockedBy`), so a cap-induced stall never collapses into a project-cap stall identity.
         */
-        const blockedBy = "running-agent cap";
+        const blockedBy = projectRoom <= 0 ? "running-agent cap" : "planning-concurrency-cap";
         /*
         FNXC:ConcurrencyAdmission 2026-11-28-09:55 (RUFU-616 Step 6):
         One read of the holder set for this stalled evaluation, and it now carries the ARMS as well as the
@@ -3492,14 +3531,15 @@ export class TriageProcessor {
         const admissionFacts = await admissionPass.runningAgentTaskIds(allTasks, capacityEmptinessProof);
         const holderTaskIds = admissionFacts.agentTaskIds;
         const capacityReason = formatAdmissionCapacityQueuedReason({
-          gate: "maxConcurrent",
-          limit: maxConcurrent,
-          claimed,
+          gate: projectRoom <= 0 ? "maxConcurrent" : "maxPlanningConcurrency",
+          limit: projectRoom <= 0 ? maxConcurrent : maxPlanningConcurrency,
+          claimed: projectRoom <= 0 ? claimed : planningConcurrency,
           holderTaskIds,
         });
         planLog.log(
           `Plan throttled by ${blockedBy}: eligible=${triageTasks.length} [${eligibleIds.join(", ")}], ` +
-          `maxConcurrent=${maxConcurrent}, claimed=${claimed}, processing=${this.processing.size}` +
+          `maxConcurrent=${maxConcurrent}, claimed=${claimed}, ` +
+          `planning=${planningConcurrency}/${maxPlanningConcurrency}, processing=${this.processing.size}` +
           `${processingIds.length > 0 ? ` [${processingIds.join(", ")}]` : ""}`,
         );
         /*
@@ -3647,6 +3687,14 @@ export class TriageProcessor {
               maxConcurrent,
               claimed,
               projectRoom,
+              /*
+              FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+              Counts-only additions to the FN-8600 payload: the planning-lane cap and the live planning
+              session count the throttle measured. They answer the question the measured incident could
+              not: "project room existed but planning was capped" vs "the project cap itself bound".
+              */
+              planningCap: maxPlanningConcurrency,
+              planningConcurrency,
               eligibleCount: triageTasks.length,
               eligibleTaskIds: eligibleIds,
               processingCount: this.processing.size,
@@ -3748,7 +3796,12 @@ export class TriageProcessor {
       // Keep handoff reservations visible even when a test/runtime wrapper delays
       // the planner's synchronous processing claim until after this poll returns.
       const admittedThisPoll = new Set<string>();
-      let agentBudget = projectRoom;
+      /*
+      FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+      The per-pass dispatch budget is the MIN of the two rooms, so a planning-cap-bound poll never
+      dispatches past the cap even when project room exists.
+      */
+      let agentBudget = admissionRoom;
       for (let i = 0; i < triageTasks.length; i++) {
         if (agentBudget <= 0) break;
         agentBudget -= 1;

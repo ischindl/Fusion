@@ -616,6 +616,14 @@ export const DEFAULT_PROJECT_SETTINGS = {
   */
   maxConcurrent: 2,
   /*
+  FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+  Cap on concurrent planning sessions ONLY. Planning shares the `maxConcurrent` semaphore via
+  `pendingSpecifyCount`, so without this knob a planning front can hold the whole project capacity
+  and starve WIP releases (measured 2026-12-12: 23/27). Default 10 per operator directive;
+  the remainder of `maxConcurrent` stays for WIP/review. See the setting doc in settings-scope.ts.
+  */
+  maxPlanningConcurrency: 10,
+  /*
   FNXC:VerificationConcurrency 2026-07-15-03:35:
   Default one verification at a time process-wide so concurrent tasks cannot each run verify:fast / full builds simultaneously and peg the host. Operators with spare cores may raise this in Scheduling settings (clamped 1–8 at runtime).
   */

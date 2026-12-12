@@ -38,8 +38,17 @@ export const DEFAULT_MAX_WORKTREES = DEFAULT_PROJECT_SETTINGS.maxWorktrees;
 /** Shipped agent-concurrency default. */
 export const DEFAULT_MAX_CONCURRENT = DEFAULT_PROJECT_SETTINGS.maxConcurrent;
 
+/*
+FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+Shipped planning-lane cap. Planning sessions share the `maxConcurrent` semaphore through
+`pendingSpecifyCount`, so this is the ONLY number that keeps a planning front from consuming the
+whole project capacity and starving WIP releases (measured 2026-12-12: 23 planning continuations
+held 27/27 slots while the board footer read 4/27).
+*/
+export const DEFAULT_MAX_PLANNING_CONCURRENCY = DEFAULT_PROJECT_SETTINGS.maxPlanningConcurrency;
+
 /** Settings-like input accepted by every live, fast, and fallback capacity reader. */
-export type ConcurrencySettingsInput = Partial<Pick<Settings, "maxConcurrent" | "maxWorktrees" | "worktreeLimitEnabled">> | Record<string, unknown> | null | undefined;
+export type ConcurrencySettingsInput = Partial<Pick<Settings, "maxConcurrent" | "maxWorktrees" | "worktreeLimitEnabled" | "maxPlanningConcurrency">> | Record<string, unknown> | null | undefined;
 
 /*
 FNXC:CapacityModel 2026-07-28-11:20:
@@ -111,9 +120,30 @@ export function resolveMaxConcurrentSetting(settings: ConcurrencySettingsInput):
     : DEFAULT_MAX_CONCURRENT;
 }
 
+/*
+FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+Same resolution shape as `resolveMaxConcurrentSetting` (FN-9185): the live project settings blob is
+authoritative; unset/invalid falls back to the shipped default rather than a private literal.
+There is deliberately NO disable value: an absent or invalid entry resolves to the default cap,
+and a project that wants no effective cap sets a large number. Overloading 0 or -1 as "off" is the
+sentinel-becomes-defect class this module's `maxWorktrees` note documents.
+*/
+export function resolveMaxPlanningConcurrencySetting(settings: ConcurrencySettingsInput): number {
+  const value = settings?.maxPlanningConcurrency;
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : DEFAULT_MAX_PLANNING_CONCURRENCY;
+}
+
 export interface EffectiveConcurrency {
   maxConcurrent: number;
   worktreeLimit: number | null;
+  /*
+  FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+  The planning-lane cap rides the same resolution so every surface (route, CLI, engine gate)
+  reads ONE number. It bounds planning sessions ONLY; `maxConcurrent` still bounds everything.
+  */
+  maxPlanningConcurrency: number;
 }
 
 /*
@@ -123,11 +153,12 @@ AI-active task, including planning, while `maxWorktrees` bounds host build, memo
 across execution checkouts only. Reintroducing one `Math.min(maxConcurrent, maxWorktrees)` ceiling
 would recreate FN-282: a small worktree cap would throttle checkout-free planning.
 */
-/** Resolves the independent agent and worktree capacity dimensions. */
+/** Resolves the independent agent, worktree, and planning-lane capacity dimensions. */
 export function resolveEffectiveConcurrency(settings: ConcurrencySettingsInput): EffectiveConcurrency {
   return {
     maxConcurrent: resolveMaxConcurrentSetting(settings),
     worktreeLimit: resolveWorktreeCapacityLimit(settings),
+    maxPlanningConcurrency: resolveMaxPlanningConcurrencySetting(settings),
   };
 }
 

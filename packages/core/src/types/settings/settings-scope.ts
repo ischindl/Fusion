@@ -1340,6 +1340,19 @@ export interface ProjectSettings {
    *  review, and merge. This provider/LLM-load limit is independent of the
    *  execution-worktree limit. */
   maxConcurrent: number;
+  /*
+  FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+  Planning sessions share the `maxConcurrent` semaphore with WIP/review holders through
+  `pendingSpecifyCount` (triage admission), so a planning front can consume the WHOLE project
+  capacity and starve WIP releases to zero headroom (measured 2026-12-12: 23 planning
+  continuations + 4 persisted holders = 27/27, "project capacity gate is full" for an hour while
+  the board footer showed 4/27). This knob caps ONLY the planning lane; the remainder of
+  `maxConcurrent` stays reserved for WIP release and the review lane. Default 10 (operator
+  directive 2026-12-12). There is deliberately no "disable" value: an unset/invalid entry falls
+  back to the default, and a project that wants no effective cap sets a large number rather than
+  overloading a sentinel (the `maxWorktrees === 0` antipattern in workflow-capacity.ts).
+  */
+  maxPlanningConcurrency?: number;
   /**
    * FNXC:ExecutorToolFailureRetry 2026-08-06-14:56:
    * Bounded same-model retry before the executor terminal park. Tool markers

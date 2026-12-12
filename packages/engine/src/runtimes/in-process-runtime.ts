@@ -44,6 +44,9 @@ import {
   resolveLocalRegistryNodeId,
   /* FNXC:FullEngineOwnership 2026-12-10-21:50 (RUFU-1412): remote row + assignments decide full vs slave. */
   resolveNodeRunMode,
+  /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440): durable planning-session count + cap resolver. */
+  countRunningPlanningSessions,
+  resolveMaxPlanningConcurrencySetting,
 } from "@fusion/core";
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514 classifies the parked marker family it owns. */
 import { isHumanMergeAdmissionHold } from "../executor/workflow-admission-hold.js";
@@ -1366,6 +1369,32 @@ export async function admitPlanningContinuation(input: {
           // run's reservation. Accept this no-op candidate so its decline path
           // cannot release capacity owned by that still-running workflow.
           return true;
+        }
+        /*
+        FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+        The planning-lane cap fences the point of use, not the fast path: the coordinator above
+        already gave a PROJECT slot, but a project slot is not a planning slot. Without this check the
+        continuation drain would keep resuming planning sessions up to the full project cap — the exact
+        measured shape (23 planning continuations + 4 holders = 27/27) that starved WIP releases for an
+        hour. The count is the durable population (running planning work items), re-read here under the
+        serialized ownership authority so concurrent drains cannot race past it. A refusal reuses the
+        existing `deferred-capacity` outcome: this IS a capacity refusal, the vocabulary stays closed.
+        */
+        const planningCap = resolveMaxPlanningConcurrencySetting(settings);
+        /*
+        Fail-open: a store without the durable layer (or a failed read) cannot answer the planning
+        count, and the PROJECT cap underneath still binds — refusing here would wedge planning on a
+        measurement failure, which is the hostage shape AGENTS.md forbids for admission guards.
+        */
+        let planningSessions = 0;
+        try {
+          planningSessions = await countRunningPlanningSessions(input.store);
+        } catch {
+          planningSessions = 0;
+        }
+        if (planningSessions >= planningCap) {
+          lastAdmission = "deferred-capacity";
+          return false;
         }
         /*
         FNXC:PlanningContinuationDispatch 2026-09-06-01:28:

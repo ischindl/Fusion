@@ -1,0 +1,60 @@
+import { sql } from "drizzle-orm";
+import type { DbTransaction } from "../postgres/data-layer.js";
+import type { TaskStore } from "../store.js";
+
+/*
+FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440/RUFU-1441):
+ONE durable count of live planning sessions, shared by BOTH consumers that need the same number:
+
+- the engine's planning-continuation admission (`admitPlanningContinuation`), which caps planning
+  sessions so a planning front cannot consume the whole `maxConcurrent` semaphore and starve WIP
+  releases (measured 2026-12-12: 23 planning continuations + 4 persisted holders = 27/27,
+  "project capacity gate is full" for an hour), and
+- the dashboard's `/api/executor/stats` route, which reports the count beside the persisted footer
+  counter so the operator can SEE the capacity the gate actually enforces (the footer read 4/27
+  while the gate held 27/27, because in-flight planning sessions are invisible to the persisted
+  task-row predicate).
+
+The population is durable truth, not in-memory state: work items in `running` state on the built-in
+planning nodes of a live task. The node set is CLOSED and deliberately the built-in planning nodes
+(parse / plan / plan-review / plan-replan); a custom workflow whose planning nodes carry other ids is
+NOT counted — this is a visibility and cap signal for the shipped planning topology, and widening it
+by guesswork would make both consumers disagree with what they measure.
+
+Boundary, stated for both consumers: a `running` row whose lease died with its session is counted
+(over-count), which is the conservative direction for a CAP and the honest direction for a visible
+count — liveness proof is in-process engine state this reader does not own. Paused and deleted task
+rows are excluded: a paused card holds no live session.
+*/
+
+/** The closed built-in planning-node set this counter recognizes. */
+export const PLANNING_SESSION_NODE_IDS = ["parse", "plan", "plan-review", "plan-replan"] as const;
+
+/**
+ * Count live planning sessions: distinct tasks with a `running` work item on a built-in planning
+ * node. ONE aggregate `count(DISTINCT task_id)` — never a list plus `.length`, because a per-project
+ * 5 s read that hydrates rows it then reduces to a number is the cost RUFU-871 documents.
+ *
+ * Returns 0 (never throws on an empty board) when the store has no async data layer: a light-boot
+ * or sqlite-only store simply has no durable work-item rows to count, and both consumers treat 0 as
+ * "no planning sessions observed", which is the safe direction for a cap.
+ */
+export async function countRunningPlanningSessions(store: TaskStore): Promise<number> {
+  const layer = store.asyncLayer;
+  if (!layer) return 0;
+  const projectId = layer.projectId;
+  if (!projectId) return 0;
+  return layer.transactionImmediate(async (tx: DbTransaction) => {
+    const rows = await tx.execute(sql`
+      SELECT count(DISTINCT w.task_id)::int AS count
+        FROM project.workflow_work_items w
+        JOIN project.tasks t ON t.id = w.task_id
+       WHERE w.project_id = ${projectId}
+         AND w.state = 'running'
+         AND w.node_id IN (${sql.join(PLANNING_SESSION_NODE_IDS.map((node) => sql`${node}`), sql`, `)})
+         AND t.deleted_at IS NULL
+         AND t.paused IS NOT TRUE
+    `) as unknown as Array<Record<string, unknown>>;
+    return Number(rows[0]?.count ?? 0);
+  });
+}

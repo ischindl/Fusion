@@ -921,7 +921,7 @@ export {
 } from "./plugins/plugin-gate-verdict.js";
 export type { PluginGateVerdict, ColumnPluginGate } from "./plugins/plugin-gate-verdict.js";
 // ── U6: workflow capacity (WIP) resolution shared by store + sweep ───────────
-export { resolveColumnCapacity, resolveWipBudgetColumns, DEFAULT_WORKFLOW_POOL_ID, resolveCapacityPoolId, resolveWorktreeCapacityLimit, resolveMaxConcurrentSetting, resolveEffectiveConcurrency, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_WORKTREES } from "./workflows/workflow-capacity.js";
+export { resolveColumnCapacity, resolveWipBudgetColumns, DEFAULT_WORKFLOW_POOL_ID, resolveCapacityPoolId, resolveWorktreeCapacityLimit, resolveMaxConcurrentSetting, resolveMaxPlanningConcurrencySetting, resolveEffectiveConcurrency, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PLANNING_CONCURRENCY, DEFAULT_MAX_WORKTREES } from "./workflows/workflow-capacity.js";
 // FNXC:EventDrivenDispatch 2026-09-18-00:40: FN-519 advisory dispatch-wake signal (not a work queue).
 export { createDispatchWakeSignal, resolveDispatchWakeProjectKey } from "./dispatch-wake.js";
 export type {
@@ -5094,6 +5094,12 @@ export {
   composeEngineLossReviewerRunCloseReason,
 } from "./task-store/reviewer-run-ledger.js";
 export type { ReviewerRunRow, ReviewerRunStatus, ReviewerRunCloseReason } from "./task-store/reviewer-run-ledger.js";
+/*
+FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440/RUFU-1441):
+The durable planning-session count is shared by the engine's continuation-admission cap and the
+dashboard's executor-stats route, so it is exported from the one core surface both import.
+*/
+export { countRunningPlanningSessions, PLANNING_SESSION_NODE_IDS } from "./task-store/planning-session-count.js";
 
 export { buildConsumerId } from "./task-store/task-lifecycle-consumer-identity.js";
 export {

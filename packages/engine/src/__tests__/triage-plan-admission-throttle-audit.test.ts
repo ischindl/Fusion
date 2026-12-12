@@ -637,6 +637,58 @@ describe("plan admission throttle run-audit (FN-8600)", () => {
   });
 
   /*
+  FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+  The measured incident this cap exists for: 23 planning continuations + 4 persisted holders = 27/27,
+  "project capacity gate is full" for an hour while WIP releases starved. The planning lane gets its
+  OWN bound (`maxPlanningConcurrency`), so project room is no longer the only gate that can throttle
+  planning — and the row must NAME the planning cap when it binds, because sending the operator to
+  `maxConcurrent` for a planning-cap stall is the wrong-knob trap RUFU-393 documents.
+  */
+  /** Attach the durable planning-session count the engine-side cap reads (one aggregate read). */
+  function withPlanningSessionCount(store: TaskStore, count: number): TaskStore {
+    (store as unknown as { asyncLayer: unknown }).asyncLayer = {
+      projectId: "proj-planning-cap",
+      transactionImmediate: async (fn: (tx: unknown) => Promise<unknown>) =>
+        fn({ execute: async () => [{ count }] }),
+    };
+    return store;
+  }
+
+  it("throttles with the planning-concurrency-cap gate when the planning lane is capped under project headroom", async () => {
+    const store = withPlanningSessionCount(
+      createStore([eligibleTodoTask("FN-PLAN-CAP")], recorded, { maxConcurrent: 100, maxPlanningConcurrency: 2 }),
+      5,
+    );
+    await pollWithExhaustedProjectCapacity(store);
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    // The gate is the PLANNING cap, not the project cap: project room (100 - 1) existed all along.
+    expect(throttle[0].metadata).toMatchObject({
+      blockedBy: "planning-concurrency-cap",
+      maxConcurrent: 100,
+      planningCap: 2,
+      planningConcurrency: 5,
+      eligibleTaskIds: ["FN-PLAN-CAP"],
+    });
+  });
+
+  it("stays silent when the planning lane has headroom under the cap", async () => {
+    const store = withPlanningSessionCount(
+      createStore([eligibleTodoTask("FN-PLAN-ROOM")], recorded, { maxConcurrent: 100, maxPlanningConcurrency: 3 }),
+      1,
+    );
+    const processor = new TriageProcessor(store, "/tmp/fn-plan-cap-room-root", {});
+    vi.spyOn(processor, "specifyTask").mockResolvedValue(undefined);
+    (processor as unknown as { running: boolean }).running = true;
+    await (processor as unknown as { poll: () => Promise<void> }).poll();
+    await settleDetachedWrites();
+
+    // planningRoom = 3 - 1 = 2 > 0 and projectRoom = 99 > 0, so admission proceeds and no row lands.
+    expect(recorded.filter((event) => event.type === "task:plan-admission-throttled")).toHaveLength(0);
+  });
+
+  /*
   FNXC:CapacitySlotLeak 2026-09-19-04:07:
   Original symptom (production, 2026-09-18): planning admission was withheld for HOURS while
   `claimed=2, processing=0` — two durable planning statuses and no planner in the process — with one

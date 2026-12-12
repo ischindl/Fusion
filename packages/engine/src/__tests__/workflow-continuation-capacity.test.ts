@@ -131,6 +131,71 @@ describe("workflow continuation active-slot admission", () => {
     expect(dispatch).toHaveBeenCalledOnce();
   });
 
+  /*
+  FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+  The continuation drain is the DOMINANT planning-session producer (23 of the 27 claimed slots in the
+  measured 2026-12-12 incident), so the planning cap must fence the serialized ownership authority
+  here too — a PROJECT slot is not a planning slot. The count is the durable population (running
+  planning work items via the store's async layer); the refusal reuses the existing
+  `deferred-capacity` outcome so the closed admission vocabulary stays unchanged.
+  */
+  function withPlanningSessionCount(taskStore: TaskStore, count: number): TaskStore {
+    (taskStore as unknown as { asyncLayer: unknown }).asyncLayer = {
+      projectId: PROJECT_ID,
+      transactionImmediate: async (fn: (tx: unknown) => Promise<unknown>) =>
+        fn({ execute: async () => [{ count }] }),
+    };
+    return taskStore;
+  }
+
+  it("defers a continuation when the planning lane is at its cap while the project cap has slack", async () => {
+    const taskStore = withPlanningSessionCount(
+      store([task(CONTINUATION_ID)], {
+        maxConcurrent: 12,
+        maxWorktrees: 9,
+        worktreeLimitEnabled: true,
+        maxPlanningConcurrency: 2,
+      } as never),
+      5,
+    );
+    const dispatch = vi.fn(async () => {});
+
+    const admitted = await admitPlanningContinuation({
+      store: taskStore,
+      projectId: PROJECT_ID,
+      task: task(CONTINUATION_ID),
+      item,
+      dispatch,
+    });
+
+    expect(admitted).toBe("deferred-capacity");
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it("dispatches a continuation when the planning lane has headroom under the cap", async () => {
+    const taskStore = withPlanningSessionCount(
+      store([task(CONTINUATION_ID)], {
+        maxConcurrent: 12,
+        maxWorktrees: 9,
+        worktreeLimitEnabled: true,
+        maxPlanningConcurrency: 3,
+      } as never),
+      1,
+    );
+    const dispatch = vi.fn(async () => {});
+
+    const admitted = await admitPlanningContinuation({
+      store: taskStore,
+      projectId: PROJECT_ID,
+      task: task(CONTINUATION_ID),
+      item,
+      dispatch,
+    });
+
+    expect(admitted).toBe("dispatched");
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
   it("loads project capacity only after an earlier coordinator handoff settles", async () => {
     const eightActive = Array.from({ length: 8 }, (_, index) =>
       task(`FN-PLAN-${index}`, { status: "planning" }),

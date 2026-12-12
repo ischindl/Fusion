@@ -59,7 +59,14 @@ export function resolveAgentCapacityLimit(params: {
 
 /** Every admission owner reports the exhausted gate from that gate's own snapshot. */
 export function formatAdmissionCapacityQueuedReason(params: {
-  gate: "maxConcurrent" | "maxWorktrees";
+  /*
+  FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
+  `maxPlanningConcurrency` names the planning-lane cap as its own gate value. It is additive: the two
+  shipped values keep their meaning, and the planning arm reports the PLANNING count against the
+  PLANNING limit so the mirrored sentence never says "maxConcurrent exhausted" while the project cap
+  still had room (the wrong-knob trap RUFU-393 documents for WIP-admission labels).
+  */
+  gate: "maxConcurrent" | "maxWorktrees" | "maxPlanningConcurrency";
   limit: number;
   claimed: number;
   holderTaskIds: Iterable<string>;
