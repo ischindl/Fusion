@@ -117,6 +117,16 @@ const BATCH2_METHODS = [
   // store. Stub it during every maintenance pass so the healthy-DB test's negative assertion that
   // the notification-service getter is never called holds. RUFU-078.
   "reconcilePendingWedgeNotifications",
+  /*
+  FNXC:TestInfrastructure 2026-12-11-03:20 (RUFU-720 step 8, pre-existing on main):
+  `reconcileStrandedReviewerRuns` landed on main after this harness's method lists were frozen, so the
+  healthy-board pass ran it against the corruption-only mock store: it recorded a
+  `task:reconcile-stranded-reviewer-runs-no-action` row and then died in its own catch (`sweep:pass-failure`),
+  tripping the suite's zero-audit assertions. Stubbing the sweep is the same honest seam the rest of this
+  list uses - the corruption path under test is untouched.
+  */
+  "reconcileStrandedReviewerRuns",
+  "reconcileReviewContinuationStranding",
   "reclaimPrConflicts",
   "reclaimSelfOwnedBranchConflicts",
   "reconcileTaskWorktreeMetadata",
@@ -185,6 +195,13 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-05-20T00:00:00.000Z"));
     vi.spyOn(notifierModule, "getActiveNotificationService").mockReturnValue(undefined);
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+    The corruption dispatch now resolves the service by project id; stub the
+    project-scoped resolver alongside the legacy getter so the healthy-board
+    negative assertion covers the seam the sweep actually calls.
+    */
+    vi.spyOn(notifierModule, "getNotificationServiceForProject").mockReturnValue(undefined);
     vi.spyOn(notifierModule, "sendNtfyNotification").mockResolvedValue(undefined);
   });
 
@@ -208,6 +225,7 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
     await (manager as any).runMaintenance();
 
     expect(notifierModule.getActiveNotificationService).not.toHaveBeenCalled();
+    expect(notifierModule.getNotificationServiceForProject).not.toHaveBeenCalled();
     expect(notifierModule.sendNtfyNotification).not.toHaveBeenCalled();
     expect(store.recordRunAuditEvent).not.toHaveBeenCalled();
   });
@@ -215,6 +233,7 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
   it("dispatches a notification and records an audit event on first corruption detection", async () => {
     const dispatch = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(notifierModule, "getActiveNotificationService").mockReturnValue({ dispatch } as unknown as NotificationService);
+    vi.spyOn(notifierModule, "getNotificationServiceForProject").mockReturnValue({ dispatch } as unknown as NotificationService);
     const store = createMockStore({
       getDatabaseHealth: vi.fn().mockReturnValue({
         healthy: false,
@@ -261,6 +280,7 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
   it("does not alert when the probe could not be measured", async () => {
     const dispatch = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(notifierModule, "getActiveNotificationService").mockReturnValue({ dispatch } as unknown as NotificationService);
+    vi.spyOn(notifierModule, "getNotificationServiceForProject").mockReturnValue({ dispatch } as unknown as NotificationService);
     const store = createMockStore({
       getDatabaseHealth: vi.fn().mockReturnValue({
         healthy: true,
@@ -321,6 +341,7 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
   it("respects the cooldown and avoids duplicate dispatches and audits", async () => {
     const dispatch = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(notifierModule, "getActiveNotificationService").mockReturnValue({ dispatch } as unknown as NotificationService);
+    vi.spyOn(notifierModule, "getNotificationServiceForProject").mockReturnValue({ dispatch } as unknown as NotificationService);
     const store = createMockStore({
       getDatabaseHealth: vi.fn().mockReturnValue({
         healthy: false,
@@ -342,6 +363,7 @@ describe("FN-5284: self-healing DB corruption surfacing", () => {
   it("re-notifies after corruption clears and is detected again", async () => {
     const dispatch = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(notifierModule, "getActiveNotificationService").mockReturnValue({ dispatch } as unknown as NotificationService);
+    vi.spyOn(notifierModule, "getNotificationServiceForProject").mockReturnValue({ dispatch } as unknown as NotificationService);
     const getDatabaseHealth = vi.fn()
       .mockReturnValueOnce({
         healthy: false,

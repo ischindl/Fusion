@@ -12,7 +12,7 @@ import type {
   Artifact,
 } from "@fusion/core";
 import type { LifecycleColumns, TaskMoveLanes, WorkflowIrResolverStore } from "@fusion/core";
-import { columnsWithFlag, DASHBOARD_USER_ID, isTaskNotFoundError, MAX_TERMINAL_FAILURE_AUTO_RETRIES, NotificationDispatcher, resolveProjectColumnsForRoles, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, WEDGE_RENOTIFY_COOLDOWN_MS, liveWithheldAdmissionEpisode } from "@fusion/core";
+import { columnsWithFlag, DASHBOARD_USER_ID, isTaskNotFoundError, MAX_TERMINAL_FAILURE_AUTO_RETRIES, NotificationDispatcher, resolveProjectColumnsForRoles, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, TaskDeletedError, WEDGE_RENOTIFY_COOLDOWN_MS, liveWithheldAdmissionEpisode } from "@fusion/core";
 import { DEFAULT_NTFY_EVENTS, buildNtfyClickUrl, formatTaskIdentifier } from "../util/notifier.js";
 import { schedulerLog } from "../logger.js";
 import { NtfyNotificationProvider } from "./ntfy-provider.js";
@@ -763,12 +763,28 @@ export class NotificationService {
     `getTask` throws TaskNotFoundError for soft-deleted rows instead of returning
     undefined. A missing or unreadable live row cannot prove an actionable park,
     so fail quiet and preserve enqueueWedgeHandling's never-reject contract.
+
+    FNXC:TaskWedgeNotifications 2026-12-11-00:52 (RUFU-720):
+    A store-read failure is NOT row absence. The fail-quiet branch above stays,
+    but the warn must distinguish the two classes: a TYPED absent-row miss
+    (isTaskNotFoundError / TaskDeletedError) is the deliberate suppression the
+    contract exists for and keeps the `not found` wording; any other read failure
+    (transport, timeout, foreign-project store) is a real problem worth
+    investigating and must not be reported as `not found` - that conflation is
+    what made 274 era hits of live cards (RUFU-293, RUFU-281) read as "the row is
+    gone". Detail is ids plus a fixed class token and the error's own message only;
+    never payload text. The live-row delivery path itself is fixed by project-scoped
+    service routing (see FNXC:WedgeNotificationRouting in util/notifier.ts): a live
+    row must deliver through its OWN project's service, and an absent row stays quiet.
     */
     let liveTask: Task;
     try {
       liveTask = this.store.getTask ? (await this.store.getTask(task.id)) ?? task : task;
     } catch (error) {
-      const detail = isTaskNotFoundError(error) ? "not found" : error instanceof Error ? error.message : String(error);
+      const rowAbsent = isTaskNotFoundError(error) || error instanceof TaskDeletedError;
+      const detail = rowAbsent
+        ? "not found"
+        : `read failure (${error instanceof Error ? error.message : String(error)})`;
       schedulerLog.warn(`[notify] ${task.id} wedge live-read failed (${detail}) — suppressed notification`);
       return "unavailable";
     }
@@ -1068,8 +1084,25 @@ export class NotificationService {
       let task: Task | undefined;
       try {
         task = typeof this.store.getTask === "function" ? await this.store.getTask(taskId) : cached?.task;
-      } catch {
-        await this.clearPendingWedgeNotification(taskId);
+      } catch (error) {
+        /*
+        FNXC:TaskWedgeNotifications 2026-12-11-00:52 (RUFU-720):
+        A store-read failure is NOT row absence. Only a TYPED absent-row miss
+        (isTaskNotFoundError / TaskDeletedError) may destroy the durable pending
+        evidence, because there is provably no row left to notify about. Any other
+        read failure (transport, timeout, foreign-project store) is a real problem:
+        the pending episode must SURVIVE for the next sweep to retry, so neither the
+        in-memory hold nor `store.clearTaskWedgeNotificationPending` is touched, and
+        the outcome stays `unreadable`. The pre-fix code cleared the durable evidence
+        on ANY throw - a transient read failure silently discarded the deferred alert
+        the operator was supposed to receive.
+        */
+        const rowAbsent = isTaskNotFoundError(error) || error instanceof TaskDeletedError;
+        if (rowAbsent) {
+          await this.clearPendingWedgeNotification(taskId);
+        } else {
+          schedulerLog.warn(`[notify] ${taskId} pending wedge completion could not read the live row (${error instanceof Error ? error.message : String(error)}) — pending evidence retained for retry`);
+        }
         return { outcome: "unreadable" };
       }
       if (!task) {

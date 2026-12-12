@@ -28,13 +28,23 @@ import { flushAsyncHandlers } from "../../__tests__/_flush-async-handlers.js";
 
 /*
 FNXC:TaskWedgeNotifications 2026-09-03-03:41 (RUFU-180):
-The standing-sweep trigger hands off through `getActiveNotificationService()`; the sweep tests bind
-the fixture service to that registry the same way production self-healing discovers it.
+The standing-sweep trigger hands off through the notification resolver; the sweep tests bind
+the fixture service to that resolution the same way production self-healing discovers it.
+
+FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+The sweep now resolves the service by project id via `getNotificationServiceForProject`.
+This test's manager carries no projectId, and the legacy getter mock replaces the accessor,
+not the underlying global - so the resolver must be forwarded to the SAME hoisted mock,
+or every case here would resolve `undefined` and silently assert nothing about delivery.
 */
 const { getActiveNotificationServiceMock } = vi.hoisted(() => ({ getActiveNotificationServiceMock: vi.fn() }));
 vi.mock("../../util/notifier.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../util/notifier.js")>();
-  return { ...actual, getActiveNotificationService: getActiveNotificationServiceMock };
+  return {
+    ...actual,
+    getActiveNotificationService: getActiveNotificationServiceMock,
+    getNotificationServiceForProject: (projectId?: string) => getActiveNotificationServiceMock(projectId),
+  };
 });
 
 vi.mock("../../logger.js", () => {

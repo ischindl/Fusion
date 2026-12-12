@@ -9,7 +9,17 @@ const { completePendingWedgeNotificationMock, getActiveNotificationServiceMock, 
 }));
 vi.mock("../util/notifier.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../util/notifier.js")>();
-  return { ...actual, getActiveNotificationService: getActiveNotificationServiceMock };
+  return {
+    ...actual,
+    getActiveNotificationService: getActiveNotificationServiceMock,
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+    The sweep now resolves the service by project id. Tests keep driving resolution
+    through the SAME hoisted mock, so each case controls which project answers (or
+    that none does) without touching the real registry.
+    */
+    getNotificationServiceForProject: (projectId?: string) => getActiveNotificationServiceMock(projectId),
+  };
 });
 vi.mock("../util/run-audit.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../util/run-audit.js")>();
@@ -158,5 +168,37 @@ describe("reconcile pending wedge notifications", () => {
     await expect(manager.reconcilePendingWedgeNotifications()).resolves.toBe(1);
     expect(completePendingWedgeNotificationMock).not.toHaveBeenCalled();
     expect(recordRunAuditEventMock).toHaveBeenCalledWith(expect.objectContaining({ metadata: expect.objectContaining({ outcome: "deferred" }) }));
+  });
+
+  /*
+  FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+  Symptom-verification reproduction: with only proj-b's service answerable, a proj-a
+  manager must NEVER hand its pending evidence to the foreign service - the durable
+  wedge-episode/claim seam executes on the resolved service's store, so a foreign
+  service is destructive here, not merely silent. Fails against the pre-fix code, which
+  resolved the module-global pointer and would have called the foreign completion.
+  */
+  it("never completes a foreign project's pending marker; the sweep defers and still audits", async () => {
+    const foreignComplete = vi.fn(async () => ({ outcome: "cleared" as const }));
+    const foreignService = {
+      getWedgeNotificationSettleMs: () => 1_000,
+      completePendingWedgeNotification: foreignComplete,
+    };
+    getActiveNotificationServiceMock.mockImplementation((projectId?: string) =>
+      (projectId === "proj-b" ? foreignService : undefined));
+    const since = new Date(Date.now() - 300_001).toISOString();
+    const store = Object.assign(new EventEmitter(), {
+      getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false } as Settings)),
+      listTasks: vi.fn(async () => [pendingTask("FN-WEDGE-FOREIGN", since)]),
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    }) as unknown as TaskStore;
+    const manager = new SelfHealingManager(store, { rootDir: "/repo", projectId: "proj-a" });
+
+    await expect(manager.reconcilePendingWedgeNotifications()).resolves.toBe(1);
+    expect(foreignComplete).not.toHaveBeenCalled();
+    expect(recordRunAuditEventMock).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ taskId: "FN-WEDGE-FOREIGN", outcome: "deferred" }),
+    }));
   });
 });

@@ -27,7 +27,16 @@ only production path for a standing review-lane refusal), so the notifier is int
 const { getActiveNotificationServiceMock } = vi.hoisted(() => ({ getActiveNotificationServiceMock: vi.fn() }));
 vi.mock("../util/notifier.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../util/notifier.js")>();
-  return { ...actual, getActiveNotificationService: getActiveNotificationServiceMock };
+  return {
+    ...actual,
+    getActiveNotificationService: getActiveNotificationServiceMock,
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+    The standing sweep resolves the service by project id; forward the resolver to the
+    SAME hoisted mock so this harness keeps intercepting the seam the code actually calls.
+    */
+    getNotificationServiceForProject: (projectId?: string) => getActiveNotificationServiceMock(projectId),
+  };
 });
 
 import "./executor-test-helpers.js";

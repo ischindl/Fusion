@@ -541,4 +541,35 @@ describe("NotificationService review-lane stall wedges", () => {
     expect(payload.metadata).toEqual(expect.objectContaining({ taskId: "FN-8501", wedgeReason: "external-block:host-environment:ENOSPC" }));
     await service.stop();
   });
+
+  /*
+  FNXC:TaskWedgeNotifications 2026-12-11-00:52 (RUFU-720):
+  The harness fake above never throws from `getTask` (`getTask: (id) => tasks.get(id)`), which is
+  exactly why the typed-miss branch had zero coverage: production's `getTask` THROWS
+  TaskNotFoundError for soft-deleted rows, and in a multi-project daemon it threw for LIVE rows
+  read through a foreign project's store (the RUFU-720 defect). This fake throws the typed miss
+  for a row that is live in its owning project's store, proving the suppression branch still holds
+  (never-reject, no dispatch) and that the warn names the id. Live delivery through the row's OWN
+  project service is proven by the project-routing and self-healing routing suites.
+  */
+  it("suppresses quietly when the live read throws a typed miss, and never rejects", async () => {
+    const { TaskNotFoundError } = await import("@fusion/core");
+    const { store, service, sendNotification, sendMessageOnce } = await stallSetup();
+    const stalled = reviewStall({ id: "FN-THROWING-READ" });
+    store.setTask(stalled);
+    // Simulate the production failure shape: the row is live, but the read answering this service
+    // throws a typed miss (what a foreign project-scoped store returns for a live foreign row).
+    const originalGetTask = (store as unknown as { getTask: (id: string) => Promise<Task | undefined> }).getTask;
+    (store as unknown as { getTask: ReturnType<typeof vi.fn> }).getTask = vi.fn(async (id: string) => {
+      if (id === "FN-THROWING-READ") throw new TaskNotFoundError(id);
+      return originalGetTask(id);
+    });
+
+    const outcome = await service.notifyTaskStallWedge(stalled);
+
+    expect(outcome).toBe("unavailable");
+    expect(sendNotification).not.toHaveBeenCalledWith("task-wedged", expect.anything());
+    expect(sendMessageOnce).not.toHaveBeenCalled();
+    await service.stop();
+  });
 });

@@ -765,7 +765,7 @@ import {
 } from "./recovery/branch-conflict-recovery-accounting.js";
 import {
   buildNtfyClickUrl,
-  getActiveNotificationService,
+  getNotificationServiceForProject,
   isNtfyEventEnabled,
   resolveNtfyEvents,
   sendNtfyNotification,
@@ -1672,6 +1672,14 @@ export interface OverlapBlockerRelease {
 export interface SelfHealingOptions {
   /** Project root directory (parent of .worktrees/) */
   rootDir: string;
+  /*
+  FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+  The project whose store this manager enumerates. Notification dispatch resolves
+  through `getNotificationServiceForProject(projectId)` so a wedge/stall alert is only
+  ever delivered by the service bound to this project's store; undefined keeps the
+  legacy single-project fallback for tests and hosts without a project identity.
+  */
+  projectId?: string;
   /*
    * FNXC:MaintenanceStepVisibility 2026-11-26-21:55 (RUFU-1223):
    * Test seam for how long one maintenance step may sit in flight before the watchdog announces it
@@ -3973,7 +3981,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     const descriptor = describeSelfHealingNoActionWedge(task, stage, proof.metadata);
     if (descriptor) {
       try {
-        await getActiveNotificationService()?.notifyTaskWedge(task, descriptor);
+        /*
+        FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+        Resolve the notification service by THIS manager's project id. The legacy
+        module-global pointer belongs to whichever project constructed its notifier
+        last, so a foreign dispatch reads a foreign project store and a live row's
+        wedge answers TaskNotFoundError - the silent alert loss this routing removes.
+        An unresolvable service is a bounded no-op, never a foreign call.
+        */
+        await getNotificationServiceForProject(this.options.projectId)?.notifyTaskWedge(task, descriptor);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         log.warn(`[${stage}] ${task.id}: wedge notification failed: ${message}`);
@@ -5465,7 +5481,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
     // Per-card arming is delegated, and the notifier is resolved lazily so a healthy-board pass touches no
     // notification surface at all (FN-5284's contract). A wedge dropped upstream changes the card face only.
-    const notifier = verdict.withheld.length > 0 ? getActiveNotificationService() : undefined;
+    // RUFU-720: resolved by this manager's project id - the candidates enumerated below belong to THIS
+    // store, so a foreign project's service must never dispatch them.
+    const notifier = verdict.withheld.length > 0 ? getNotificationServiceForProject(this.options.projectId) : undefined;
     if (notifier) {
       const enabled = settings.boardStagnationAlertingEnabled === true;
       for (const card of verdict.withheld) {
@@ -12401,7 +12419,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     let notificationDispatched = false;
 
     try {
-      const notificationService = getActiveNotificationService();
+      /*
+      FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+      Project-scoped resolution: this dispatch reports THIS store's corruption through
+      THIS project's channels. The legacy global could hand the event to another
+      project's ntfy/webhook configuration.
+      */
+      const notificationService = getNotificationServiceForProject(this.options.projectId);
       if (notificationService) {
         await notificationService.dispatch("db-corruption-detected", {
           event: "db-corruption-detected",
@@ -14183,7 +14207,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   */
   async reconcilePendingWedgeNotifications(): Promise<number> {
     try {
-      const service = getActiveNotificationService();
+      /*
+      FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+      The durable pending evidence below is enumerated from THIS store, so completion
+      must run on THIS project's service - the durable wedge-episode/claim seam
+      executes on the resolved service's store. A foreign service is destructive here,
+      not merely silent; an unregistered project defers with the audit row still written.
+      */
+      const service = getNotificationServiceForProject(this.options.projectId);
       const windowMs = service?.getWedgeNotificationSettleMs() ?? 300_000;
       const now = Date.now();
       const tasks = await this.store.listTasks({ slim: true, includeArchived: false, limit: 500, excludeLog: true });
@@ -14244,11 +14275,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       /*
       FNXC:TaskWedgeNotifications 2026-09-03-16:43 (RUFU-180 code-review re-verification):
       The notifier is resolved only once a candidate exists. FN-5284's corruption contract test asserts
-      self-healing touches no notification surface on a healthy board; an up-front `getActiveNotificationService()`
+      self-healing touches no notification surface on a healthy board; an up-front resolution
       (unlike FN-8953's sweep, which needs the service pre-filter for its settle window) would call it on
       every maintenance tick even when nothing can announce, tripping that contract.
+      RUFU-720: the resolution is project-scoped - candidates come from THIS store, so a foreign
+      project's service must never be handed them; an unregistered project yields `deferred`.
       */
-      const service = candidates.length > 0 ? getActiveNotificationService() : undefined;
+      const service = candidates.length > 0 ? getNotificationServiceForProject(this.options.projectId) : undefined;
       let processed = 0;
       for (const task of candidates) {
         const stallReason = task.stallReason!;

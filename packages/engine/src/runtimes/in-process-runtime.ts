@@ -95,7 +95,7 @@ import {
 } from "../project/isolation-transition-blockers.js";
 import { runtimeLog } from "../logger.js";
 import { installEnginePlatformTargetResolver } from "../util/platform-handoff-resolver.js";
-import { getActiveNotificationService } from "../util/notifier.js";
+import { getNotificationServiceForProject } from "../util/notifier.js";
 import { StuckTaskDetector } from "../healing/stuck-task-detector.js";
 import { UsageLimitPauser } from "../errors/usage-limit-detector.js";
 import { CredentialInstanceRotator } from "../credential-instance-rotation.js";
@@ -3028,6 +3028,12 @@ export class InProcessRuntime
 
       this.selfHealingManager = createRuntimeSelfHealingManager(this.taskStore, this.scheduler, {
         rootDir: this.config.workingDirectory,
+        /*
+        FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+        Hand the manager the project identity its notification dispatch resolves
+        against, so wedge/stall alerts route to this project's service.
+        */
+        projectId: this.config.projectId,
         localNodeId,
         agentStore: this.agentStore,
         isWorktreeResumeReserved: this.cliAgentRuntime?.isWorktreeResumeReserved,
@@ -4160,7 +4166,13 @@ export class InProcessRuntime
   private async dispatchCliAgentAwaitingInputNotification(
     info: CliAgentAwaitingInputNotificationInfo,
   ): Promise<void> {
-    const notificationService = getActiveNotificationService();
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+    Resolve by this runtime's project id - the same identity already used for the
+    payload and dedupe key below - so the event goes through this project's channels.
+    The legacy global could route it to another project's notifier configuration.
+    */
+    const notificationService = getNotificationServiceForProject(this.config.projectId);
     if (!notificationService) {
       return;
     }

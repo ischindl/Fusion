@@ -396,6 +396,78 @@ export function getActiveNotificationService(): NotificationService | undefined 
   return activeNotificationService;
 }
 
+/*
+FNXC:WedgeNotificationRouting 2026-12-11-00:52:
+Wedge/stall alerts are resolved by project id against a project-keyed registry.
+The legacy `activeNotificationService` pointer above is process-global with exactly one
+writer (the `NtfyNotifier` constructor) and no unregister path, so in a multi-project
+daemon it belongs to whichever project constructed its notifier LAST: every other
+project's sweeps then read a FOREIGN project-scoped store and receive
+`TaskNotFoundError` for rows that are live in their owning project - the same error
+shape the fail-quiet branch was written for soft-deleted rows (RUFU-720, measured:
+274 era hits including live cards RUFU-293 and RUFU-281).
+
+Resolution order for `getNotificationServiceForProject(projectId)`:
+1. A registered `projectId` resolves to exactly that project's service.
+2. An UNREGISTERED `projectId` while the registry holds any entry resolves to
+   `undefined` plus one throttled warn naming the project id and the registered count
+   - never a foreign service. A foreign service is destructive, not merely silent:
+   the durable wedge-episode/claim seam executes on the resolved service's store.
+3. No `projectId`: the single registered entry when exactly one exists, otherwise the
+   legacy `activeNotificationService`. An EMPTY registry always falls back to the
+   legacy global, so single-project behavior is unchanged.
+
+Registration ignores an undefined/blank `projectId`, so single-project code and unit
+tests that build `new NtfyNotifier(store)` with no options cannot pollute the registry.
+Unregister deletes an entry only when that same instance is registered, so a re-boot's
+replacement is never removed by the stale instance's stop().
+*/
+const notificationServicesByProject = new Map<string, NotificationService>();
+const unregisteredProjectWarnAtByProject = new Map<string, number>();
+const UNREGISTERED_PROJECT_WARN_COOLDOWN_MS = 5 * 60 * 1000;
+
+export function registerNotificationServiceForProject(projectId: string | undefined, service: NotificationService): void {
+  const id = typeof projectId === "string" ? projectId.trim() : "";
+  if (!id) return;
+  notificationServicesByProject.set(id, service);
+}
+
+export function unregisterNotificationServiceForProject(projectId: string | undefined, service?: NotificationService): void {
+  const id = typeof projectId === "string" ? projectId.trim() : "";
+  if (!id) return;
+  const registered = notificationServicesByProject.get(id);
+  if (!registered) return;
+  // A stale instance's unregister is a no-op: only the currently-registered instance removes the entry.
+  if (service && registered !== service) return;
+  notificationServicesByProject.delete(id);
+}
+
+export function getNotificationServiceForProject(projectId?: string): NotificationService | undefined {
+  const id = typeof projectId === "string" ? projectId.trim() : "";
+  if (id) {
+    const registered = notificationServicesByProject.get(id);
+    if (registered) return registered;
+    if (notificationServicesByProject.size > 0) {
+      // Throttled per project id: a per-pass sweep must not warn every maintenance tick.
+      const now = Date.now();
+      const lastWarnedAt = unregisteredProjectWarnAtByProject.get(id) ?? 0;
+      if (now - lastWarnedAt >= UNREGISTERED_PROJECT_WARN_COOLDOWN_MS) {
+        unregisteredProjectWarnAtByProject.set(id, now);
+        schedulerLog.warn(
+          `[notify] no notification service registered for project ${id} - wedge/stall notifications deferred `
+          + `(${notificationServicesByProject.size} registered project(s)); never falling back to a foreign project's service`,
+        );
+      }
+      return undefined;
+    }
+  }
+  if (notificationServicesByProject.size === 1) {
+    return notificationServicesByProject.values().next().value;
+  }
+  // Empty (or multi-entry without a project id): legacy single-project behavior.
+  return activeNotificationService;
+}
+
 export interface FallbackNotificationInput {
   primaryModel: string;
   fallbackModel: string;
@@ -405,6 +477,15 @@ export interface FallbackNotificationInput {
   timestamp?: string;
 }
 
+/*
+FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+Deliberately UNCHANGED legacy consumers of the process-global pointer: `notifyFallbackUsed`,
+`NtfyNotifier.notifyGridlock`, and `NtfyNotifier.notifyBoardStallUnrecovered`. These are
+board-level events, not task-scoped: they carry no row id, perform no project-scoped live
+read, and cannot suppress a task alert, so routing them by project would add a lookup with
+no delivery invariant behind it. RUFU-720's routing contract applies to task wedge/stall
+alerts only.
+*/
 export async function notifyFallbackUsed(input: FallbackNotificationInput): Promise<void> {
   if (!activeNotificationService) {
     return;
@@ -452,6 +533,14 @@ export class NtfyNotifier {
       agentNameResolver: options.agentNameResolver,
     });
     activeNotificationService = this.notificationService;
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52:
+    Keep the legacy global for single-project consumers AND register per project when
+    a projectId is known, so multi-project dispatch resolves by the row's own project.
+    A construction without projectId (unit tests, single-project callers) registers
+    nothing and cannot pollute the registry.
+    */
+    registerNotificationServiceForProject(this.projectId, this.notificationService);
   }
 
   async start(): Promise<void> {
@@ -467,6 +556,14 @@ export class NtfyNotifier {
     if (typeof this.store.off === "function") {
       this.store.off("settings:updated", this.handleSettingsUpdated);
     }
+
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52:
+    Unregister this instance from the project registry on stop. The unregister only
+    removes the entry when this same instance is still registered, so a re-boot that
+    already installed its replacement leaves the replacement in place.
+    */
+    unregisterNotificationServiceForProject(this.projectId, this.notificationService);
 
     if (this.abortController) {
       this.abortController.abort();

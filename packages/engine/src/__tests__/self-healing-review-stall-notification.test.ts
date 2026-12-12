@@ -22,7 +22,17 @@ const { getActiveNotificationServiceMock, auditorAuditMock } = vi.hoisted(() => 
 }));
 vi.mock("../util/notifier.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../util/notifier.js")>();
-  return { ...actual, getActiveNotificationService: getActiveNotificationServiceMock };
+  return {
+    ...actual,
+    getActiveNotificationService: getActiveNotificationServiceMock,
+    /*
+    FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+    The sweep now resolves the service by project id. Tests keep driving resolution
+    through the SAME hoisted mock, so the delegating resolver forwards the project id
+    and each case controls which project answers (or that none does).
+    */
+    getNotificationServiceForProject: (projectId?: string) => getActiveNotificationServiceMock(projectId),
+  };
 });
 /*
 FNXC:TaskWedgeNotifications 2026-09-03-03:41 (RUFU-180):
@@ -151,7 +161,7 @@ function createHarness(task: Task, settings: Partial<Settings> = {}) {
     sendMessageOnce,
     recordRunAuditEvent,
     getTask: () => current,
-    manager: () => new SelfHealingManager(store, { rootDir: "/repo" }),
+    manager: () => new SelfHealingManager(store, { rootDir: "/repo", projectId: "proj-a" }),
   };
 }
 
@@ -571,5 +581,82 @@ describe("convergence-escalated review park (RUFU-371)", () => {
       .find((metadata) => metadata?.reasonKey === "stall:merge-blocker");
     expect(row && "notice" in row).toBe(false);
     await h.service.stop();
+  });
+});
+
+/*
+FNXC:WedgeNotificationRouting 2026-12-11-00:52 (RUFU-720):
+Symptom-verification cases for the routing defect: the old sweep resolved the module-global
+service pointer, so a foreign project's service received this project's candidates and its
+foreign project-scoped store answered TaskNotFoundError for LIVE rows - the alert died with
+"wedge live-read failed (not found)". Case 2 is the reproduction that fails against the
+pre-fix code: with only proj-b's service answerable, the foreign service MUST NOT be called.
+*/
+describe("project-scoped stall notification routing (RUFU-720)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getActiveNotificationServiceMock.mockReset();
+  });
+
+  it("resolves the candidate's own project's service and delivers through it", async () => {
+    vi.useFakeTimers();
+    const h = createHarness(stalledTask("FN-ROUTING-A"));
+    await h.service.start();
+    getActiveNotificationServiceMock.mockImplementation((projectId?: string) =>
+      (projectId === "proj-a" ? h.service : undefined));
+    const spy = vi.spyOn(h.service, "notifyTaskStallWedge");
+
+    // Pass 1 arms the durable pending hold through the proj-a service.
+    await expect(h.manager().reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect((spy.mock.calls[0]![0] as Task).id).toBe("FN-ROUTING-A");
+
+    // After the settle window the same proj-a service delivers the alert.
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(h.dispatch).toHaveBeenCalledWith("task-wedged", expect.objectContaining({ taskId: "FN-ROUTING-A" }));
+    expect(h.sendMessageOnce).toHaveBeenCalledTimes(1);
+    await h.service.stop();
+    vi.useRealTimers();
+  });
+
+  it("never calls a foreign project's service for this project's candidate; the sweep defers and still audits", async () => {
+    const h = createHarness(stalledTask("FN-ROUTING-FOREIGN"));
+    const foreignNotify = vi.fn(async () => "delivered" as const);
+    const foreignService = { notifyTaskStallWedge: foreignNotify };
+    getActiveNotificationServiceMock.mockImplementation((projectId?: string) =>
+      (projectId === "proj-b" ? (foreignService as never) : undefined));
+
+    await expect(h.manager().reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+    expect(foreignNotify).not.toHaveBeenCalled();
+    expect(h.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ taskId: "FN-ROUTING-FOREIGN", outcome: "deferred" }),
+    }));
+  });
+
+  it("two managers with two services each dispatch only their own project's stalled card exactly once", async () => {
+    const ha = createHarness(stalledTask("FN-ROUTING-A2"));
+    const hb = createHarness(stalledTask("FN-ROUTING-B2"));
+    await ha.service.start();
+    await hb.service.start();
+    const spyA = vi.spyOn(ha.service, "notifyTaskStallWedge");
+    const spyB = vi.spyOn(hb.service, "notifyTaskStallWedge");
+    getActiveNotificationServiceMock.mockImplementation((projectId?: string) => {
+      if (projectId === "proj-a") return ha.service;
+      if (projectId === "proj-b") return hb.service;
+      return undefined;
+    });
+
+    const managerA = new SelfHealingManager(ha.store, { rootDir: "/repo", projectId: "proj-a" });
+    const managerB = new SelfHealingManager(hb.store, { rootDir: "/repo", projectId: "proj-b" });
+
+    await expect(managerA.reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+    await expect(managerB.reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+
+    expect(spyA).toHaveBeenCalledTimes(1);
+    expect((spyA.mock.calls[0]![0] as Task).id).toBe("FN-ROUTING-A2");
+    expect(spyB).toHaveBeenCalledTimes(1);
+    expect((spyB.mock.calls[0]![0] as Task).id).toBe("FN-ROUTING-B2");
+    await ha.service.stop();
+    await hb.service.stop();
   });
 });
