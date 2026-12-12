@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { createTaskStoreForBackend, resolveEffectiveConcurrency, type Task, type CentralCore, type RegisteredProject } from "@fusion/core";
+import { createTaskStoreForBackend, resolveEffectiveConcurrency, resolveConfiguredNodeName, resolveLocalRegistryNodeId, type Task, type CentralCore, type RegisteredProject } from "@fusion/core";
 import { InProcessRuntime } from "../runtimes/in-process-runtime.js";
 import { ChildProcessRuntime } from "../runtimes/child-process-runtime.js";
 import { RemoteNodeRuntime } from "../runtimes/remote-node-runtime.js";
@@ -157,6 +157,28 @@ export class ProjectManager extends EventEmitter<ProjectManagerEvents> {
   subscription, the poll, and the drift between them in one step.
   */
 
+  /*
+   FNXC:SlaveLocalRuntime 2026-12-12-20:35 (RUFU-1392 PoC):
+   The local-execution predicate behind addProject's runtime choice. True when this process is
+   the assigned node itself, or holds a central.project_node_path_mappings row for the project
+   (a slave with a working directory). Every read that fails — broken registry, missing mapping
+   lookup — answers false, which keeps the pre-existing RemoteNodeRuntime proxy behavior: the
+   conservative direction is to attempt the proxy (whose failure surfaces loudly), never to
+   silently downgrade a legitimate proxy into a local runtime on a host without the checkout.
+   */
+  private async canExecuteProjectLocally(projectId: string, assignedNodeId: string): Promise<boolean> {
+    try {
+      const nodes = await this.centralCore.listNodes();
+      const ownNodeId = resolveLocalRegistryNodeId(nodes, resolveConfiguredNodeName());
+      if (ownNodeId && ownNodeId === assignedNodeId) return true;
+      if (!ownNodeId) return false;
+      const mapping = await this.centralCore.getProjectNodePathMapping(projectId, ownNodeId);
+      return Boolean(mapping);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * @param centralCore - CentralCore reference for global coordination
    */
@@ -215,14 +237,36 @@ export class ProjectManager extends EventEmitter<ProjectManagerEvents> {
         }
       }
 
-      if (assignedNode?.type === "remote") {
+      /*
+      FNXC:SlaveLocalRuntime 2026-12-12-20:35 (RUFU-1392 PoC):
+      addProject used to pick the runtime purely by assignment: a project assigned to a remote
+      node was proxied with a RemoteNodeRuntime on EVERY process that called addProject —
+      including the owning node itself, and including a remote node that holds a local path
+      mapping for that project (slave mode). Measured 2026-12-12 on workhorse-01: the node
+      booted its mapped RunFusion engine (InProcessRuntime started, scheduler polling), then
+      this layer added a proxy runtime for the assigned owner (local-2), failed on the missing
+      node apiKey, and left the engine status at `no-project` — a card pinned to the node could
+      never be picked up, silently.
+
+      A process builds a LOCAL runtime when it IS the assigned node, or when it holds a local
+      path mapping for the project (a slave with a working directory for it). Both facts come
+      from the same registry reads the boot filter uses (resolveLocalRegistryNodeId +
+      getProjectNodePathMapping). A failed read or an unresolved identity keeps the pre-existing
+      proxy behavior — fail-safe: never idle the project, never guess another node's rows.
+      */
+      const proxyToAssignedNode =
+        assignedNode?.type === "remote" &&
+        !(await this.canExecuteProjectLocally(config.projectId, assignedNode.id));
+
+      if (proxyToAssignedNode && assignedNode) {
         runtime = new RemoteNodeRuntime({
           nodeConfig: assignedNode,
           projectId: config.projectId,
           projectName: project.name,
         });
       } else {
-        // Default to local in-process runtime (includes unassigned + local-node assigned)
+        // Default to local in-process runtime (unassigned, local-node assigned, and the
+        // owner-or-mapped-slave cases this predicate added)
         runtime = new InProcessRuntime(configWithSemaphore, this.centralCore);
       }
     }

@@ -253,6 +253,111 @@ describe("ProjectManager", () => {
 
       warnSpy.mockRestore();
     });
+
+    /* FNXC:SlaveLocalRuntime 2026-12-12-20:35 (RUFU-1392 PoC):
+       The workhorse-01 shape measured 2026-12-12: a remote node that IS the assigned owner,
+       or that holds a local path mapping for the project (slave mode), must build a LOCAL
+       runtime — the pre-fix code proxied both back to the owner and left the node at
+       `no-project` with a card pinned to it never picked up. */
+    const registryNodes = [
+      { id: "node_local_1", name: "local", type: "local" },
+      { id: "node_owner_1", name: "owner-node", type: "remote" },
+      { id: "node_slave_1", name: "slave-node", type: "remote" },
+    ];
+
+    afterEach(() => {
+      delete process.env.FUSION_NODE_NAME;
+    });
+
+    it("builds a local runtime when this process IS the assigned remote node", async () => {
+      process.env.FUSION_NODE_NAME = "owner-node";
+      (mockCentralCore.getProject as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ...mockProject,
+        nodeId: "node_owner_1",
+      });
+      (mockCentralCore.getNode as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "node_owner_1",
+        name: "owner-node",
+        type: "remote",
+        status: "online",
+        maxConcurrent: 4,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      (mockCentralCore as unknown as Record<string, unknown>).listNodes = vi
+        .fn()
+        .mockResolvedValue(registryNodes);
+
+      await manager.addProject(testConfig);
+
+      expect(InProcessRuntime).toHaveBeenCalled();
+      expect(RemoteNodeRuntime).not.toHaveBeenCalled();
+    });
+
+    it("builds a local runtime when this process holds a path mapping for the project (slave)", async () => {
+      process.env.FUSION_NODE_NAME = "slave-node";
+      (mockCentralCore.getProject as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ...mockProject,
+        nodeId: "node_owner_1",
+      });
+      (mockCentralCore.getNode as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "node_owner_1",
+        name: "owner-node",
+        type: "remote",
+        status: "online",
+        maxConcurrent: 4,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      (mockCentralCore as unknown as Record<string, unknown>).listNodes = vi
+        .fn()
+        .mockResolvedValue(registryNodes);
+      (mockCentralCore as unknown as Record<string, unknown>).getProjectNodePathMapping = vi
+        .fn()
+        .mockResolvedValue({
+          projectId: "proj_test123",
+          nodeId: "node_slave_1",
+          path: "/workspace",
+        });
+
+      await manager.addProject(testConfig);
+
+      expect(InProcessRuntime).toHaveBeenCalled();
+      expect(RemoteNodeRuntime).not.toHaveBeenCalled();
+      expect(
+        (mockCentralCore as unknown as Record<string, unknown>).getProjectNodePathMapping as ReturnType<typeof vi.fn>
+      ).toHaveBeenCalledWith("proj_test123", "node_slave_1");
+    });
+
+    it("still proxies to the remote owner when this process is neither owner nor mapped", async () => {
+      process.env.FUSION_NODE_NAME = "unrelated-node";
+      (mockCentralCore.getProject as ReturnType<typeof vi.fn>).mockResolvedValue({
+        ...mockProject,
+        nodeId: "node_owner_1",
+      });
+      (mockCentralCore.getNode as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "node_owner_1",
+        name: "owner-node",
+        type: "remote",
+        status: "online",
+        maxConcurrent: 4,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      (mockCentralCore as unknown as Record<string, unknown>).listNodes = vi
+        .fn()
+        .mockResolvedValue(registryNodes);
+      (mockCentralCore as unknown as Record<string, unknown>).getProjectNodePathMapping = vi
+        .fn()
+        .mockResolvedValue(undefined);
+
+      await manager.addProject(testConfig);
+
+      expect(RemoteNodeRuntime).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: "proj_test123" })
+      );
+      expect(InProcessRuntime).not.toHaveBeenCalled();
+    });
   });
 
   describe("removeProject", () => {
