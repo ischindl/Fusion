@@ -316,7 +316,7 @@ export async function verifyWorktreeInvariants(
         };
       }
       if (!workspaceNoCommitEligibilityReason) {
-        const repoBaseRef = await resolveDiffBaseRef(repo.worktreePath, repo.baseCommitSha);
+        const repoBaseRef = await resolveDiffBaseRef(repo.worktreePath, { baseCommitSha: repo.baseCommitSha });
         if (repoBaseRef) {
           try {
             const { stdout } = await execAsync(`git rev-list --count ${repoBaseRef}..HEAD`, {
@@ -568,7 +568,7 @@ export async function verifyWorktreeInvariants(
     return { ok: true };
   }
 
-  const baseRef = await resolveDiffBaseRef(worktreePath, task.baseCommitSha);
+  const baseRef = await resolveDiffBaseRef(worktreePath, { baseCommitSha: task.baseCommitSha });
   if (!baseRef) {
     executorLog.warn(`${task.id}: unable to resolve diff base for invariant commit-count check; skipping no_commits guard`);
     return { ok: true };

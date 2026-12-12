@@ -21,7 +21,7 @@ export async function captureModifiedFiles(
   source = "unspecified",
 ): Promise<string[]> {
   try {
-    const baseRef = await resolveDiffBaseRef(worktreePath, baseCommitSha);
+    const baseRef = await resolveDiffBaseRef(worktreePath, { baseCommitSha });
     if (!baseRef) {
       return [];
     }

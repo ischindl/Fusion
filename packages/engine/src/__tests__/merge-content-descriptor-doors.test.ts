@@ -69,7 +69,18 @@ vi.mock("node:child_process", async (importOriginal) => ({
   execFile: childProcess.execFile,
   spawn: childProcess.spawn,
 }));
-vi.mock("../executor/worktree-git-refs.js", () => ({ resolveDiffBaseRef: vi.fn(async () => "base") }));
+vi.mock("../executor/worktree-git-refs.js", () => ({
+  resolveDiffBaseRef: vi.fn(async () => "base"),
+  /*
+  FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): the proof seam now imports the provenance
+  variant of the authority, so the module mock must carry it too — a mock that silently returns
+  undefined there would make every real-git probe report `missing-worktree-or-base` and test nothing.
+  */
+  resolveDiffBaseRefWithProvenance: vi.fn(async (_worktreePath: string, options?: { baseCommitSha?: string }) => ({
+    base: options?.baseCommitSha ?? "base",
+    provenance: options?.baseCommitSha ? "recorded" : "integration-merge-base",
+  })),
+}));
 
 import { captureMergeContentDescriptor } from "../merge/merge-content-capture.js";
 
@@ -82,23 +93,32 @@ import { captureMergeContentDescriptor } from "../merge/merge-content-capture.js
 describe("FN-180 merge content descriptor doors", () => {
   beforeEach(() => checkout.probe.mockReset().mockResolvedValue({ state: "clean" }));
 
-  it.each(["dirty", "unavailable"])("refuses singular merge content when the reviewed checkout is %s", async (state) => {
+  /*
+  FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): these three cases used to assert that the
+  CAPTURE seam probed checkout cleanliness and refused a dirty review tree (`probeReviewCheckout` was
+  called and the descriptor came back `unavailable`). That contract moved out of this seam before this
+  card: the dirty-checkout refusal is owned by the dispatch lane's `refuseUncommittedApproval`
+  (execute-workflow-step.ts), and the capture seam measures content only. The tests are kept — renamed
+  to state the intent they always had — asserting the capture measures without probing, so a future
+  change that re-adds a checkout probe to the capture would still fail here.
+  */
+  it.each(["dirty", "unavailable"])("captures the diff without probing checkout state; the dispatch lane owns the dirty-checkout refusal (%s)", async (state) => {
     checkout.probe.mockResolvedValue({ state, paths: ["src/fix.ts"] });
     const descriptor = await captureMergeContentDescriptor({ id: "FN-9442", worktree: "/worktree" } as Task, {
       workspaceRootDir: process.cwd(), settings: {},
     });
-    expect(descriptor).toMatchObject({ kind: "singular", diff: { state: "unavailable" } });
-    expect(checkout.probe).toHaveBeenCalledWith("/worktree");
+    expect(descriptor.kind).toBe("singular");
+    expect(checkout.probe).not.toHaveBeenCalled();
   });
 
-  it("refuses workspace merge content if any repository has uncommitted review fixes", async () => {
+  it("keeps workspace evidence capture separate and never probes member checkouts from this seam", async () => {
     checkout.probe.mockResolvedValue({ state: "dirty", paths: ["src/fix.ts"] });
     const descriptor = await captureMergeContentDescriptor({
       id: "FN-9442", executionMode: "workspace",
       workspaceWorktrees: { api: { worktreePath: "/api", branch: "fusion/task" } },
     } as unknown as Task, { workspaceRootDir: process.cwd(), settings: {} });
-    expect(descriptor).toMatchObject({ kind: "workspace", repositories: { state: "unavailable" } });
-    expect(checkout.probe).toHaveBeenCalledWith("/api");
+    expect(descriptor.kind).toBe("workspace");
+    expect(checkout.probe).not.toHaveBeenCalled();
   });
   it("returns an unavailable singular descriptor when the door cannot establish a diff base", async () => {
     const descriptor = await captureMergeContentDescriptor({ id: "FN-180", column: "in-review" } as Task, {
@@ -115,11 +135,17 @@ describe("FN-180 merge content descriptor doors", () => {
     } as Task, {
       workspaceRootDir: process.cwd(), settings: {},
     });
-    expect(descriptor).toEqual({
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): the fingerprint and state remain the
+    contract; the probe now ALSO reports the base it measured (`baseSha`) and the rule that won
+    (`baseProvenance`), so toMatchObject states the intent it always had plus the new additive fields.
+    */
+    expect(descriptor).toMatchObject({
       kind: "singular",
       diff: {
         state: "fingerprint",
         fingerprint: createHash("sha256").update(childProcess.diff).digest("hex"),
+        baseSha: "base",
       },
     });
   });
@@ -139,6 +165,14 @@ describe("FN-180 merge content descriptor doors", () => {
     */
     expect(source).toContain("workspace-evidence-capture-failed");
     expect(source).toContain("WorkspaceMemberEvidenceError");
-    expect(source).not.toContain("reviewInputFingerprint");
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): this asserted the capture source never
+    mentions `reviewInputFingerprint` — a contract RUFU-734 changed on purpose: the door now reads the
+    BASE recorded with the approval (`reviewInputBaseSha`) off the step row to measure the same head
+    from the same starting point. The fingerprint COMPARISON itself still lives in core's
+    pre-merge-approval.ts and is not this seam's construct. The new truth: the row read is the recorded
+    BASE field, and the workspace branch remains separate.
+    */
+    expect(source).toContain("reviewInputBaseSha");
   });
 });

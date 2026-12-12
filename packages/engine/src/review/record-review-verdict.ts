@@ -54,7 +54,8 @@ import {
 } from "@fusion/core";
 import { classifyReviewVerdictSurface, liveCodeReviewRow } from "./review-verdict-surface.js";
 import { persistWorkflowStepResultWithOutcome } from "../executor/execute-workflow-graph.js";
-import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
+import { resolveDiffBaseRefWithProvenance } from "../executor/worktree-git-refs.js";
+import { resolveIntegrationBranch } from "../merge/integration-branch.js";
 import {
   EMPTY_REVIEW_DIFF_FINGERPRINT,
   probeReviewChangesSinceCommit,
@@ -204,14 +205,31 @@ export function heartbeatReviewVerdictGateOpens(task: Task): boolean {
  * `resolveDiffBaseRef(worktree, baseCommitSha)` then the branch-targeted probe. That composition is
  * RUFU-521's authority (mutable-HEAD measurement produced false empty-proofs and false stale-content)
  * and is CONSUMED here, never modified: this seam owns none of that rule.
+ *
+ * FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+ * Both legs now measure against the CONFIGURED integration branch (`task.baseBranch` first, matching
+ * `resolveTaskMergeTarget`'s precedence, else the project settings), so the verdict row's fingerprint
+ * and the merge door's re-measurement start from one base. The probe reports the base it used and the
+ * caller records it on the row as `reviewInputBaseSha`.
  */
-async function probeDoorReviewInput(task: Task): Promise<ReviewDiffFingerprintProbe> {
+async function probeDoorReviewInput(task: Task, settings?: Record<string, unknown>): Promise<ReviewDiffFingerprintProbe> {
   const worktreePath = task.worktree ?? "";
-  const recordedBaseCommitSha = await resolveDiffBaseRef(worktreePath, task.baseCommitSha);
+  let integrationBranch: string | null | undefined;
+  try {
+    integrationBranch = task.baseBranch?.trim()
+      || await resolveIntegrationBranch(worktreePath || ".", settings);
+  } catch {
+    integrationBranch = undefined;
+  }
+  const recordedBaseCommitSha = await resolveDiffBaseRefWithProvenance(worktreePath, {
+    baseCommitSha: task.baseCommitSha,
+    ...(integrationBranch !== undefined ? { integrationBranch } : {}),
+  }).then((resolved) => resolved.base);
   return await probeSingularReviewDiffFingerprint({
     worktreePath,
     recordedBaseCommitSha,
     branchRef: task.branch ?? undefined,
+    ...(integrationBranch !== undefined ? { integrationBranch } : {}),
   });
 }
 
@@ -452,7 +470,15 @@ export async function recordHeartbeatReviewVerdict(
     );
   }
 
-  const probe = await probeDoorReviewInput(live);
+  /*
+  FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): the configured integration branch reaches
+  the door-parity probe so the verdict row's fingerprint is measured from the same base the merge door
+  will use. A store without getSettings (test fakes) keeps the resolver's own ladder.
+  */
+  const probe = await probeDoorReviewInput(
+    live,
+    typeof deps.store.getSettings === "function" ? await deps.store.getSettings().catch(() => undefined) : undefined,
+  );
   const approving = input.verdict !== "REVISE";
   if (probe.state === "unavailable" && approving) {
     // RUFU-430's lesson: a refusal that reads as a reviewer problem summons a fix agent that can do
@@ -512,6 +538,14 @@ export async function recordHeartbeatReviewVerdict(
       : probe.state === "empty"
         ? { reviewInputFingerprint: EMPTY_REVIEW_DIFF_FINGERPRINT }
         : {}),
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): the base this fingerprint measured against
+    is frozen onto the row with it, so the merge door compares against the recorded base instead of
+    re-deriving one whose inputs may have moved since this verdict was written.
+    */
+    ...((probe.state === "fingerprint" || probe.state === "empty") && probe.baseSha
+      ? { reviewInputBaseSha: probe.baseSha }
+      : {}),
     startedAt: stamp,
     completedAt: stamp,
   };

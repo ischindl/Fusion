@@ -22,10 +22,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
+import { resolveDiffBaseRef, resolveDiffBaseRefWithProvenance } from "../executor/worktree-git-refs.js";
 import { captureModifiedFiles } from "../executor/worktree-capture-modified-files.js";
 import {
   REVIEW_DIFF_GIT_MAX_BUFFER_BYTES,
+  probeSingularReviewDiffFingerprint,
   resolveContentReviewInputProof,
 } from "../worktree/review-diff-fingerprint.js";
 
@@ -122,7 +123,7 @@ describeIfGit("resolveDiffBaseRef real-git base ordering (RUFU-445)", { timeout:
     const { clone, originMergeBase, localMergeBase } = fixture({ localMainCommits: 3 });
     expect(originMergeBase).not.toBe(localMergeBase);
 
-    await expect(resolveDiffBaseRef(clone, undefined)).resolves.toBe(localMergeBase);
+    await expect(resolveDiffBaseRef(clone, {})).resolves.toBe(localMergeBase);
   });
 
   it("resolves the REMOTE-tracking merge-base when origin/main is ahead of a rewound local main", async () => {
@@ -139,13 +140,13 @@ describeIfGit("resolveDiffBaseRef real-git base ordering (RUFU-445)", { timeout:
     git(clone, "git rebase -q origin/main");
     const staleLocalMergeBase = git(clone, "git merge-base HEAD main");
 
-    await expect(resolveDiffBaseRef(clone, undefined)).resolves.toBe(originTip);
+    await expect(resolveDiffBaseRef(clone, {})).resolves.toBe(originTip);
     expect(originTip).not.toBe(staleLocalMergeBase);
   });
 
   it("prefers a stored baseCommitSha and never re-derives it", async () => {
     const { clone } = fixture({ localMainCommits: 1 });
-    await expect(resolveDiffBaseRef(clone, "stored-base-sha")).resolves.toBe("stored-base-sha");
+    await expect(resolveDiffBaseRef(clone, { baseCommitSha: "stored-base-sha" })).resolves.toBe("stored-base-sha");
   });
 
   it("keeps the HEAD~1 / undefined terminal fallback when neither main nor origin/main resolves", async () => {
@@ -161,7 +162,7 @@ describeIfGit("resolveDiffBaseRef real-git base ordering (RUFU-445)", { timeout:
     git(repo, "git add a.txt && git commit -qm 'two'");
 
     const firstCommit = git(repo, "git rev-parse HEAD~1");
-    await expect(resolveDiffBaseRef(repo, undefined)).resolves.toBe(firstCommit);
+    await expect(resolveDiffBaseRef(repo, {})).resolves.toBe(firstCommit);
 
     // Single-commit repository: HEAD~1 is unresolvable, so the contract is an honest undefined.
     const single = tmp("rufu-445-single-");
@@ -170,7 +171,7 @@ describeIfGit("resolveDiffBaseRef real-git base ordering (RUFU-445)", { timeout:
     git(single, 'git config user.name "RUFU-445 Fixture"');
     writeFileSync(join(single, "a.txt"), "one\n");
     git(single, "git add a.txt && git commit -qm 'one'");
-    await expect(resolveDiffBaseRef(single, undefined)).resolves.toBeUndefined();
+    await expect(resolveDiffBaseRef(single, {})).resolves.toBeUndefined();
   });
 
   it("proves review input where the origin-first base would overflow the patch budget", async () => {
@@ -184,7 +185,7 @@ describeIfGit("resolveDiffBaseRef real-git base ordering (RUFU-445)", { timeout:
     const { clone, originMergeBase } = fixture({ localMainCommits: 1, localMainLargeFileBytes: 12 * 1024 * 1024 });
     expect(patchByteSize(clone, originMergeBase)).toBeGreaterThan(REVIEW_DIFF_GIT_MAX_BUFFER_BYTES);
 
-    const baseRef = await resolveDiffBaseRef(clone, undefined);
+    const baseRef = await resolveDiffBaseRef(clone, {});
     expect(baseRef, "the base must be the integration fork point").toBeTruthy();
     expect(patchByteSize(clone, String(baseRef))).toBeLessThan(64 * 1024);
 
@@ -202,12 +203,74 @@ describeIfGit("resolveDiffBaseRef real-git base ordering (RUFU-445)", { timeout:
     const staleScope = git(clone, `git diff --name-only ${originMergeBase}..HEAD`).split("\n").filter(Boolean);
     expect(staleScope.some((file) => file.includes("unpushed-"))).toBe(true);
 
-    const baseRef = await resolveDiffBaseRef(clone, undefined);
+    const baseRef = await resolveDiffBaseRef(clone, {});
     expect(baseRef, "the scope must be measured from the integration fork point").toBeTruthy();
     const correctScope = git(clone, `git diff --name-only ${String(baseRef)}..HEAD`).split("\n").filter(Boolean);
     expect(correctScope).toEqual(["own.ts"]);
 
     // And through the real capture seam: no predecessor file reaches task.modifiedFiles.
     await expect(captureModifiedFiles(clone, undefined, "RUFU-445")).resolves.toEqual(["own.ts"]);
+  });
+
+  /*
+  FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+  The configured integration branch is the base authority. A project whose integration branch is NOT
+  `main` must never have its review input measured against the literal "main" default, and the
+  behind-`origin/main` fixture from the reported reproduction must yield ONE fingerprint from the
+  configured branch even when the remote-tracking ref sits 900+ commits behind by design.
+  */
+  it("measures against a configured integration branch that is not main (RUFU-734)", async () => {
+    const clone = tmp("rufu-734-configured-");
+    git(clone, "git init -q -b main .");
+    git(clone, 'git config user.email "test@example.com"');
+    git(clone, 'git config user.name "RUFU-734 Fixture"');
+    writeFileSync(join(clone, "seed.txt"), "seed\n");
+    git(clone, "git add seed.txt && git commit -qm 'seed'");
+    // The project's configured integration branch diverges from main entirely.
+    git(clone, "git checkout -q -b release main");
+    writeFileSync(join(clone, "release.txt"), "release line\n");
+    git(clone, "git add release.txt && git commit -qm 'feat(REL): release line'");
+    const releaseTip = git(clone, "git rev-parse release");
+    // The task branch forks from the CONFIGURED branch, carrying only card-owned content.
+    git(clone, "git checkout -q -B fusion/rufu-734-configured release");
+    writeFileSync(join(clone, "own.ts"), "export const own = 1;\n");
+    git(clone, "git add own.ts && git commit -qm 'feat(RUFU-734): own change'");
+
+    // With the configured branch named, the base is the release fork point, provenance "recorded"-free.
+    const resolved = await resolveDiffBaseRefWithProvenance(clone, { integrationBranch: "release" });
+    expect(resolved.base).toBe(git(clone, "git merge-base HEAD release"));
+    expect(resolved.integrationBranch).toBe("release");
+    // The main-default measurement is a DIFFERENT starting point on this fixture — the exact shape
+    // that produced two fingerprints for one head before RUFU-734.
+    const mainDefault = await resolveDiffBaseRef(clone, {});
+    expect(mainDefault).not.toBe(resolved.base);
+    // The task's own baseBranch precedence matches: passing it names the same measurement.
+    await expect(resolveDiffBaseRef(clone, { integrationBranch: "release" })).resolves.toBe(resolved.base);
+    expect(resolved.base).toBeTruthy();
+    expect(releaseTip).toBeTruthy();
+  });
+
+  it("yields one fingerprint for one head when origin/main sits behind local main (RUFU-734)", async () => {
+    /*
+    The reported reproduction: local main advanced, `origin/main` is a behind public mirror, and the
+    task branch was cut from local main. The review proof measured from the configured (local) base
+    reports that base as `baseSha`; the door measuring the same head from the same configured branch
+    reports the identical fingerprint. The remote-tracking ref is never the answer for this shape.
+    */
+    const { clone, localMergeBase } = fixture({ localMainCommits: 2 });
+    const proof = await resolveContentReviewInputProof(clone, undefined, "fusion/rufu-445-test", undefined, { integrationBranch: "main" });
+    expect(proof.kind).toBe("fingerprint");
+    if (proof.kind !== "fingerprint") return;
+    expect(proof.baseSha).toBe(localMergeBase);
+    // The same head measured from the behind mirror is a different measurement — the defect's control.
+    const originMeasured = await probeSingularReviewDiffFingerprint({
+      worktreePath: clone,
+      recordedBaseCommitSha: git(clone, "git merge-base HEAD origin/main"),
+      branchRef: "fusion/rufu-445-test",
+    });
+    expect(originMeasured.state).toBe("fingerprint");
+    if (originMeasured.state !== "fingerprint") return;
+    expect(originMeasured.fingerprint).not.toBe(proof.fingerprint);
+    expect(originMeasured.baseSha).not.toBe(localMergeBase);
   });
 });

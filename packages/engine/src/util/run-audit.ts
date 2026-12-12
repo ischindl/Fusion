@@ -932,6 +932,20 @@ export type DatabaseMutationType =
   /** FNXC:ReviewEmptyContent 2026-08-28-13:14: Records the ids-only terminal close for a provably empty Code Review input. */
   | "task:review-empty-content-parked"
   /*
+  FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+  `task:review-input-base-drift` is written once per (card, gate, recorded/resolved base pair) episode
+  when the base the merge door resolves for a head DIFFERS from the base frozen with its review approval
+  (`reviewInputBaseSha`), or the recorded base no longer resolves. Metadata is ids/SHAs/fixed enums only:
+  `taskId`, optional `workflowStepId`, `recordedBaseSha`, optional `resolvedBaseSha`, optional
+  `resolvedProvenance` (the resolver's fixed enum), and `outcome` (`base-moved` |
+  `recorded-base-unresolvable`). No diff, no file list, no error prose, no remote URL. Emitted through
+  `emitBoundedRunAudit`, so an absent/throwing/rejecting/hanging/late-settling sink cannot change the
+  door's answer, delay it, or wedge the card. Deliberately OUTSIDE the curated delivery-pipeline
+  catalogue (same placement as RUFU-531's `task:review-verdict-recorded`), documented as prose in
+  `docs/run-audit.md`.
+  */
+  | "task:review-input-base-drift"
+  /*
   FNXC:HeartbeatReviewVerdict 2026-11-12-20:36 (RUFU-531):
   `task:review-verdict-recorded` is written once per heartbeat-lane verdict that actually persisted a
   pre-merge `code-review` row. Metadata is `taskId`, `reviewerAgentId`, `verdict`, the fixed

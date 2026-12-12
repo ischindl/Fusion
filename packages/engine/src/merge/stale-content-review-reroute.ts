@@ -101,7 +101,19 @@ export async function rerouteSingularStaleContentToReview(
   });
   const node = nodes.find((candidate) => {
     const latest = task.workflowStepResults?.filter((result) => result.workflowStepId === candidate.id).at(-1);
-    return latest?.reviewInputFingerprint !== currentFingerprint;
+    if (latest?.reviewInputFingerprint !== currentFingerprint) return true;
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+    A matching fingerprint does NOT prove the approval's content identity when the base the door
+    measured from has moved: the recorded base (`reviewInputBaseSha`) and the descriptor's measured
+    base (`diff.baseSha`) disagree. Reporting that shape as "no progress" while the door still refuses
+    was the silent disagreement this card removes, so it counts as a mismatch and the lane re-seeds
+    review at the current measurement instead. Absence on either side means unknown, never a move.
+    */
+    return Boolean(latest?.reviewInputBaseSha)
+      && mergeContent.diff.state !== "unavailable"
+      && typeof (mergeContent.diff as { baseSha?: string }).baseSha === "string"
+      && (mergeContent.diff as { baseSha?: string }).baseSha !== latest?.reviewInputBaseSha;
   });
   if (!node) return { rerouted: false, reason: nodes.length ? "no-progress" : "no-review-route" };
 

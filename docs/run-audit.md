@@ -4608,3 +4608,53 @@ WHERE mutation_type = 'task:review-gate-withheld'
 GROUP BY target, step, missing, metadata->>'missingInstanceIds'
 ORDER BY count(*) DESC;
 ```
+
+## The review-input base disagreement a lane used to resolve silently (RUFU-734)
+
+`task:review-input-base-drift` records the ONE disagreement this card removes: the base frozen with a
+content-review approval (`WorkflowStepResult.reviewInputBaseSha`) and the base the merge door
+freshly resolves for the same head disagree. Before RUFU-734 each lane re-derived the review input git
+base independently and never recorded it with the approval, so the same head carried two fingerprints
+depending on which base a lane happened to resolve (a behind `origin/main` against an advanced local
+integration branch was the measured shape), and the card parked forever behind
+`AUTO_MERGE_RETRY_REJECTED: ... task has a pre-merge approval recorded against different content`.
+
+The event is a **platform defect signal with an owner, never a merge blocker**: the door's own
+classification (`stale-content` / `unprovable-content`, `STALE_CONTENT_APPROVAL_BLOCKER`) is
+byte-identical, the recovery lane (`routeStaleSingularApprovalBackToReview`, RUFU-343) owns any park,
+and no fabricated verdict or waiver path exists.
+
+Two outcomes, a closed enum, and nothing else:
+
+- `base-moved` — the recorded base and the freshly resolved base are both known and differ. Metadata:
+  `taskId`, optional `workflowStepId`, `recordedBaseSha`, `resolvedBaseSha`, `resolvedProvenance` (the
+  authority's closed provenance enum), `outcome`.
+- `recorded-base-unresolvable` — the recorded base could no longer be re-measured in the checkout.
+  Same keys minus `resolvedBaseSha`.
+
+**Absence is never drift.** A legacy approval row with no recorded base runs today's derivation and
+emits nothing; only a row that RECORDED a base and a door that measured a different one produce a row.
+
+Bounds: ONE row per `(card, gate, recorded/resolved pair)` episode with a 15-minute refresh floor and
+a 256-entry cap, plus ONE History line through the once-seam with the matching dedupe key. Metadata is
+ids/SHAs/fixed enums only — no diff, no file list, no error prose, no remote URL. Emission is the
+FN-9175 bounded seam (`emitBoundedRunAudit`, agentId `review-base-authority`, synthetic runId
+`review-input-base-drift:<taskId>`, domain `git`, `target` = the task id): an absent, throwing,
+rejecting, or hanging sink cannot change the door's answer, delay it, or suppress the History half.
+
+Like the other review-lane diagnostics above, this event is deliberately OUTSIDE the curated
+delivery-pipeline catalogue (a base disagreement is not a delivery-pipeline step), so it is documented
+here as prose and `run-audit-catalogue.test.ts`'s table-for-table lock stays green.
+
+```sql
+-- Which cards are hitting base disagreements, and which pair of bases is doing it?
+SELECT target, metadata->>'workflowStepId' AS step,
+       metadata->>'recordedBaseSha' AS recorded,
+       metadata->>'resolvedBaseSha' AS resolved,
+       metadata->>'outcome' AS outcome,
+       count(*), max(created_at) AS last
+FROM run_audit_events
+WHERE mutation_type = 'task:review-input-base-drift'
+GROUP BY target, step, recorded, resolved, outcome
+ORDER BY count(*) DESC;
+```

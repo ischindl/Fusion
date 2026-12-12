@@ -124,11 +124,12 @@ import {
   type WorkflowStepVerdictNoNotesReason,
 } from "./workflow-step-verdict.js";
 import { resolveDiffBaseRef } from "./worktree-git-refs.js";
+import { resolveIntegrationBranch } from "../merge/integration-branch.js";
+import { emitReviewInputBaseDrift } from "../merge/merge-content-capture.js";
 import {
-  computeSingularCodeReviewInputFingerprint,
-  computeSingularReviewDiffFingerprint,
   EMPTY_REVIEW_DIFF_FINGERPRINT,
   probeReviewChangesSinceCommit,
+  probeSingularReviewDiffFingerprint,
   resolveContentReviewInputProof,
 } from "../worktree/review-diff-fingerprint.js";
 import {
@@ -595,11 +596,41 @@ export async function executeWorkflowStep(
     const scopedFiles = await deps.captureModifiedFiles(worktreePath, diffBaseCommitSha, task.id, undefined, "workflow-step-handler");
     let diffShortstat: string | undefined;
     let reviewInputFingerprint: string | undefined;
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+    The base the review input was actually measured against. It travels with the fingerprint onto the
+    persisted step row (`reviewInputBaseSha`) so the merge door and any recapture read THE recorded
+    value instead of re-deriving a base whose inputs may have moved between dispatch and merge. The
+    same head then yields exactly one fingerprint across dispatch, recapture, and the door.
+    */
+    let reviewInputBaseSha: string | undefined;
     let planReviewArtifactFingerprint: string | undefined;
     let reviewedCommitSha: string | undefined;
     let baseRef: string | undefined;
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+    The review-bound base authority. `task.baseBranch` first (matching `resolveTaskMergeTarget`'s
+    precedence in core), else the project's configured integration branch from settings/origin-HEAD.
+    Without this the descendant rule underneath defaults to the literal "main", and a project whose
+    integration branch is not main measures its review input against a different ref than its merge
+    door — the two-base fingerprint defect RUFU-734 closes. Workspace cards keep `undefined`: their
+    per-repository proof resolves each member's own base.
+    */
+    let reviewIntegrationBranch: string | undefined;
+    if (task.workspaceWorktrees === undefined) {
+      try {
+        reviewIntegrationBranch = task.baseBranch?.trim()
+          || await resolveIntegrationBranch(deps.rootDir, settings as unknown as Record<string, unknown>);
+      } catch {
+        reviewIntegrationBranch = undefined;
+      }
+    }
+    const baseRefOptions = {
+      baseCommitSha: diffBaseCommitSha,
+      ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
+    };
     try {
-      baseRef = await resolveDiffBaseRef(worktreePath, diffBaseCommitSha);
+      baseRef = await resolveDiffBaseRef(worktreePath, baseRefOptions);
     } catch {
       // The content-proof resolver below reports the fail-closed diagnostic when this step binds content.
     }
@@ -629,7 +660,9 @@ export async function executeWorkflowStep(
       const suppliedFingerprint = stepOptions?.reviewInputFingerprint?.trim();
       const proof = suppliedFingerprint
         ? { kind: "fingerprint" as const, fingerprint: suppliedFingerprint }
-        : await resolveContentReviewInputProof(worktreePath, diffBaseCommitSha, reviewTargetBranch, reportReviewTargetDrift);
+        : await resolveContentReviewInputProof(worktreePath, diffBaseCommitSha, reviewTargetBranch, reportReviewTargetDrift, {
+            ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
+          });
       if (proof.kind === "unprovable") {
         const diagnostic = `${workflowStep.name} review input is unprovable (${proof.reason}); reviewer dispatch refused.`;
         await deps.store.logEntry(
@@ -649,22 +682,32 @@ export async function executeWorkflowStep(
         return { success: false, error: diagnostic, failureValue: "review-input-unprovable", reviewInputProofReason: proof.reason };
       }
       reviewInputFingerprint = proof.fingerprint;
+      reviewInputBaseSha = proof.baseSha;
     } else if (baseRef) {
       try {
         // Same target rule as the content-binding lane above, so dispatch-time and post-review
-        // identities of one card can never disagree about which ref they measured.
+        // identities of one card can never disagree about which ref they measured. FNXC:ReviewInputBaseIdentity
+        // 2026-12-12-00:55 (RUFU-734): probed directly (not via the compute helpers) so the measured base
+        // travels with the fingerprint onto the row.
         if (workflowStepMetadata.reviewKind === "code") {
-          reviewInputFingerprint = await computeSingularCodeReviewInputFingerprint({
+          const probe = await probeSingularReviewDiffFingerprint({
             worktreePath,
             recordedBaseCommitSha: diffBaseCommitSha,
             branchRef: reviewTargetBranch,
+            ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
           });
+          if (probe.state === "empty") reviewInputFingerprint = EMPTY_REVIEW_DIFF_FINGERPRINT;
+          else if (probe.state === "fingerprint") reviewInputFingerprint = probe.fingerprint;
+          if (probe.state !== "unavailable") reviewInputBaseSha = probe.baseSha;
         } else if (isReviewTypeWorkflowStep) {
-          reviewInputFingerprint = await computeSingularReviewDiffFingerprint({
+          const probe = await probeSingularReviewDiffFingerprint({
             worktreePath,
             recordedBaseCommitSha: diffBaseCommitSha,
             branchRef: reviewTargetBranch,
+            ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
           });
+          if (probe.state === "fingerprint") reviewInputFingerprint = probe.fingerprint;
+          if (probe.state !== "unavailable") reviewInputBaseSha = probe.baseSha;
         }
       } catch {
         // Non-content review fingerprints remain best-effort; content-binding singular steps fail above.
@@ -861,6 +904,7 @@ CRITICAL SCOPING RULES — read before doing anything else:
         success: false, revisionRequested: true, verdict: "REVISE", output: notes, notes,
         findings: [{ id: "review-checkout-not-committed", title: "Review source is not proven committed", body: notes, severity: "critical", resolution: "open" }],
         ...(reviewInputFingerprint ? { reviewInputFingerprint } : {}),
+        ...(reviewInputBaseSha ? { reviewInputBaseSha } : {}),
         ...(reviewedCommitSha ? { reviewedCommitSha } : {}),
         ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
       };
@@ -891,11 +935,38 @@ CRITICAL SCOPING RULES — read before doing anything else:
         verdict: "APPROVE",
         notes,
         reviewInputFingerprint,
+        ...(reviewInputBaseSha ? { reviewInputBaseSha } : {}),
         ...(reviewedCommitSha ? { reviewedCommitSha } : {}),
         ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
       };
     }
     // FNXC:ReviewRecovery 2026-10-04-02:24: Hosted evidence changes independently of the landed diff; post-merge gates must inspect it again.
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+    Dispatch-lane drift observation: when this dispatch measured the review input from a DIFFERENT base
+    than the one frozen with the card's latest content-review approval, the two lanes no longer agree on
+    the starting point — emit the bounded defect signal (deduped audit row + History line) instead of
+    letting the disagreement surface later as a human-facing merge blocker. Best-effort; the store passed
+    is the real TaskStore, whose logEntryOnce seam dedupes the History half across restarts.
+    */
+    if (reviewInputBaseSha && task.workspaceWorktrees === undefined) {
+      const recordedRows = latestTaskForUserComments.workflowStepResults ?? [];
+      for (let i = recordedRows.length - 1; i >= 0; i--) {
+        const recorded = recordedRows[i];
+        if (recorded.reviewInputBaseSha && (recorded.reviewKind === "code" || recorded.reviewInputFingerprint !== undefined)) {
+          if (recorded.reviewInputBaseSha !== reviewInputBaseSha) {
+            emitReviewInputBaseDrift({
+              store: deps.store,
+              taskId: task.id,
+              ...(recorded.workflowStepId ? { workflowStepId: recorded.workflowStepId } : {}),
+              recordedBaseSha: recorded.reviewInputBaseSha,
+              resolvedBaseSha: reviewInputBaseSha,
+            });
+          }
+          break;
+        }
+      }
+    }
     const reusableReviewResult = workflowStep.phase !== "post-merge" && reviewFindingsContract
       ? findReusableReviewResult(
           latestTaskForUserComments,
@@ -932,6 +1003,7 @@ CRITICAL SCOPING RULES — read before doing anything else:
         notes: reusedNotes,
         ...(reusableReviewResult.findings ? { findings: reusableReviewResult.findings } : {}),
         reviewInputFingerprint,
+        ...(reviewInputBaseSha ? { reviewInputBaseSha } : {}),
         ...(reviewedCommitSha ? { reviewedCommitSha } : {}),
         ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
         ...(reusableReviewResult.supersededFindingSourceWorkflowStepId && reusableReviewResult.supersededFindingIds
@@ -1958,18 +2030,20 @@ CRITICAL SCOPING RULES — read before doing anything else:
                 recompute on a drifted checkout would disagree with the identity the reviewer was
                 actually dispatched against. `baseRef` is this lane's already-resolved base, which the
                 composition still re-validates as an ancestor of the branch tip.
+
+                FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): probed directly so the base
+                the recaptured fingerprint measured against replaces the row's recorded base in the same
+                breath — the fingerprint and its base identity can never drift apart on this write.
                 */
+                const recaptureProbe = await probeSingularReviewDiffFingerprint({
+                  worktreePath,
+                  recordedBaseCommitSha: baseRef,
+                  branchRef: reviewTargetBranch,
+                  ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
+                });
                 const recapturedFingerprint = workflowStepMetadata.reviewKind === "code"
-                  ? await computeSingularCodeReviewInputFingerprint({
-                    worktreePath,
-                    recordedBaseCommitSha: baseRef,
-                    branchRef: reviewTargetBranch,
-                  })
-                  : await computeSingularReviewDiffFingerprint({
-                    worktreePath,
-                    recordedBaseCommitSha: baseRef,
-                    branchRef: reviewTargetBranch,
-                  });
+                  ? (recaptureProbe.state === "empty" ? EMPTY_REVIEW_DIFF_FINGERPRINT : recaptureProbe.state === "fingerprint" ? recaptureProbe.fingerprint : undefined)
+                  : (recaptureProbe.state === "fingerprint" ? recaptureProbe.fingerprint : undefined);
                 const finalDecision = classifyReviewInlineFixRecapture({
                   verdict: effectiveVerdict,
                   reviewKind: workflowStepMetadata.reviewKind,
@@ -1982,6 +2056,7 @@ CRITICAL SCOPING RULES — read before doing anything else:
                 });
                 if (finalDecision.recapture && currentHeadSha) {
                   reviewInputFingerprint = recapturedFingerprint;
+                  if (recaptureProbe.state !== "unavailable") reviewInputBaseSha = recaptureProbe.baseSha;
                   reviewedCommitSha = currentHeadSha;
                   const resolvedInReviewFindingCount = parsed.findings?.filter((finding) => finding.resolution === "resolved-in-review").length ?? 0;
                   await deps.store.logEntry(task.id, `[pre-merge] ${workflowStep.name} re-captured its own review identity after fast-forward ${priorReviewedCommitSha?.slice(0, 7)} → ${currentHeadSha.slice(0, 7)} (${finalDecision.reason})`);
@@ -2024,6 +2099,7 @@ CRITICAL SCOPING RULES — read before doing anything else:
             ...(parsed.notesMissing ? { notesMissing: true } : {}),
             ...(parsed.findings ? { findings: parsed.findings } : {}),
             ...(reviewInputFingerprint ? { reviewInputFingerprint } : {}),
+            ...(reviewInputBaseSha ? { reviewInputBaseSha } : {}),
             ...(planReviewArtifactFingerprint ? { planReviewArtifactFingerprint } : {}),
             ...(reviewedCommitSha ? { reviewedCommitSha } : {}),
             ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),

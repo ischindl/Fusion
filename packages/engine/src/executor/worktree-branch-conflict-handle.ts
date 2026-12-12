@@ -81,7 +81,7 @@ export async function reclaimExistingWorktree(
     branchWriteOrigin: classifyTaskBranchOrigin(task, branch) === "operator-supplied" ? "operator" : "engine",
   });
   const latestTask = await deps.store.getTask(task.id);
-  const baseRef = await resolveDiffBaseRef(normalizedPath, latestTask.baseCommitSha);
+  const baseRef = await resolveDiffBaseRef(normalizedPath, { baseCommitSha: latestTask.baseCommitSha });
   if (baseRef) {
     await assertCleanBranchAtBase(deps.rootDir, branch, baseRef, task.id);
   }

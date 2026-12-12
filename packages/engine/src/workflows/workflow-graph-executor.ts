@@ -1727,6 +1727,15 @@ export class WorkflowGraphExecutor {
             ? exitContextPatch.reviewInputFingerprint
             : undefined;
           /*
+          FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+          The base the fingerprint measured against, forwarded from the exit context-patch under the
+          same review-kind gate as `reviewedCommitSha`. Absent on legacy rows and on supplied-fingerprint
+          dispatches; absence means unknown, never drift.
+          */
+          const reviewInputBaseSha = this.workflowReviewKind(node) && typeof exitContextPatch?.reviewInputBaseSha === "string"
+            ? exitContextPatch.reviewInputBaseSha
+            : undefined;
+          /*
           FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
           Optional-group terminal writer: the refusal cause read back from the exit context-patch,
           gated on the SAME predicate the dispatch guard uses (which also covers the identity-only
@@ -1812,6 +1821,7 @@ export class WorkflowGraphExecutor {
             ...(repositoryReviewOutcomes?.length ? { repositoryReviewOutcomes } : {}),
             ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
             ...(reviewInputFingerprint !== undefined ? { reviewInputFingerprint } : {}),
+            ...(reviewInputBaseSha !== undefined ? { reviewInputBaseSha } : {}),
             ...(reviewInputProofReason !== undefined ? { reviewInputProofReason } : {}),
             ...(planReviewArtifactFingerprint !== undefined ? { planReviewArtifactFingerprint } : {}),
             ...(reviewedCommitSha !== undefined ? { reviewedCommitSha } : {}),
@@ -3210,6 +3220,14 @@ export class WorkflowGraphExecutor {
       ? contextPatch.reviewInputFingerprint
       : undefined;
     /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+    `recordNodeProgressFinish` top-level writer: the same base forwarding as the optional-group
+    terminal writer above, so both persistence surfaces record the fingerprint's base identically.
+    */
+    const reviewInputBaseSha = this.workflowReviewKind(node) && typeof contextPatch.reviewInputBaseSha === "string"
+      ? contextPatch.reviewInputBaseSha
+      : undefined;
+    /*
     FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
     `recordNodeProgressFinish` top-level writer: same contract as the optional-group terminal writer —
     the refusal cause is parsed against the closed vocabulary under the same content-proof gate, so a
@@ -3270,6 +3288,7 @@ export class WorkflowGraphExecutor {
       ...(repositoryReviewOutcomes?.length ? { repositoryReviewOutcomes } : {}),
       ...(repositoryScopeRevision !== undefined ? { repositoryScopeRevision } : {}),
       ...(reviewInputFingerprint !== undefined ? { reviewInputFingerprint } : {}),
+      ...(reviewInputBaseSha !== undefined ? { reviewInputBaseSha } : {}),
       ...(reviewInputProofReason !== undefined ? { reviewInputProofReason } : {}),
       ...(planReviewArtifactFingerprint !== undefined ? { planReviewArtifactFingerprint } : {}),
       ...(reviewedCommitSha !== undefined ? { reviewedCommitSha } : {}),

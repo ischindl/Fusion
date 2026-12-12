@@ -49,6 +49,18 @@ polling and no timers (AGENTS.md "Do Not Add Slow Tests" / FN-5048). Each fixtur
 smallest history that separates HEAD content from branch content.
 */
 
+/*
+FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+Probe results now carry the measured base (`baseSha`) and the rule that won (`baseProvenance`)
+alongside `state`/`fingerprint`. Assertions that compare a probe against a bare
+`probeReviewDiffFingerprint` strip these additive fields; the base identity itself is asserted
+explicitly where it has meaning. The fingerprint and state contracts are unchanged.
+*/
+function withoutBase<T extends object>(probe: T): T {
+  const { baseSha: _baseSha, baseProvenance: _baseProvenance, ...rest } = probe as T & Record<string, unknown>;
+  return rest as T;
+}
+
 type Git = (...args: string[]) => string;
 
 function openRepo(prefix: string): { repo: string; git: Git } {
@@ -109,7 +121,7 @@ describe("probeSingularReviewDiffFingerprint target rule (RUFU-521)", () => {
       await expect(probeReviewDiffFingerprint(repo, git("merge-base", "HEAD", "main")))
         .resolves.toEqual({ state: "empty" });
 
-      expect(drifted).toEqual({ state: "fingerprint", fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(drifted).toMatchObject({ state: "fingerprint", fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) });
       expect(drifted.state === "fingerprint" ? drifted.fingerprint : undefined)
         .not.toBe(EMPTY_REVIEW_DIFF_FINGERPRINT);
       // And the fingerprint it reports is the branch's own delivery, byte for byte.
@@ -136,7 +148,7 @@ describe("probeSingularReviewDiffFingerprint target rule (RUFU-521)", () => {
         recordedBaseCommitSha: base,
         branchRef: "fusion/T",
       });
-      expect(probe).toEqual({ state: "empty" });
+      expect(probe).toMatchObject({ state: "empty" });
       // The auto-pass pairing depends on the sentinel string staying the value this lane produces.
       expect(await computeCodeReviewInputFingerprint(repo, base)).toBe(EMPTY_REVIEW_DIFF_FINGERPRINT);
     } finally {
@@ -164,7 +176,7 @@ describe("probeSingularReviewDiffFingerprint target rule (RUFU-521)", () => {
       });
 
       expect(probe.state).toBe("fingerprint");
-      expect(await probeReviewDiffFingerprint(repo, base, headSha)).toEqual(probe);
+      expect(await probeReviewDiffFingerprint(repo, base, headSha)).toEqual(withoutBase(probe));
       // Work must never be masked as empty just because the named branch is at the base.
       expect(JSON.stringify(probe)).not.toContain(EMPTY_REVIEW_DIFF_FINGERPRINT);
     } finally {
@@ -201,7 +213,7 @@ describe("probeSingularReviewDiffFingerprint target rule (RUFU-521)", () => {
         probeSingularReviewDiffFingerprint({ worktreePath: repo, recordedBaseCommitSha: base, branchRef: undefined }),
         probeReviewDiffFingerprint(repo, base),
       ]);
-      expect(composed).toEqual(headLeg);
+      expect(withoutBase(composed)).toEqual(headLeg);
       expect(composed.state).toBe("fingerprint");
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -224,7 +236,9 @@ describe("probeSingularReviewDiffFingerprint target rule (RUFU-521)", () => {
         branchRef: "fusion/T",
       });
       // The invariant that protects every persisted `reviewInputFingerprint` across this deploy.
-      expect(postFix).toEqual(preFix);
+      expect(withoutBase(postFix)).toEqual(preFix);
+      // RUFU-734: and the probe now names the base it measured — the recorded one, verbatim.
+      expect(postFix.baseSha).toBe(base);
       expect(postFix.state).toBe("fingerprint");
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -247,8 +261,10 @@ describe("probeSingularReviewDiffFingerprint target rule (RUFU-521)", () => {
         recordedBaseCommitSha: undefined,
         branchRef: "fusion/T",
       });
-      expect(postFix).toEqual(preFix);
+      expect(withoutBase(postFix)).toEqual(preFix);
       expect(postFix.state).toBe("fingerprint");
+      // RUFU-734: the HEAD leg names its own base — the HEAD-relative merge base it diffed from.
+      expect(postFix.baseSha).toBe(headRelativeBase);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
@@ -317,7 +333,11 @@ describe("captureMergeContentDescriptor singular target (RUFU-521)", () => {
 
       expect(descriptor.kind).toBe("singular");
       const branchTruth = await probeReviewDiffFingerprint(repo, base, tip);
-      expect(descriptor).toEqual({ kind: "singular", diff: branchTruth });
+      const { baseSha: _diffBase, baseProvenance: _diffProvenance, ...descriptorDiff } =
+        descriptor.kind === "singular" ? descriptor.diff : ({} as never);
+      expect(descriptorDiff).toEqual(branchTruth);
+      // RUFU-734: the door's diff names its measured base — the recorded one, verbatim.
+      expect(descriptor.kind === "singular" ? descriptor.diff.baseSha : undefined).toBe(base);
       // The drifted tree would have described different content entirely; a delivery is never `empty`.
       expect(JSON.stringify(descriptor)).not.toContain(EMPTY_REVIEW_DIFF_FINGERPRINT);
     } finally {
@@ -336,8 +356,8 @@ describe("captureMergeContentDescriptor singular target (RUFU-521)", () => {
         captureDeps,
       );
       // Both legs sit on the base, so `empty` is a verified statement about this card, not an
-      // accident of where the checkout was parked - and it stays a plain `{ state: "empty" }`.
-      expect(descriptor).toEqual({ kind: "singular", diff: { state: "empty" } });
+      // accident of where the checkout was parked. RUFU-734 adds the measured base to the diff.
+      expect(descriptor).toMatchObject({ kind: "singular", diff: { state: "empty" } });
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
@@ -367,7 +387,10 @@ describe("captureMergeContentDescriptor singular target (RUFU-521)", () => {
         { id: "RUFU-T", worktree: repo, baseCommitSha: base } as never,
         captureDeps,
       );
-      expect(descriptor).toEqual({ kind: "singular", diff: await probeReviewDiffFingerprint(repo, base) });
+      const { baseSha: _d, baseProvenance: _p, ...legacyDiff } =
+        descriptor.kind === "singular" ? descriptor.diff : ({} as never);
+      expect(legacyDiff).toEqual(await probeReviewDiffFingerprint(repo, base));
+      expect(descriptor.kind === "singular" ? descriptor.diff.baseSha : undefined).toBe(base);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
@@ -387,7 +410,9 @@ describe("captureMergeContentDescriptor singular target (RUFU-521)", () => {
         { branchRef: null },
       );
       // Opted out means the old measurement exactly: the tree, not the branch.
-      expect(descriptor).toEqual({ kind: "singular", diff: await probeReviewDiffFingerprint(repo, base, driftedMainTip) });
+      const { baseSha: _d, baseProvenance: _p, ...optOutDiff } =
+        descriptor.kind === "singular" ? descriptor.diff : ({} as never);
+      expect(optOutDiff).toEqual(await probeReviewDiffFingerprint(repo, base, driftedMainTip));
       expect(JSON.stringify(descriptor)).not.toContain(tip);
     } finally {
       rmSync(repo, { recursive: true, force: true });

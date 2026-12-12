@@ -118,6 +118,7 @@ And the refusal must be *readable*: a `review-input-unprovable` refusal now publ
 
 ## Related Issues
 
+- RUFU-734 — the base is now FROZEN with the approval (`reviewInputBaseSha`): one head can no longer carry two fingerprints because each lane re-derived its own base; the door measures from the recorded base and a recorded-vs-resolved disagreement is the observable `task:review-input-base-drift` signal, never a human park. See `docs/architecture.md` → Review-input base identity invariant.
 - RUFU-445 — `resolveDiffBaseRef` joins the descendant rule, the review-input proof streams, and the refusal reason reaches the durable step row; RUFU-281 was the wedged card this documents
 - RUFU-217 / RUFU-231 — the remote-ahead (post-rebase) half of the descendant rule, first written at the capture site
 - PR Runfusion/Fusion#1376 — the fix this doc documents

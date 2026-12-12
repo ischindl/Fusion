@@ -1462,6 +1462,12 @@ export async function runGraphCustomNode(
     if (repositoryReviewOutcomes?.length) contextPatch.repositoryReviewOutcomes = repositoryReviewOutcomes;
     if (outcome.repositoryScopeRevision !== undefined) contextPatch.repositoryScopeRevision = outcome.repositoryScopeRevision;
     if (outcome.reviewInputFingerprint !== undefined) contextPatch.reviewInputFingerprint = outcome.reviewInputFingerprint;
+    /*
+    FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734): the base the fingerprint measured against
+    must cross this one-key-at-a-time boundary with it, or the persisted row records a fingerprint whose
+    base identity is unrecorded and the merge door re-derives a base at merge time (the RUFU-734 defect).
+    */
+    if (outcome.reviewInputBaseSha !== undefined) contextPatch.reviewInputBaseSha = outcome.reviewInputBaseSha;
     if (outcome.reviewedCommitSha !== undefined) contextPatch.reviewedCommitSha = outcome.reviewedCommitSha;
     /*
     FNXC:PlanReviewArtifactIdentity 2026-11-10-14:45 (STAS-400):

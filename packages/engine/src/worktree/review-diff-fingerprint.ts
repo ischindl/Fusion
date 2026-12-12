@@ -6,8 +6,8 @@ reviews use this helper so an unchanged code loop has one durable, content-addre
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
-import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
-import { resolveDescendantMergeBase } from "../execution/base-commit-capture.js";
+import { resolveDiffBaseRefWithProvenance, type DiffBaseProvenance } from "../executor/worktree-git-refs.js";
+import { resolveDescendantMergeBaseWithProvenance } from "../execution/base-commit-capture.js";
 import { executorLog } from "../logger.js";
 /*
  * FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857): the refusal-reason vocabulary is owned by
@@ -45,9 +45,17 @@ function gitCaptureOptions(cwd: string) {
   };
 }
 
+/*
+FNXC:ReviewInputBaseIdentity 2026-12-12-00:55:
+RUFU-734 — the probe now reports the base it ACTUALLY measured against (`baseSha`) and which resolution
+rule won (`baseProvenance`, the authority's fixed enum). The merge door and the review dispatch record
+that base with the approval (`reviewInputBaseSha`) instead of re-deriving one at merge time, so the same
+head yields exactly one fingerprint. Optional on every state: legacy callers and the low-level
+`probeReviewDiffFingerprint` keep their shapes.
+*/
 export type ReviewDiffFingerprintProbe =
-  | { state: "fingerprint"; fingerprint: string }
-  | { state: "empty" }
+  | { state: "fingerprint"; fingerprint: string; baseSha?: string; baseProvenance?: DiffBaseProvenance }
+  | { state: "empty"; baseSha?: string; baseProvenance?: DiffBaseProvenance }
   | { state: "unavailable"; reason: string };
 
 export type ReviewChangesSinceCommitProbe =
@@ -66,7 +74,7 @@ export const MAX_REVIEW_CHANGED_FILES = 100;
 export const EMPTY_REVIEW_DIFF_FINGERPRINT = "empty-review-input:v1";
 
 export type ContentReviewInputProof =
-  | { kind: "fingerprint"; fingerprint: string }
+  | { kind: "fingerprint"; fingerprint: string; baseSha?: string; baseProvenance?: DiffBaseProvenance }
   /*
    * FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
    * The unprovable arm's reason is the CORE-owned closed enum, not a free-form string, so an
@@ -90,6 +98,15 @@ export type SingularReviewDiffProbeInput = {
    * reclaimed detached checkout is a documented, out-of-scope limitation of reclaim policy.
    */
   driftNotice?: (detail: { branchRef: string; branchTipSha: string; headSha: string }) => void;
+  /**
+   * FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+   * The CONFIGURED integration branch for every base leg this probe measures (HEAD leg via
+   * `resolveDiffBaseRef`, branch leg via `resolveDescendantMergeBase`). Absent → the historic `"main"`
+   * default, unchanged. Review-bound callers pass `task.baseBranch` or `resolveIntegrationBranch(...)`;
+   * a probe that omits it on a project whose integration branch is not main re-introduces the
+   * two-base fingerprint defect this field closes.
+   */
+  integrationBranch?: string | null;
 };
 
 /** Peel a revision to its commit, or `undefined` when Git cannot resolve it in this repository. */
@@ -121,12 +138,29 @@ async function isCommitAncestor(worktreePath: string, ancestor: string, descenda
 }
 
 /** `resolveDiffBaseRef` never throws today, but its callers have always treated a throw as "no base". */
-async function resolveHeadLegBaseRef(worktreePath: string, recordedBaseCommitSha: string | undefined): Promise<string | undefined> {
+async function resolveHeadLegBaseRef(
+  worktreePath: string,
+  recordedBaseCommitSha: string | undefined,
+  integrationBranch?: string | null,
+): Promise<{ base: string | undefined; provenance: DiffBaseProvenance | undefined }> {
   try {
-    return await resolveDiffBaseRef(worktreePath, recordedBaseCommitSha);
+    const resolved = await resolveDiffBaseRefWithProvenance(worktreePath, {
+      baseCommitSha: recordedBaseCommitSha,
+      ...(integrationBranch !== undefined ? { integrationBranch } : {}),
+    });
+    return { base: resolved.base, provenance: resolved.provenance };
   } catch {
-    return undefined;
+    return { base: undefined, provenance: undefined };
   }
+}
+
+/** Attach the measured base's identity to a probe result; `unavailable` never carries a base. */
+function withMeasuredBase<T extends ReviewDiffFingerprintProbe>(
+  probe: T,
+  base: { base: string | undefined; provenance: DiffBaseProvenance | undefined },
+): T {
+  if (probe.state === "unavailable") return probe;
+  return { ...probe, ...(base.base ? { baseSha: base.base } : {}), ...(base.provenance ? { baseProvenance: base.provenance } : {}) } as T;
 }
 
 /*
@@ -167,11 +201,12 @@ correction. Pinned by the two healthy-checkout fixtures in `review-diff-fingerpr
 export async function probeSingularReviewDiffFingerprint(
   input: SingularReviewDiffProbeInput,
 ): Promise<ReviewDiffFingerprintProbe> {
-  const { worktreePath, recordedBaseCommitSha, branchRef } = input;
+  const { worktreePath, recordedBaseCommitSha, branchRef, integrationBranch } = input;
   if (!worktreePath) return { state: "unavailable", reason: "missing-worktree-or-base" };
 
   if (!branchRef) {
-    return await probeReviewDiffFingerprint(worktreePath, await resolveHeadLegBaseRef(worktreePath, recordedBaseCommitSha));
+    const headBase = await resolveHeadLegBaseRef(worktreePath, recordedBaseCommitSha, integrationBranch);
+    return withMeasuredBase(await probeReviewDiffFingerprint(worktreePath, headBase.base), headBase);
   }
 
   const branchTipSha = await revParseCommit(worktreePath, branchRef);
@@ -189,20 +224,29 @@ export async function probeSingularReviewDiffFingerprint(
     const recorded = await revParseCommit(worktreePath, recordedBaseCommitSha);
     if (recorded && await isCommitAncestor(worktreePath, recorded, branchTipSha)) branchBaseRef = recorded;
   }
+  let branchBaseProvenance: DiffBaseProvenance | undefined;
   if (!branchBaseRef) {
-    branchBaseRef = await resolveDescendantMergeBase(worktreePath, {
+    const resolved = await resolveDescendantMergeBaseWithProvenance(worktreePath, {
       revision: branchTipSha,
+      ...(integrationBranch !== undefined ? { integrationBranch: integrationBranch ?? undefined } : {}),
       logger: { warn: (msg) => executorLog.warn(`Failed branch-relative merge-base lookup for review proof in ${worktreePath}: ${msg}`) },
     });
+    branchBaseRef = resolved.base;
+    branchBaseProvenance = resolved.provenance;
+  } else {
+    branchBaseProvenance = "recorded";
   }
   if (!branchBaseRef) return { state: "unavailable", reason: "no-diff-base" };
 
   const branchProbe = await probeReviewDiffFingerprint(worktreePath, branchBaseRef, branchTipSha);
-  if (branchProbe.state !== "empty") return branchProbe;
+  if (branchProbe.state !== "empty") {
+    return { ...branchProbe, ...(branchBaseRef ? { baseSha: branchBaseRef } : {}), ...(branchBaseProvenance ? { baseProvenance: branchBaseProvenance } : {}) };
+  }
 
   // Rules 5 and 6 share one call: a HEAD fingerprint is the overlap-resume truth, `empty` is the
   // both-legs-agree verdict, and an unavailable HEAD keeps the probe fail-closed instead of empty.
-  return await probeReviewDiffFingerprint(worktreePath, await resolveHeadLegBaseRef(worktreePath, recordedBaseCommitSha));
+  const headBase = await resolveHeadLegBaseRef(worktreePath, recordedBaseCommitSha, integrationBranch);
+  return withMeasuredBase(await probeReviewDiffFingerprint(worktreePath, headBase.base), headBase);
 }
 
 /** {@link computeReviewDiffFingerprint} under the branch target rule: no signal for empty or unreadable. */
@@ -237,17 +281,31 @@ export async function resolveContentReviewInputProof(
   diffBaseCommitSha: string | undefined,
   branchRef?: string,
   driftNotice?: SingularReviewDiffProbeInput["driftNotice"],
+  options: { integrationBranch?: string | null } = {},
 ): Promise<ContentReviewInputProof> {
   const probe = await probeSingularReviewDiffFingerprint({
     worktreePath,
     recordedBaseCommitSha: diffBaseCommitSha,
     branchRef,
     ...(driftNotice ? { driftNotice } : {}),
+    ...(options.integrationBranch !== undefined ? { integrationBranch: options.integrationBranch } : {}),
   });
   if (probe.state === "empty") {
-    return { kind: "fingerprint", fingerprint: EMPTY_REVIEW_DIFF_FINGERPRINT };
+    return {
+      kind: "fingerprint",
+      fingerprint: EMPTY_REVIEW_DIFF_FINGERPRINT,
+      ...(probe.baseSha ? { baseSha: probe.baseSha } : {}),
+      ...(probe.baseProvenance ? { baseProvenance: probe.baseProvenance } : {}),
+    };
   }
-  if (probe.state === "fingerprint") return { kind: "fingerprint", fingerprint: probe.fingerprint };
+  if (probe.state === "fingerprint") {
+    return {
+      kind: "fingerprint",
+      fingerprint: probe.fingerprint,
+      ...(probe.baseSha ? { baseSha: probe.baseSha } : {}),
+      ...(probe.baseProvenance ? { baseProvenance: probe.baseProvenance } : {}),
+    };
+  }
   /*
   FNXC:ReviewInputProofReason 2026-12-08-18:00 (RUFU-857):
   Route the collapse through the parse helper so the returned reason is ALWAYS a registered enum

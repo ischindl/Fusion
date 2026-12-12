@@ -6,7 +6,7 @@
 import { exec, execFile, execSync } from "node:child_process";
 import { promisify } from "node:util";
 import type { Task } from "@fusion/core";
-import { resolveCapturedBaseCommitSha, resolveDescendantMergeBase } from "../execution/base-commit-capture.js";
+import { resolveCapturedBaseCommitSha, resolveDescendantMergeBaseWithProvenance } from "../execution/base-commit-capture.js";
 import { executorLog } from "../logger.js";
 
 const execAsync = promisify(exec);
@@ -91,24 +91,88 @@ still never rewinds (FN-5937). Each caller keeps its own terminal fallback: this
 `git rev-parse HEAD~1` → `undefined`, because callers branch on a falsy base
 (`captureModifiedFiles` returns `[]`) — calling the capture helper wholesale would silently swap in
 its `git rev-parse HEAD` contract.
-*/
-export async function resolveDiffBaseRef(worktreePath: string, baseCommitSha?: string): Promise<string | undefined> {
-  if (baseCommitSha) return baseCommitSha;
 
-  const mergeBaseRef = await resolveDescendantMergeBase(worktreePath, {
+FNXC:ReviewInputBaseIdentity 2026-12-12-00:55:
+RUFU-734 — this seam is THE single authority for "the base a diff is measured from". Two additions,
+both behavioral prerequisites for the review-input base identity invariant:
+
+1. The second parameter is now an OPTIONS OBJECT carrying `integrationBranch?: string | null`. The
+descendant rule underneath defaults its branch to the literal `"main"` when none is passed, so a
+project whose configured integration branch is NOT main (or whose task carries `baseBranch`, matching
+`resolveTaskMergeTarget`'s precedence in core) measured its review input against a different ref than
+the merge door. Callers that know the configured branch pass `resolveIntegrationBranch(rootDir,
+settings)` (or the task's own `baseBranch` where that precedence already exists) and never re-implement
+the ladder. `origin/<branch>` is only ever probed for the branch the configuration names.
+2. `resolveDiffBaseRefWithProvenance` reports which rule WON as a fixed enum (`recorded`,
+`integration-merge-base`, `remote-tracking-descendant`, `head-fallback`, `unresolved`) so the new
+`task:review-input-base-drift` signal and every consumer can name the resolution without re-deriving it.
+
+The resolution order is unchanged: recorded `baseCommitSha` first; then the merge-base against the
+CONFIGURED integration branch; then the remote-tracking leg under the existing strict-descendant rule;
+then `HEAD~1` as today's terminal fallback.
+*/
+export type DiffBaseRefOptions = {
+  /** The card's recorded `baseCommitSha` when it has one; returned verbatim when present. */
+  baseCommitSha?: string;
+  /**
+   * The configured integration branch (`resolveIntegrationBranch`, or the task's `baseBranch` where that
+   * precedence exists). Absent/null → the resolver's historic `"main"` default, unchanged.
+   */
+  integrationBranch?: string | null;
+};
+
+/** Fixed provenance enum for {@link resolveDiffBaseRefWithProvenance}: which rule produced the base. */
+export type DiffBaseProvenance =
+  | "recorded"
+  | "integration-merge-base"
+  | "remote-tracking-descendant"
+  | "head-fallback"
+  | "unresolved";
+
+export type ResolvedDiffBase = {
+  base: string | undefined;
+  provenance: DiffBaseProvenance;
+  /** The integration branch the merge-base legs measured against, when a leg resolved. */
+  integrationBranch?: string;
+};
+
+/** {@link resolveDiffBaseRefWithProvenance} without the provenance triple — the historic contract. */
+export async function resolveDiffBaseRef(worktreePath: string, options: DiffBaseRefOptions = {}): Promise<string | undefined> {
+  return (await resolveDiffBaseRefWithProvenance(worktreePath, options)).base;
+}
+
+/**
+ * The diff-base authority: recorded base, else the integration fork point measured from the CONFIGURED
+ * integration branch, else `HEAD~1`, else `undefined` — with the rule that won named as provenance.
+ */
+export async function resolveDiffBaseRefWithProvenance(
+  worktreePath: string,
+  options: DiffBaseRefOptions = {},
+): Promise<ResolvedDiffBase> {
+  if (options.baseCommitSha) {
+    return { base: options.baseCommitSha, provenance: "recorded" };
+  }
+
+  const resolved = await resolveDescendantMergeBaseWithProvenance(worktreePath, {
+    integrationBranch: options.integrationBranch ?? undefined,
     logger: { warn: (msg) => executorLog.warn(`Failed merge-base lookup for diff base in ${worktreePath}: ${msg}`) },
   });
-  if (mergeBaseRef) return mergeBaseRef;
+  if (resolved.base && resolved.provenance) {
+    return { base: resolved.base, provenance: resolved.provenance, integrationBranch: resolved.branch };
+  }
 
   try {
     const { stdout } = await execAsync("git rev-parse HEAD~1", {
       cwd: worktreePath,
       encoding: "utf-8",
     });
-    return stdout.trim() || undefined;
+    const base = stdout.trim() || undefined;
+    if (base) return { base, provenance: "head-fallback", ...(resolved.branch ? { integrationBranch: resolved.branch } : {}) };
+    executorLog.debug(`Could not determine base commit for diff in ${worktreePath}`);
+    return { base: undefined, provenance: "unresolved", ...(resolved.branch ? { integrationBranch: resolved.branch } : {}) };
   } catch {
     executorLog.debug(`Could not determine base commit for diff in ${worktreePath}`);
-    return undefined;
+    return { base: undefined, provenance: "unresolved", ...(resolved.branch ? { integrationBranch: resolved.branch } : {}) };
   }
 }
 

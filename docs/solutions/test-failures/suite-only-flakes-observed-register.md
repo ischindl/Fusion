@@ -1258,3 +1258,18 @@ not retained), so the exact assertion is recorded as unconfirmed rather than inv
 - **Observed tree/SHA:** RUFU-1422 worktree at `6c81814923`, observed 2026-12-11 ~18:05 local: one invocation reported `Tests 1 failed | 10 passed (11)`; the immediately following identical invocation (18:06) reported `11 passed (11)`, and an earlier package-scoped run at 17:5x also exited 0. Same bytes both ways - non-deterministic, load-correlated (two other verification runs had just finished on the host).
 - **Why recorded rather than quarantined:** first sighting; the file holds 11 cases including the RUFU-1422 symptom-verification suite, and file-level quarantine would evict all of them over one unconfirmed red. No timeout widened, no retry added, no assertion relaxed or deleted, no `.skip`.
 - **What a second sighting should do:** capture the full failure output first (`--reporter=verbose` or no `tail` filter) before touching anything; if it reproduces, attribute it to the shared pg harness (two `describe` blocks each build and tear down their own harness in one file) rather than to either case's assertions.
+
+<!--
+FNXC:FlakeRegister 2026-12-12-02:40 (RUFU-734):
+First sighting recorded during RUFU-734 Step 7 verification. The red landed in a file this card did
+not touch; the batch that surfaced it ran eight files at once, and the immediately following
+narrower reruns of the same file (alone and beside its two sibling timeout files) were green.
+-->
+
+## Entry: workflow-step-timeout-run-audit lane-reach timing red under eight-file batch load (first sighting)
+
+- **File:** `packages/engine/src/__tests__/workflow-step-timeout-run-audit.test.ts` (19 cases; 1 red, 18 green)
+- **Exact case:** `task:workflow-step-timeout durable countability (RUFU-684) > keeps the disposition unchanged when the sink settles after its own bound` — `Error: lane plan-review never reached: primary session` at the `pump` helper (`:255`) inside `runUntilBothAttemptsExpire` (`:263`).
+- **Observed tree/SHA:** RUFU-734 worktree at `83163c1c52` plus an uncommitted one-line fixture fix in `verdictless-pre-merge-gate-rerun.test.ts`, observed 2026-12-12 ~02:38 UTC: one eight-file batch invocation reported `Tests 1 failed | 151 passed (152)`; the standalone rerun (03:40Z) reported `19 passed (19)`, and a three-file timeout-family rerun exited 0. Same bytes both ways — non-deterministic, load-correlated (eight vitest files fanned out on one host).
+- **Why recorded rather than quarantined:** first sighting; the file holds the RUFU-684 durable-countability suite (19 cases) and file-level quarantine would evict all of them over one load-correlated red in a case whose failure is a harness pump waiting for a lane to reach a session — a timing premise, not an assertion about the sink bound. No timeout widened, no retry added, no assertion relaxed or deleted, no `.skip`.
+- **What a second sighting should do:** reproduce under the same batch load before attributing; if it reproduces standalone, inspect the `pump` helper's wait premise (whether `lane plan-review` can miss the primary-session window under host contention) rather than the disposition assertions.

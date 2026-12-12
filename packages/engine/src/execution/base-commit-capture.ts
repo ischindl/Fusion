@@ -60,6 +60,36 @@ export async function resolveDescendantMergeBase(
   worktreePath: string,
   options: DescendantMergeBaseOptions = {},
 ): Promise<string | undefined> {
+  return (await resolveDescendantMergeBaseWithProvenance(worktreePath, options)).base;
+}
+
+/*
+FNXC:ReviewInputBaseIdentity 2026-12-12-00:55:
+RUFU-734 — the descendant rule now also reports WHICH leg won and against which integration branch it
+measured, so the review-input base authority can name its provenance (Step 1's fixed enum) without
+re-deriving anything. The decision itself is byte-identical to the pre-RUFU-734 rule: strict-descendant
+remote wins (RUFU-217/231), local-ahead or diverged keeps local (FN-5937), per-leg warns unchanged.
+*/
+/** Which measured leg produced the base: the local integration branch, or its remote-tracking ref. */
+export type MergeBaseLegProvenance = "integration-merge-base" | "remote-tracking-descendant";
+
+/** The descendant rule's result WITH its provenance: the base, the leg that won, and the branch measured. */
+export interface ResolvedDescendantMergeBase {
+  base: string | undefined;
+  /** Undefined exactly when no base resolved. Remote leg won → "remote-tracking-descendant"; else "integration-merge-base". */
+  provenance: MergeBaseLegProvenance | undefined;
+  /** The normalized integration branch both legs measured against (the configured branch, or the "main" default). */
+  branch: string;
+}
+
+/**
+ * {@link resolveDescendantMergeBase} with provenance reporting. Same rule, same warns, same shell
+ * quoting; the only addition is the `(base, provenance, branch)` triple.
+ */
+export async function resolveDescendantMergeBaseWithProvenance(
+  worktreePath: string,
+  options: DescendantMergeBaseOptions = {},
+): Promise<ResolvedDescendantMergeBase> {
   const { logger } = options;
   const branch = (options.integrationBranch ?? "main").trim() || "main";
   /*
@@ -124,9 +154,13 @@ export async function resolveDescendantMergeBase(
 
   const [mbLocal, mbRemote] = await Promise.all([mergeBase(localRef), mergeBase(originRef)]);
   if (mbLocal && mbRemote) {
-    return (await isStrictDescendant(mbRemote, mbLocal)) ? mbRemote : mbLocal;
+    return (await isStrictDescendant(mbRemote, mbLocal))
+      ? { base: mbRemote, provenance: "remote-tracking-descendant", branch }
+      : { base: mbLocal, provenance: "integration-merge-base", branch };
   }
-  return mbLocal ?? mbRemote;
+  if (mbLocal) return { base: mbLocal, provenance: "integration-merge-base", branch };
+  if (mbRemote) return { base: mbRemote, provenance: "remote-tracking-descendant", branch };
+  return { base: undefined, provenance: undefined, branch };
 }
 
 /**

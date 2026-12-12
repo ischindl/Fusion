@@ -87,7 +87,13 @@ async function gitFixture(): Promise<{ dir: string; base: string; fingerprint: s
   const base = git("rev-parse", "HEAD").trim();
   writeFileSync(join(dir, "a.txt"), "two\n");
   git("add", "."); git("commit", "-qm", "work");
-  const baseRef = await resolveDiffBaseRef(dir, base);
+  /*
+  FNXC:ReviewInputBaseIdentity 2026-12-12-02:50 (RUFU-734):
+  resolveDiffBaseRef's second parameter is now the options object, not a positional base sha.
+  Passing the raw sha made the resolver ignore the recorded base, measure the diff against main
+  (which is HEAD in this fixture), and report an empty probe. The recorded base is the intent.
+  */
+  const baseRef = await resolveDiffBaseRef(dir, { baseCommitSha: base });
   const probe = await probeReviewDiffFingerprint(dir, baseRef);
   if (probe.state !== "fingerprint") throw new Error(`fixture probe expected a fingerprint, got ${probe.state}`);
   return { dir, base, fingerprint: probe.fingerprint };

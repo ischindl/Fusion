@@ -4121,6 +4121,45 @@ A third, independent occupancy dimension is the per-column WIP budget, arbitrate
 
 Workspace review and landing share one canonical base-to-task-branch binary-diff capture. One Code Review episode evaluates every modified in-scope repository before returning a single aggregate verdict, with complete repository-qualified findings and reviewed outcomes. Aggregate severity is deterministic: `RETHINK` outranks `REVISE`, which outranks `UNAVAILABLE`, which outranks the approval family. The review callback persists repository-qualified files and per-repository fingerprints only for the current confirmed scope. Landing assesses clean peers as no obligation and routes missing or changed evidence back to the single Code Review continuation before leases, merge agents, or Git writes begin.
 
+### Review-input base identity invariant (RUFU-734)
+
+The review input git base has ONE authority and is FROZEN with the approval. Every leg that derives a
+review or merge input base — review dispatch, recapture, the approval writer, and the merge door —
+resolves through the shared authority (`resolveDiffBaseRef` / `resolveDiffBaseRefWithProvenance` in
+`packages/engine/src/executor/worktree-git-refs.ts`) anchored on the CONFIGURED integration branch:
+`task.baseBranch` first (matching `resolveTaskMergeTarget`'s precedence), else the project ladder from
+`resolveIntegrationBranch`. The resolved base is recorded on the approval row as
+`WorkflowStepResult.reviewInputBaseSha` next to the fingerprint. The merge door therefore measures the
+same head from the SAME base the approval was taken against, and one head can no longer carry two
+fingerprints because a lane happened to resolve a different base — the defect class that parked cards
+forever behind `AUTO_MERGE_RETRY_REJECTED: ... task has a pre-merge approval recorded against different
+content`. The recorded base is honoured only while it remains an ancestor of the branch tip (the
+RUFU-521 target rule); otherwise the descendant-of-two-merge-bases rule recomputes, anchored on the tip.
+
+Invariants:
+
+- **Absence is unknown, never drift.** A legacy row with no recorded base runs today's derivation and
+  emits nothing; the door never treats a missing base as a disagreement.
+- **Disagreement is observability, never a blocker.** When the door's freshly measured base differs from
+  the recorded one, the door emits ONE deduped `task:review-input-base-drift` run-audit row plus ONE
+  History line (ids/SHAs/fixed enums only, FN-9175 bounded seam, 15-minute refresh floor) and its own
+  classification stays byte-identical: `stale-content` / `unprovable-content` and
+  `STALE_CONTENT_APPROVAL_BLOCKER` are unchanged, and the recovery lane (`routeStaleSingularApprovalBackToReview`,
+  RUFU-343) owns any park. No fabricated verdicts, no force or waiver path.
+- **A matching fingerprint is not proof when the base moved.** The stale-content reroute's node
+  selection counts a recorded-vs-measured base move as a mismatch, so the lane re-seeds review at the
+  current measurement instead of reporting `no-progress` while the door still refuses.
+- **The contamination check keeps its own ordering rule.** `resolveContaminationBaseRef` is a separate,
+  deliberately unchanged contract and is excluded from the base-identity ratchet
+  (`packages/engine/src/__tests__/review-input-base-ratchet.test.ts`), which allow-lists every
+  production call site of the authority seam.
+- Workspace cards are out of scope by construction: their member bases already come from
+  `resolveWorkspaceRepoBaseBranch`, and this invariant must not point them anywhere else.
+
+See `docs/run-audit.md` → The review-input base disagreement a lane used to resolve silently (RUFU-734)
+for the event contract, and `docs/solutions/logic-errors/files-changed-inflated-by-origin-first-base-commit.md`
+for the base-ordering history this invariant builds on.
+
 ### Review convergence invariant
 
 Automatic review remediation archives rather than erases failure history on the bounce, graph-failure resume, and remediation-owned replan paths; explicit operator retry clears it. A carrier is non-blocking and cannot satisfy a gate without complete arbitration provenance. Every automatic remediation stop point uses the convergence ladder before a human park. A dispute remains open until adjudicated, preserving its blocking power, implementer obligation, reviewer visibility, and supersession eligibility. Arbitration releases one fenced adjudicated gate only and refuses partial rulings with binding findings. Review-convergence audit emission is bounded best-effort telemetry: it cannot alter, delay past its bound, or abort a ladder, arbitration, or dispute lifecycle outcome.

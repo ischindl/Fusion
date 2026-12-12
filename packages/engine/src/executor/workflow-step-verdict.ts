@@ -216,6 +216,13 @@ export interface WorkflowStepOutcome {
   repositoryScopeRevision?: number;
   /** Content-addressed review input used to detect unchanged remediation loops. */
   reviewInputFingerprint?: string;
+  /**
+   * FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+   * The git base the `reviewInputFingerprint` was measured against. Transient graph state that the
+   * result writers persist onto the step row next to the fingerprint, so the merge door and any
+   * recapture read the recorded base instead of re-deriving one whose inputs may have moved.
+   */
+  reviewInputBaseSha?: string;
   /** STAS-400: hash of the plan artifact a Plan Review round reviewed; see the row field of the same name. */
   planReviewArtifactFingerprint?: string;
   /** Commit inspected by this review, used to anchor the next same-gate change summary. */

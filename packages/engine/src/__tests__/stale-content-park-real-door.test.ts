@@ -280,3 +280,72 @@ describe("stale-content park recovery against the real merge door", () => {
     manager.stop();
   });
 });
+
+/*
+FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+Base-identity node selection, called directly against the real reroute lane. A matching fingerprint
+is not proof of content identity when the base the door measured from has moved: the recorded base
+and the descriptor's measured base disagreeing counts as a mismatch and re-seeds review, while
+ABSENCE on either side stays unknown and never a move (the legacy-row class keeps its existing owner).
+*/
+describe("base-identity node selection (RUFU-734)", () => {
+  const rerouteOptions = (mergeContent: unknown) => ({
+    requiredPreMergeStepIds: new Set(["code-review"]),
+    mergeContent: mergeContent as never,
+  });
+
+  function liveTask(row: Record<string, unknown>): Task {
+    return {
+      id: "RUFU-734-SELECT",
+      column: "in-review",
+      status: null,
+      autoMerge: true,
+      steps: [],
+      worktree: "/tmp/rufu-734-select",
+      branch: "fusion/rufu-734-select",
+      workflowStepResults: [row],
+    } as Task;
+  }
+
+  it("counts a moved recorded base as a mismatch even when the fingerprint matches", async () => {
+    const task = liveTask({ ...approvedCodeReviewRow(LIVE_FINGERPRINT), reviewInputBaseSha: "recorded-base" });
+    const store = createDoorStore(task);
+    const { rerouteSingularStaleContentToReview } = await import("../merge/stale-content-review-reroute.js");
+
+    const result = await rerouteSingularStaleContentToReview(store as never, task, rerouteOptions({
+      kind: "singular",
+      diff: { state: "fingerprint", fingerprint: LIVE_FINGERPRINT, baseSha: "moved-base", baseProvenance: "integration-merge-base" },
+    }));
+
+    expect(result).toMatchObject({ rerouted: true, reason: "seeded", nodeId: "code-review" });
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).toHaveBeenCalled();
+  });
+
+  it("treats an absent recorded base as unknown, never as a move (legacy rows)", async () => {
+    const task = liveTask(approvedCodeReviewRow(LIVE_FINGERPRINT));
+    const store = createDoorStore(task);
+    const { rerouteSingularStaleContentToReview } = await import("../merge/stale-content-review-reroute.js");
+
+    const result = await rerouteSingularStaleContentToReview(store as never, task, rerouteOptions({
+      kind: "singular",
+      diff: { state: "fingerprint", fingerprint: LIVE_FINGERPRINT, baseSha: "moved-base" },
+    }));
+
+    expect(result).toMatchObject({ rerouted: false, reason: "no-progress" });
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+  });
+
+  it("reports no-progress when the recorded base IS the measured base", async () => {
+    const task = liveTask({ ...approvedCodeReviewRow(LIVE_FINGERPRINT), reviewInputBaseSha: "same-base" });
+    const store = createDoorStore(task);
+    const { rerouteSingularStaleContentToReview } = await import("../merge/stale-content-review-reroute.js");
+
+    const result = await rerouteSingularStaleContentToReview(store as never, task, rerouteOptions({
+      kind: "singular",
+      diff: { state: "fingerprint", fingerprint: LIVE_FINGERPRINT, baseSha: "same-base" },
+    }));
+
+    expect(result).toMatchObject({ rerouted: false, reason: "no-progress" });
+    expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
+  });
+});

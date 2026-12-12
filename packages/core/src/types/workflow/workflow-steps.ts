@@ -458,6 +458,16 @@ export interface WorkflowStepResult {
   /** Durable input identity used to detect a repeated review over unchanged code or plan text. */
   reviewInputFingerprint?: string;
   /*
+   * FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
+   * The git base commit the `reviewInputFingerprint` above was measured against. Written wherever a
+   * code-review row records its fingerprint (dispatch/recapture lane and the heartbeat verdict row).
+   * The merge door and the recapture read THIS value instead of re-deriving a base at merge time, so
+   * the same head yields exactly one fingerprint across every lane. Absent on legacy rows written
+   * before this field existed, and that absence means unknown — never drift, never a re-derivation
+   * refusal. JSON column: no migration.
+   */
+  reviewInputBaseSha?: string;
+  /*
    * STAS-400: the identity of the plan artifact a Plan Review round was actually shown,
    * hashed by the engine's existing plan-change hasher over the PROMPT.md text embedded in
    * the reviewer prompt. A REVISE over bytes identical to the previous same-episode REVISE
