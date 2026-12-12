@@ -183,9 +183,11 @@ export type RunAuditMutationType =
 
   The literal names the class the operator must never lose silently (approved work with an unmerged
   branch), which is why it stays even though the sweep also reports the neighbouring classes: `reason`
-  carries the taxonomy (`row-missing|row-tombstoned` × `branch-unmerged|branch-missing`, plus
-  `row-tombstoned-branch-unprobed` and `state-unresolved` when the branch could not be probed, the
-  former when a soft-delete tombstone already accounts for the row) and `gateApproved` says whether a
+  carries the surviving taxonomy (`row-missing-branch-unmerged`, `row-missing-branch-missing`, and
+  `state-unresolved` when the branch could not be probed; `row-tombstoned-branch-unmerged` for the
+  RUFU-225 net — since RUFU-555 (consolidated with RUFU-437) a tombstone or archive id is silent
+  unless its branch holds unmerged commits, and `unmergedCommitCount: null` never makes a tombstone an
+  alarm) and `gateApproved` says whether a
   gate actually approved the card. Do not read a row with `gateApproved: false` as a false positive — it
   is the same disappearance, just not yet an approved one.
 

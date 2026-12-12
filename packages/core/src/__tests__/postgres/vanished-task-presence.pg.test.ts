@@ -64,4 +64,39 @@ pgTest("task-id presence names live, tombstoned, and absent (PostgreSQL)", () =>
     await expect(store.taskIdExistsAnywhere(softDeleted.id)).resolves.toBe(true);
     await expect(store.taskIdExistsAnywhere(absentId)).resolves.toBe(false);
   });
+
+  /*
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  The reproducing shape for the archived-card noise is archive-then-delete, not archive alone: a
+  plain archived id resolves `inArchive: true` and was already skipped by the sweep, but deleting an
+  archived card materializes a soft-delete tombstone while the archive snapshot survives, and the
+  pre-fix presence read let the tombstone shadow the archive fact (`inArchive: false` on a
+  tombstoned row). That shape kept producing `task:vanished-approved-work` rows and mailbox notices
+  forever for cards the operator deliberately archived (measured: hundreds of identical findings per
+  card, e.g. AIWO-129 x267, BANKS-076..079 x280). Both resolvers must now report the archive fact
+  for every shape, so the archived-then-deleted id reads `{ tombstoned: true, inArchive: true }`.
+  */
+  it("reports the archive fact for an archived-then-deleted id from BOTH resolvers", async () => {
+    const store = h.store();
+    const archived = await store.createTask({ title: "gone for good", description: "gone for good", column: "todo" });
+    await store.archiveTask(archived.id, { cleanup: false });
+    await store.deleteTask(archived.id);
+
+    const batch = await store.resolveTaskIdPresenceForIds([archived.id]);
+    expect(batch.get(archived.id)).toMatchObject({
+      rowExistsAnywhere: true,
+      liveRowExists: false,
+      tombstoned: true,
+      inArchive: true,
+    });
+    expect(batch.get(archived.id)!.tombstonedAt).toBeTruthy();
+
+    const single = await store.resolveTaskIdPresence(archived.id);
+    expect(single).toMatchObject({
+      rowExistsAnywhere: true,
+      liveRowExists: false,
+      tombstoned: true,
+      inArchive: true,
+    });
+  });
 });

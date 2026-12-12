@@ -112,11 +112,39 @@ describe("classifyVanishedTaskDir", () => {
     expect(finding.salvage.hint).toContain("allowResurrection");
   });
 
-  it("classifies a tombstone whose branch proves nothing as mirror-and-resurrection recovery", () => {
-    const finding = classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: 0 }))!;
-    expect(finding.reason).toBe("row-tombstoned-branch-missing");
-    expect(finding.salvage.hint).toContain("disk mirror");
-    expect(finding.salvage.hint).toContain("allowResurrection");
+  /*
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  A tombstone whose branch proves NOTHING is no longer a finding. The recorded delete is itself the
+  explanation for the row, and the pre-fix classifier reported it unconditionally (`...-branch-missing`
+  on a `0`, `...-branch-unprobed` on `null`), which is how a deleted card with a cleaned-up branch
+  produced `task:vanished-approved-work` rows and alternating mailbox keys every pass for a record the
+  tombstone already accounts for. The RUFU-225 net above (tombstone WITH unmerged commits) is untouched.
+  */
+  it("reports nothing for a tombstone whose branch proves nothing", () => {
+    expect(classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: 0 }))).toBeNull();
+    // Unmeasured is not evidence of loss either: an un-probeable tombstone branch stays silent.
+    expect(classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: null }))).toBeNull();
+  });
+
+  /*
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  The reproducing production shape: an archived card whose deletion also materialized a tombstone.
+  Since the Step 1 presence fix the archive fact survives the tombstone, and an archived id is
+  accounted-for inventory whose branch and mirror survive by design — normal archived history is not
+  lost work, so nothing is reported whatever the branch holds unless it is a tombstone WITH commits
+  (which the case above covers).
+  */
+  it("reports nothing for an archived id even when a tombstone coexists with the archive snapshot", () => {
+    const archivedThenDeleted = {
+      rowExistsAnywhere: true,
+      liveRowExists: false,
+      tombstoned: true,
+      tombstonedAt: "2026-12-10T11:00:00.000Z",
+      inArchive: true,
+    } as const;
+    expect(classifyVanishedTaskDir(input({ row: archivedThenDeleted, unmergedCommitCount: 0 }))).toBeNull();
+    expect(classifyVanishedTaskDir(input({ row: archivedThenDeleted, unmergedCommitCount: null }))).toBeNull();
+    expect(classifyVanishedTaskDir(input({ row: ARCHIVED, unmergedCommitCount: 3 }))).toBeNull();
   });
 
   it("keeps an unprobeable branch visible as state-unresolved rather than calling it lost", () => {
@@ -205,12 +233,16 @@ with no row at all. These cases pin that the unknown stays visible in BOTH shape
 stay distinguishable, and that paging follows the distinction rather than the label count.
 */
 describe("tombstone branch state (RUFU-690)", () => {
-  it("names the tombstone when the branch cannot be resolved, instead of borrowing the unexplained label", () => {
-    const finding = classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: null }))!;
-    expect(finding.reason).toBe("row-tombstoned-branch-unprobed");
-    // The unknown is still named, not smoothed into "nothing at risk".
-    expect(finding.unmergedCommitCount).toBeNull();
-    expect(finding.salvage.hint).toContain("could not be resolved");
+  it("reports nothing for a tombstone whose branch cannot be resolved (the RUFU-690 label is deleted)", () => {
+    /*
+    FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437): this exact
+    shape WAS the `row-tombstoned-branch-unprobed` value and it was the loudest false alarm in the
+    class — a tombstone is an explanation of the row, and an un-measured branch proves nothing, so the
+    finding is withheld and no row, no notice, and no alarm follows. The value itself is deleted from
+    the union; RUFU-690's ordering instinct (row evidence before branch evidence) is preserved by the
+    classifier's tombstone-first ladder.
+    */
+    expect(classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: null }))).toBeNull();
   });
 
   it("keeps `state-unresolved` for the card no table accounts for", () => {
@@ -221,12 +253,12 @@ describe("tombstone branch state (RUFU-690)", () => {
   });
 
   it("still separates proven work from a branch that merely measured zero on a tombstone", () => {
+    // FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555): the `0` half no longer classifies at
+    // all — a tombstone with nothing proven on its branch is accounted-for inventory, not a finding.
     expect(classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: 4 }))!.reason).toBe(
       "row-tombstoned-branch-unmerged",
     );
-    expect(classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: 0 }))!.reason).toBe(
-      "row-tombstoned-branch-missing",
-    );
+    expect(classifyVanishedTaskDir(input({ row: TOMBSTONE, unmergedCommitCount: 0 }))).toBeNull();
   });
 });
 
@@ -248,11 +280,14 @@ describe("vanishedFindingRequiresOperatorNotice", () => {
     expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unmerged", 3)).toBe(true);
   });
 
-  it("holds the alarm for the two tombstone classes that prove nothing", () => {
-    // Counted first in the argument order these cases were written for: a tombstone is suppressed even
-    // when the count is unknown, exactly as RUFU-690 shipped it.
-    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-missing", 0)).toBe(false);
-    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unprobed", null)).toBe(false);
+  it("holds the alarm only on proven delivery — the named suppression list is now empty", () => {
+    // FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437): with the
+    // two tombstone-negative classes deleted, the count clause carries every suppression. A surviving
+    // reason class is never quiet on its own name; only a proven delivery (0) quiets the notice, and
+    // the tombstone shapes that used to be named here never reach the gate at all.
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unmerged", 2)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unmerged", null)).toBe(true);
+    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unmerged", 0)).toBe(false);
   });
 
   it("never pages for a branch whose delivery was PROVEN, in any reason class", () => {
@@ -262,8 +297,6 @@ describe("vanishedFindingRequiresOperatorNotice", () => {
       "row-missing-branch-unmerged",
       "row-missing-branch-missing",
       "row-tombstoned-branch-unmerged",
-      "row-tombstoned-branch-missing",
-      "row-tombstoned-branch-unprobed",
       "state-unresolved",
     ];
     for (const reason of all) {
@@ -272,9 +305,9 @@ describe("vanishedFindingRequiresOperatorNotice", () => {
   });
 
   it("keeps the unmeasured branch alarming, and never reads null as zero", () => {
-    // The RUFU-690 tri-state: the two classes the count CANNOT rescue.
+    // The RUFU-555 narrowing: the tombstone-negative classes are gone, so the tri-state alarm list is
+    // the surviving classes only.
     expect(vanishedFindingRequiresOperatorNotice("state-unresolved", null)).toBe(true);
-    expect(vanishedFindingRequiresOperatorNotice("row-tombstoned-branch-unprobed", null)).toBe(false);
     // ...and for the row-missing shape, an un-probeable branch is still the RUFU-225 alarm.
     expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-missing", null)).toBe(true);
     expect(vanishedFindingRequiresOperatorNotice("row-missing-branch-unmerged", null)).toBe(true);
@@ -293,19 +326,14 @@ describe("vanishedFindingRequiresOperatorNotice", () => {
       // No row anywhere: the RUFU-225 shape, alarming on both row halves.
       "row-missing-branch-unmerged": { positiveCount: true, unprobed: true },
       "row-missing-branch-missing": { positiveCount: true, unprobed: true },
-      // A tombstone is an explanation of the row, so it stays audit-only however the branch reads...
-      // `row-tombstoned-branch-unmerged` with an UNKNOWN count is a combination the classifier cannot
-      // produce (a tombstone whose probe failed is named `row-tombstoned-branch-unprobed`), and the
-      // answer it gets is the rule's, not a lookup: only the two NAMED tombstone classes are quiet and
-      // everything else alarms, which is what keeps a new class from defaulting to silence.
+      // A tombstone with unmerged commits is the RUFU-225 net and pages; the tombstone-negative
+      // classes are deleted from the union, so the count clause is the ONLY suppression left.
       "row-tombstoned-branch-unmerged": { positiveCount: true, unprobed: true },
-      "row-tombstoned-branch-missing": { positiveCount: false, unprobed: false },
-      "row-tombstoned-branch-unprobed": { positiveCount: false, unprobed: false },
       // ...unless nothing accounts for the row at all, which is the unknown that must page.
       "state-unresolved": { positiveCount: true, unprobed: true },
     };
     const reasons = Object.keys(expectation) as VanishedTaskDirReason[];
-    expect(reasons).toHaveLength(6);
+    expect(reasons).toHaveLength(4);
     for (const reason of reasons) {
       expect(vanishedFindingRequiresOperatorNotice(reason, 2)).toBe(expectation[reason].positiveCount);
       expect(vanishedFindingRequiresOperatorNotice(reason, null)).toBe(expectation[reason].unprobed);

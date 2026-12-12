@@ -141,8 +141,12 @@ Branch cleanup is deliberately loss-averse, and that is the only reason any work
 - **Age floor 15 minutes** (`VANISHED_WORK_MIN_MIRROR_AGE_MS`), not FN-6783's 7 days: RUFU-225 sat
   unnoticed for six days, and the long window is the defect, not the safeguard. It still absorbs the
   create-in-flight race that the 7-day bound was protecting.
-- **Probe bound 50 per sweep**; anything past it is reported as `state-unresolved` rather than
-  dropped, and a missing ref is *never* read as "0 unmerged commits" (`rev-parse --verify` first —
+- **Probe bound 50 per sweep**, with candidate ordering added by RUFU-555: ids that resolve on **no**
+  board surface are probed first (they are the only class an unmeasured branch turns into a
+  `state-unresolved` alarm), then ids whose mirror shows an approved review gate, then the rest, so a
+  tombstone backlog can never starve the always-report class. Anything past the bound on the
+  absent-id class is still reported as `state-unresolved` rather than dropped, and a missing ref is
+  *never* read as "0 unmerged commits" (`rev-parse --verify` first —
   `rev-list --count <missing-ref>` exits 0 with `0`). That existence guard is still tier 1 after
   RUFU-1170 replaced the count itself, and it is why `0` can be read as a delivery proof: a ref that does
   not exist answers `null`, never `0`.
@@ -150,6 +154,20 @@ Branch cleanup is deliberately loss-averse, and that is the only reason any work
   one transaction; a failed audit write raises `TombstonePurgeUnauditedError` and the tombstone stays
   intact. The child purge moved after the commit and is best-effort, which is safe only because
   `workflow_steps` and `task_workflow_selection` declare no foreign key to `tasks`.
+
+## Follow-up (2026-12-11, RUFU-555 consolidated with RUFU-437)
+
+The taxonomy above has been narrowed: `row-tombstoned-branch-missing` and `row-tombstoned-branch-unprobed`
+are deleted. The archive-shadowing half of the noise came from RUFU-555 — a tombstone entry shadowed the
+archive snapshot in the presence read, so archived-then-deleted cards reported as vanished forever
+(measured 2026-10-04: 186 findings / 30 min, per-card totals in the hundreds; 211 of 229 ids in one
+RUFU-690 window were `column='archived' AND deleted_at IS NOT NULL`). The tombstone-unprobed half came
+from RUFU-437 — a branchless soft-delete tombstone reported every pass under an alternating reason,
+producing two mailbox notices per cooldown for one card. The invariant now is positive evidence of loss:
+a finding requires either unmerged commits on the branch or an id that resolves on no board surface at
+all, and `unmergedCommitCount: null` never makes a tombstone an alarm. The RUFU-225 net survives
+intact: a tombstone whose branch holds unmerged commits is still `row-tombstoned-branch-unmerged`, with
+its one notice per cooldown bucket.
 
 ## Symptom acceptance (measured, not asserted)
 

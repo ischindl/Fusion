@@ -65,21 +65,20 @@ export interface VanishedTaskDirInput {
 export type VanishedTaskDirReason =
   /** No row anywhere; the branch still carries commits. Real unmerged work at risk. */
   | "row-missing-branch-unmerged"
-  /** No row anywhere and the branch is gone too — recovery is the disk mirror only. */
+  /** No row anywhere and nothing found undelivered on the branch — the card RECORD is what is lost. */
   | "row-missing-branch-missing"
-  /** Tombstoned row: off every board read, id reserved, work never removed. */
+  /** Tombstoned row whose branch still holds unmerged commits: the RUFU-225 net. */
   | "row-tombstoned-branch-unmerged"
-  /** Tombstoned row whose branch is already gone — only the mirror survives. */
-  | "row-tombstoned-branch-missing"
-  /**
-   * FNXC:VanishedWorkTombstoneTaxonomy 2026-10-15-21:50 (RUFU-690): Tombstoned row whose branch could
-   * not be resolved. Named separately from `state-unresolved` because a tombstone is itself an
-   * explanation — the delete that produced it is audited — while `state-unresolved` means the card is
-   * unknown to every table and nothing accounts for its disappearance. Both keep the unknown visible;
-   * only the second one alarms an operator.
-   */
-  | "row-tombstoned-branch-unprobed"
-  /** No row anywhere and the branch could not be probed; reported so the unknown stays visible. */
+  /*
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  The two tombstone-negative values (`row-tombstoned-branch-missing`, `row-tombstoned-branch-unprobed`)
+  are DELETED, not merely deprecated: under the positive-evidence invariant no classifier path can
+  produce them (a tombstone is silent unless its branch holds unmerged commits), and a dead enum value
+  with a dead salvage-hint case and a dead suppression entry is drift, not history. Historical
+  `task:vanished-approved-work` rows keep their recorded reason strings verbatim — run-audit metadata
+  is jsonb, unconstrained by this union — so no durable record is lost by the narrowing.
+  */
+  /** No row anywhere and the branch could not be probed; the unexplained unknown stays visible. */
   | "state-unresolved";
 
 /** Salvage guidance, derived so the operator never re-derives the ref or the command. */
@@ -123,7 +122,13 @@ gate it is describing (it also refuses an authored approval sitting on a step th
 one). `remediationArchivedAt` is FN-295's veto: a row archived by a later remediation had its
 verdict superseded, so it cannot claim salvage priority.
 */
-function hasApprovedReviewGate(results: VanishedTaskGateRow[] | null | undefined): boolean {
+/*
+FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555): exported so the engine sweep can order probe
+priority by the SAME approved-gate predicate this classifier uses — a copied check in the sweep is a
+drift invitation, and the ordering exists to keep the always-report class from starving behind a
+tombstone backlog past the probe budget.
+*/
+export function hasApprovedReviewGate(results: VanishedTaskGateRow[] | null | undefined): boolean {
   if (!Array.isArray(results)) return false;
   return results.some((row) => {
     if (!row || typeof row !== "object") return false;
@@ -167,12 +172,6 @@ function buildSalvageHint(input: {
       return "No undelivered commit was found on the branch, so the card's CODE is not at risk (its content may already be on the integration branch, or the ref may be gone). What is lost is the card record itself: recover it from the disk mirror at .fusion/tasks/<ID>/task.json and any surviving worktree or reflog before those expire.";
     case "row-tombstoned-branch-unmerged":
       return `The row is a soft-delete tombstone, so its id stays reserved and no board read can resolve it, while ${count} unmerged ${commitWord} remain on the branch.${input.gateApproved ? " An approved gate had already passed." : ""} Resurrect the id with deleteTask(id, { allowResurrection: true }) or salvage the commits below before any purge path hard-deletes the tombstone.`;
-    case "row-tombstoned-branch-missing":
-      // Same re-wording as `row-missing-branch-missing` above: a `0` here is a delivery proof as much
-      // as a deleted ref, and only the row's own disappearance is unrecoverable from this sweep.
-      return "No undelivered commit was found on the branch, and the row is a soft-delete tombstone whose own recorded delete accounts for the card. If the card was not intentionally abandoned, resurrect the id with deleteTask(id, { allowResurrection: true }); the disk mirror at .fusion/tasks/<ID>/task.json is the only surviving record of its lane state.";
-    case "row-tombstoned-branch-unprobed":
-      return "The row is a soft-delete tombstone, so a recorded delete accounts for it, but its branch could not be resolved, so unmerged work cannot be ruled out. Check the disk mirror at .fusion/tasks/<ID>/task.json (and the reflog) before any purge path hard-deletes the tombstone.";
     case "state-unresolved":
     default:
       return "Branch state could not be probed, so unmerged work cannot be ruled out. Run the command below by hand before any cleanup touches this id.";
@@ -182,14 +181,19 @@ function buildSalvageHint(input: {
 /**
  * Classify one task directory against row + branch evidence.
  *
+ * Invariant (RUFU-555): a finding requires EITHER `unmergedCommitCount > 0` (positive proof of commits
+ * that live nowhere else) OR an id that resolves on no board surface at all. Archived and tombstoned
+ * ids are accounted-for inventory — a recorded archive or delete explains them — so they are silent
+ * unless the branch still holds unmerged commits.
+ *
  * Returns `null` when there is nothing to report: the row is live (the card is simply on a lane the
- * current query did not show), or the id belongs to the archive — normal archived history whose
- * branch and mirror survive by design.
+ * current query did not show), the id belongs to the archive — normal archived history whose branch
+ * and mirror survive by design — or the id is a soft-delete tombstone with nothing proven on its
+ * branch (its own recorded delete accounts for the row).
  */
 export function classifyVanishedTaskDir(input: VanishedTaskDirInput): VanishedTaskFinding | null {
   const row = input.row;
   if (row?.liveRowExists) return null;
-  if (row?.inArchive) return null;
 
   const branchRef = taskBranchRefFor(input.taskId);
   const gateApproved = hasApprovedReviewGate(input.mirror?.workflowStepResults);
@@ -198,34 +202,31 @@ export function classifyVanishedTaskDir(input: VanishedTaskDirInput): VanishedTa
   const branchHasWork = typeof unmerged === "number" && unmerged > 0;
 
   /*
-  FNXC:VanishedWorkDeliveryVerdict 2026-11-24-11:19 (RUFU-1170):
-  `unmerged === 0` no longer means "the ref is gone". Since the probe answers the DELIVERY question at
-  branch level, a `0` reaches `branchHasWork === false` for a branch that EXISTS and was provably
-  delivered — which is the common case under this project's default squash landing — so the two
-  `*-branch-missing` labels this ladder selects must be read as "nothing at risk on this branch", not
-  as "the ref was deleted". The reason values keep their names (renaming a persisted fixed enum is
-  another card's job), and the salvage hints below are re-worded to stop asserting the ref is gone.
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  The old ladder reported EVERY tombstone unconditionally (`row-tombstoned-branch-missing` /
+  `row-tombstoned-branch-unprobed`) and let an un-probeable branch past the probe budget fall through
+  to `state-unresolved`, so a soft-deleted card with a cleaned-up branch produced an audit row every
+  pass and alternated mailbox keys between passes (RUFU-437's flip-flop: 14x one reason, 16x the
+  other across passes for one card). A tombstone is proof of deletion intent, not of content
+  deletion, so the RUFU-225 net stays: a tombstone whose branch holds unmerged commits is still a
+  finding. Everything else the row accounts for — tombstone with a `0` (proven delivery) or an
+  unmeasured branch, and the archive snapshot (which since the Step 1 presence fix can coexist with
+  a tombstone) — is now silent. `unmergedCommitCount: null` means UNMEASURED and never makes a
+  tombstone an alarm (RUFU-437 requirement 3); it alarms only for the id no board surface holds.
 
-  FNXC:VanishedWorkTombstoneTaxonomy 2026-10-15-21:50 (RUFU-690):
-  The un-probeable test used to come first, which made an un-probeable branch shadow everything the
-  row evidence already knew: a soft-deleted card whose `fusion/<id>` branch had been cleaned up
-  reported `state-unresolved` — the same label a card unknown to every table gets — even though
-  `row.tombstoned` was true and the taxonomy already had tombstone-specific reasons. Measured in
-  production: 891 `state-unresolved` rows over 229 cards in three hours, of which 211 exist in
-  `project.tasks` as a soft-delete tombstone, against 11 cards that genuinely still hold unmerged
-  commits and 18 that have no row at all. Soft deletion stamps the `archived` sentinel together with
-  `deletedAt` by design (FNXC:TaskArchiveRemoval 2026-09-04-18:25), so that shape is simply "deleted",
-  and it is the shape this sweep sees most. Ordering the ladder by what is known — tombstone first,
-  then branch state — keeps the unknown visible for the rows nobody accounts for and stops borrowing the
-  most alarming label for the ones everybody does.
+  FNXC:VanishedWorkTombstoneTaxonomy 2026-10-15-21:50 (RUFU-690) is preserved in its ordering
+  instinct — row evidence is consulted before branch evidence — while its two tombstone-negative
+  reason values are deleted: under this invariant no classifier path can produce them, and a dead
+  enum value with a dead salvage-hint case and a dead suppression entry is exactly the drift this
+  repo's ratchet rules refuse. Historical `task:vanished-approved-work` rows keep their recorded
+  reason strings verbatim (run-audit metadata is jsonb, unconstrained by this union).
   */
   let reason: VanishedTaskDirReason;
   if (row?.tombstoned) {
-    reason = unmerged === null
-      ? "row-tombstoned-branch-unprobed"
-      : branchHasWork
-        ? "row-tombstoned-branch-unmerged"
-        : "row-tombstoned-branch-missing";
+    if (!branchHasWork) return null;
+    reason = "row-tombstoned-branch-unmerged";
+  } else if (row?.inArchive) {
+    return null;
   } else if (unmerged === null) {
     reason = "state-unresolved";
   } else {
@@ -275,6 +276,14 @@ correct and it is not optional:
 
 The suppressions stay an explicit named list, never a negation, so a new reason class defaults to
 alarming rather than to silence (RUFU-690's rule, mirrored by the exhaustive-coverage test).
+
+FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+The list is now EMPTY and the count clause carries every suppression, because the classifier no
+longer produces the two tombstone-negative classes it used to name here (RUFU-690's
+`row-tombstoned-branch-missing` / `row-tombstoned-branch-unprobed`): a tombstone with a `0` or an
+unmeasured branch returns `null` from `classifyVanishedTaskDir` and never reaches the gate. The list
+stays a declared structure rather than disappearing so the "new class defaults to alarming" ratchet
+survives the narrowing — a future reason must be added here explicitly to be quiet.
 */
 export function vanishedFindingRequiresOperatorNotice(
   reason: VanishedTaskDirReason,
@@ -285,11 +294,12 @@ export function vanishedFindingRequiresOperatorNotice(
   return unmergedCommitCount !== 0;
 }
 
-/** The two tombstone classes a recorded delete already accounts for — see RUFU-690 above. */
-const NOTICE_SUPPRESSED_REASONS: readonly VanishedTaskDirReason[] = [
-  "row-tombstoned-branch-missing",
-  "row-tombstoned-branch-unprobed",
-];
+/*
+FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+Empty by design — see the note above. Every finding that reaches the gate now carries either proven
+unmerged commits or an unexplained absence, and the `0`-count clause below is the only suppression.
+*/
+const NOTICE_SUPPRESSED_REASONS: readonly VanishedTaskDirReason[] = [];
 
 /** Operator-facing notice title for a finding (mailbox subject line). */export function buildVanishedTaskNoticeTitle(finding: VanishedTaskFinding): string {
   const work = finding.unmergedCommitCount === null

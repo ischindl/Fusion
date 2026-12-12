@@ -26,7 +26,11 @@ function storeStub(): TaskStore {
 function finding(over: Partial<VanishedTaskFinding> = {}): VanishedTaskFinding {
   return {
     taskId: "SANE-454",
-    reason: "row-tombstoned-branch-missing",
+    // FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555): the default fixture used to carry
+    // `row-tombstoned-branch-missing`, a value RUFU-555 deleted from the union (tombstone shapes with
+    // nothing proven on the branch never classify). The guard is reason-agnostic except for the
+    // changed-reason case below, so any surviving value serves the fixture identically.
+    reason: "row-missing-branch-missing",
     branchRef: "fusion/sane-454",
     unmergedCommitCount: null,
     gateApproved: false,

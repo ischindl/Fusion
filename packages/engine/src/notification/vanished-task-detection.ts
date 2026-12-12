@@ -25,6 +25,7 @@ import {
   buildVanishedTaskNotice,
   classifyVanishedTaskDir,
   DASHBOARD_USER_ID,
+  hasApprovedReviewGate,
   taskBranchRefFor,
   vanishedFindingRequiresOperatorNotice,
   WEDGE_RENOTIFY_COOLDOWN_MS,
@@ -90,6 +91,12 @@ export interface VanishedTaskDetectionOptions {
   rootDir: string;
   /** Override for tests; defaults to the branch-level delivery probe (`createUnmergedCommitProbe`). */
   probe?: UnmergedCommitProbe;
+  /**
+   * Probe budget override for tests (defaults to `VANISHED_WORK_MAX_BRANCH_PROBES`). The budget is
+   * what converts "the branch could not be measured" into `state-unresolved` for ids no board surface
+   * holds; candidate ordering (RUFU-555) puts that class first so a tombstone backlog cannot starve it.
+   */
+  maxBranchProbes?: number;
   now?: number;
 }
 
@@ -325,7 +332,16 @@ async function netDeltaAlreadyLanded(
     .some((line) => line.trim().length > 0 && line.trim().split(/\s+/, 1)[0] === branchPatchId);
 }
 
-/** Row evidence that makes a directory a candidate: no live row, and it is not archive history. */
+/**
+ * Row evidence that makes a directory a candidate: no live row, and it is not archive history.
+ *
+ * FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+ * The `inArchive` exclusion stays, and the Step 1 presence fix is what makes it reachable for the
+ * archived-then-deleted exemplars (AIWO-129, BANKS-076…079): a tombstone no longer shadows the archive
+ * snapshot, so those ids are excluded HERE and never reach the probe budget at all. An unmeasured
+ * tombstone/archive id is now silent by classification (the classifier returns `null`), while an
+ * unmeasured id absent from every board surface stays `state-unresolved` — the RUFU-225 unknown.
+ */
 function isVanishedCandidate(presence: TaskIdPresence | undefined): boolean {
   if (!presence) return true;
   if (presence.liveRowExists) return false;
@@ -376,6 +392,7 @@ export async function detectVanishedTaskDirs(
   const { store, messageStore, rootDir } = options;
   const now = options.now ?? Date.now();
   const probe = options.probe ?? createUnmergedCommitProbe(rootDir);
+  const maxBranchProbes = options.maxBranchProbes ?? VANISHED_WORK_MAX_BRANCH_PROBES;
   const summary: VanishedTaskDetectionSummary = {
     scanned: 0,
     candidates: 0,
@@ -434,21 +451,43 @@ export async function detectVanishedTaskDirs(
   FNXC:VanishedWorkAuditDedupe 2026-11-20-11:40 (RUFU-523):
   The candidate list arrives in `readdir` order, which the filesystem does not promise to keep stable.
   `unmergedCommitCount` — a field of the audit dedupe signature — is `null` for every candidate past
-  `VANISHED_WORK_MAX_BRANCH_PROBES`, and production measured 125 findings against a budget of 50, so a
+  the probe budget, and production measured 125 findings against a budget of 50, so a
   shifting inventory could move the boundary and make the SAME card alternate between `null` and a real
   count between passes. RUFU-442's first cut failed on exactly this class of bug (a signature field that
-  churns by construction). Sorting by task id makes the budget assignment a function of the inventory
+  churns by construction). The task-id tiebreak makes the budget assignment a function of the inventory
   rather than of directory order, so a stable inventory produces a stable signature. Crossing the budget
   is still a legitimate signature change: `null` and a count are different observations about the branch
   and the row must be written again when the observation changes.
+
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  Before this the sort was task-id only, so a large tombstone backlog could consume the whole probe
+  budget and starve the always-report class past it. The comparator now orders by probe priority first:
+  (0) ids that resolve on NO board surface — the RUFU-225 shape and the only class an unmeasured branch
+  turns into a `state-unresolved` alarm; (1) ids whose mirror shows an approved review gate — review
+  already happened, so a lost delivery is salvage-critical; (2) everything else (tombstones and any
+  residual backlog, which the classifier now silences without a positive branch count anyway). Both
+  keys are deterministic and contain no clock read, and the task-id tiebreak preserves RUFU-523's
+  stable-signature property. `summary.scanned`/`candidates` semantics are unchanged: ordering happens
+  after candidate selection.
   */
-  candidates.sort((a, b) => a.taskId.localeCompare(b.taskId));
+  function probePriority(candidate: {
+    presence: TaskIdPresence | undefined;
+    mirror: Awaited<ReturnType<typeof readMirrorEvidence>>;
+  }): number {
+    if (!candidate.presence || !candidate.presence.rowExistsAnywhere) return 0;
+    if (hasApprovedReviewGate(candidate.mirror.workflowStepResults)) return 1;
+    return 2;
+  }
+  candidates.sort(
+    (a, b) => probePriority(a) - probePriority(b) || a.taskId.localeCompare(b.taskId),
+  );
 
   for (const candidate of candidates) {
-    // Past the probe budget the id is still reported with an un-probeable branch (`state-unresolved`,
-    // or `row-tombstoned-branch-unprobed` when a tombstone explains the row): an unmeasured branch must
-    // stay visible rather than drop off the report.
-    const overBudget = summary.probed >= VANISHED_WORK_MAX_BRANCH_PROBES;
+    // Past the probe budget the id is still classified with an un-probeable branch: for an id absent
+    // from every board surface that stays the `state-unresolved` alarm (and it is sorted FIRST, so a
+    // tombstone backlog cannot starve it), while tombstone/archive shapes return `null` from the
+    // classifier on an unmeasured branch — RUFU-437's requirement that `null` never reads as loss.
+    const overBudget = summary.probed >= maxBranchProbes;
     const branchRef = taskBranchRefFor(candidate.taskId);
     const unmergedCommitCount = overBudget ? null : await probe(branchRef);
     if (!overBudget) summary.probed += 1;

@@ -282,16 +282,16 @@ describe("createUnmergedCommitProbe", () => {
 });
 
 /*
-FNXC:VanishedWorkNoticeGating 2026-10-15-21:50 (RUFU-690):
-The sweep's run-audit row is unconditional and its notice is not. Measured in production, a
-soft-deleted card whose `fusion/<id>` branch was cleaned up was labelled `state-unresolved` — the label
-reserved for a card unknown to every table — and that one label produced ~700 mailbox notices a day
-(15,101 system messages since 2026-09-24), while the classes worth waking someone for were 11 cards with
-proven unmerged commits and 18 with no row anywhere. These two cases pin both halves of the gate, so a
-future change cannot silently re-arm the alarm or silently drop the record.
+FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+This pair WAS the `row-tombstoned-branch-unprobed` / `row-tombstoned-branch-missing` audit-only classes.
+Under the positive-evidence invariant a tombstone whose branch proves nothing (unmeasured `null`, or a
+proven `0`) is accounted-for inventory: the recorded delete IS the explanation, so the sweep produces
+ZERO findings, ZERO audit rows and ZERO notices for it — while still scanning the directory (the
+silence is a verdict, not a skip). The RUFU-225 net (tombstone with PROVEN unmerged commits) pages,
+and is pinned by the case below.
 */
-describe("vanished-work notice gating", () => {
-  it("records the tombstone class in run-audit without paging the operator", async () => {
+describe("vanished-work accounting (RUFU-555)", () => {
+  it("is silent for a tombstone whose branch proves nothing, having still scanned the directory", async () => {
     writeTaskDir("RUFU-230", reviewMirror());
 
     const summary = await detectVanishedTaskDirs({
@@ -302,16 +302,88 @@ describe("vanished-work notice gating", () => {
       now: NOW,
     });
 
-    expect(summary.findings.map((f) => f.reason)).toEqual(["row-tombstoned-branch-unprobed"]);
-    expect(auditRows).toHaveLength(1);
-    expect(auditRows[0].metadata).toMatchObject({
-      taskId: "RUFU-230",
-      reason: "row-tombstoned-branch-unprobed",
-      unmergedCommitCount: null,
-    });
+    // The directory was scanned and probed; the classifier withheld the finding, not the sweep.
+    expect(summary.scanned).toBe(1);
+    expect(summary.candidates).toBe(1);
+    expect(summary.probed).toBe(1);
+    expect(summary.findings).toEqual([]);
+    expect(auditRows).toHaveLength(0);
     expect(sendMessageOnce).not.toHaveBeenCalled();
     expect(summary.alerted).toBe(0);
-    expect(summary.suppressed).toBe(1);
+    expect(summary.suppressed).toBe(0);
+  });
+
+  it("is silent for a tombstone whose delivery was proven", async () => {
+    writeTaskDir("RUFU-232", reviewMirror());
+
+    const summary = await detectVanishedTaskDirs({
+      store: storeWith({ "RUFU-232": TOMBSTONE }),
+      messageStore: { sendMessageOnce } as never,
+      rootDir: tasksDir,
+      probe: async () => 0,
+      now: NOW,
+    });
+
+    expect(summary.findings).toEqual([]);
+    expect(auditRows).toHaveLength(0);
+    expect(sendMessageOnce).not.toHaveBeenCalled();
+  });
+
+  it("is silent for the archived-then-deleted shape even with unmerged commits on the branch", async () => {
+    // The RUFU-555 reproducing production shape: archive, then delete. Since the Step 1 presence fix
+    // the archive fact survives the tombstone, and the sweep's candidate gate excludes it BEFORE any
+    // probe — these ids were the 186-findings-per-30-minutes population.
+    const ARCHIVED_THEN_DELETED: TaskIdPresence = {
+      rowExistsAnywhere: true, liveRowExists: false, tombstoned: true,
+      tombstonedAt: "2026-09-17T14:08:16.277Z", inArchive: true,
+    };
+    writeTaskDir("AIWO-129", reviewMirror());
+    const probe = vi.fn(async () => 7);
+
+    const summary = await detectVanishedTaskDirs({
+      store: storeWith({ "AIWO-129": ARCHIVED_THEN_DELETED }),
+      messageStore: { sendMessageOnce } as never,
+      rootDir: tasksDir,
+      probe,
+      now: NOW,
+    });
+
+    expect(summary.scanned).toBe(1);
+    expect(summary.candidates).toBe(0);
+    expect(probe).not.toHaveBeenCalled();
+    expect(summary.findings).toEqual([]);
+    expect(auditRows).toHaveLength(0);
+    expect(sendMessageOnce).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  Budget ordering: the always-report class (an id no board surface holds — the only shape an unmeasured
+  branch turns into a `state-unresolved` alarm) is sorted FIRST, so a tombstone backlog cannot starve it
+  past the probe budget. With a budget of 1, the absent id is the one that gets probed even though its
+  task id sorts after the tombstone's.
+  */
+  it("probes the id absent from every board surface first when the budget is tight", async () => {
+    writeTaskDir("RUFU-900", reviewMirror()); // tombstone; sorts FIRST alphabetically
+    writeTaskDir("RUFU-901", { id: "RUFU-901", column: "in-review" }); // no row anywhere; sorts second
+    const probe = vi.fn(async () => null);
+
+    const summary = await detectVanishedTaskDirs({
+      store: storeWith({ "RUFU-900": TOMBSTONE }),
+      messageStore: { sendMessageOnce } as never,
+      rootDir: tasksDir,
+      probe,
+      maxBranchProbes: 1,
+      now: NOW,
+    });
+
+    // Only ONE probe ran, and it went to the id the taxonomy must keep visible.
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledWith("fusion/rufu-901");
+    // The unmeasured absent id is still the `state-unresolved` alarm; the starved tombstone is silent.
+    expect(summary.findings.map((f) => f.taskId)).toEqual(["RUFU-901"]);
+    expect(summary.findings[0].reason).toBe("state-unresolved");
+    expect(auditRows).toHaveLength(1);
   });
 
   it("still pages for the same tombstone once unmerged commits are proven", async () => {

@@ -1809,6 +1809,7 @@ export {
   buildVanishedTaskNotice,
   buildVanishedTaskNoticeTitle,
   taskBranchRefFor,
+  hasApprovedReviewGate,
   vanishedFindingRequiresOperatorNotice,
   type VanishedTaskGateRow,
   type VanishedTaskDirInput,

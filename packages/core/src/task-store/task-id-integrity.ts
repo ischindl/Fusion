@@ -535,6 +535,27 @@ export async function resolveTaskIdPresenceForIdsImpl(
 
   for (let offset = 0; offset < ids.length; offset += TASK_ID_PRESENCE_CHUNK_SIZE) {
     const chunk = ids.slice(offset, offset + TASK_ID_PRESENCE_CHUNK_SIZE);
+    /*
+    FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+    The archive lookup must run BEFORE the row merge, and its result must be OR-ed into every
+    presence shape — not only into ids the row pass left absent. Deleting an archived card
+    materializes a soft-delete tombstone while the archive snapshot survives (the archive table is
+    never purged by a delete; `deleteArchivedTask` has no production caller), so the old
+    "row loop seeds `inArchive: false`, archive pass fills only missing ids" order let the tombstone
+    SHADOW the archive fact: an archived-then-deleted id reported `{ tombstoned: true, inArchive: false }`
+    and stayed a vanished-work candidate forever (measured: 891 `state-unresolved` rows over 229 cards
+    in 3 h, 211 of them `column='archived' AND deleted_at IS NOT NULL`). `inArchive` is now the
+    archive-table fact for every id in the chunk, whatever the row pass found; `liveRowExists`,
+    `tombstoned`, `tombstonedAt`, and `rowExistsAnywhere` keep their exact prior semantics.
+    */
+    const archivedIds = new Set<string>();
+    for (const table of [schema.project.archivedTasks, schema.archive.archivedTasks]) {
+      const archiveConds = [inArray(table.id, chunk)];
+      if (partition) archiveConds.push(eq(table.projectId, partition));
+      const rows = await layer.db.select({ id: table.id }).from(table).where(and(...archiveConds));
+      for (const row of rows) archivedIds.add(row.id);
+    }
+
     const taskConds = [inArray(schema.project.tasks.id, chunk)];
     if (partition) taskConds.push(eq(schema.project.tasks.projectId, partition));
     const taskRows = await layer.db
@@ -543,18 +564,12 @@ export async function resolveTaskIdPresenceForIdsImpl(
       .where(and(...taskConds));
     for (const row of taskRows) {
       const tombstonedAt = normalizeDeletedAt((row as { deletedAt?: unknown }).deletedAt);
+      const inArchive = archivedIds.has(row.id);
       presence.set(row.id, tombstonedAt
-        ? { rowExistsAnywhere: true, liveRowExists: false, tombstoned: true, tombstonedAt, inArchive: false }
-        : { rowExistsAnywhere: true, liveRowExists: true, tombstoned: false, tombstonedAt: null, inArchive: false });
+        ? { rowExistsAnywhere: true, liveRowExists: false, tombstoned: true, tombstonedAt, inArchive }
+        : { rowExistsAnywhere: true, liveRowExists: true, tombstoned: false, tombstonedAt: null, inArchive });
     }
 
-    const archivedIds = new Set<string>();
-    for (const table of [schema.project.archivedTasks, schema.archive.archivedTasks]) {
-      const archiveConds = [inArray(table.id, chunk)];
-      if (partition) archiveConds.push(eq(table.projectId, partition));
-      const rows = await layer.db.select({ id: table.id }).from(table).where(and(...archiveConds));
-      for (const row of rows) archivedIds.add(row.id);
-    }
     for (const id of archivedIds) {
       if (!presence.has(id)) presence.set(id, { rowExistsAnywhere: true, liveRowExists: false, tombstoned: false, tombstonedAt: null, inArchive: true });
     }
@@ -564,14 +579,22 @@ export async function resolveTaskIdPresenceForIdsImpl(
 }
 
 export async function resolveTaskIdPresenceImpl(store: TaskStore, id: string): Promise<TaskIdPresence> {
+  /*
+  FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+  The single-id resolver must agree with the batched one for EVERY shape. It used to return on any
+  row and consult the archive tables only when no row existed, which is the same archive-shadowing
+  the batch resolver carried: an archived-then-deleted id read `{ tombstoned: true, inArchive: false }`
+  here while a batch read of the same id could say otherwise. The archive lookup now runs for every
+  shape, and a divergent sibling read is exactly how RUFU-437's reason flip-flop survived passes.
+  */
   const row = await readTaskRow(store.asyncLayer!, id, { includeDeleted: true });
+  const inArchive = await isTaskIdPresentInArchivedTasksTableAsyncImpl(store, id);
   if (row) {
     const tombstonedAt = normalizeDeletedAt((row as { deletedAt?: unknown }).deletedAt);
     return tombstonedAt
-      ? { rowExistsAnywhere: true, liveRowExists: false, tombstoned: true, tombstonedAt, inArchive: false }
-      : { rowExistsAnywhere: true, liveRowExists: true, tombstoned: false, tombstonedAt: null, inArchive: false };
+      ? { rowExistsAnywhere: true, liveRowExists: false, tombstoned: true, tombstonedAt, inArchive }
+      : { rowExistsAnywhere: true, liveRowExists: true, tombstoned: false, tombstonedAt: null, inArchive };
   }
-  const inArchive = await isTaskIdPresentInArchivedTasksTableAsyncImpl(store, id);
   return { rowExistsAnywhere: inArchive, liveRowExists: false, tombstoned: false, tombstonedAt: null, inArchive };
 }
 

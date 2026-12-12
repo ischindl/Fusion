@@ -299,7 +299,7 @@ describeIfGit("vanished-approved-work diagnostic — what RUFU-282's shape repor
     expect(auditRows).toHaveLength(2);
   });
 
-  it("is quiet for RUFU-282's mirror whenever a table accounts for the row, and tombstones are recorded without paging anyone", async () => {
+  it("is quiet for RUFU-282's mirror whenever a table accounts for the row, and tombstones with nothing proven are withheld", async () => {
     writeTaskDir("RUFU-282", planApprovedMirror());
 
     const runOnce = (presence: Record<string, TaskIdPresence>) => detectVanishedTaskDirs({
@@ -317,13 +317,20 @@ describeIfGit("vanished-approved-work diagnostic — what RUFU-282's shape repor
     expect(archived.findings).toEqual([]);
     expect(archived.candidates).toBe(0);
 
-    // The most plausible shape for RUFU-282 — a soft-delete tombstone with no branch — is recorded in
-    // run-audit and deliberately never announced (RUFU-690). "No notice" is this class's design.
+    /*
+    FNXC:VanishedWorkAccounting 2026-12-11-00:55 (RUFU-555, consolidated with RUFU-437):
+    The most plausible shape for RUFU-282 — a soft-delete tombstone with no branch — was recorded under
+    `row-tombstoned-branch-unprobed` (RUFU-690). Under the positive-evidence invariant the recorded
+    delete IS the explanation and an unmeasured branch proves nothing, so the finding is withheld
+    entirely: no finding, no audit row, no notice. The directory is still scanned and the verdict is
+    the classifier's, not a skip — `candidates` proves the sweep examined it.
+    */
     const tombstoned = await runOnce({ "RUFU-282": TOMBSTONE });
-    expect(tombstoned.findings.map((finding) => finding.reason)).toEqual(["row-tombstoned-branch-unprobed"]);
+    expect(tombstoned.findings).toEqual([]);
+    expect(tombstoned.candidates).toBe(1);
     expect(tombstoned.alerted).toBe(0);
-    expect(tombstoned.suppressed).toBe(1);
-    expect(auditRows).toHaveLength(1);
+    expect(tombstoned.suppressed).toBe(0);
+    expect(auditRows).toHaveLength(0);
     expect(sendMessageOnce).not.toHaveBeenCalled();
   });
 
