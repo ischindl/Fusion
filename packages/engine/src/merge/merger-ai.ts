@@ -176,6 +176,12 @@ import {
 import { resolveBranchGroupMergeRouting, type BranchGroupMergeRouting, type SyncGroupPrFn } from "./group-merge-coordinator.js";
 import { DEFAULT_COMMIT_AUTHOR_EMAIL, DEFAULT_COMMIT_AUTHOR_NAME } from "../worktree/worktree-hooks.js";
 import { DependencyBootstrapConfigurationError, describeDependencySyncDecision, installWorktreeDependencies, LOCKFILE_CANDIDATES} from "./merge-dependency-sync.js";
+/*
+FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+The cheap tip-advance rebuild discriminator. Content-overlap decision only; the git re-application and
+the patch-id fidelity proof stay in this file because they owe the episode's credit rules.
+*/
+import { decideCheapRebuild, deltaTouchesDependencyFiles, readChangedFiles } from "./tip-advance-cheap-rebuild.js";
 import { activeSessionRegistry } from "../agents/active-session-registry.js";
 import { MergeGateRevokedError } from "./merger-errors.js";
 import { cleanupLandedTaskWorktree, cleanupLandedWorkspaceTaskWorktrees } from "./post-landing-worktree-cleanup.js";
@@ -1509,6 +1515,30 @@ export async function landOneRepo(
   let advanceRetries = 0;
   // Structured reconciliation state is read by mergeAndReview; task logs are not a fallback authority.
   let outstandingReviewReasons: string[] = [];
+  /*
+  FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+  The retained clean room. A tip-advance throw whose carried row names a prior pair hands this
+  iteration's clean room to the next one instead of deleting it, so the cheap rebuild resets the SAME
+  directory onto the new tip: node_modules survives (`git clean -fd` never touches ignored paths) and
+  the dependency install can be skipped when no delta touched a manifest or lockfile. The handoff is
+  ONE iteration deep and one-shot: the next iteration consumes it (or cleans a stale directory's
+  registration), and any later terminal path cleans the room like every other room — the retention
+  only ever moves the cleanup one iteration later, it never skips it.
+  */
+  let retainedCleanRoom: { mergeRoot: string; canonicalMergeRoot: string; priorTipSha: string; priorCandidateSha: string } | undefined;
+  /*
+  FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+  The leak-bounded discard of a retained room this invocation will never consume: drop its standing
+  registration first (a stale session registration on a deleted directory is a false liveness claim),
+  then clean the room best-effort. Reached from the two exits between the handoff and the consuming
+  iteration — the tip read throwing and the zero-ahead short-circuit returning.
+  */
+  const discardRetainedCleanRoom = async (retained: typeof retainedCleanRoom): Promise<void> => {
+    if (!retained) return;
+    activeSessionRegistry.unregisterPath(retained.mergeRoot);
+    activeSessionRegistry.unregisterPath(retained.canonicalMergeRoot);
+    await cleanupAiMergeWorktree({ taskId, mergeRoot: retained.mergeRoot, projectRootDir: repoRootDir, worktreeAdded: true, audit, log }).catch(() => undefined);
+  };
   while (true) {
     throwIfAborted(signal, taskId);
     /*
@@ -1520,11 +1550,15 @@ export async function landOneRepo(
     landing per hour against ~450 open cards).
     */
     const baseBurst = await acquireLandClaim("base");
+    /* Consume the handoff at the iteration head: every exit from here on owns the room explicitly. */
+    const pendingRetained = retainedCleanRoom;
+    retainedCleanRoom = undefined;
     const tipSha = await git(["rev-parse", "--verify", `refs/heads/${integrationBranch}`], repoRootDir)
       .catch(async (error: unknown) => {
         // The tip read is the only statement between acquiring and the cleanup guard below; without
         // this its throw would strand the claim until the TTL instead of releasing at once.
         await baseBurst?.release();
+        await discardRetainedCleanRoom(pendingRetained);
         throw error;
       });
 
@@ -1556,12 +1590,17 @@ export async function landOneRepo(
         target: integrationBranch,
         metadata: { taskId, tipSha, reason: "branch-truly-empty" as const },
       });
+      await discardRetainedCleanRoom(pendingRetained);
       return { outcome: "empty", tipSha, integrationBranch, dependencySyncDecision: "not-run-empty" };
     }
 
     // 1. Clean-room worktree at the integration tip.
     let mergeRoot: string | undefined;
+    let canonicalMergeRoot: string | undefined;
     let worktreeAdded = false;
+    let retainCleanRoom = false;
+    let reuseActive = false;
+    let reuseDepsSkipAllowed = false;
     const registeredMergePaths = new Set<string>();
     const registerMergeRoot = (pathToRegister: string): void => {
       if (registeredMergePaths.has(pathToRegister)) return;
@@ -1569,26 +1608,61 @@ export async function landOneRepo(
       registeredMergePaths.add(pathToRegister);
     };
     try {
-      mergeRoot = await createAiMergeScratchDir(repoRootDir, settings, `fusion-ai-merge-${taskId.toLowerCase()}-`);
-      /*
-       * FNXC:AIMerge 2026-06-14-16:36:
-       * The AI-merge clean-room directory must be created and registered inside the cleanup guard. Any terminal path or interrupt after `mkdtemp`, including active-session registration failure before `git worktree add`, must still unregister known paths and remove the `fusion-ai-merge-*` directory.
-       */
-      // Register the repo-local clean-room path as soon as it exists, before
-      // `git worktree add`, so self-healing/pre-merge sweeps cannot reap a
-      // just-created clean room in the small window before canonical registration
-      // is available.
-      registerMergeRoot(mergeRoot);
-      await git(["worktree", "add", "--detach", mergeRoot, tipSha], repoRootDir);
-      worktreeAdded = true;
-      let canonicalMergeRoot = mergeRoot;
-      try {
-        canonicalMergeRoot = realpathSync(mergeRoot);
-      } catch {
+      if (pendingRetained && existsSync(pendingRetained.mergeRoot)) {
+        /*
+        FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+        Reuse branch: reset the retained room onto the tip this iteration measured. The worktree
+        administration and the session registration already exist from the handoff iteration; the
+        registration is re-armed into THIS iteration's set so any later terminal path still unregisters
+        it. The dependency-skip eligibility is computed here from the two deltas: upstream
+        (priorTip..newTip) and the candidate's own (priorTip..priorCandidate) — an unreadable delta is
+        never a skip, it installs.
+        */
+        mergeRoot = pendingRetained.mergeRoot;
         canonicalMergeRoot = mergeRoot;
-      }
-      for (const pathToRegister of new Set([canonicalMergeRoot, mergeRoot])) {
-        registerMergeRoot(pathToRegister);
+        try {
+          canonicalMergeRoot = realpathSync(mergeRoot);
+        } catch {
+          canonicalMergeRoot = mergeRoot;
+        }
+        registerMergeRoot(mergeRoot);
+        registerMergeRoot(canonicalMergeRoot);
+        await git(["reset", "--hard", tipSha], mergeRoot);
+        await git(["clean", "-fd"], mergeRoot);
+        worktreeAdded = true;
+        reuseActive = true;
+        const upstreamDelta = await readChangedFiles(repoRootDir, pendingRetained.priorTipSha, tipSha);
+        const candidateDelta = await readChangedFiles(repoRootDir, pendingRetained.priorTipSha, pendingRetained.priorCandidateSha);
+        reuseDepsSkipAllowed = upstreamDelta !== null
+          && !deltaTouchesDependencyFiles(upstreamDelta)
+          && (candidateDelta === null || !deltaTouchesDependencyFiles(candidateDelta));
+      } else {
+        if (pendingRetained) {
+          /* The retained directory is gone (host cleanup, tmpfs): drop its standing registration and
+             clean best-effort, then build fresh. */
+          await discardRetainedCleanRoom(pendingRetained);
+        }
+        mergeRoot = await createAiMergeScratchDir(repoRootDir, settings, `fusion-ai-merge-${taskId.toLowerCase()}-`);
+        /*
+         * FNXC:AIMerge 2026-06-14-16:36:
+         * The AI-merge clean-room directory must be created and registered inside the cleanup guard. Any terminal path or interrupt after `mkdtemp`, including active-session registration failure before `git worktree add`, must still unregister known paths and remove the `fusion-ai-merge-*` directory.
+         */
+        // Register the repo-local clean-room path as soon as it exists, before
+        // `git worktree add`, so self-healing/pre-merge sweeps cannot reap a
+        // just-created clean room in the small window before canonical registration
+        // is available.
+        registerMergeRoot(mergeRoot);
+        await git(["worktree", "add", "--detach", mergeRoot, tipSha], repoRootDir);
+        worktreeAdded = true;
+        canonicalMergeRoot = mergeRoot;
+        try {
+          canonicalMergeRoot = realpathSync(mergeRoot);
+        } catch {
+          canonicalMergeRoot = mergeRoot;
+        }
+        for (const pathToRegister of new Set([canonicalMergeRoot, mergeRoot])) {
+          registerMergeRoot(pathToRegister);
+        }
       }
       /*
       FNXC:MergeSingleFlight 2026-11-21-18:05 (RUFU-1148 Step 2):
@@ -1598,7 +1672,7 @@ export async function landOneRepo(
       shape the operator rejected: it converts agent latency into landing throughput.
       */
       await baseBurst?.release();
-      await audit.git({ type: "merge:ai-clean-room", target: integrationBranch, metadata: { taskId, tipSha, mergeRoot } });
+      await audit.git({ type: "merge:ai-clean-room", target: integrationBranch, metadata: { taskId, tipSha, mergeRoot, ...(reuseActive ? { reused: true } : {}) } });
       await log(`AI merge: merging ${branch} into ${integrationBranch} (clean room at ${short(tipSha)})${advanceRetries ? ` — retry ${advanceRetries} after concurrent advance` : ""}`);
 
       /*
@@ -1661,7 +1735,22 @@ export async function landOneRepo(
           }
         }
       }
-      if (noCommitsDepsSkipAllowed) {
+      if (reuseActive && reuseDepsSkipAllowed) {
+        /*
+        FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+        The lockfile-gated dependency skip. The retained room's node_modules was installed for the
+        tree this episode last built; it stays valid only when NEITHER delta touched a manifest or a
+        lockfile (the reuse branch computed that from both deltas, and an unreadable delta installs).
+        The skip is a named decision on the existing `merge:ai-deps-sync` row — never silent.
+        */
+        dependencySyncDecision = "skipped-reused-cleanroom";
+        await audit.git({
+          type: "merge:ai-deps-sync",
+          target: integrationBranch,
+          metadata: { taskId, tipSha, mergeRoot: canonicalMergeRoot, skipped: true, skipReason: "reused-cleanroom-lockfile-untouched" },
+        });
+        await log("AI merge: skipping dependency sync — retained clean room from a cheap tip-advance rebuild; neither the upstream delta nor the re-applied candidate touched a manifest or lockfile");
+      } else if (noCommitsDepsSkipAllowed) {
         dependencySyncDecision = "skipped-no-commits";
         await log(`AI merge: skipping dependency sync — no-commits task (no code changes expected)`);
       } else {
@@ -1742,7 +1831,28 @@ export async function landOneRepo(
           written, so this arm only rebuilds the clean room on the tip the loop head re-reads. It
           writes NO state patch and consumes no retry race. `MAX_CONCURRENT_ADVANCE_RETRIES` below
           stays a separate bound for the different cause that is losing the landing compare-and-set.
+
+          FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+          When the carried row names a prior pair, this iteration's clean room is handed to the next
+          one (the flag makes the finally below skip its cleanup) so the cheap rebuild resets the same
+          directory — node_modules included — instead of paying mkdtemp + worktree add + install again.
+          The handoff is decided here because this is the only place that knows BOTH the room and the
+          carried row; the overlap decision itself stays downstream in mergeAndReview, where the
+          content reads belong.
           */
+          if (mergeRoot) {
+            const carriedRow = await store.getTask(taskId).catch(() => undefined);
+            const carriedState = carriedRow?.aiMergeReviewReconciliation;
+            if (carriedState?.tipAdvancePriorTipSha !== undefined && carriedState?.tipAdvancePriorCandidateSha !== undefined) {
+              retainCleanRoom = true;
+              retainedCleanRoom = {
+                mergeRoot,
+                canonicalMergeRoot: canonicalMergeRoot ?? mergeRoot,
+                priorTipSha: carriedState.tipAdvancePriorTipSha,
+                priorCandidateSha: carriedState.tipAdvancePriorCandidateSha,
+              };
+            }
+          }
           continue;
         }
         if (error instanceof AiMergeReviewReconciliationInvalidatedError) {
@@ -1888,11 +1998,22 @@ export async function landOneRepo(
       // early return, or a `continue` before the candidate base was fixed), so a failed pass never
       // leaves its claim standing for the next card to wait out.
       await baseBurst?.release();
-      for (const registeredPath of registeredMergePaths) {
-        activeSessionRegistry.unregisterPath(registeredPath);
-      }
-      if (mergeRoot) {
-        await cleanupAiMergeWorktree({ taskId, mergeRoot, projectRootDir: repoRootDir, worktreeAdded, audit, log });
+      if (retainCleanRoom && mergeRoot) {
+        /*
+        FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+        The handoff: this iteration's room survives for the next one. Its registration stays armed
+        (the next iteration re-arms it into its own set) and its directory stays on disk. Every path
+        AFTER the handoff still cleans it up — a retained room that is never consumed is cleaned by
+        the consuming iteration, and one lost to a dead process is pruned by the existing
+        `fusion-ai-merge-*` sweeps. Retention moves the cleanup one iteration later; it never skips it.
+        */
+      } else {
+        for (const registeredPath of registeredMergePaths) {
+          activeSessionRegistry.unregisterPath(registeredPath);
+        }
+        if (mergeRoot) {
+          await cleanupAiMergeWorktree({ taskId, mergeRoot, projectRootDir: repoRootDir, worktreeAdded, audit, log });
+        }
       }
     }
   }
@@ -5058,6 +5179,18 @@ async function mergeAndReview(input: {
     liveTipSha: string,
   ): Promise<{ kind: "carried"; state: NonNullable<Task["aiMergeReviewReconciliation"]>; priorTipSha: string; rebuildCount: number } | { kind: "exhausted"; priorTipSha: string; rebuildCount: number } | { kind: "orphan-writer" }> => {
     const priorTipSha = rowState.integrationTipSha;
+    /*
+    FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+    The durable prior-pair the cheap rebuild re-applies. It names the LAST BUILT candidate: when this
+    carry runs beside a candidate, the pair is (the tip that candidate was built on, that candidate);
+    when it runs without one, the previous pair is retained verbatim because no rebuild happened since
+    and the pair must keep naming the base the surviving candidate was built on. A row with no pair at
+    all (legacy, or no candidate ever built) stays pairless and takes the full rebuild.
+    */
+    const carriedPriorCandidate = rowState.candidateSha ?? rowState.tipAdvancePriorCandidateSha;
+    const carriedPriorTip = rowState.candidateSha !== undefined
+      ? rowState.integrationTipSha
+      : carriedPriorCandidate !== undefined ? rowState.tipAdvancePriorTipSha : undefined;
     const nowMs = Date.now();
     const windowStartMs = rowState.tipAdvanceFirstAt ? Date.parse(rowState.tipAdvanceFirstAt) : Number.NaN;
     const withinWindow = Number.isFinite(windowStartMs) && nowMs - windowStartMs <= TIP_ADVANCE_REBUILD_WINDOW_MS;
@@ -5071,6 +5204,8 @@ async function mergeAndReview(input: {
       invalidAcknowledgementCandidateSha: undefined,
       tipAdvanceRebuilds: rebuildCount,
       tipAdvanceFirstAt: firstAt,
+      tipAdvancePriorTipSha: carriedPriorCandidate !== undefined ? carriedPriorTip : undefined,
+      tipAdvancePriorCandidateSha: carriedPriorCandidate,
     };
     let accepted = false;
     try {
@@ -5220,6 +5355,111 @@ async function mergeAndReview(input: {
     if (verdict.kind === "tip-advanced") throw new AiMergeIntegrationTipAdvancedError(verdict.priorTipSha, verdict.liveTipSha, verdict.rebuildCount);
     if (verdict.kind === "invalidated") return await invalidateEpisode(state!);
   };
+  /*
+  FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+  The cheap tip-advance rebuild. The carry dropped the candidate so the next pass would rebuild it on
+  the new base — through the merge agent, which is the 30-50 min cost RUFU-516 measured per rebuild
+  (4 rebuilds in one episode). When the durable prior-pair names a candidate and the upstream delta
+  (priorTip..liveTip) touches NONE of the candidate's files, the reviewed content cannot have been
+  semantically affected, and git alone can replay it: cherry-pick the candidate's range onto the new
+  tip, and the patch-id fidelity check below proves the replay is the very content the credit was
+  earned for before any approval rides along.
+
+  Every refusal is the FULL rebuild, named: an unreadable probe, a non-empty overlap, a replay
+  conflict, an empty replay, or an unfaithful patch. A silent skip is forbidden — each decision writes
+  one `merge:ai-cheap-rebuild` row and the accepted replay writes one History sentence.
+
+  The ceiling is NOT relaxed for the cheap path: `carryEpisodeAcrossTipAdvance` increments
+  `tipAdvanceRebuilds` unchanged, so cheap rebuilds count toward MAX_TIP_ADVANCE_REBUILDS like any
+  other. The ceiling bounds a card waiting in a moving trunk's merge window; a cheap pass is still a
+  pass that waited, and a discount there would let one burst of a fast trunk churn the window forever.
+  */
+  const recordCheapRebuildDecision = async (outcome: "reapplied" | "full-rebuild", reason: string, overlapFileCount?: number): Promise<void> => {
+    void emitBoundedRunAudit(store, {
+      taskId,
+      agentId: "merger",
+      runId: `merge-${taskId}`,
+      domain: "git",
+      mutationType: "merge:ai-cheap-rebuild",
+      target: integrationBranch,
+      metadata: {
+        taskId,
+        priorTipSha: state!.tipAdvancePriorTipSha,
+        liveTipSha: tipSha,
+        rebuildCount: state!.tipAdvanceRebuilds ?? 0,
+        reason,
+        outcome,
+        ...(overlapFileCount !== undefined ? { overlapFileCount } : {}),
+      },
+    }, { log: aiMergeLog });
+  };
+  const recordCheapRebuildHistory = async (): Promise<void> => {
+    const action = `Cheap tip-advance rebuild: the upstream delta touched none of the candidate's files — the reviewed candidate was re-applied with git and the full merge-agent rebuild was skipped (rebuild ${String(state!.tipAdvanceRebuilds ?? 0)}/${String(MAX_TIP_ADVANCE_REBUILDS)}).`;
+    const onceStore = store as unknown as {
+      logEntryOnce?: (id: string, input: { action: string; outcome?: string; dedupeKey: string; windowMs: number }) => Promise<boolean>;
+    };
+    if (typeof onceStore.logEntryOnce === "function") {
+      await onceStore.logEntryOnce(taskId, {
+        action,
+        outcome: "AiMergeCheapRebuild",
+        dedupeKey: `ai-tip-advance-cheap-rebuild:${tipSha}:${String(state!.tipAdvanceRebuilds ?? 0)}`,
+        windowMs: TIP_ADVANCE_REBUILD_WINDOW_MS,
+      }).catch(() => undefined);
+      return;
+    }
+    await store.logEntry(taskId, action, "AiMergeCheapRebuild").catch(() => undefined);
+  };
+  const attemptCheapTipAdvanceReapply = async (): Promise<{ kind: "reapplied"; candidateSha: string } | { kind: "full-rebuild"; reason: string }> => {
+    const priorTipSha = state!.tipAdvancePriorTipSha!;
+    const priorCandidateSha = state!.tipAdvancePriorCandidateSha!;
+    const upstreamFiles = await readChangedFiles(mergeRoot, priorTipSha, tipSha);
+    const candidateFiles = await readChangedFiles(mergeRoot, priorTipSha, priorCandidateSha);
+    const decision = decideCheapRebuild({ priorTipSha, priorCandidateSha, upstreamFiles, candidateFiles });
+    if (decision.kind !== "cheap") {
+      await recordCheapRebuildDecision("full-rebuild", decision.reason, decision.overlapFileCount);
+      await log(`AI merge: tip-advance cheap rebuild declined (${decision.reason}) — full rebuild through the merge agent`);
+      return { kind: "full-rebuild", reason: decision.reason };
+    }
+    try {
+      await git(["cherry-pick", `${priorTipSha}..${priorCandidateSha}`], mergeRoot);
+    } catch (error) {
+      /* Leave the room on the new tip for the full path below: a half-applied cherry-pick is not a state
+         any later step may read. */
+      await git(["cherry-pick", "--abort"], mergeRoot).catch(() => undefined);
+      await git(["reset", "--hard", tipSha], mergeRoot).catch(() => undefined);
+      await git(["clean", "-fd"], mergeRoot).catch(() => undefined);
+      await recordCheapRebuildDecision("full-rebuild", "replay-conflict");
+      await log(`AI merge: cheap re-application hit a conflict (${getErrorMessage(error)}) — full rebuild through the merge agent`);
+      return { kind: "full-rebuild", reason: "replay-conflict" };
+    }
+    const reappliedSha = await git(["rev-parse", "HEAD"], mergeRoot);
+    if (reappliedSha === tipSha) {
+      /* The upstream already carries this content (or the replay produced nothing): the merge agent's
+         verdict on that shape is the authority, never a silent empty squash. */
+      await recordCheapRebuildDecision("full-rebuild", "replay-empty");
+      return { kind: "full-rebuild", reason: "replay-empty" };
+    }
+    /*
+    Credit stays patch-id authoritative: the replay is accepted beside earned credit ONLY when its
+    aggregated patch is the very content the reviewer approved. With no credit there is nothing to
+    carry, the review gate below still runs, and no measurement is owed.
+    */
+    const creditExists = state!.consecutiveCleanApprovals > 0 && state!.approvedPatchId !== undefined;
+    if (creditExists) {
+      const fidelityPatchId = await stablePatchIdBetween(mergeRoot, tipSha, reappliedSha);
+      if (fidelityPatchId !== state!.approvedPatchId) {
+        await git(["reset", "--hard", tipSha], mergeRoot); await git(["clean", "-fd"], mergeRoot);
+        const reason = fidelityPatchId === undefined ? "fidelity-unmeasurable" : "patch-id-mismatch";
+        await recordCheapRebuildDecision("full-rebuild", reason);
+        await log(`AI merge: the cheap replay is not the approved patch (${reason}) — full rebuild through the merge agent`);
+        return { kind: "full-rebuild", reason };
+      }
+    }
+    await recordCheapRebuildDecision("reapplied", "overlap-empty", decision.overlapFileCount);
+    await log(`AI merge: cheap tip-advance rebuild — re-applied the reviewed candidate ${short(priorCandidateSha)} onto ${short(tipSha)} (upstream overlap empty${creditExists ? "; approval credit carried by patch-id identity" : ""})`);
+    await recordCheapRebuildHistory();
+    return { kind: "reapplied", candidateSha: reappliedSha };
+  };
   while (true) {
     throwIfAborted(signal, taskId);
     const actionable = state.findings.filter((finding) => finding.disposition === "still-present");
@@ -5232,9 +5472,26 @@ async function mergeAndReview(input: {
         await setStatus("merging");
         await log(`AI merge: corrective re-merge (pass ${state.correctivePasses}/${maxPasses}) addressing findings: ${actionable.map((finding) => finding.text).join("; ")}`);
       }
-      const task = await store.getTask(taskId);
-      await mergeAgent(mergeRoot, buildMergePrompt({ taskId, branch, integrationBranch, tipSha, taskTitle, includeTaskId, trailers, correctiveReasons: actionable.map((finding) => `[${finding.id}] ${finding.text}`), userComments: selectUserCommentsForAgentContext(task) }));
-      let candidateSha = await git(["rev-parse", "HEAD"], mergeRoot);
+      /*
+      FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+      The rebuild after a carried advance may be a git-level re-application instead of a merge-agent
+      pass. The discriminator, the fidelity proof, and every refusal are inside
+      attemptCheapTipAdvanceReapply; a "full-rebuild" answer falls through to today's merge-agent path
+      byte-for-byte, so the cheap path can only ever REMOVE work, never reroute it.
+      */
+      let candidateSha: string;
+      let cheapReappliedSha: string | undefined;
+      if (rebuildAfterCarriedAdvance && state.tipAdvancePriorTipSha !== undefined && state.tipAdvancePriorCandidateSha !== undefined) {
+        const reapply = await attemptCheapTipAdvanceReapply();
+        if (reapply.kind === "reapplied") cheapReappliedSha = reapply.candidateSha;
+      }
+      if (cheapReappliedSha !== undefined) {
+        candidateSha = cheapReappliedSha;
+      } else {
+        const task = await store.getTask(taskId);
+        await mergeAgent(mergeRoot, buildMergePrompt({ taskId, branch, integrationBranch, tipSha, taskTitle, includeTaskId, trailers, correctiveReasons: actionable.map((finding) => `[${finding.id}] ${finding.text}`), userComments: selectUserCommentsForAgentContext(task) }));
+        candidateSha = await git(["rev-parse", "HEAD"], mergeRoot);
+      }
       if (candidateSha === tipSha && state.findings.length === 0) return { squashSha: null, priorReasons: [] };
       if (candidateSha !== tipSha) { await ensureCommitTaskMetadata(mergeRoot, taskId, includeTaskId, trailers); candidateSha = await git(["rev-parse", "HEAD"], mergeRoot); }
       /*

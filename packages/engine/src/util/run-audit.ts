@@ -354,6 +354,34 @@ export type GitMutationType =
    * diagnostic, not a delivery-pipeline stage.
    */
   | "merge:ai-tip-advance-rebuild"
+  /**
+   * Metadata shape:
+   * ```ts
+   * {
+   *   taskId: string;
+   *   priorTipSha?: string;
+   *   liveTipSha: string;
+   *   rebuildCount: number;
+   *   reason: "overlap-empty" | "overlap-nonempty" | "upstream-unreadable" | "candidate-unreadable"
+   *     | "missing-prior-pair" | "replay-conflict" | "replay-empty" | "patch-id-mismatch"
+   *     | "fidelity-unmeasurable";
+   *   outcome: "reapplied" | "full-rebuild";
+   *   overlapFileCount?: number;
+   * }
+   * ```
+   *
+   * FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+   * One row per cheap tip-advance rebuild DECISION. The sibling `merge:ai-tip-advance-rebuild` row
+   * counts the rebuild; this row names what the rebuild COST: `reapplied` is a git-level re-application
+   * that skipped the merge-agent pass (the full pipeline's price), `full-rebuild` is the named refusal
+   * that paid it. A silent skip is forbidden by the card's contract, so every attempt — granted or
+   * refused — lands here, and the granted outcome additionally writes one History sentence on the card.
+   * ids/counts/fixed enums only: the tip SHAs are content-addressed identifiers, file NAMES never enter
+   * the row (only the bounded overlap count), and no diff, path, or conflict prose is representable.
+   * Like its sibling this member is deliberately outside the curated `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`
+   * catalogue and is documented as prose in `docs/run-audit.md`.
+   */
+  | "merge:ai-cheap-rebuild"
   | "merge:ai-review-blocked"
   | "merge:ai-review-landed-with-concerns"
   | "merge:ai-local-sync"

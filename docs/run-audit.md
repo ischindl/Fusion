@@ -2389,6 +2389,46 @@ also outside the AGENTS.md Run Audit list, since that list enumerates catalogue 
 through the FN-9175 bounded seam (`emitBoundedRunAudit`), so an absent, throwing, rejecting, or hanging sink
 cannot alter, delay, or fail the merge it is reporting on.
 
+### The rebuild that stopped being expensive (RUFU-1403)
+
+`merge:ai-cheap-rebuild` records one cheap tip-advance rebuild **decision**: what the rebuild the sibling
+row counted actually cost. The carry (RUFU-1100) made a moving trunk stop discarding the episode; it did
+not make the rebuild cheap — measured on RUFU-516 (2026-12-08), one episode spent four rebuilds of ~30-50
+min each, every one a full clean-room pipeline (dependency install, merge-agent pass, whole gate suite,
+whole post-squash audit) even though the upstream delta touched none of the candidate's files in most of
+them. The fix keeps the durable prior-pair (`tipAdvancePriorTipSha` + `tipAdvancePriorCandidateSha`) beside
+the dropped candidate, and when the overlap between the upstream delta (`priorTip..liveTip`) and the
+candidate's own changed files (`priorTip..priorCandidate`) is empty, re-applies the candidate with git
+(cherry-pick of the candidate's range) instead of paying the merge agent. Approval credit stays
+patch-id authoritative: the replay is accepted beside earned credit only when its aggregated patch-id is
+the content the reviewer approved; every refusal — unreadable probe, non-empty overlap, replay conflict,
+empty replay, unfaithful patch — is the full rebuild, named.
+
+Metadata is `{ taskId, priorTipSha?, liveTipSha, rebuildCount, reason, outcome, overlapFileCount? }`:
+
+- `reason` is the closed set `overlap-empty` / `overlap-nonempty` / `upstream-unreadable` /
+  `candidate-unreadable` / `missing-prior-pair` / `replay-conflict` / `replay-empty` /
+  `patch-id-mismatch` / `fidelity-unmeasurable`; `outcome` is `reapplied` (the git re-application ran and
+  the merge-agent pass was skipped) or `full-rebuild` (the price was paid, with the named refusal).
+  The two are never independent: `reapplied` only ever rides `overlap-empty`.
+- The discriminator is CONTENT — a file-overlap intersection — never ancestry and never tree equality
+  (the rejected classes of RUFU-598/RUFU-656). Every unreadable read answers `full-rebuild`; a probe
+  that could not answer is the same shape as an overlap.
+- `reapplied` additionally writes one deduped History sentence on the card (once-seam key
+  `ai-tip-advance-cheap-rebuild:<liveTipSha>:<rebuildCount>`), because a skip the operator cannot read on
+  the card is the silent skip this family forbids.
+
+The dependency-install skip rides the EXISTING `merge:ai-deps-sync` row (`skipped: true`,
+`skipReason: "reused-cleanroom-lockfile-untouched"`): the handoff lets the next iteration reset the same
+clean room onto the new tip (node_modules survives `git clean -fd`), and the install is skipped only when
+neither the upstream delta nor the re-applied candidate touched a manifest or lockfile. The ceiling is NOT
+relaxed for the cheap path — `tipAdvanceRebuilds` increments unchanged, so cheap rebuilds count toward
+`MAX_TIP_ADVANCE_REBUILDS` like any other: the ceiling bounds a card waiting in a moving trunk's merge
+window, and a discount there would let one burst churn the window forever.
+
+This member is also outside the curated catalogue, for the same reason as its sibling: it is a
+merge-window cost diagnostic, not a delivery-pipeline stage. Emission is the FN-9175 bounded seam.
+
 ### The ceiling the episode's own clock retires (RUFU-1374)
 
 `task:reconcile-tip-advance-exhaustion-park` and its `-no-action` companion record the owner sweep the

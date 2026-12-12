@@ -484,6 +484,12 @@ describe("runAiMerge", () => {
     actually takes unexercised. This case injects the seam and asserts BOTH halves of its contract: the
     dedupe key is the accepted rebuild itself (tip SHA + counter), which is what makes a re-dispatch
     unable to announce the same drift twice, and the `logEntry` fallback is not reached when the seam exists.
+
+    FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+    An accepted rebuild whose upstream delta missed the candidate's files now writes a SECOND History
+    sentence through the same seam — the named skip decision ("the cheap re-application ran"). The
+    rebuild sentence and the cheap-rebuild sentence are different facts about the same rebuild, so the
+    assertion reads the seam's calls by their outcome instead of counting them blindly.
     */
     it("writes the rebuild History line once per accepted rebuild through the once-seam when the store has it", async () => {
       const { dir } = initRepoWithBranch({ branch: "fusion/fn-1" });
@@ -510,14 +516,21 @@ describe("runAiMerge", () => {
       });
 
       expect(result.merged).toBe(true);
-      expect(once).toHaveBeenCalledTimes(1);
-      expect(once).toHaveBeenCalledWith("FN-1", expect.objectContaining({
+      const rebuildNotices = once.mock.calls.filter(([, input]) => (input as { outcome?: string }).outcome === "AiMergeTipAdvance");
+      const cheapNotices = once.mock.calls.filter(([, input]) => (input as { outcome?: string }).outcome === "AiMergeCheapRebuild");
+      expect(rebuildNotices).toHaveLength(1);
+      expect(rebuildNotices[0][1]).toEqual(expect.objectContaining({
         dedupeKey: `ai-tip-advance-rebuild:${advancedTip}:1`,
-        outcome: "AiMergeTipAdvance",
       }));
-      // The seam answered, so the append-only fallback must stay silent for the History line. (The engine's
+      // The cheap path ran (the foreign landing touched none of the candidate's files), so the named
+      // skip decision is on the card too — a skip the operator cannot read is the silent skip this
+      // family forbids.
+      expect(cheapNotices).toHaveLength(1);
+      expect((cheapNotices[0][1] as { dedupeKey: string }).dedupeKey).toBe(`ai-tip-advance-cheap-rebuild:${advancedTip}:1`);
+      // The seam answered, so the append-only fallback must stay silent for the History lines. (The engine's
       // own merge-log sentence is a different string and is asserted by the sibling case.)
       expect(logs.filter((line) => /Integration branch advanced while this card/.test(line))).toHaveLength(0);
+      expect(logs.filter((line) => /Cheap tip-advance rebuild/.test(line))).toHaveLength(0);
     });
 
     /*
@@ -745,6 +758,99 @@ describe("runAiMerge", () => {
       expect(rebuilt!.approvedPatchId).toBeUndefined();
       // Two clean approvals were therefore needed; one would mean the unreviewed patch was credited.
       expect(reviewAgent).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  /*
+  FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+  Symptom Verification RUFU-1403 — the COST half of the tip-advance class. The carry (RUFU-1100) made
+  the trunk stop DISCARDING the episode; it did not make the rebuild cheap: measured on RUFU-516, one
+  episode spent 4 rebuilds × ~30-50 min, every one a full clean-room pipeline (dependency install,
+  merge-agent pass, whole gate suite, whole post-squash audit), although the upstream delta touched
+  none of the candidate's files in most of them. These two cases pin both sides of the discriminator
+  at pipeline level: an empty overlap re-applies with git and skips the merge-agent pass (and the
+  dependency install when no delta touched a manifest), a non-empty overlap pays the full price.
+  */
+  describe("Symptom Verification RUFU-1403 - the rebuild after a tip advance is cheap when the upstream missed the candidate's files", () => {
+    it("re-applies the reviewed candidate with git and lands without a second merge-agent pass", async () => {
+      const { dir } = initRepoWithBranch({ branch: "fusion/fn-1" });
+      const { store, logs } = makeStore(dir);
+      const mergeAgent = realMergeAgent("fusion/fn-1");
+      let advanced = false;
+      const reviewAgent = vi.fn(async () => {
+        if (!advanced) {
+          advanced = true;
+          // A foreign landing on a file the candidate does not touch: the overlap stays empty.
+          writeFileSync(join(dir, "other-card.txt"), "landed by someone else\n");
+          git(dir, "add other-card.txt");
+          git(dir, "commit -q -m 'main: another card lands'");
+        }
+        return "REVIEW_VERDICT: approve";
+      });
+
+      const result = await runAiMerge(store, dir, "FN-1", { manual: true }, { mergeAgent, reviewAgent });
+
+      expect(result.merged).toBe(true);
+      // Both contributions survive, and the merge agent ran EXACTLY ONCE: the rebuild after the
+      // advance was a git-level re-application, not a second LLM merge pass.
+      expect(git(dir, "show main:feature.txt")).toContain("feature work");
+      expect(git(dir, "show main:other-card.txt")).toContain("landed by someone else");
+      expect(mergeAgent).toHaveBeenCalledOnce();
+      // The review gate is untouched: the re-applied candidate is still reviewed (confirmation pass).
+      expect(reviewAgent).toHaveBeenCalledTimes(2);
+      // The rebuild family row is unchanged: one accepted rebuild, still counted.
+      const rebuildRows = store.recordRunAuditEvent.mock.calls
+        .map(([event]) => event as { mutationType?: string; metadata?: Record<string, unknown> })
+        .filter((event) => event.mutationType === "merge:ai-tip-advance-rebuild");
+      expect(rebuildRows).toHaveLength(1);
+      // The cost decision is its own row, ids/counts/fixed enums only — the closed key set is asserted
+      // so a path, a diff, or a file NAME can never ride along.
+      const cheapRows = store.recordRunAuditEvent.mock.calls
+        .map(([event]) => event as { mutationType?: string; metadata?: Record<string, unknown> })
+        .filter((event) => event.mutationType === "merge:ai-cheap-rebuild");
+      expect(cheapRows).toHaveLength(1);
+      expect(cheapRows[0].metadata).toMatchObject({ outcome: "reapplied", reason: "overlap-empty", rebuildCount: 1, overlapFileCount: 0 });
+      expect(Object.keys(cheapRows[0].metadata!).sort()).toEqual(["liveTipSha", "outcome", "overlapFileCount", "priorTipSha", "reason", "rebuildCount", "taskId"]);
+      // The retained clean room is visible on the row that names it.
+      const cleanRoomRows = store.recordRunAuditEvent.mock.calls
+        .map(([event]) => event as { mutationType?: string; metadata?: Record<string, unknown> })
+        .filter((event) => event.mutationType === "merge:ai-clean-room");
+      expect(cleanRoomRows.some((row) => row.metadata?.reused === true)).toBe(true);
+      // The dependency install was skipped by the lockfile gate, as a named decision.
+      const depsRows = store.recordRunAuditEvent.mock.calls
+        .map(([event]) => event as { mutationType?: string; metadata?: Record<string, unknown> })
+        .filter((event) => event.mutationType === "merge:ai-deps-sync");
+      expect(depsRows.some((row) => row.metadata?.skipped === true && row.metadata?.skipReason === "reused-cleanroom-lockfile-untouched")).toBe(true);
+      // The card reads the skip without querying the audit store.
+      expect(logs.filter((line) => /Cheap tip-advance rebuild/.test(line))).toHaveLength(1);
+    });
+
+    it("pays the full rebuild when the upstream delta touches the candidate's files", async () => {
+      const { dir } = initRepoWithBranch({ branch: "fusion/fn-1" });
+      const { store } = makeStore(dir);
+      const mergeAgent = realMergeAgent("fusion/fn-1");
+      let advanced = false;
+      const reviewAgent = vi.fn(async () => {
+        if (!advanced) {
+          advanced = true;
+          // The foreign landing touches the SAME file the candidate modifies: overlap is non-empty.
+          writeFileSync(join(dir, "feature.txt"), "feature work\nlanded by someone else too\n");
+          git(dir, "add feature.txt");
+          git(dir, "commit -q -m 'main: touches the candidate file'");
+        }
+        return "REVIEW_VERDICT: approve";
+      });
+
+      const result = await runAiMerge(store, dir, "FN-1", { manual: true }, { mergeAgent, reviewAgent });
+
+      expect(result.merged).toBe(true);
+      // The merge agent ran again: the cheap path refused, and the full pipeline is the contract.
+      expect(mergeAgent).toHaveBeenCalledTimes(2);
+      const cheapRows = store.recordRunAuditEvent.mock.calls
+        .map(([event]) => event as { mutationType?: string; metadata?: Record<string, unknown> })
+        .filter((event) => event.mutationType === "merge:ai-cheap-rebuild");
+      expect(cheapRows).toHaveLength(1);
+      expect(cheapRows[0].metadata).toMatchObject({ outcome: "full-rebuild", reason: "overlap-nonempty", overlapFileCount: 1 });
     });
   });
 

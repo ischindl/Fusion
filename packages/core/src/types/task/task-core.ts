@@ -2423,6 +2423,20 @@ export interface AiMergeReviewReconciliation {
   tipAdvanceRebuilds?: number;
   tipAdvanceFirstAt?: string;
   approvedPatchId?: string;
+  /*
+  FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
+  The durable prior-pair the cheap tip-advance rebuild re-applies. The carry deliberately drops
+  `candidateSha`, which left the rebuilt candidate's CONTENT reachable only through the merge agent's
+  next LLM pass — the 30-50 min cost RUFU-516 measured per rebuild. These two fields keep the dropped
+  candidate and the tip it was built ON, so the next pass can prove from file overlap that the upstream
+  delta could not have touched it and re-apply it with git instead. They name the LAST BUILT candidate:
+  when the carry runs without one (candidateSha absent), the previous pair is retained verbatim, because
+  no rebuild happened since and the pair must keep naming the base the surviving candidate was built on.
+  A legacy row without these fields answers "no pair" and takes the full rebuild — the cheap path is
+  additive, never inferred.
+  */
+  tipAdvancePriorTipSha?: string;
+  tipAdvancePriorCandidateSha?: string;
 }
 
 export interface FileScopeLeaseReleaseReceipt {
