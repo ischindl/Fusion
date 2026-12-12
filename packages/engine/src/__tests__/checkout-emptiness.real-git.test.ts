@@ -10,7 +10,7 @@ string pass every assertion while production reported `unknown` forever.
 */
 // Real-git wallclock under parallel CI load; do not lower per-test timeouts without re-measuring.
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { exec, spawnSync } from "node:child_process";
@@ -479,5 +479,65 @@ describeIfGit("checkout-emptiness proof — RUFU-231 trusted identity chain", ()
     const { repoDir, baseSha, worktreePath } = await setupDivergedOrigin("RUFU-231B", { ownCommit: true });
     const proof = await proverFor(repoDir).proveTask(holder("RUFU-231B", worktreePath, baseSha));
     expect(proof.get("")).toBe("occupied");
+  }, 30_000);
+});
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-07:08 (RUFU-753):
+Real-git counterparts of the disposability proof: the unit suite injects the git runner, so these
+two cases prove the SAME verdicts come out of a real repository - the clean-and-ahead shape (the
+unmerged review card's state) and the operator's generated-ignored-directory shape.
+*/
+describeIfGit("checkout disposability proof - real git (RUFU-753 counterparts)", () => {
+  it("a clean branch one commit ahead proves occupied for emptiness and disposable-clean for disposal", async () => {
+    const { repoDir, baseSha } = await setupRepo();
+    const worktreePath = path.join(repoDir, "wt", "rufu-753-ahead");
+    await mkdir(path.join(repoDir, "wt"), { recursive: true });
+    await run(`git worktree add ${JSON.stringify(worktreePath)} -b fusion/rufu-753-ahead main`, repoDir);
+    await writeFile(path.join(worktreePath, "own.txt"), "own work\n", "utf-8");
+    await run("git add own.txt && git commit -m 'feat(RUFU-753): own work'", worktreePath);
+
+    // Emptiness: occupied - the branch is ahead, so the retained checkout keeps holding its slot.
+    const emptiness = await proverFor(repoDir).proveTask(holder("RUFU-753-AHEAD", worktreePath, baseSha));
+    expect(emptiness.get("")).toBe("occupied");
+
+    // Disposal: the tree holds nothing but committed content and the branch resolves, so the
+    // directory is redundant - removable without losing a single authored byte.
+    const disposability = await proverFor(repoDir).proveDisposabilityTask(holder("RUFU-753-AHEAD", worktreePath, baseSha));
+    expect(disposability.get("")).toEqual({
+      key: "",
+      path: worktreePath,
+      disposable: true,
+      contentClass: "clean",
+    });
+  }, 30_000);
+
+  it("the operator fixture shape proves disposable durable-ignored, and a dead branch refuses", async () => {
+    const { repoDir, baseSha } = await setupRepo();
+    const worktreePath = path.join(repoDir, "wt", "rufu-753-bundle");
+    await mkdir(path.join(repoDir, "wt"), { recursive: true });
+    await run(`git worktree add ${JSON.stringify(worktreePath)} -b fusion/rufu-753-bundle main`, repoDir);
+    await writeFile(path.join(worktreePath, ".gitignore"), ".gate-bundle/\n", "utf-8");
+    await run("git add .gitignore && git commit -m 'chore: ignore gate bundle'", worktreePath);
+    // The generated ignored directory: dot-prefixed, generated files, NOT in the regenerable
+    // allowlist - the shape REGENERABLE_IGNORED_DIR_NAMES deliberately does not admit.
+    await mkdir(path.join(worktreePath, ".gate-bundle"), { recursive: true });
+    await writeFile(path.join(worktreePath, ".gate-bundle", "bundle.js"), "// generated\n", "utf-8");
+
+    const disposability = await proverFor(repoDir).proveDisposabilityTask(holder("RUFU-753-BUNDLE", worktreePath, baseSha));
+    expect(disposability.get("")).toEqual({
+      key: "",
+      path: worktreePath,
+      disposable: true,
+      contentClass: "durable-ignored",
+    });
+
+    // The durability half is the binding one: if the branch ref does not resolve in the main
+    // repository, the ignored-only tree is NOT disposable (its ignored output may be the only
+    // place the content exists).
+    const deadBranch = await proverFor(repoDir).proveDisposabilityTask(
+      { id: "RUFU-753-DEAD", worktree: worktreePath, branch: "fusion/rufu-753-never-existed" },
+    );
+    expect(deadBranch.get("")).toEqual({ key: "", path: worktreePath, disposable: false, refusal: "branch-unresolvable" });
   }, 30_000);
 });

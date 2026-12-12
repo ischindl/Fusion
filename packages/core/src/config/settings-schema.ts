@@ -669,6 +669,14 @@ export const DEFAULT_PROJECT_SETTINGS = {
   in task worktrees while checkout-free planning continues to count only against maxConcurrent.
   */
   worktreeLimitEnabled: true,
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  Automatic release of dormant retained worktrees is ON by default. This is the release HALF of the
+  worktree-capacity invariant: cards outside WIP that retain a checkout whose content the removal door
+  can discard and whose branch ref resolves stop consuming slots. It governs the release sweep ONLY -
+  disabling it neither removes the ceiling nor the worktree gate (worktreeLimitEnabled does that).
+  */
+  dormantRetainedWorktreeReleaseEnabled: true,
   pollIntervalMs: 15000,
   heartbeatMultiplier: 1,
   autoClaimCandidatesInPrompt: 5,

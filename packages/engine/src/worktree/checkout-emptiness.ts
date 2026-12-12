@@ -23,12 +23,32 @@ Design constraints that shaped this file:
 - No polling loop and no watcher: the proof is pull-based and computed on demand by whoever classifies.
 */
 import { exec } from "node:child_process";
+import { existsSync } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
 import type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict } from "@fusion/core";
 import { inspectLaneLegLocal, REFUSAL_BY_CLASSIFICATION, type LaneLegClassification, type LaneLegLocalState } from "./lane-legs.js";
 import { recordLaneLegRefusal, type LaneLegRefusalNotice, type LaneLegRefusalStore } from "./lane-leg-refusal.js";
 import { resolveIntegrationBranch, resolveIntegrationBranchFromSettings, type IntegrationBranchSettings } from "../merge/integration-branch.js";
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The disposability proof's content half calls the REMOVAL DOOR's own classifier and its own porcelain
+invocation - never a private notion of cleanliness. This import closes a deliberate module cycle
+(checkout-emptiness <-> worktree-backend): every binding used here is a function declaration or a
+const read INSIDE a function body, never at module-evaluation time, so both directions of the cycle
+resolve cleanly under ESM live bindings. The cycle exists because the safety contract demands ONE
+classifier: a second implementation is how `assertCleanForDefensiveRemoval` ended up with seven
+call sites passing inconsistent options (RUFU-274's own note).
+*/
+import {
+  WORKTREE_REMOVAL_PORCELAIN_ARGS,
+  classifyWorktreeRemovalContent,
+  deliverableCountsFromPorcelain,
+  isRegenerableScratchDirectory,
+  FUSION_SCRATCH_REGENERABLE_CHILDREN,
+} from "./worktree-backend.js";
 /* RUFU-231: shared trusted-integration-identity chain (the same ordered identities the
    branch-conflict inspection and the sweep's foreign-tip rejection trust). */
 import { resolveTrustedIntegrationRefs } from "../execution/branch-conflicts.js";
@@ -162,6 +182,85 @@ const refusalCodeForLegState = (state: Exclude<LaneLegLocalState, "own-checkout"
 
 /** Lookup key for a task's singular {@link Task.worktree} checkout. */
 export const SINGULAR_CHECKOUT_KEY = "";
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+DISPOSABILITY is a different safety axis from EMPTY. Empty asks "is there nothing to preserve?";
+disposable asks "is everything to preserve durable in the branch ref, so only the DIRECTORY is
+redundant?". That is what lets an unmerged review card give up its worktree slot without risking a
+byte: its commits are one ahead of base (so `empty` can never answer - an unmerged review card can
+never reach the proven-empty downgrade), yet every authored commit is reachable from the branch ref
+in the main repository, and the tree holds nothing the removal door would refuse to discard.
+
+The ignored-only decision this channel exists for: in THIS repository an ignored-only tree is the
+NORMAL state of a review worktree, not an edge case - `packages/core/.gate-bundle/` (regenerated
+fresh before every gate run) and `packages/dashboard/app/locales/` (generated from the authored
+source under packages/i18n/locales/) are both git-ignored generated paths whose basenames are NOT
+in REGENERABLE_IGNORED_DIR_NAMES, and worktree-backend's WorktreeContentPreservationError comment
+records that pair already costing a card (RUFU-260) plus 14 head-of-line blocks. Leaving ignored-only
+simply protected would mean a sweep that can never release anything here, closing the freeze intact.
+The allowlist is deliberately NOT widened (that would re-classify the same directory for every other
+removal reason); the admission is a third channel with its own flag and its own closed reason set.
+*/
+
+/** What the removal door would discard, in the vocabulary the release primitive passes to the door. */
+export type CheckoutDisposalContentClass = "clean" | "regenerable" | "durable-ignored";
+
+/** Fixed refusal codes of the disposability proof. Every one of them keeps the checkout AND the slot. */
+export type CheckoutDisposalRefusalCode =
+  /** The recorded directory is gone - the missing-path sweeps own that case, not this one. */
+  | "path-absent"
+  /** The porcelain read failed; an unreadable tree is not proof of a discardable tree. */
+  | "probe-failed"
+  /** Any modified or untracked non-ignored entry: real work in progress. */
+  | "deliverable-content"
+  /** An ignored entry matches the operator-content denylist (env files, keys, credentials). */
+  | "ignored-operator-content"
+  /** The entry's branch ref is absent or does not resolve from the main repository. */
+  | "branch-unresolvable";
+
+export interface CheckoutDisposalEntryVerdict {
+  /** `""` for the singular checkout, else the workspace repo key - the same keying as the emptiness proof. */
+  key: string;
+  path: string;
+  disposable: boolean;
+  /** Present only when `disposable`: tells the release primitive which door channel to open. */
+  contentClass?: CheckoutDisposalContentClass;
+  /** Present only when NOT disposable; a fixed code, never prose. */
+  refusal?: CheckoutDisposalRefusalCode;
+}
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The operator-content denylist for ignored-only trees. FN-9233's own comment (beside
+REGENERABLE_IGNORED_DIR_NAMES) states that ignored paths outside the narrow allowlist "can contain
+operator-owned local content", so an ignored-only tree is admitted through the durability channel
+only when no ignored entry looks like operator material. Small and code-owned on purpose: an
+over-broad denylist only refuses releases (the safe direction); an under-broad one is bounded by the
+door's re-probe and by the durability requirement that every authored commit live in the branch ref.
+Visibility is what porcelain reports: with `--ignored=matching` git names the ignored DIRECTORIES,
+not their nested files, so a denied file nested inside an ignored directory is invisible here exactly
+as it is invisible to the door's own probe - and the door remains the last word at removal time.
+*/
+const OPERATOR_CONTENT_DENIED_BASENAMES = new Set([
+  ".env", ".npmrc", ".yarnrc", ".pypirc", ".netrc", ".git-credentials",
+  "credentials", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+]);
+const OPERATOR_CONTENT_DENIED_SUFFIXES = [
+  ".env", ".pem", ".key", ".p12", ".pfx", ".crt", ".cer", ".der", ".jks", ".keystore",
+];
+
+/** True when an ignored porcelain path looks like operator-owned local content (fail closed on quotes). */
+export function isOperatorContentIgnoredEntry(porcelainPath: string): boolean {
+  const cleaned = porcelainPath.replace(/\/$/, "");
+  // Quoted/unparseable paths fail closed: the door's own convention (FN-9233) refuses them too.
+  if (!cleaned || cleaned.startsWith('"')) return true;
+  const lastSegment = cleaned.split("/").at(-1) ?? "";
+  if (!lastSegment) return true;
+  if (OPERATOR_CONTENT_DENIED_BASENAMES.has(lastSegment)) return true;
+  if (lastSegment.startsWith(".env.")) return true;
+  return OPERATOR_CONTENT_DENIED_SUFFIXES.some((suffix) => lastSegment.endsWith(suffix));
+}
 
 /** The subset of a task row the prover needs; keeps the prover usable with `slim: true` rows. */
 export type CheckoutEmptinessTaskShape = {
@@ -427,6 +526,127 @@ export class CheckoutEmptinessProver {
     const workers = Array.from({ length: Math.min(this.concurrency, jobs.length) }, () => worker());
     await Promise.all(workers);
     return result;
+  }
+
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  One bounded fan-out for the disposability proof, mirroring `proveTasks` plumbing (same enumeration,
+  same worker fan-out, same base-ref resolution) with ONE deliberate difference: the disposal answer is
+  NEVER served from or written to the emptiness cache. Emptiness is a downgrade-only scheduling input;
+  disposability authorises a DIRECTORY REMOVAL, so like the `destructive` class it is a real proof on
+  every ask - a stale `disposable` must never license a removal after the tree changed underneath it.
+  */
+  async proveDisposabilityTasks(
+    tasks: readonly CheckoutEmptinessTaskShape[],
+    options: CheckoutEmptinessProveOptions = {},
+  ): Promise<ReadonlyMap<string, ReadonlyMap<string, CheckoutDisposalEntryVerdict>>> {
+    const result = new Map<string, Map<string, CheckoutDisposalEntryVerdict>>();
+    const passBaseRef = await this.baseRefForCall(options.integrationBranch);
+    type Job = { taskId: string; entry: CheckoutEmptinessEntry };
+    const jobs: Job[] = [];
+    for (const task of tasks) {
+      const taskId = task.id ?? "";
+      const perTask = new Map<string, CheckoutDisposalEntryVerdict>();
+      result.set(taskId, perTask);
+      for (const entry of checkoutEmptinessEntries(task, passBaseRef)) {
+        jobs.push({ taskId, entry });
+      }
+    }
+    if (jobs.length === 0) return result;
+
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < jobs.length) {
+        const job = jobs[cursor++];
+        const verdict = await this.proveDisposalEntry(job.entry);
+        result.get(job.taskId)?.set(verdict.key, verdict);
+      }
+    };
+    const workers = Array.from({ length: Math.min(this.concurrency, jobs.length) }, () => worker());
+    await Promise.all(workers);
+    return result;
+  }
+
+  /** Prove one task's disposability. Returns an empty map for a checkout-free task. */
+  async proveDisposabilityTask(
+    task: CheckoutEmptinessTaskShape,
+    options: CheckoutEmptinessProveOptions = {},
+  ): Promise<ReadonlyMap<string, CheckoutDisposalEntryVerdict>> {
+    const verdicts = await this.proveDisposabilityTasks([task], options);
+    return verdicts.get(task.id ?? "") ?? new Map<string, CheckoutDisposalEntryVerdict>();
+  }
+
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  The per-entry proof, in the admission order the spec pins and no other way:
+  1. path present on disk (a vanished directory is the missing-path sweeps' case);
+  2. the door's OWN porcelain invocation, classified by the door's OWN classifier;
+  3. zero modified AND zero untracked non-ignored entries - the probe computes both over
+     deliverableEntries only, so this pair is exactly "nothing but ignored output";
+  4. the entry's branch ref resolves from the main repository (the durability half);
+  5. ignored-only additionally survives the operator-content denylist.
+  Every refusal keeps the checkout and the slot; `unknown` has no disposal analogue - refusal IS the
+  fail-closed answer here.
+  */
+  private async proveDisposalEntry(
+    entry: CheckoutEmptinessEntry,
+  ): Promise<CheckoutDisposalEntryVerdict> {
+    const verdict = (init: Partial<CheckoutDisposalEntryVerdict>): CheckoutDisposalEntryVerdict => ({
+      key: entry.key,
+      path: entry.path,
+      disposable: false,
+      ...init,
+    });
+    if (!existsSync(entry.path)) return verdict({ refusal: "path-absent" });
+
+    const porcelain = await this.runGit(`git ${WORKTREE_REMOVAL_PORCELAIN_ARGS.join(" ")}`, entry.path);
+    if (!porcelain.ok) return verdict({ refusal: "probe-failed" });
+
+    // Mirror the door's proven-scratch-root child probe so `.fusion/cache`-only trees classify alike.
+    const porcelainEntries = porcelain.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+    const provenScratchRootEntries = new Set<string>();
+    await Promise.all([...FUSION_SCRATCH_REGENERABLE_CHILDREN.keys()].map(async (entryName) => {
+      if (!porcelainEntries.includes(`!! ${entryName}/`)) return;
+      try {
+        const childNames = await readdir(resolve(entry.path, entryName));
+        if (isRegenerableScratchDirectory(entryName, childNames)) provenScratchRootEntries.add(entryName);
+      } catch {
+        // An unreadable scratch directory is operator content until proven otherwise.
+      }
+    }));
+
+    const classification = classifyWorktreeRemovalContent(porcelain.stdout, { provenScratchRootEntries });
+    const counts = deliverableCountsFromPorcelain(porcelain.stdout);
+    if (classification === "deliverable" || counts.modifiedCount > 0 || counts.untrackedCount > 0) {
+      return verdict({ refusal: "deliverable-content" });
+    }
+
+    // The durability half: every authored commit must be reachable from the branch ref in the main repo.
+    if (!entry.branchRef) return verdict({ refusal: "branch-unresolvable" });
+    /*
+    FNXC:DormantRetainedRelease 2026-12-12-08:35 (RUFU-753):
+    The durability probe runs at the ENTRY'S OWN checkout first, then at the prover root. Worktree
+    checkouts share the owning repository's ref store, so a branch that resolves at the entry path
+    resolves in the repository that owns it - which is the durability question for BOTH shapes: the
+    singular card (whose rootDir IS the repository) and the workspace card (whose entry's branch
+    lives in its MEMBER repository, never in the workspace root the sweep passes as rootDir).
+    Probing only the root would refuse every workspace card as branch-unresolvable.
+    */
+    const branchProbe = await this.runGit(`git rev-parse --verify ${quoteRef(entry.branchRef)}`, entry.path);
+    const durable = branchProbe.ok
+      || (await this.runGit(`git rev-parse --verify ${quoteRef(entry.branchRef)}`, this.rootDir)).ok;
+    if (!durable) return verdict({ refusal: "branch-unresolvable" });
+
+    if (classification === "ignored-only") {
+      const ignoredPaths = porcelainEntries
+        .filter((line) => line.startsWith("!! "))
+        .map((line) => line.slice(3).trim());
+      if (ignoredPaths.some(isOperatorContentIgnoredEntry)) {
+        return verdict({ refusal: "ignored-operator-content" });
+      }
+      return verdict({ disposable: true, contentClass: "durable-ignored" });
+    }
+    return verdict({ disposable: true, contentClass: classification === "clean" ? "clean" : "regenerable" });
   }
 
   /** Drop one path's cached verdicts (e.g. after a reclaim released it). */
@@ -812,6 +1032,26 @@ export function checkoutEmptinessProverFor(
   const created = new CheckoutEmptinessProver({ ...options, rootDir });
   proverByRootDir.set(rootDir, created);
   return created;
+}
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The ONE sanctioned disposability entry point, in the RUFU-200 idiom: lazy per-root prover registry,
+settings-resolved integration branch, shared exec plumbing - so the sweep and any future admission
+consumer can never disagree about who proved what. The content verdict it returns is the REMOVAL
+DOOR's classification (via classifyWorktreeRemovalContent over the door's own porcelain invocation),
+not a private cleanliness notion; the door remains the last word at actual removal time, so a proof
+that disagrees with a later door re-probe is a legitimate refusal, never a bug to retry.
+*/
+export type CheckoutDisposabilityProofMap = ReadonlyMap<string, ReadonlyMap<string, CheckoutDisposalEntryVerdict>>;
+
+export async function proveRetainedCheckoutDisposability(
+  rootDir: string,
+  tasks: readonly CheckoutEmptinessTaskShape[],
+  options: CheckoutEmptinessProveOptions = {},
+): Promise<CheckoutDisposabilityProofMap> {
+  const prover = checkoutEmptinessProverFor(rootDir);
+  return prover.proveDisposabilityTasks(tasks, options);
 }
 
 /*

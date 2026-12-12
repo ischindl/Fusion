@@ -1469,6 +1469,15 @@ export interface ProjectSettings {
    * task execution still uses a private checkout even when this limit is disabled.
    */
   worktreeLimitEnabled?: boolean;
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  Off-switch for the AUTOMATIC release of dormant retained worktrees (the reconcile-dormant-
+  retained-worktrees sweep). Default true. It is NOT a second capacity switch: `worktreeLimitEnabled`
+  removes the worktree GATE structurally (nothing counts), while this one only stops the sweep from
+  REMOVING redundant checkouts - the ceiling, the holder predicate, and worktree isolation are
+  untouched by it. An operator who wants the freeze back without re-sizing the ceiling turns this off.
+  */
+  dormantRetainedWorktreeReleaseEnabled?: boolean;
   pollIntervalMs: number;
   /** Global multiplier applied to all agent heartbeat intervals.
    *  For example, 0.5 halves the interval (faster checks), 2.0 doubles it (slower checks).

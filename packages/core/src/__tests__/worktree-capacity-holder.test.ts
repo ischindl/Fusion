@@ -138,4 +138,30 @@ describe("isWorktreeCapacityHolder", () => {
       checkoutProvenEmpty: true,
     }))).toBe(true);
   });
+
+  it("releasing the retained path frees the slot without relaxing the predicate (RUFU-753)", () => {
+    /*
+    FNXC:DormantRetainedRelease 2026-12-12-07:10 (RUFU-753):
+    The release sweep shrinks the POPULATION of retained checkouts; it never touches this predicate.
+    The same in-review card counts its slot while it retains a path and stops counting it the moment
+    the release clears the recorded path - the input changed, the rule did not. That is the whole
+    invariant in one assertion: no card loses a slot it legitimately owns, and a released checkout
+    returns its slot on the next capacity read.
+    */
+    const retained = task({
+      column: "review",
+      columnIsReviewOrMerge: true,
+      status: "reviewing",
+      worktree: "/worktrees/FN-282",
+    });
+    expect(isWorktreeCapacityHolder(retained)).toBe(true);
+
+    const released = task({
+      column: "review",
+      columnIsReviewOrMerge: true,
+      status: "reviewing",
+      worktree: undefined,
+    });
+    expect(isWorktreeCapacityHolder(released)).toBe(false);
+  });
 });

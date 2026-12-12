@@ -1847,6 +1847,19 @@ export type DatabaseMutationType =
    */
   | "task:reconcile-worktree-pointer-no-action"
   /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  The dormant retained-worktree release pair. `task:reconcile-dormant-retained-worktrees` records one
+  card whose retained checkout was PROVEN disposable (content the removal door itself can discard plus
+  a branch ref that resolves in the main repository) and released; `…-no-action` records one card the
+  sweep examined and deliberately kept, naming the fixed refusal code. Metadata is ids/counts/fixed
+  enums only - never paths, branch names, ignored entry names, git output, or error prose. Both are
+  catalogued: listed in DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS, noted in
+  DELIVERY_PIPELINE_RUN_AUDIT_EVENT_NOTES, and tabled in docs/run-audit.md under the table-for-table
+  lock-step of run-audit-catalogue.test.ts.
+  */
+  | "task:reconcile-dormant-retained-worktrees"
+  | "task:reconcile-dormant-retained-worktrees-no-action"
+  /*
   FNXC:LegacyAdoption 2026-07-19-04:30 (U9b / R10 / KTD-8):
   Startup legacy-row adoption through the KTD-8 adoption table. Metadata is
   ids/counts/outcomes-only: { taskId, action, priorStatus, column, backfilledStepCount,

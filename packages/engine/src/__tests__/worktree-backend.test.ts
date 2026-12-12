@@ -4,6 +4,7 @@ import {
   classifyWorktreeRemovalContent,
   isRegenerableScratchDirectory,
   InvalidPostLandingProofUsageError,
+  InvalidDurableIgnoredProofUsageError,
   NativeWorktreeBackend,
   probeWorktreeRemovalContent,
   WorktrunkOperationError,
@@ -293,11 +294,19 @@ describe("NativeWorktreeBackend", () => {
     recovery can rename it) plus the commit-msg/author settings it stamps. With no settings on the
     backend those resolve to undefined; the assertion records the full argument so a dropped field
     fails rather than passing under a partial match.
+
+    FNXC:DormantRetainedRelease 2026-12-12-08:25 (RUFU-753):
+    Pre-existing staleness fix found by this card's verification run: RUFU-394 (784db8371e) added the
+    `projectId` dependency to NativeWorktreeBackend and passes `projectId: deps.projectId ?? null` to
+    the guard, but this full-argument assertion was never widened, so it has been red since that commit
+    in suites outside the merge gate. The backend constructs without deps here, so the honest expected
+    value is `null`; the assertion's teeth (full-argument match) are unchanged.
     */
     expect(installGuardMock).toHaveBeenCalledWith({
       worktreePath: "/repo/.worktrees/fn-1",
       taskId: "FN-1",
       expectedBranch: "fusion/fn-1",
+      projectId: null,
       commitMsgHookEnabled: undefined,
       taskPrefix: undefined,
       taskAttributionTrailerName: undefined,
@@ -1181,6 +1190,80 @@ describe("removeWorktree", () => {
       settings: {},
       taskId: "FN-251",
       reason: RemovalReason.PoolPrune,
+      postLandingProof: { source: "test" },
+    })).rejects.toBeInstanceOf(InvalidPostLandingProofUsageError);
+
+    expect(execFileMock).not.toHaveBeenCalled();
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-07:30 (RUFU-753):
+  The durability channel's own guard tests. The ignored-only arm is admitted for the ONE reason in
+  DURABLE_IGNORED_PROOF_REASONS, through its own flag and typed refusal; the landing-proof discard
+  row (worktree:post-landing-ignored-content-discarded) must NEVER be written by this channel, because
+  that event asserts a durable landing an unmerged review card does not have.
+  */
+  it("permits non-regenerable ignored content with a durable proof and never writes the landing discard row", async () => {
+    execFileMock.mockResolvedValueOnce({ stdout: "!! .gate-bundle/\n", stderr: "" });
+    execMock.mockResolvedValueOnce({ stdout: "", stderr: "" });
+    const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+    await removeWorktree({
+      rootDir: "/repo",
+      worktreePath: "/repo/.worktrees/rufu-753",
+      settings: {},
+      audit,
+      taskId: "RUFU-753",
+      reason: RemovalReason.DormantRetainedRelease,
+      durableIgnoredProof: { source: "retained-worktree-release" },
+    });
+
+    expect(execMock).toHaveBeenCalledWith(
+      'git worktree remove "/repo/.worktrees/rufu-753"',
+      expect.objectContaining({ cwd: "/repo", timeout: 60000 }),
+    );
+    const auditedTypes = (audit.git.mock.calls as Array<[any]>).map(([input]) => input?.type);
+    expect(auditedTypes).not.toContain("worktree:post-landing-ignored-content-discarded");
+    expect(audit.git).toHaveBeenCalledWith({ type: "worktree:remove", target: "/repo/.worktrees/rufu-753" });
+  });
+
+  it("rejects durable ignored proof for every pre-existing removal reason", async () => {
+    await expect(removeWorktree({
+      rootDir: "/repo",
+      worktreePath: "/repo/.worktrees/rufu-753",
+      settings: {},
+      taskId: "RUFU-753",
+      reason: RemovalReason.PoolPrune,
+      durableIgnoredProof: { source: "test" },
+    })).rejects.toBeInstanceOf(InvalidDurableIgnoredProofUsageError);
+
+    expect(execFileMock).not.toHaveBeenCalled();
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects durable ignored proof combined with a landing proof", async () => {
+    await expect(removeWorktree({
+      rootDir: "/repo",
+      worktreePath: "/repo/.worktrees/rufu-753",
+      settings: {},
+      taskId: "RUFU-753",
+      reason: RemovalReason.DormantRetainedRelease,
+      postLandingProof: { source: "test" },
+      durableIgnoredProof: { source: "test" },
+    })).rejects.toBeInstanceOf(InvalidDurableIgnoredProofUsageError);
+
+    expect(execFileMock).not.toHaveBeenCalled();
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects landing proof for the durability reason (POST_LANDING_PROOF_REASONS unchanged)", async () => {
+    await expect(removeWorktree({
+      rootDir: "/repo",
+      worktreePath: "/repo/.worktrees/rufu-753",
+      settings: {},
+      taskId: "RUFU-753",
+      reason: RemovalReason.DormantRetainedRelease,
       postLandingProof: { source: "test" },
     })).rejects.toBeInstanceOf(InvalidPostLandingProofUsageError);
 

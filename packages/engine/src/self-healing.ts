@@ -2,7 +2,47 @@ import { resumeMissingPostMergeGate } from "./merge/post-merge-gate-reseed.js";
 import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, agentLogRowCreditsTaskLane } from "@fusion/core";
 import { createAgentLogLaneActivityReader } from "./agents/agent-log-lane-activity-reader.js";
 import type { CheckoutEmptinessProver } from "./worktree/checkout-emptiness.js";
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The release sweep consumes the sanctioned disposability entry point and the release primitive; both
+live in the worktree leaf so the sweep never re-derives a proof or a removal decision.
+*/
+import {
+  checkoutEmptinessEntries,
+  proveRetainedCheckoutDisposability,
+  type CheckoutDisposalEntryVerdict,
+  type CheckoutDisposabilityProofMap,
+} from "./worktree/checkout-emptiness.js";
+import {
+  releaseDormantRetainedWorktree,
+  recordDormantRetainedRefusalHistory,
+  type DormantRetainedReleaseStore,
+} from "./worktree/retained-worktree-release.js";
 import type { WorkflowWorkItem } from "@fusion/core";
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+Per-pass bounds and the no-action dedupe memo for reconcileDormantRetainedWorktrees. The maintenance
+interval ships at 300000 ms (900000 ms engine fallback), so a per-card side effect repeats every few
+minutes: the probe cap bounds how many trees one pass shells out for, the release budget bounds how
+many directories one pass removes, and the memo bounds the audit rows (the card's durable History
+line carries the operator-facing cadence through the keyed once-seam instead).
+*/
+const DORMANT_RETAINED_PROBE_CAP_PER_PASS = 6;
+const DORMANT_RETAINED_RELEASE_BUDGET_PER_PASS = 3;
+const DORMANT_RETAINED_MERGE_ACTIVE_STATUSES = new Set(["merging", "merging-pr", "merging-fix"]);
+const dormantRetainedNoActionAudited = new Map<string, number>();
+
+/** The first non-disposable entry's fixed refusal code, or undefined when every entry is disposable. */
+function firstNonDisposableRefusal(
+  verdicts: ReadonlyMap<string, CheckoutDisposalEntryVerdict> | undefined,
+): string | undefined {
+  if (!verdicts) return undefined;
+  for (const verdict of verdicts.values()) {
+    if (!verdict.disposable) return verdict.refusal ?? "no-disposable-entry";
+  }
+  return undefined;
+}
 /*
 FNXC:UnclaimedGraphWork 2026-11-17-01:05 (RUFU-1050):
 The three leaves this pass consumes. The decision lives in a pure seam so the release sentence and this
@@ -4376,6 +4416,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       { name: "reconcile-archived-tasks-into-done", fn: () => this.reconcileArchivedTasksIntoDone().then(() => undefined) },
       { name: "reconcile-deleted-task-worktrees", fn: () => this.reconcileDeletedTaskWorktrees().then(() => undefined) },
+      /*
+      FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+      Beside the existing worktree-reclaim position: a restart is exactly when a saturated ceiling
+      matters most (every dispatch suspends on the first node), so the release pass runs at startup
+      too, not only on the maintenance tick.
+      */
+      { name: "reconcile-dormant-retained-worktrees", fn: () => this.reconcileDormantRetainedWorktrees().then(() => undefined) },
       // FNXC:WorkflowColumns 2026-07-26-18:30: immediately after status adoption and before every
       // column-reasoning step below — a row in an undeclared column carries NO trait flags, so each
       // of those steps would silently classify it as "not my case" and leave it stranded.
@@ -6965,6 +7012,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "reconcile-workspace-member-worktree-restorations", fn: () => this.reconcileWorkspaceMemberWorktreeRestorations() },
           // FNXC:PlanningEvacuation 2026-07-25-23:00: reclaim worktrees acquired at planning time by cards that never executed.
           { name: "reconcile-pre-execution-worktrees", fn: () => this.reconcilePreExecutionWorktrees() },
+          /*
+          FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+          Ordered AFTER the two worktree reclaims above so it never races them: they own MISSING and
+          ORPHAN paths, this owns PRESENT-but-redundant paths on cards that still own their branch.
+          */
+          { name: "reconcile-dormant-retained-worktrees", fn: () => this.reconcileDormantRetainedWorktrees() },
           { name: "recover-merged-review", fn: () => this.recoverMergedReviewTasks() },
           { name: "reconcile-externally-merged-pr", fn: () => this.reconcileExternallyMergedPrTasks() },
           { name: "recover-already-merged-review", fn: () => this.recoverAlreadyMergedReviewTasks() },
@@ -26707,6 +26760,162 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       log.error(`reconcilePreExecutionWorktrees sweep failed: ${err instanceof Error ? err.message : String(err)}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  The release half of the worktree-capacity invariant.
+
+  Measured evidence (2026-10-20 06:49Z, live board): 28 present retained worktree paths - 16
+  in-review, 8 todo, 3 parked, 1 in-progress - against the default ceiling of 4; 185
+  task:workflow-run-suspended rows in one hour, every one reason=capacity on the first node `parse`,
+  with live execution at zero and 0-1 moves per 30 minutes. The holder predicate legitimately counts a
+  retained checkout in any non-terminal lane; this sweep shrinks the POPULATION of pointless on-disk
+  checkouts (content the removal door itself can discard, branch ref resolving) instead of touching
+  the predicate.
+
+  BATCH PLACEMENT (batch 2, after the existing worktree reclaims): batch 1 is documented pause-safe
+  filesystem/db housekeeping whose git-shelling steps are coarsened to hourly behind the git-churn
+  gate; this sweep shells out to git AND removes directories, so it belongs with the task-recovery
+  reclaims, which inherit that batch's skip-under-pause contract for free. It is ordered AFTER
+  reconcile-orphaned-workspace-worktrees and reconcile-pre-execution-worktrees so it never races them.
+
+  Bounds: one bounded disposability proof wave per pass (code-owned cap on probed trees), a hard
+  per-pass release budget, and durable per-card History dedupe - the maintenance tick ships at
+  300000 ms, so cadence is not a bound. No lifecycle move: a release clears path fields and nothing
+  else, so lifecycle containment holds.
+  */
+  async reconcileDormantRetainedWorktrees(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return 0;
+      if (settings.dormantRetainedWorktreeReleaseEnabled === false) return 0;
+
+      const parked = await this.store.listTasks({ slim: true, excludeLog: true });
+      /*
+      FNXC:WorkflowResolvedColumns 2026-07-31-23:40: lane membership is resolved by ROLE, never by
+      column literals - a renamed board keeps the sweep conservative (WIP-role columns are the ones
+      with checkout rights and are EXCLUDED from this release authority).
+      */
+      const [wipColumns, terminalColumns] = await Promise.all([
+        resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]),
+        resolveProjectColumnsForRoles(this.store, [...TERMINAL_ROLES]),
+      ]);
+      const candidates = parked.filter((task) => {
+        if (task.deletedAt) return false;
+        if (task.paused || task.userPaused || task.status === "failed") return false;
+        if (task.status && DORMANT_RETAINED_MERGE_ACTIVE_STATUSES.has(task.status)) return false;
+        if (wipColumns.has(task.column)) return false;
+        if (terminalColumns.has(task.column)) return false;
+        const entries = checkoutEmptinessEntries(task);
+        if (entries.length === 0) return false;
+        /*
+        Only rows retaining a path PRESENT on disk: a vanished path is the missing-path sweeps'
+        case (reconcile-missing-worktree family), and releasing it here would clear fields another
+        sweep owns. All-or-nothing: one missing entry disqualifies the whole card this pass.
+        */
+        return entries.every((entry) => existsSync(entry.path));
+      });
+      if (candidates.length === 0) return 0;
+
+      // Bounded probe wave: a five-minute tick must not shell out to git across a whole backlog.
+      const probeBatch = candidates.slice(0, DORMANT_RETAINED_PROBE_CAP_PER_PASS);
+      let disposability: CheckoutDisposabilityProofMap;
+      try {
+        disposability = await proveRetainedCheckoutDisposability(this.store.getRootDir(), probeBatch);
+      } catch {
+        // Fail-closed: a failed proof wave releases nothing and says nothing per card.
+        return 0;
+      }
+
+      let released = 0;
+      for (const task of probeBatch) {
+        if (released >= DORMANT_RETAINED_RELEASE_BUDGET_PER_PASS) break;
+        const verdicts = disposability.get(task.id);
+        const proofRefusal = firstNonDisposableRefusal(verdicts);
+        if (proofRefusal) {
+          /*
+          The proof refused: the card keeps its directory and its slot. Announce through the SAME keyed
+          History seam the primitive uses, then record the deduped no-action audit row.
+          */
+          await recordDormantRetainedRefusalHistory(this.store, task.id, proofRefusal);
+          await this.emitDormantRetainedNoAction(task, proofRefusal, probeBatch.length);
+          continue;
+        }
+        if (!verdicts) {
+          await recordDormantRetainedRefusalHistory(this.store, task.id, "no-disposable-entry", "proof map absent");
+          await this.emitDormantRetainedNoAction(task, "no-disposable-entry", probeBatch.length);
+          continue;
+        }
+        const result = await releaseDormantRetainedWorktree(
+          { store: this.store as unknown as DormantRetainedReleaseStore, rootDir: this.store.getRootDir() },
+          task.id,
+          verdicts,
+        );
+        if (result.outcome === "released") {
+          released++;
+          await emitBoundedRunAudit(this.store, {
+            taskId: task.id,
+            agentId: "self-healing",
+            runId: generateSyntheticRunId("reconcile-dormant-retained-worktrees", task.id),
+            domain: "git",
+            mutationType: "task:reconcile-dormant-retained-worktrees",
+            target: task.id,
+            metadata: {
+              taskId: task.id,
+              column: task.column,
+              outcome: "released",
+              releasedCount: 1,
+              scannedCount: probeBatch.length,
+              entryCount: result.releasedEntries,
+              contentClasses: result.contentClasses,
+              ignoredOnlyDiscarded: result.ignoredOnlyDiscarded,
+            },
+          });
+        } else {
+          // The primitive already wrote the card's History line; the audit row is the deduped twin.
+          await this.emitDormantRetainedNoAction(task, result.refusal ?? "removal-failed", probeBatch.length);
+        }
+      }
+      if (released > 0) log.log(`reconcileDormantRetainedWorktrees: released ${released} dormant retained worktree(s)`);
+      return released;
+    } catch (err: unknown) {
+      log.error(`reconcileDormantRetainedWorktrees sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+      return 0;
+    }
+  }
+
+  /**
+   * One deduped no-action row per (card, fixed refusal reason) per wedge-cooldown window: a card
+   * that legitimately keeps its checkout is reported at most once per window, and a CHANGED reason
+   * announces immediately (the key carries the reason). Process-local dedupe, the same shape as the
+   * worktree-pointer no-action memo; the card's durable History line is the primitive's job.
+   */
+  private async emitDormantRetainedNoAction(
+    task: Pick<Task, "id" | "column">,
+    reason: string,
+    scannedCount: number,
+  ): Promise<void> {
+    const key = `${task.id}:${reason}`;
+    const now = Date.now();
+    const last = dormantRetainedNoActionAudited.get(key);
+    if (last !== undefined && now - last < WEDGE_RENOTIFY_COOLDOWN_MS) return;
+    dormantRetainedNoActionAudited.set(key, now);
+    await emitBoundedRunAudit(this.store, {
+      taskId: task.id,
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("reconcile-dormant-retained-worktrees-no-action", task.id),
+      domain: "git",
+      mutationType: "task:reconcile-dormant-retained-worktrees-no-action",
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        column: task.column,
+        outcome: "no-action",
+        reason,
+        scannedCount,
+      },
+    });
   }
 
   /**

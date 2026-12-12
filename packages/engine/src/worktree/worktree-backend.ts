@@ -1189,6 +1189,15 @@ export const RemovalReason = {
   It is released with the same proof-gated authority the other no-owner reasons use, never with force.
   */
   AcquisitionRefused: "acquisition-refused",
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  A card OUTSIDE the WIP lanes retained a checkout whose content the removal door itself can discard
+  (clean, regenerable-ignored, or ignored-only proven durable in the card's own branch ref). The directory
+  is redundant with the branch; releasing it frees the worktree slot the holder predicate legitimately
+  charges. Defensive like every self-healing reason here - the door re-probes this caller - and NEVER a
+  force reason and NEVER a landing-proof reason: an unmerged review card has no durable landing to assert.
+  */
+  DormantRetainedRelease: "dormant-retained-release",
 } as const;
 
 export type RemovalReason = typeof RemovalReason[keyof typeof RemovalReason];
@@ -1219,10 +1228,23 @@ const DEFENSIVE_REMOVAL_REASONS = new Set<RemovalReason>([
   RemovalReason.CompletionLandedCleanup,
   // FNXC:OverlapAcquisitionPark 2026-11-04-01:25 (RUFU-373): a refusal-before-execution leaks nothing; see the reason's declaration.
   RemovalReason.AcquisitionRefused,
+  // FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753): the dormant release re-probes exactly like every other defensive sweep.
+  RemovalReason.DormantRetainedRelease,
 ]);
 
 const POST_LANDING_PROOF_REASONS = new Set<RemovalReason>([
   RemovalReason.CompletionLandedCleanup,
+]);
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The FOURTH closed reason set: the durability proof flag is admissible for exactly one reason. It is a
+seam beside - never a widening of - the landing-proof set: POST_LANDING_PROOF_REASONS keeps asserting a
+durable LANDING (its single member CompletionLandedCleanup), which is exactly false for an unmerged
+review card, so DormantRetainedRelease must never join it and the two flags must never arrive together.
+*/
+const DURABLE_IGNORED_PROOF_REASONS = new Set<RemovalReason>([
+  RemovalReason.DormantRetainedRelease,
 ]);
 
 export class InvalidForceUsageError extends Error {
@@ -1236,6 +1258,23 @@ export class InvalidPostLandingProofUsageError extends Error {
   constructor(reason: RemovalReason) {
     super(`postLandingProof is not allowed for removal reason '${reason}'`);
     this.name = "InvalidPostLandingProofUsageError";
+  }
+}
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+Mirrors InvalidPostLandingProofUsageError for the durability channel: a mis-registered flag is a loud
+rejection, never a silent widening. The `conflicts-with-landing-proof` arm refuses BOTH proofs at once
+so the new flag can never be laundered into the landing-proof discard row.
+*/
+export class InvalidDurableIgnoredProofUsageError extends Error {
+  constructor(reason: RemovalReason, detail: "reason-not-eligible" | "conflicts-with-landing-proof" = "reason-not-eligible") {
+    super(
+      detail === "conflicts-with-landing-proof"
+        ? `durableIgnoredProof cannot be combined with postLandingProof for removal reason '${reason}'`
+        : `durableIgnoredProof is not allowed for removal reason '${reason}'`,
+    );
+    this.name = "InvalidDurableIgnoredProofUsageError";
   }
 }
 
@@ -1379,6 +1418,35 @@ export interface DefensiveRemovalContentProbe {
 /** Cap on paths a refusal may name, so a huge tree cannot make the row unreadable. */
 const MAX_REPORTED_UNCOMMITTED_PATHS = 25;
 
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The ONE porcelain invocation the removal door reads a tree with, exported so the disposability prover
+in checkout-emptiness.ts asks the door's question with the door's own flags instead of a private
+notion of cleanliness. A porcelain read WITHOUT the ignored flag calls an ignored-only tree clean,
+and the door then refuses every real case while the sweep reports a release that never happened.
+*/
+export const WORKTREE_REMOVAL_PORCELAIN_ARGS = [
+  "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal",
+] as const;
+
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+The modified/untracked split of the NON-ignored entries (porcelain lines without the `!! ` ignored
+prefix), shared by the probe's answer and the disposability prover's admission guard so the two can
+never disagree: both are 0 for clean, regenerable-ignored AND ignored-only trees, and nonzero exactly
+when real work is in progress. One helper, one semantics - a second copy would be a second verdict.
+*/
+export function deliverableCountsFromPorcelain(porcelain: string): { modifiedCount: number; untrackedCount: number } {
+  const deliverableEntries = porcelain
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0)
+    .filter((line) => !line.startsWith("!! "));
+  return {
+    modifiedCount: deliverableEntries.filter((line) => !line.startsWith("?? ")).length,
+    untrackedCount: deliverableEntries.filter((line) => line.startsWith("?? ")).length,
+  };
+}
+
 /**
  * Extract the first path of a non-ignored porcelain entry.
  *
@@ -1411,7 +1479,7 @@ export async function probeWorktreeRemovalContent(worktreePath: string): Promise
   }
   let stdout: string;
   try {
-    ({ stdout } = await execFileAsync("git", ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"], {
+    ({ stdout } = await execFileAsync("git", [...WORKTREE_REMOVAL_PORCELAIN_ARGS], {
       cwd: worktreePath,
       encoding: "utf-8",
       timeout: 15_000,
@@ -1447,6 +1515,7 @@ export async function probeWorktreeRemovalContent(worktreePath: string): Promise
   finalization lanes can read the classification of a dirty tree instead of catching a refusal.
   */
   const deliverableEntries = entries.filter((line) => !line.startsWith("!! "));
+  const counts = deliverableCountsFromPorcelain(stdout);
   return {
     classification,
     entryCount: entries.length,
@@ -1456,10 +1525,11 @@ export async function probeWorktreeRemovalContent(worktreePath: string): Promise
     FNXC:ZeroCommitLandingProof 2026-09-26-01:30 (RUFU-274):
     Porcelain `XY` codes: `??` is untracked, every other non-ignored code is a tracked change. Ignored
     (`!!`) entries are counted by `entryCount` instead, because FN-9234's rule is that an ignored-only
-    tree is not uncommitted delivery.
+    tree is not uncommitted delivery. Since RUFU-753 the split lives in the shared
+    `deliverableCountsFromPorcelain` helper so the disposability prover reads the identical semantics.
     */
-    modifiedCount: deliverableEntries.filter((line) => !line.startsWith("?? ")).length,
-    untrackedCount: deliverableEntries.filter((line) => line.startsWith("?? ")).length,
+    modifiedCount: counts.modifiedCount,
+    untrackedCount: counts.untrackedCount,
   };
 }
 
@@ -1733,6 +1803,14 @@ export async function removeWorktree(input: {
   audit?: RunAuditor;
   /** Durable landing proof permits ignored-only content, never force removal. */
   postLandingProof?: { landedSha?: string; source: string };
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  The durability proof: the caller proved this entry's content class through the disposability prover
+  (content the door itself can discard, plus a branch ref that resolves in the main repository). It
+  admits ignored-only content for the ONE reason in DURABLE_IGNORED_PROOF_REASONS and never asserts a
+  landing - so it must not reach the landing-proof discard row and must not arrive with postLandingProof.
+  */
+  durableIgnoredProof?: { source: string };
   force?: boolean;
   timeout?: number;
   expectedOwnerTaskId?: string;
@@ -1747,6 +1825,23 @@ export async function removeWorktree(input: {
 
   if (input.force === true && !ALLOWED_FORCE_REASONS.has(input.reason)) {
     throw new InvalidForceUsageError(input.reason);
+  }
+  /*
+  FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+  The durability flag is gated by its own closed reason set, and the two proof channels are mutually
+  exclusive: a caller that arrived with BOTH is either confused or laundering the durability flag into
+  the landing-proof discard row, and both are refused before any git call runs. This guard runs BEFORE
+  the landing-proof guard on purpose: with both proofs present the durability flag is the suspect,
+  and attributing the refusal to it keeps the conflicts-with-landing-proof arm reachable (the landing
+  guard would otherwise fire first on the reason eligibility alone and swallow the conflict signal).
+  */
+  if (input.durableIgnoredProof) {
+    if (!DURABLE_IGNORED_PROOF_REASONS.has(input.reason)) {
+      throw new InvalidDurableIgnoredProofUsageError(input.reason);
+    }
+    if (input.postLandingProof) {
+      throw new InvalidDurableIgnoredProofUsageError(input.reason, "conflicts-with-landing-proof");
+    }
   }
   if (input.postLandingProof && !POST_LANDING_PROOF_REASONS.has(input.reason)) {
     throw new InvalidPostLandingProofUsageError(input.reason);
@@ -1786,7 +1881,17 @@ export async function removeWorktree(input: {
       }).catch(() => undefined);
       throw error;
     }
-    if (contentClassification === "ignored-only" && !input.postLandingProof) {
+    /*
+    FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+    The ignored-only arm now refuses unless the caller supplied EITHER a landing proof OR a durability
+    proof admitted by DURABLE_IGNORED_PROOF_REASONS. The durability channel is additive: every existing
+    reason keeps refusing exactly as before (the flag is structurally inadmissible for them), and the
+    admitted channel never writes the landing-proof discard row - that row asserts a landing, which an
+    unmerged review card does not have.
+    */
+    const durableIgnoredAdmitted = input.durableIgnoredProof !== undefined
+      && DURABLE_IGNORED_PROOF_REASONS.has(input.reason);
+    if (contentClassification === "ignored-only" && !input.postLandingProof && !durableIgnoredAdmitted) {
       await input.audit?.git({
         type: "worktree:removal-preserved",
         target: input.worktreePath,

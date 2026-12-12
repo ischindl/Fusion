@@ -338,9 +338,19 @@ describe("worktrees-off is structural: no unaudited maxWorktrees bound", () => {
     ).split("\n").filter((line) => line && !line.includes("__tests__"));
 
     expect(agentHits.some((line) => line.includes("packages/engine/src/concurrency/concurrency.ts"))).toBe(true);
+    /*
+    FNXC:DormantRetainedRelease 2026-12-12-07:12 (RUFU-753):
+    Pre-existing gap found by this card's verification run: RUFU-372 added the capacity-gate facts
+    provider, which reads the SAME sanctioned holder derivation, but this expected set was never
+    widened - the guard was red on the base before any RUFU-753 change. capacity-gate-facts.ts is a
+    sanctioned CALLER of persistedWorktreeHolderTaskIdsFromStore (it feeds the capacity diagnostic
+    the scheduler consumes), so it joins the set; the separation invariant (agent-limit readers vs
+    holder readers) is unchanged.
+    */
     expect(new Set(holderHits.map((line) => line.split(":")[0]))).toEqual(new Set([
       "packages/engine/src/concurrency/concurrency.ts",
       "packages/engine/src/scheduler.ts",
+      "packages/engine/src/workflows/capacity-gate-facts.ts",
     ]));
     expect(holderHits.some((line) => line.includes("scheduler.ts") && line.includes("activeWorktreeTaskIds"))).toBe(true);
     let legacyHits = "";

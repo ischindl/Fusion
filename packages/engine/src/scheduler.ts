@@ -1175,7 +1175,14 @@ function recoverIdleSemaphoreLeak(
   return result.candidateSinceMs;
 }
 
-function computeConcurrencyGateDiagnostic(params: {
+/*
+FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
+Exported (was module-private) so the symptom-verification suite can reproduce the reported freeze
+with the PRODUCTION gate derivation instead of a replica: retainedWorktreeHolderTaskIdsFromStore is
+the only capacity-claim derivation, and this diagnostic is what turned 28 present retained paths
+against a ceiling of 4 into 185 first-node capacity suspends. Signature and behaviour unchanged.
+*/
+export function computeConcurrencyGateDiagnostic(params: {
   agentSlots: number;
   maxConcurrent: number;
   activeWorktrees: number;

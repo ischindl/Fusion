@@ -130,6 +130,8 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS = [
   */
   "task:reconcile-worktree-pointer",
   "task:reconcile-worktree-pointer-no-action",
+  "task:reconcile-dormant-retained-worktrees",
+  "task:reconcile-dormant-retained-worktrees-no-action",
   "task:reconcile-stale-agent-assignment",
   "task:reconcile-engine-downtime-active-timing",
   "task:reconcile-engine-downtime-active-timing-no-action",
@@ -251,6 +253,10 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENT_NOTES: Readonly<Record<DeliveryPi
     "Self-healing nulled a task's recorded working directory (outcome `repaired`) because git proves no checkout lives there or anywhere for that branch; the branch and its commits are untouched.",
   "task:reconcile-worktree-pointer-no-action":
     "Self-healing examined one worktree pointer and left it standing, naming why: another lane owns the write (`owned-elsewhere`), the fenced live-row re-read drifted (`write-refused`), or git refused to answer.",
+  "task:reconcile-dormant-retained-worktrees":
+    "Self-healing released one card's dormant retained worktree checkout: every retained entry was proven disposable (content the removal door itself can discard plus a branch ref resolving in the main repository), the directory was removed through the shared defensive door, and only the recorded path fields were cleared - the branch, its commits, and the recorded base survive (RUFU-753). Metadata is ids/counts/fixed enums only.",
+  "task:reconcile-dormant-retained-worktrees-no-action":
+    "Self-healing examined one retained-worktree card and kept its checkout, naming the fixed refusal code (content the door would refuse, operator-owned ignored content, an unresolvable branch ref, a live session, an executor binding, a merge in flight, an external checkout, the grace window, the off-switch, or card state). The directory and the slot stay; this is a protection record, never a repair (RUFU-753). Metadata is ids/counts/fixed enums only.",
   "task:reconcile-stale-duplicate-decision":
     "Self-healing clears a recurring duplicate-decision pause with no canonical target.",
   "task:reconcile-stale-agent-assignment":
