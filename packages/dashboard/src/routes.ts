@@ -30,6 +30,9 @@ import {
   type WorkflowIr,
   columnsWithFlag,
   resolveEffectiveConcurrency,
+  /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441): the footer must show the planning
+     sessions the engine-side cap counts, not only the persisted task-row holders. */
+  countRunningPlanningSessions,
   deliverTaskCommentFromStore,
   type TaskCommentDeliveryResult,
 } from "@fusion/core";
@@ -1428,12 +1431,27 @@ export function createApiRoutes(store: TaskStore, options?: ServerOptions): Rout
       }
 
       const capacity = resolveEffectiveConcurrency(settings);
+      /*
+      FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441):
+      The footer read 4/27 while the gate held 27/27: in-flight planning sessions are invisible to the
+      persisted task-row predicate the footer counts. Publish the durable planning-session count and
+      the cap beside the existing numbers so the operator can SEE the capacity the gate enforces.
+      The count is best-effort: a failed read publishes null rather than failing the whole stats route.
+      */
+      let planningSessionsRunning: number | null = null;
+      try {
+        planningSessionsRunning = await countRunningPlanningSessions(scopedStore);
+      } catch {
+        planningSessionsRunning = null;
+      }
       res.json({
         globalPause: settings.globalPause ?? false,
         enginePaused: settings.enginePaused ?? false,
         maxConcurrent: capacity.maxConcurrent,
         maxWorktrees: capacity.worktreeLimit ?? settings.maxWorktrees,
         worktreeLimitEnabled: settings.worktreeLimitEnabled !== false,
+        planningSessionsRunning,
+        maxPlanningConcurrency: capacity.maxPlanningConcurrency,
         lastActivityAt,
       });
     } catch (err: unknown) {

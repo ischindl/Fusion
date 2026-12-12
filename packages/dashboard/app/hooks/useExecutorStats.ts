@@ -138,15 +138,19 @@ function hasActionableBlockedBy(blockedBy: Task["blockedBy"] | string[] | null):
  * - Derives executorState from globalPause and enginePaused flags, with globalPause mapping to "stopped" and enginePaused to "paused" at any running count
  * - Returns ExecutorStats object with reactive updates
  */
-const DEFAULT_API_DATA: Pick<ExecutorStats, "maxConcurrent" | "maxWorktrees" | "worktreeLimitEnabled" | "lastActivityAt"> & {
+const DEFAULT_API_DATA: Pick<ExecutorStats, "maxConcurrent" | "maxWorktrees" | "worktreeLimitEnabled" | "maxPlanningConcurrency" | "lastActivityAt"> & {
   globalPause: boolean;
   enginePaused: boolean;
+  /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441): null until the first poll lands. */
+  planningSessionsRunning: number | null;
 } = {
   globalPause: false,
   enginePaused: false,
   maxConcurrent: DEFAULT_PROJECT_SETTINGS.maxConcurrent,
   maxWorktrees: DEFAULT_PROJECT_SETTINGS.maxWorktrees,
   worktreeLimitEnabled: true,
+  maxPlanningConcurrency: DEFAULT_PROJECT_SETTINGS.maxPlanningConcurrency ?? 10,
+  planningSessionsRunning: null,
 };
 
 export function useExecutorStats(tasks: Task[], projectId?: string, columnFlagsByTaskId?: ReadonlyMap<string, ExecutorColumnFlags>): UseExecutorStatsResult {
@@ -264,6 +268,9 @@ export function useExecutorStats(tasks: Task[], projectId?: string, columnFlagsB
     maxConcurrent: apiData.maxConcurrent,
     maxWorktrees: apiData.maxWorktrees,
     worktreeLimitEnabled: apiData.worktreeLimitEnabled,
+    /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441): carry the planning visibility fields. */
+    planningSessionsRunning: apiData.planningSessionsRunning,
+    maxPlanningConcurrency: apiData.maxPlanningConcurrency,
     lastActivityAt: apiData.lastActivityAt,
   };
 

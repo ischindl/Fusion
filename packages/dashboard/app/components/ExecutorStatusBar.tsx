@@ -416,7 +416,15 @@ export function ExecutorStatusBar({ tasks, projectId, columnFlagsByTaskId: suppl
           aria-hidden="true"
         />
         <span className="executor-status-bar__label">{t("executor.running", "Running")}</span>
-        <span className="executor-status-bar__count">{stats.runningTaskCount}</span>
+        {/*
+        FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441):
+        The numerator is the capacity the gate ACTUALLY enforces: persisted holders PLUS live planning
+        sessions. The footer used to show only the persisted half (4/27) while the engine gate counted
+        the planning continuations too (27/27) and refused dispatch for an hour — the operator could not
+        see why the board stood still. When the planning count cannot be read (null), fall back to the
+        persisted half rather than guessing.
+        */}
+        <span className="executor-status-bar__count">{stats.runningTaskCount + (stats.planningSessionsRunning ?? 0)}</span>
         <span className="executor-status-bar__separator" aria-hidden="true">/</span>
         <span className="executor-status-bar__max">{stats.maxConcurrent}</span>
       </MobileStatSegment>
