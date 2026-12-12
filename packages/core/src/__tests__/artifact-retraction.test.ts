@@ -338,8 +338,12 @@ describe("artifact retraction wiring (no PostgreSQL backend required)", () => {
 
     FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): bumped for 0101, the `agents.builtin_role`
     ownership column plus `uq_agents_project_builtin_role`. Nothing about 0097 above changes.
+
+    FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): bumped for 0102, the
+    `central.nodes.max_planning_concurrency` per-node planning-cap parameter. Nothing about 0097 above
+    changes.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0101");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0102");
   });
 
   it("maps every column the migration adds, in BOTH row mappers, so a tombstone can never read as live", () => {

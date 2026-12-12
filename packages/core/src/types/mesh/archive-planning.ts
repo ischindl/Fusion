@@ -636,6 +636,14 @@ export interface NodeConfig {
   dockerConfig?: DockerNodeConfig;
   /** Maximum concurrent tasks/runtimes this node can host */
   maxConcurrent: number;
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  Per-node planning-session cap. Undefined/null = "not configured here": the engine's planning
+  admission resolves the fallback ladder node parameter -> project setting `maxPlanningConcurrency`
+  -> shipped default, and only a configured positive integer switches a gate to the per-engine
+  numerator (the project-wide durable count is the shared-semaphore behaviour being removed).
+  */
+  maxPlanningConcurrency?: number | null;
   /** ISO-8601 timestamp of creation */
   createdAt: string;
   /** ISO-8601 timestamp of last update */

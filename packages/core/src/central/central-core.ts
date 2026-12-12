@@ -885,6 +885,13 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
     apiKey?: string;
     capabilities?: AgentCapability[];
     maxConcurrent?: number;
+    /*
+    FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+    Per-node planning-session cap at registration. Undefined = "not configured here" (the engine's
+    planning admission then resolves the project-setting fallback); a set value must be a positive
+    integer, the same shape `maxConcurrent` enforces.
+    */
+    maxPlanningConcurrency?: number;
     dockerConfig?: DockerNodeConfig;
   }): Promise<NodeConfig> {
     this.ensureInitialized();
@@ -911,6 +918,13 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
     if (!Number.isFinite(maxConcurrent) || maxConcurrent < 1) {
       throw new Error(`Node maxConcurrent must be >= 1: ${maxConcurrent}`);
     }
+    /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): same positive-integer shape as maxConcurrent, but optional. */
+    if (
+      input.maxPlanningConcurrency !== undefined
+      && (!Number.isInteger(input.maxPlanningConcurrency) || input.maxPlanningConcurrency < 1)
+    ) {
+      throw new Error(`Node maxPlanningConcurrency must be an integer >= 1: ${input.maxPlanningConcurrency}`);
+    }
 
     const now = new Date().toISOString();
     let dockerConfig = input.dockerConfig;
@@ -936,6 +950,8 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
       status: "offline",
       capabilities: input.capabilities,
       maxConcurrent,
+      /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): undefined stays undefined; insertNode persists NULL. */
+      maxPlanningConcurrency: input.maxPlanningConcurrency,
       dockerConfig,
       createdAt: now,
       updatedAt: now,
@@ -1086,6 +1102,19 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
     if (!Number.isFinite(updated.maxConcurrent) || updated.maxConcurrent < 1) {
       throw new Error(`Node maxConcurrent must be >= 1: ${updated.maxConcurrent}`);
     }
+    /*
+    FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+    null/undefined clears the per-node parameter (back to the project-setting fallback); a set value
+    must be a positive integer. An explicit `null` in updates means "clear", so the column write
+    below persists NULL rather than leaving the previous value standing.
+    */
+    if (
+      updated.maxPlanningConcurrency !== undefined
+      && updated.maxPlanningConcurrency !== null
+      && (!Number.isInteger(updated.maxPlanningConcurrency) || updated.maxPlanningConcurrency < 1)
+    ) {
+      throw new Error(`Node maxPlanningConcurrency must be an integer >= 1 or null: ${updated.maxPlanningConcurrency}`);
+    }
 
     if (updated.type === "remote" && !updated.url) {
       throw new Error("Remote nodes must include a url");
@@ -1107,6 +1136,12 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
       pluginVersions: updated.pluginVersions ?? null,
       dockerConfig: updated.dockerConfig ?? null,
       maxConcurrent: updated.maxConcurrent,
+      /*
+      FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+      `updated` spreads the stored node, so an absent key preserves the configured value while an
+      explicit null (or undefined) in `updates` clears the column back to NULL = "not configured".
+      */
+      maxPlanningConcurrency: updated.maxPlanningConcurrency ?? null,
       updatedAt: updated.updatedAt,
     });
     this.emit("node:updated", updated);

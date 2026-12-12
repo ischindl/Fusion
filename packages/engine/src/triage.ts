@@ -689,6 +689,17 @@ export interface TriageProcessorOptions {
   messageStore?: import("@fusion/core").MessageStore;
   /** Plugin runner for runtime selection. When provided, enables plugin runtime lookup. */
   pluginRunner?: import("./plugins/plugin-runner.js").PluginRunner;
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  Resolves THIS engine's planning-session cap from its own registry row (ladder: node parameter ->
+  project setting -> shipped default, implemented by `resolveNodePlanningCap` in @fusion/core and
+  supplied by the runtime that owns the central registry handle). Only a resolution with
+  source "node" switches the poll gate to the per-engine numerator; every other answer keeps the
+  RUFU-1440 project-wide path byte-identical. Absent option = the runtime cannot answer = same
+  fallback. The resolver must never throw into the poll: poll() catches and treats a rejection as
+  "no node answer".
+  */
+  resolveNodePlanningCap?: () => Promise<import("@fusion/core").NodePlanningCapResolution | undefined>;
 }
 
 
@@ -3478,7 +3489,29 @@ export class TriageProcessor {
       populations `computeTopLevelConcurrencyClaimedFromStore` charges, so the cap can never admit a
       session the claim predicate would not count.
       */
-      const maxPlanningConcurrency = fusionCore.resolveMaxPlanningConcurrencySetting(settings);
+      /*
+      FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+      The cap became a PARAMETER OF THE NODE. When this engine's own registry row carries
+      `max_planning_concurrency` (source "node"), the gate switches BOTH halves at once:
+      - the CAP is the node parameter (the ladder node -> project setting -> default lives in
+        `resolveNodePlanningCap`, supplied by the runtime through `options.resolveNodePlanningCap`);
+      - the NUMERATOR becomes this engine's OWN in-flight planning population (`this.processing`),
+        because counting the project-wide durable population against a per-node cap would re-create
+        the shared semaphore with extra steps: this node's own 4 sessions would be throttled by
+        another node's 7 — the measured workhorse-01 starvation behind local-2's planning front.
+        `this.processing` covers both stamped and unstamped sessions of THIS engine, so the cap still
+        cannot be walked past by a long-running specify.
+      Every other resolution (no resolver, read failure, unset parameter) keeps the RUFU-1440 path
+      byte-identical: project cap + durable project-wide count. The project `maxConcurrent` room
+      binds underneath in BOTH modes.
+      */
+      const nodePlanningCap = this.options.resolveNodePlanningCap
+        ? await this.options.resolveNodePlanningCap().catch(() => undefined)
+        : undefined;
+      const nodePlanningMode = nodePlanningCap?.source === "node";
+      const maxPlanningConcurrency = nodePlanningMode
+        ? nodePlanningCap.cap
+        : fusionCore.resolveMaxPlanningConcurrencySetting(settings);
       /*
       FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440):
       The durable population is the SAME one the continuation-admission cap counts (running planning
@@ -3487,12 +3520,17 @@ export class TriageProcessor {
       already owns. When the durable count cannot be read, fall back to the persisted-status population
       (fail-open for the cap; the project cap still binds underneath).
       */
-      let planningConcurrency = pendingSpecifyCount;
-      try {
-        planningConcurrency += await fusionCore.countRunningPlanningSessions(this.store);
-      } catch {
-        for (const t of allTasks) {
-          if (t.status === "planning" && t.paused !== true && t.userPaused !== true) planningConcurrency += 1;
+      let planningConcurrency: number;
+      if (nodePlanningMode) {
+        planningConcurrency = this.processing.size;
+      } else {
+        planningConcurrency = pendingSpecifyCount;
+        try {
+          planningConcurrency += await fusionCore.countRunningPlanningSessions(this.store);
+        } catch {
+          for (const t of allTasks) {
+            if (t.status === "planning" && t.paused !== true && t.userPaused !== true) planningConcurrency += 1;
+          }
         }
       }
       const planningRoom = Math.max(0, maxPlanningConcurrency - planningConcurrency);
@@ -3518,7 +3556,17 @@ export class TriageProcessor {
         keeps priority when BOTH bind: it is the harder gate. The value is part of the throttle signature
         below (via `blockedBy`), so a cap-induced stall never collapses into a project-cap stall identity.
         */
-        const blockedBy = projectRoom <= 0 ? "running-agent cap" : "planning-concurrency-cap";
+        /*
+        FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+        A third sibling value. When the binding planning gate is the NODE parameter, naming
+        "planning-concurrency-cap" would send the operator to the project setting — the wrong knob,
+        the same trap RUFU-393 documents. The project cap keeps priority when BOTH bind: it is the
+        harder gate. The value is part of the throttle signature below (via `blockedBy`), so a
+        node-cap stall never collapses into a project-cap stall identity.
+        */
+        const blockedBy = projectRoom <= 0
+          ? "running-agent cap"
+          : nodePlanningMode ? "planning-node-cap" : "planning-concurrency-cap";
         /*
         FNXC:ConcurrencyAdmission 2026-11-28-09:55 (RUFU-616 Step 6):
         One read of the holder set for this stalled evaluation, and it now carries the ARMS as well as the
@@ -3531,7 +3579,10 @@ export class TriageProcessor {
         const admissionFacts = await admissionPass.runningAgentTaskIds(allTasks, capacityEmptinessProof);
         const holderTaskIds = admissionFacts.agentTaskIds;
         const capacityReason = formatAdmissionCapacityQueuedReason({
-          gate: projectRoom <= 0 ? "maxConcurrent" : "maxPlanningConcurrency",
+          /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the node cap names its own gate value. */
+          gate: projectRoom <= 0
+            ? "maxConcurrent"
+            : nodePlanningMode ? "maxNodePlanningConcurrency" : "maxPlanningConcurrency",
           limit: projectRoom <= 0 ? maxConcurrent : maxPlanningConcurrency,
           claimed: projectRoom <= 0 ? claimed : planningConcurrency,
           holderTaskIds,
@@ -3539,7 +3590,8 @@ export class TriageProcessor {
         planLog.log(
           `Plan throttled by ${blockedBy}: eligible=${triageTasks.length} [${eligibleIds.join(", ")}], ` +
           `maxConcurrent=${maxConcurrent}, claimed=${claimed}, ` +
-          `planning=${planningConcurrency}/${maxPlanningConcurrency}, processing=${this.processing.size}` +
+          `planning=${planningConcurrency}/${maxPlanningConcurrency}${nodePlanningMode ? " (node cap)" : ""}, ` +
+          `processing=${this.processing.size}` +
           `${processingIds.length > 0 ? ` [${processingIds.join(", ")}]` : ""}`,
         );
         /*

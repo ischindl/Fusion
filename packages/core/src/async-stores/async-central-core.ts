@@ -140,6 +140,8 @@ const nodeColumns = {
   pluginVersions: schema.central.nodes.pluginVersions,
   dockerConfig: schema.central.nodes.dockerConfig,
   maxConcurrent: schema.central.nodes.maxConcurrent,
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): per-node planning-cap parameter. */
+  maxPlanningConcurrency: schema.central.nodes.maxPlanningConcurrency,
   createdAt: schema.central.nodes.createdAt,
   updatedAt: schema.central.nodes.updatedAt,
 };
@@ -158,6 +160,8 @@ interface NodeRow {
   pluginVersions: unknown;
   dockerConfig: unknown;
   maxConcurrent: number;
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): nullable — NULL means "not configured". */
+  maxPlanningConcurrency: number | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -178,6 +182,8 @@ function mapNodeRow(row: NodeRow | undefined): NodeConfig | undefined {
     pluginVersions: (row.pluginVersions as Record<string, string> | null) ?? undefined,
     dockerConfig: (row.dockerConfig as DockerNodeConfig | null) ?? undefined,
     maxConcurrent: row.maxConcurrent,
+    /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): NULL stays undefined (NodeConfig optionality). */
+    maxPlanningConcurrency: row.maxPlanningConcurrency ?? undefined,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -822,6 +828,8 @@ export async function insertNode(handle: QueryHandle, node: NodeConfig): Promise
     capabilities: (node.capabilities as unknown[] | null) ?? null,
     dockerConfig: (node.dockerConfig as unknown as Record<string, unknown> | null) ?? null,
     maxConcurrent: node.maxConcurrent,
+    /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): undefined persists as NULL. */
+    maxPlanningConcurrency: node.maxPlanningConcurrency ?? null,
     createdAt: node.createdAt,
     updatedAt: node.updatedAt,
   });
@@ -878,6 +886,8 @@ export async function updateNodeColumns(
     pluginVersions: unknown;
     dockerConfig: unknown;
     maxConcurrent: number;
+    /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): null clears the per-node parameter. */
+    maxPlanningConcurrency: number | null;
     updatedAt: string;
   }>,
 ): Promise<void> {

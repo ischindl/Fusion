@@ -65,8 +65,14 @@ export function formatAdmissionCapacityQueuedReason(params: {
   shipped values keep their meaning, and the planning arm reports the PLANNING count against the
   PLANNING limit so the mirrored sentence never says "maxConcurrent exhausted" while the project cap
   still had room (the wrong-knob trap RUFU-393 documents for WIP-admission labels).
+
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  `maxNodePlanningConcurrency` names the PER-NODE planning parameter as its own gate value. Same
+  additive rule and the same wrong-knob trap one rung deeper: a stall bound by the node parameter
+  must never name the project setting, because the operator's remedy for the two knobs is different
+  (edit the node row vs edit project settings).
   */
-  gate: "maxConcurrent" | "maxWorktrees" | "maxPlanningConcurrency";
+  gate: "maxConcurrent" | "maxWorktrees" | "maxPlanningConcurrency" | "maxNodePlanningConcurrency";
   limit: number;
   claimed: number;
   holderTaskIds: Iterable<string>;

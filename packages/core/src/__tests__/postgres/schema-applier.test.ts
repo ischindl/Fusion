@@ -298,8 +298,11 @@ describe("schema-applier: immutable migration identities", () => {
     FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): bumped to 0101 with the ceiling — the
     `agents.builtin_role` ownership column and its partial unique index. Nothing above changes; this is
     the one line the ceiling bump edits in this file.
+
+    FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): bumped to 0102 with the ceiling — the
+    `central.nodes.max_planning_concurrency` per-node planning-cap parameter plus its CHECK.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0101");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0102");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so

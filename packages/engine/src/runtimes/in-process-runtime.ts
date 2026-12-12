@@ -47,7 +47,11 @@ import {
   /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440): durable planning-session count + cap resolver. */
   countRunningPlanningSessions,
   resolveMaxPlanningConcurrencySetting,
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): per-node planning-cap ladder resolver. */
+  resolveNodePlanningCap,
 } from "@fusion/core";
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the resolution type both gates branch on. */
+import type { NodePlanningCapResolution } from "@fusion/core";
 /* FNXC:HumanMergeApproval 2026-09-17-22:32: FN-514 classifies the parked marker family it owns. */
 import { isHumanMergeAdmissionHold } from "../executor/workflow-admission-hold.js";
 /*
@@ -1249,6 +1253,12 @@ export async function admitPlanningContinuation(input: {
   isPlannerLive?: (taskId: string) => boolean;
   dispatch: () => Promise<void>;
   onDispatchSettled?: () => void;
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  Same resolver contract as TriageProcessorOptions: only source "node" switches the fence to the
+  per-engine numerator. Absent / undefined / throwing resolver = the RUFU-1440 durable path.
+  */
+  resolveNodePlanningCap?: () => Promise<NodePlanningCapResolution | undefined>;
 }): Promise<PlanningContinuationAdmission> {
   const runKey = `${input.projectId}:${input.task.id}`;
   /*
@@ -1380,21 +1390,46 @@ export async function admitPlanningContinuation(input: {
         serialized ownership authority so concurrent drains cannot race past it. A refusal reuses the
         existing `deferred-capacity` outcome: this IS a capacity refusal, the vocabulary stays closed.
         */
-        const planningCap = resolveMaxPlanningConcurrencySetting(settings);
         /*
-        Fail-open: a store without the durable layer (or a failed read) cannot answer the planning
-        count, and the PROJECT cap underneath still binds — refusing here would wedge planning on a
-        measurement failure, which is the hostage shape AGENTS.md forbids for admission guards.
+        FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+        The per-node arm. When this engine's registry row carries `max_planning_concurrency`, the
+        numerator becomes THIS PROCESS's own in-flight planning continuations for this project
+        (`planningContinuationRuns` keys are `${projectId}:${taskId}`), because the project-wide
+        durable count IS the shared semaphore being removed: counting another node's sessions here
+        would re-create the measured workhorse-01 starvation behind local-2's planning front. The
+        triage specify path gates itself with the same cap over its own population
+        (`this.processing`); the project `maxConcurrent` coordinator slot above binds both paths.
         */
-        let planningSessions = 0;
-        try {
-          planningSessions = await countRunningPlanningSessions(input.store);
-        } catch {
-          planningSessions = 0;
-        }
-        if (planningSessions >= planningCap) {
-          lastAdmission = "deferred-capacity";
-          return false;
+        const nodePlanningCap = input.resolveNodePlanningCap
+          ? await input.resolveNodePlanningCap().catch(() => undefined)
+          : undefined;
+        if (nodePlanningCap?.source === "node") {
+          const runPrefix = `${input.projectId}:`;
+          let inFlightContinuations = 0;
+          for (const key of planningContinuationRuns) {
+            if (key.startsWith(runPrefix)) inFlightContinuations += 1;
+          }
+          if (inFlightContinuations >= nodePlanningCap.cap) {
+            lastAdmission = "deferred-capacity";
+            return false;
+          }
+        } else {
+          const planningCap = resolveMaxPlanningConcurrencySetting(settings);
+          /*
+          Fail-open: a store without the durable layer (or a failed read) cannot answer the planning
+          count, and the PROJECT cap underneath still binds — refusing here would wedge planning on a
+          measurement failure, which is the hostage shape AGENTS.md forbids for admission guards.
+          */
+          let planningSessions = 0;
+          try {
+            planningSessions = await countRunningPlanningSessions(input.store);
+          } catch {
+            planningSessions = 0;
+          }
+          if (planningSessions >= planningCap) {
+            lastAdmission = "deferred-capacity";
+            return false;
+          }
         }
         /*
         FNXC:PlanningContinuationDispatch 2026-09-06-01:28:
@@ -1526,6 +1561,8 @@ export function createPlanningContinuationDispatcher(input: {
   isPlannerLive?: (taskId: string) => boolean;
   kick?: () => void;
   onError?: (task: Task, item: WorkflowWorkItem, error: unknown) => void;
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): threaded to admitPlanningContinuation. */
+  resolveNodePlanningCap?: () => Promise<NodePlanningCapResolution | undefined>;
   /*
   FNXC:PlanningContinuationDispatch 2026-11-16-16:30 (RUFU-1069):
   The return type widened from `boolean` to the shared admission vocabulary. The same-tick contract
@@ -1541,6 +1578,8 @@ export function createPlanningContinuationDispatcher(input: {
       task,
       item,
       isPlannerLive: input.isPlannerLive,
+      /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): per-node cap resolver passthrough. */
+      resolveNodePlanningCap: input.resolveNodePlanningCap,
       dispatch: async () => {
         const leaseOwner = planningContinuationDispatchLeaseOwner(item);
         await input.execute(task).catch((error) => {
@@ -1930,6 +1969,45 @@ export class InProcessRuntime
     super();
     this.setMaxListeners(100);
     runtimeLog.log(`Created InProcessRuntime for project ${config.projectId}`);
+  }
+
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  THIS engine's planning-cap resolution, cached because two consumers read it at different cadences
+  (triage poll ~15 s, continuation drain ~2 s) and both would otherwise pay a `listNodes()` +
+  `getSettings()` read per tick. The cache TTL is 60 s for an answer and 10 s for a failure: an
+  unreachable central must not pin "no node answer" for a minute, and a healthy one does not need
+  fresher-than-a-minute parameters (the operator edits a node row through the dashboard, and the
+  engine picks the value up within one TTL).
+
+  Fail-open contract: any read failure resolves `undefined`, which every consumer reads as "no node
+  answer" and keeps the RUFU-1440 project-wide path. A refused cap measurement must never wedge
+  planning — the project `maxConcurrent` room binds underneath either way.
+  */
+  private ownNodePlanningCapCache:
+    | { at: number; resolution: NodePlanningCapResolution | undefined; failed: boolean }
+    | undefined;
+
+  private async resolveOwnNodePlanningCap(): Promise<NodePlanningCapResolution | undefined> {
+    const now = Date.now();
+    const cached = this.ownNodePlanningCapCache;
+    if (cached && now - cached.at < (cached.failed ? 10_000 : 60_000)) {
+      return cached.resolution;
+    }
+    try {
+      const nodes = await this.centralCore.listNodes();
+      const settings = await this.taskStore.getSettings();
+      const resolution = resolveNodePlanningCap({
+        nodes,
+        configuredNodeName: resolveConfiguredNodeName(),
+        settings,
+      });
+      this.ownNodePlanningCapCache = { at: now, resolution, failed: false };
+      return resolution;
+    } catch {
+      this.ownNodePlanningCapCache = { at: now, resolution: undefined, failed: true };
+      return undefined;
+    }
   }
 
   /**
@@ -2853,6 +2931,8 @@ export class InProcessRuntime
           agentStore: this.agentStore,
           messageStore: this.messageStore,
           pluginRunner: this.pluginRunner,
+          /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the poll gate reads this engine's node cap. */
+          resolveNodePlanningCap: () => this.resolveOwnNodePlanningCap(),
           onSpecifyStart: (t) => {
             this.recordActivity();
             /*
@@ -4574,6 +4654,8 @@ export class InProcessRuntime
         projectId: this.taskStore.getRootDir(),
         execute: (task) => this.executor.execute(task),
         isPlannerLive,
+        /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the fence reads this engine's node cap. */
+        resolveNodePlanningCap: () => this.resolveOwnNodePlanningCap(),
         kick: () => this.kickWorkflowContinuationProcessor(),
         onError: (_task, item, error) => {
           runtimeLog.error(`Workflow continuation ${item.id} failed:`, error);

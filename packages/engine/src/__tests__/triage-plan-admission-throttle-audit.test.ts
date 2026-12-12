@@ -689,6 +689,112 @@ describe("plan admission throttle run-audit (FN-8600)", () => {
   });
 
   /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  The per-node arm of the planning gate. Measured defect: the cap counted the project-wide durable
+  planning population, so a delegated slave node (workhorse-01, one pinned card) starved behind the
+  owner's planning front (todo backlog 336). With the node parameter set, the cap comes from THIS
+  engine's registry row and the numerator is this engine's OWN in-flight planning population — the
+  project-wide durable count must become irrelevant, or the shared semaphore survives with extra steps.
+  */
+  it("throttles with the planning-node-cap gate when the node parameter binds (RUFU-1446)", async () => {
+    const store = withPlanningSessionCount(
+      createStore([eligibleTodoTask("FN-NODE-CAP")], recorded, { maxConcurrent: 100, maxPlanningConcurrency: 50 }),
+      5, // the project-wide durable count must be IRRELEVANT in node mode
+    );
+    const processor = new TriageProcessor(store, "/tmp/fn-node-cap-root", {
+      resolveNodePlanningCap: async () => ({ cap: 1, source: "node" }),
+    });
+    vi.spyOn(processor, "specifyTask").mockResolvedValue(undefined);
+    (processor as unknown as { running: boolean }).running = true;
+    // This engine's own in-flight planning session (not in the task list: an unstamped specify).
+    (processor as unknown as { processing: Set<string> }).processing.add("FN-OWN-SESSION");
+    await (processor as unknown as { poll: () => Promise<void> }).poll();
+    await settleDetachedWrites();
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    expect(throttle[0].metadata).toMatchObject({
+      blockedBy: "planning-node-cap",
+      maxConcurrent: 100,
+      // The NODE cap binds, not the project setting (50) — the row names the right knob.
+      planningCap: 1,
+      // The per-engine numerator (processing.size = 1), NOT the durable 5+0.
+      planningConcurrency: 1,
+      eligibleTaskIds: ["FN-NODE-CAP"],
+    });
+  });
+
+  it("stays silent in node mode when this engine has headroom, regardless of the project-wide durable count (RUFU-1446)", async () => {
+    /*
+    The workhorse-independence proof: another engine's planning front holds 50 durable sessions of a
+    project-wide cap of 2. THIS engine's node parameter (cap 3) and its own empty in-flight set must
+    admit the eligible card — the exact starvation shape RUFU-1446 removes.
+    */
+    const store = withPlanningSessionCount(
+      createStore([eligibleTodoTask("FN-NODE-ROOM")], recorded, { maxConcurrent: 100, maxPlanningConcurrency: 2 }),
+      50,
+    );
+    const processor = new TriageProcessor(store, "/tmp/fn-node-room-root", {
+      resolveNodePlanningCap: async () => ({ cap: 3, source: "node" }),
+    });
+    vi.spyOn(processor, "specifyTask").mockResolvedValue(undefined);
+    (processor as unknown as { running: boolean }).running = true;
+    await (processor as unknown as { poll: () => Promise<void> }).poll();
+    await settleDetachedWrites();
+
+    expect(recorded.filter((event) => event.type === "task:plan-admission-throttled")).toHaveLength(0);
+    expect(processor.specifyTask).toHaveBeenCalled();
+  });
+
+  it("keeps the project-wide durable path when the resolver answers a non-node source (RUFU-1446 fallback)", async () => {
+    const store = withPlanningSessionCount(
+      createStore([eligibleTodoTask("FN-FALLBACK-CAP")], recorded, { maxConcurrent: 100, maxPlanningConcurrency: 2 }),
+      5,
+    );
+    const processor = new TriageProcessor(store, "/tmp/fn-fallback-root", {
+      // A resolver that answers but NOT with "node": the RUFU-1440 path must stay byte-identical,
+      // cap included (the project setting 2, not the resolver's 99).
+      resolveNodePlanningCap: async () => ({ cap: 99, source: "project" }),
+    });
+    vi.spyOn(processor, "specifyTask").mockResolvedValue(undefined);
+    (processor as unknown as { running: boolean }).running = true;
+    await (processor as unknown as { poll: () => Promise<void> }).poll();
+    await settleDetachedWrites();
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    expect(throttle[0].metadata).toMatchObject({
+      blockedBy: "planning-concurrency-cap",
+      planningCap: 2,
+      planningConcurrency: 5,
+    });
+  });
+
+  it("falls back to the project path when the node-cap resolver rejects (RUFU-1446 fail-open)", async () => {
+    const store = withPlanningSessionCount(
+      createStore([eligibleTodoTask("FN-RESOLVER-FAIL")], recorded, { maxConcurrent: 100, maxPlanningConcurrency: 2 }),
+      5,
+    );
+    const processor = new TriageProcessor(store, "/tmp/fn-resolver-fail-root", {
+      resolveNodePlanningCap: async () => {
+        throw new Error("central unreachable");
+      },
+    });
+    vi.spyOn(processor, "specifyTask").mockResolvedValue(undefined);
+    (processor as unknown as { running: boolean }).running = true;
+    await (processor as unknown as { poll: () => Promise<void> }).poll();
+    await settleDetachedWrites();
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    expect(throttle[0].metadata).toMatchObject({
+      blockedBy: "planning-concurrency-cap",
+      planningCap: 2,
+      planningConcurrency: 5,
+    });
+  });
+
+  /*
   FNXC:CapacitySlotLeak 2026-09-19-04:07:
   Original symptom (production, 2026-09-18): planning admission was withheld for HOURS while
   `claimed=2, processing=0` — two durable planning statuses and no planner in the process — with one

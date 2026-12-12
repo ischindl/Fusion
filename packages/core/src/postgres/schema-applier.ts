@@ -165,7 +165,13 @@ not "highest upstream number", and a number naming two migrations remains the on
  * database this binary just migrated as newer and log the warn-only stale-binary warning. The two
  * ceiling-equality assertions (postgres/schema-applier.test.ts, artifact-retraction.test.ts) move with it in
  * this same change; rufu-585-list-page-plan.test.ts asserts a floor instead (RUFU-850). */
-export const SCHEMA_BASELINE_VERSION = "0101";
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the ceiling follows the highest bundled
+ * file again (0102, the `central.nodes.max_planning_concurrency` per-node planning-cap parameter).
+ * Slot 0102 was free: `main`'s head was 0101 (RUFU-701) when this was authored, and slot numbers are
+ * never reused. Both ceiling-equality assertions move with it in this same change
+ * (postgres/schema-applier.test.ts, artifact-retraction.test.ts); rufu-585-list-page-plan.test.ts
+ * asserts a floor, so it needed no edit. */
+export const SCHEMA_BASELINE_VERSION = "0102";
 /* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the ceiling follows the highest bundled file
  * again (0101, the `agents.builtin_role` ownership column plus its partial unique index). Slot 0101 was
  * free: `main`'s head was 0100 (RUFU-1222) when this was authored, and slot numbers are never reused.
@@ -519,6 +525,19 @@ re-run safe: the file adds the column, backfills it from the jsonb mirror, COLLA
 build and making the project unbootable — then creates the index.
 */
 export const AGENT_BUILTIN_OWNERSHIP_VERSION = "0101";
+
+/*
+FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+`central.nodes.max_planning_concurrency` moves the planning-session cap from a project-wide shared
+semaphore onto a PARAMETER OF THE NODE. Measured 2026-12-12: the RUFU-1440 cap counted running
+planning work items by `w.project_id` with no cluster-node filter, so every engine on one project
+drew from one pool and a delegated slave node starved behind the owner's planning front (todo
+backlog 336). Explicit registration: an unwired `.sql` in `migrations/` silently never runs
+(`migration-wiring-integrity.test.ts`). Additive and pre-migration-safe: the column is nullable with
+a documented fallback ladder (node parameter -> project setting -> shipped default), so no existing
+deployment changes behaviour until an operator sets the parameter.
+*/
+export const NODE_PLANNING_CAPACITY_VERSION = "0102";
 
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
@@ -876,6 +895,8 @@ const PLAN_REVIEW_REPLAN_COUNT_DROP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0099_
 const REVIEWER_RUN_ATTRIBUTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0100_rufu_1222_reviewer_run_attribution.sql");
 /* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): explicit registration; see AGENT_BUILTIN_OWNERSHIP_VERSION. */
 const AGENT_BUILTIN_OWNERSHIP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0101_rufu_701_agent_builtin_ownership.sql");
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): explicit registration; see NODE_PLANNING_CAPACITY_VERSION. */
+const NODE_PLANNING_CAPACITY_MIGRATION_PATH = join(MIGRATIONS_DIR, "0102_rufu_1446_node_max_planning_concurrency.sql");
 
 /**
  * Ensure the migration bookkeeping table exists. Lives in the public schema so
@@ -1046,6 +1067,7 @@ export async function applySchemaBaseline(
     const replanCapColumnDropAlreadyApplied = applied.includes(PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION);
     const reviewerRunAttributionAlreadyApplied = applied.includes(REVIEWER_RUN_ATTRIBUTION_VERSION);
     const agentBuiltinOwnershipAlreadyApplied = applied.includes(AGENT_BUILTIN_OWNERSHIP_VERSION);
+    const nodePlanningCapacityAlreadyApplied = applied.includes(NODE_PLANNING_CAPACITY_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2655,6 +2677,36 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(AGENT_BUILTIN_OWNERSHIP_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${AGENT_BUILTIN_OWNERSHIP_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+
+    /*
+    FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+    The probe covers the column AND its CHECK constraint, because a marker written over a
+    half-applied shape would silence the re-apply and leave the column without the positive-value
+    bound the register/update seams validate in TypeScript. Relation-absent branch matches the
+    0100/0101 neighbours: a database with no `central.nodes` answers "nothing to drift" rather than
+    handing `ALTER TABLE` a 42P01 inside the baseline apply. Re-applying over an existing column is a
+    no-op: both statements are guarded (`IF NOT EXISTS` / the constraint-name probe).
+    */
+    const nodePlanningCapacityExists = ((await tx.execute(sql`
+      SELECT (
+        to_regclass('central.nodes') IS NULL
+        OR (
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'central' AND table_name = 'nodes' AND column_name = 'max_planning_concurrency'
+          )
+          AND EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conname = 'nodes_max_planning_concurrency_check'
+          )
+        )
+      ) AS present
+    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
+    if (!nodePlanningCapacityAlreadyApplied || !nodePlanningCapacityExists) {
+      const migrationSql = await readFile(NODE_PLANNING_CAPACITY_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${NODE_PLANNING_CAPACITY_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };

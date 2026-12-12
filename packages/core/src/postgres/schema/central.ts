@@ -66,6 +66,14 @@ export const nodes = centralSchema.table("nodes", {
   pluginVersions: jsonb("plugin_versions"),
   dockerConfig: jsonb("docker_config"),
   maxConcurrent: integer("max_concurrent").notNull().default(2),
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  Per-node planning-session cap. NULL = "not configured here": the engine resolves the fallback
+  ladder node parameter -> project setting `maxPlanningConcurrency` -> shipped default. Beside
+  `max_concurrent` on purpose: both are node-hosting capacity parameters, one for runtimes and one
+  for planning sessions. Migration 0102 carries the CHECK (positive when set).
+  */
+  maxPlanningConcurrency: integer("max_planning_concurrency"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (t) => [

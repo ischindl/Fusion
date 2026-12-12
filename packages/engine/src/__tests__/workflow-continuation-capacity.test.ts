@@ -196,6 +196,40 @@ describe("workflow continuation active-slot admission", () => {
     expect(dispatch).toHaveBeenCalledOnce();
   });
 
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  The drain fence's per-node arm. When the engine's registry row carries the planning parameter, the
+  fence counts THIS PROCESS's own in-flight continuations for the project — the project-wide durable
+  count IS the shared semaphore being removed, and counting it here would re-create the measured
+  workhorse-01 starvation (one pinned card throttled by the owner's 336-card planning front).
+  */
+  it("node-cap mode ignores the project-wide durable count and fences on this engine's own continuations (RUFU-1446)", async () => {
+    const taskStore = withPlanningSessionCount(
+      store([task(CONTINUATION_ID)], {
+        maxConcurrent: 12,
+        maxWorktrees: 9,
+        worktreeLimitEnabled: true,
+        maxPlanningConcurrency: 2,
+      } as never),
+      50, // another engine's planning front holds the project-wide pool
+    );
+    const dispatch = vi.fn(async () => {});
+
+    const admitted = await admitPlanningContinuation({
+      store: taskStore,
+      projectId: PROJECT_ID,
+      task: task(CONTINUATION_ID),
+      item,
+      dispatch,
+      resolveNodePlanningCap: async () => ({ cap: 1, source: "node" }),
+    });
+
+    // This engine holds 0 in-flight continuations for this project, so the node cap (1) has
+    // headroom: the 50 project-wide sessions must NOT throttle this node.
+    expect(admitted).toBe("dispatched");
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+
   it("loads project capacity only after an earlier coordinator handoff settles", async () => {
     const eightActive = Array.from({ length: 8 }, (_, index) =>
       task(`FN-PLAN-${index}`, { status: "planning" }),

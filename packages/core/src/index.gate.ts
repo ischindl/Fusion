@@ -772,6 +772,8 @@ export {
 export type { PluginGateVerdict, ColumnPluginGate } from "./plugins/plugin-gate-verdict.js";
 // ── U6: workflow capacity (WIP) resolution shared by store + sweep ───────────
 export { resolveColumnCapacity, DEFAULT_WORKFLOW_POOL_ID, resolveCapacityPoolId, resolveWorktreeCapacityLimit, resolveMaxConcurrentSetting, resolveMaxPlanningConcurrencySetting, resolveEffectiveConcurrency, DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PLANNING_CONCURRENCY, DEFAULT_MAX_WORKTREES } from "./workflows/workflow-capacity.js";
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): per-node planning-cap ladder resolver. */
+export { resolveNodePlanningCap, type NodePlanningCapResolution, type NodePlanningCapSource, type NodePlanningCapNodeInput } from "./workflows/node-planning-cap.js";
 export type { ColumnCapacity } from "./workflows/workflow-capacity.js";
 // ── U5: workflow lifecycle reconciliation (switch / edit / delete) ───────────
 export {
