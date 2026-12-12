@@ -594,6 +594,107 @@ async function recordHandoffHonored(
   });
 }
 
+/*
+FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+ONE disposition, two callers: the `missing-implementation-steps` arm and the `invalid-plan-dependency:`
+arm share this helper so the move-or-hold decision is implemented once. A status-only disposition was
+measured to be unclaimed: a `needs-replan` row parked in an execution lane has no planning claimant at
+all (the planning claimant reads the planning lane, not the status from wherever the card sits), which
+RUFU-693 proved on the zero-step arm and this card extends to the dependency-refusal arm. The move goes
+through `moveTaskToReplanColumn` -- the primitive Plan Review REVISE uses -- under a reason registered
+for exactly this crossing; `failed` is never written, because it has no planning claimant either.
+
+The foreach producer of `invalid-plan-dependency:` fails expansion BEFORE any template instance is
+materialized and returns an EMPTY visited list, so the calling branch must key on the failure VALUE
+alone -- never on `failedNode` or the visited list -- which is what lets one branch serve both producers.
+
+Inputs: the registered reason id, the refusal class phrase reused across every outcome's History line,
+the arm-specific detail interpolated into the moved line (e.g. received bytes or the carried diagnostic),
+and the arm-specific closing guidance. The helper never re-reads arm inputs (no PROMPT.md access here).
+*/
+type PlanRefusalReplanReason = "parse-missing-implementation-steps" | "plan-invalid-step-dependencies";
+
+async function reboundPlanRefusalToPlanningLane(
+  deps: HandleGraphFailureDeps,
+  live: Task,
+  input: {
+    reason: PlanRefusalReplanReason;
+    /** Phrase naming the refusal class, reused across every outcome's History sentence. */
+    subject: string;
+    /** Arm-specific detail interpolated into the moved-outcome History line. */
+    movedDetail?: string;
+    /** Arm-specific closing guidance for the moved-outcome History line. */
+    movedGuidance: string;
+    /** Executor-log warning sentence for the rebound. */
+    warn: string;
+  },
+): Promise<void> {
+  const moveOutcome = await moveTaskToReplanColumn(
+    deps.store,
+    { id: live.id, column: live.column },
+    input.reason,
+    undefined,
+    { workflowMoveSource: "workflow-remediation" },
+  );
+  const contained = typeof moveOutcome === "object"
+    && moveOutcome !== null
+    && (moveOutcome as ReplanMoveContainedResult).moved === false;
+  const noPlanningColumn = moveOutcome === undefined;
+  /*
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  `moveTaskToReplanColumn` skips the move entirely when the card already stands in the destination and
+  still returns the column, so a returned column equal to the source is the honest already-in-place
+  shape: the moved-half status set is written, but the History sentence must not claim a move that did
+  not happen.
+  */
+  const alreadyInPlanningLane = typeof moveOutcome === "string" && moveOutcome === live.column;
+  const runContext = deps.getRunContextFor(live.id);
+  const detail = input.movedDetail ? `, ${input.movedDetail}` : "";
+  if (contained || noPlanningColumn) {
+    await deps.store.updateTask(live.id, {
+      status: "needs-replan",
+      error: null,
+    }, runContext);
+    await deps.store.logEntry(
+      live.id,
+      "AI spec revision requested",
+      contained
+        ? `${input.subject}. This card sits in a review lane, so lifecycle containment kept it there; it is held as needs-replan in place and no step progress was cleared.`
+        : `${input.subject}. The card could not be moved into a planning lane -- this workflow declares none, or the destination was at capacity -- so it is held as needs-replan in place and no step progress was cleared.`,
+      runContext,
+    );
+  } else if (alreadyInPlanningLane) {
+    await deps.store.updateTask(live.id, {
+      status: "needs-replan",
+      error: null,
+      recoveryRetryCount: null,
+      nextRecoveryAt: null,
+      graphResumeRetryCount: 0,
+    }, runContext);
+    await deps.store.logEntry(
+      live.id,
+      "AI spec revision requested",
+      `${input.subject}${detail}. The plan itself needs revision; the card was already standing in its planning lane, so no move was issued and it is held as needs-replan there.`,
+      runContext,
+    );
+  } else {
+    await deps.store.updateTask(live.id, {
+      status: "needs-replan",
+      error: null,
+      recoveryRetryCount: null,
+      nextRecoveryAt: null,
+      graphResumeRetryCount: 0,
+    }, runContext);
+    await deps.store.logEntry(
+      live.id,
+      "AI spec revision requested",
+      `${input.subject}${detail}. ${input.movedGuidance}`,
+      runContext,
+    );
+  }
+  executorLog.warn(`${live.id}: ${input.warn}`);
+}
+
 export async function handleGraphFailure(
   deps: HandleGraphFailureDeps,
   task: Task,
@@ -1528,19 +1629,35 @@ export async function handleGraphFailure(
         && failureValue.startsWith("invalid-plan-dependency:")
       ) {
         const diagnostic = failureValue.slice("invalid-plan-dependency:".length).trim() || "Invalid step dependency graph";
-        await deps.store.updateTask(live.id, {
-          status: "needs-replan",
-          error: null,
-          recoveryRetryCount: null,
-          nextRecoveryAt: null,
-        }, deps.getRunContextFor(live.id));
-        await deps.store.logEntry(
-          live.id,
-          "AI spec revision requested",
-          `Step dependency validation rejected the plan: ${diagnostic}`,
-          deps.getRunContextFor(live.id),
-        );
-        executorLog.warn(`${live.id}: invalid plan dependency parked for planner repair: ${diagnostic}`);
+        /*
+        FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+        The status-only version of this branch was measured unclaimed: `needs-replan` written where the
+        card stood left an execution-lane card with no planning claimant at all (triage's planning
+        discovery scans the planning lane only). The disposition now opens the door through the shared
+        helper -- the same primitive and registry the zero-step arm uses -- and the branch keeps deciding
+        on `failureValue` ALONE: the foreach producer refuses pre-dispatch with an empty visited list, so
+        reading `failedNode` or the visited list here would drop that producer on the floor. The literal
+        stays inline byte-identically; the producer's own note records that the consumer matches the
+        literal it has always matched on.
+        */
+        try {
+          await reboundPlanRefusalToPlanningLane(deps, live, {
+            reason: "plan-invalid-step-dependencies",
+            subject: "Step dependency validation rejected the plan",
+            movedDetail: diagnostic,
+            movedGuidance: "The plan itself needs revision, so the card returned to the planning lane for a rewrite whose step dependencies must form a valid DAG.",
+            warn: `invalid plan dependency rebound to planning as needs-replan: ${diagnostic}`,
+          });
+        } catch (reboundErr) {
+          /*
+          A rebound failure must NOT fall through to the generic ladder: `failed` is never written on any
+          arm of this path, because a plan defect is not an execution failure the overseer may retry. The
+          cleanup below runs for every outcome so the generic ladder cannot also disposition the card.
+          */
+          executorLog.warn(
+            `${live.id}: failed to rebound dependency-refused plan to planning: ${reboundErr instanceof Error ? reboundErr.message : String(reboundErr)}`,
+          );
+        }
         deps.activeWorktrees.delete(live.id);
         await deps.persistTokenUsage(live.id);
         return;
@@ -1634,48 +1751,20 @@ export async function handleGraphFailure(
           */
           if (failureValue === "missing-implementation-steps") {
             try {
-              const moveOutcome = await moveTaskToReplanColumn(
-                deps.store,
-                { id: live.id, column: live.column },
-                "parse-missing-implementation-steps",
-                undefined,
-                { workflowMoveSource: "workflow-remediation" },
-              );
-              const contained = typeof moveOutcome === "object"
-                && moveOutcome !== null
-                && (moveOutcome as ReplanMoveContainedResult).moved === false;
-              const noPlanningColumn = moveOutcome === undefined;
-              const runContext = deps.getRunContextFor(live.id);
-              if (contained || noPlanningColumn) {
-                await deps.store.updateTask(live.id, {
-                  status: "needs-replan",
-                  error: null,
-                }, runContext);
-                await deps.store.logEntry(
-                  live.id,
-                  "AI spec revision requested",
-                  contained
-                    ? "Parse found no executable step (missing-implementation-steps). This card sits in a review lane, so lifecycle containment kept it there; it is held as needs-replan in place and no step progress was cleared."
-                    : "Parse found no executable step (missing-implementation-steps). The card could not be moved into a planning lane -- this workflow declares none, or the destination was at capacity -- so it is held as needs-replan in place and no step progress was cleared.",
-                  runContext,
-                );
-              } else {
-                await deps.store.updateTask(live.id, {
-                  status: "needs-replan",
-                  error: null,
-                  recoveryRetryCount: null,
-                  nextRecoveryAt: null,
-                  graphResumeRetryCount: 0,
-                }, runContext);
-                const receivedBytes = Buffer.byteLength(promptContent, "utf8");
-                await deps.store.logEntry(
-                  live.id,
-                  "AI spec revision requested",
-                  `Parse found no executable step (missing-implementation-steps, ${receivedBytes} received bytes). The plan itself needs revision, so the card returned to the planning lane for a rewrite that must declare its steps as '### Step N: <title>' headings.`,
-                  runContext,
-                );
-              }
-              executorLog.warn(`${live.id}: parse found no executable step -- rebound to planning as needs-replan`);
+              /*
+              FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+              The three-outcome disposition is now the shared helper both plan-refusal arms call. The
+              `receivedBytes` clause stays this arm's own input, computed from the PROMPT.md this guard
+              already read -- the helper never re-reads it.
+              */
+              const receivedBytes = Buffer.byteLength(promptContent, "utf8");
+              await reboundPlanRefusalToPlanningLane(deps, live, {
+                reason: "parse-missing-implementation-steps",
+                subject: "Parse found no executable step (missing-implementation-steps)",
+                movedDetail: `${receivedBytes} received bytes`,
+                movedGuidance: "The plan itself needs revision, so the card returned to the planning lane for a rewrite that must declare its steps as '### Step N: <title>' headings.",
+                warn: "parse found no executable step -- rebound to planning as needs-replan",
+              });
               deps.activeWorktrees.delete(live.id);
               await deps.persistTokenUsage(live.id);
               return;

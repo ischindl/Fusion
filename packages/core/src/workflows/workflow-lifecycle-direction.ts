@@ -69,6 +69,14 @@ widened while the registry says nothing, which hands every caller a backward rou
 const WIP_TO_HOLD_AUTHORIZED_REASONS: ReadonlySet<string> = new Set([
   "plan-review-revise-replan",
   "parse-missing-implementation-steps",
+  /*
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  The sibling planning-revision reason for the `invalid-plan-dependency:` refusal. Same door as the two
+  reasons above: a plan whose step dependency graph the validator refuses is a planning defect whose
+  remedy is a rewritten plan, and a status-only `needs-replan` parked in an execution lane was measured
+  unclaimed (the planning claimant reads the planning lane, not the status from wherever the card sits).
+  */
+  "plan-invalid-step-dependencies",
 ]);
 
  /**
@@ -145,6 +153,19 @@ export const ENGINE_BACKWARD_MOVE_REASONS: Readonly<Record<string, EngineBackwar
   */
   "parse-missing-implementation-steps": {
     from: ["wip"], to: ["hold"], summary: "Parse found no step in the published plan, so the plan itself needs revision",
+  },
+  /*
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  Step dependency validation refused the plan (self-or-forward edge, unknown label, or a persisted
+  `dependsOn` that breaks the DAG), so the plan itself needs revision. Same single-rank WIP -> hold door
+  as the two reasons above, because it is the same decision witnessed differently: the parse node and the
+  foreach expansion both author the `invalid-plan-dependency:` value and the graph-failure boundary
+  dispositions on the value alone, so ONE reason serves both producers. The id deliberately avoids a
+  `parse-` prefix: the foreach refusal is attributed to the foreach node, and a parse-specific name would
+  mis-attribute half the producers.
+  */
+  "plan-invalid-step-dependencies": {
+    from: ["wip"], to: ["hold"], summary: "Step dependency validation refused the plan, so the plan itself needs revision",
   },
   "merge-failure-rebound": {
     from: ["review"], to: ["review"], summary: "Merge failure bookkeeping remains in review",

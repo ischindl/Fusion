@@ -510,8 +510,13 @@ export async function moveTaskToReplanColumn(
   door is decided by `ENGINE_BACKWARD_MOVE_REASONS` and F5, and a caller must name one of them. Adding
   `parse-missing-implementation-steps` here is what lets a zero-step plan reach re-planning through the
   SAME primitive Plan Review REVISE uses, instead of a second move authority.
+
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  `plan-invalid-step-dependencies` joins the union for the sibling arm: a plan refused with
+  `invalid-plan-dependency:*` crosses the same door for the same reason, so widening this union is the
+  fix -- never a second move primitive, and never `string`.
   */
-  reason: "plan-review-revise-replan" | "parse-missing-implementation-steps",
+  reason: "plan-review-revise-replan" | "parse-missing-implementation-steps" | "plan-invalid-step-dependencies",
   target?: string,
   options?: { workflowMoveSource?: string },
 ): Promise<string | undefined | ReplanMoveContainedResult> {

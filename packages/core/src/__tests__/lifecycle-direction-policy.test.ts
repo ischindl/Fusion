@@ -77,6 +77,23 @@ describe("workflow lifecycle direction", () => {
     expect(isSanctionedEngineBackwardMove(undefined, "review", "wip")).toBe(false);
   });
 
+  /*
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  The dependency-refusal planning-revision reason is sanctioned for exactly one crossing, WIP -> hold:
+  the F5 deny rule must let it through, the registry must declare it, and no other role pair may borrow
+  it. The permanently-unregistered negative list below stays byte-intact.
+  */
+  it("sanctions plan-invalid-step-dependencies for wip -> hold only", () => {
+    expect(isSanctionedEngineBackwardMove("plan-invalid-step-dependencies", "wip", "hold")).toBe(true);
+    expect(isSanctionedEngineBackwardMove("plan-invalid-step-dependencies", "review", "wip")).toBe(false);
+    expect(isSanctionedEngineBackwardMove("plan-invalid-step-dependencies", "review", "hold")).toBe(false);
+    expect(isSanctionedEngineBackwardMove("plan-invalid-step-dependencies", "complete", "hold")).toBe(false);
+    expect(evaluateForbiddenLifecyclePath("wip", "hold", "plan-invalid-step-dependencies")).toBeNull();
+    // An unregistered reason still trips F5 on the same pair.
+    expect(evaluateForbiddenLifecyclePath("wip", "hold", "not-a-real-reason")?.rule).toBe("F5");
+    expect(evaluateForbiddenLifecyclePath("wip", "hold")?.rule).toBe("F5");
+  });
+
   it("enforces the direction policy only for explicitly automated moves", () => {
     expect(evaluateLifecycleDirectionPostcondition(policyInput({ mergeBlocker: true }, { hold: true }, {
       moveSource: "engine",

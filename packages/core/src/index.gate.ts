@@ -118,6 +118,22 @@ export type {
 /* FNXC:SchemaDriftRepair 2026-11-23-03:45 (RUFU-821): mirrored from index.ts - see that block for why. */
 export { readEmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
 export type { EmbeddedClusterTarget } from "./postgres/embedded-coordinates.js";
+/*
+FNXC:GateBarrelPlanLockPhrases 2026-12-12-02:42 (RUFU-1019 repair of RUFU-1430 drift):
+The engine's planning-handoff-recovery classifier consumes the producer-exported lock phrase
+vocabulary at MODULE SCOPE (it builds its anchored/contained refusal patterns from these arrays),
+so the engine-core gate lane resolves them through THIS barrel. RUFU-1430 added the consumer side
+without mirroring the exports here, and every engine-core test that transitively imports the
+classifier died at import with `Cannot read properties of undefined (reading 'map')`. Mirrored from
+index.ts; keep both in sync.
+*/
+export {
+  PlanningLifecycleLockTransportError,
+  PLANNING_LIFECYCLE_LOCK_TIMEOUT_PHASE_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_MILLISECOND_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_REFUSAL_PHRASES,
+  PLANNING_LIFECYCLE_LOCK_TAILED_REFUSAL_PHRASE,
+} from "./postgres/advisory-locks.js";
 export { redactSecrets } from "./secrets/redact-secrets.js";
 /*
 FNXC:BearerTokenSink 2026-11-23-11:10 (RUFU-687):

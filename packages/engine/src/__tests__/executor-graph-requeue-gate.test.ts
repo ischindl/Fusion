@@ -80,6 +80,14 @@ describe("executor graph execute self-requeue gate", () => {
     );
   });
 
+  /*
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  HANDLER UNIT case for the value-keyed branch: the result is hand-composed, so this is NOT the foreach
+  reproduction (the foreach refusal is driven through the real executor in
+  executor-invalid-plan-dependency-replan.test.ts Case B). The payload assertion states the moved-path
+  truth: the dependency refusal now opens the planning door, so the update carries the moved-half status
+  set including `graphResumeRetryCount: 0`, and the move itself is asserted with the sanctioned reason.
+  */
   it("parks invalid persisted step dependencies for planner repair before generic graph failure handling", async () => {
     resetExecutorMocks();
     const store = createMockStore();
@@ -104,11 +112,18 @@ describe("executor graph execute self-requeue gate", () => {
       error: null,
       recoveryRetryCount: null,
       nextRecoveryAt: null,
+      graphResumeRetryCount: 0,
     }, undefined);
+    // The disposition opens the door: one move under the registered dependency-refusal reason, into the
+    // default Coding workflow's planning lane (the mock store resolves no selection, so the default IR).
+    const dependencyMoves = store.moveTask.mock.calls
+      .map((call: unknown[]) => call[2] as Record<string, unknown> | undefined)
+      .filter((options) => options?.lifecycleReason === "plan-invalid-step-dependencies");
+    expect(dependencyMoves.length).toBe(1);
     expect(store.logEntry).toHaveBeenCalledWith(
       live.id,
       "AI spec revision requested",
-      "Step dependency validation rejected the plan: step 1 depends on invalid step 2 (self-or-forward)",
+      expect.stringContaining("Step dependency validation rejected the plan"),
       undefined,
     );
     expect(store.updateTaskAtomic).not.toHaveBeenCalled();
@@ -169,16 +184,30 @@ describe("executor graph execute self-requeue gate", () => {
     await (executor as any).handleGraphFailure(live, result);
 
     const diagnostic = String(result.context?.["node:parse:value"]).slice("invalid-plan-dependency:".length);
+    /*
+    FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+    The status-only contract this case used to encode is gone: the refusal now returns the card to its
+    planning lane, so the payload carries the moved-half status set and the move itself is asserted with
+    the sanctioned reason and the IR-resolved destination. The store here resolves no workflow selection,
+    so the default Coding IR provides the planning lane -- the case states that intent explicitly rather
+    than letting an unrelated mock default decide the payload.
+    */
     expect(store.updateTask).toHaveBeenCalledWith(live.id, {
       status: "needs-replan",
       error: null,
       recoveryRetryCount: null,
       nextRecoveryAt: null,
+      graphResumeRetryCount: 0,
     }, undefined);
+    const dependencyMoves = store.moveTask.mock.calls
+      .map((call: unknown[]) => ({ column: call[1], options: call[2] as Record<string, unknown> | undefined }))
+      .filter((call) => call.options?.lifecycleReason === "plan-invalid-step-dependencies");
+    expect(dependencyMoves.length).toBe(1);
+    expect(dependencyMoves[0].column).not.toBe(live.column);
     expect(store.logEntry).toHaveBeenCalledWith(
       live.id,
       "AI spec revision requested",
-      `Step dependency validation rejected the plan: ${diagnostic}`,
+      expect.stringContaining(diagnostic.trim()),
       undefined,
     );
     // Never the generic ladder: no failed park, no recovery-budget burn, no atomic terminal write.
@@ -194,11 +223,6 @@ describe("executor graph execute self-requeue gate", () => {
       expect.anything(),
       expect.anything(),
     );
-    // Lifecycle containment: the plan-repair sink re-seeds planning in place and moves nothing. A card
-    // whose plan cannot be read must never land in a complete-trait column, so the terminal lane is
-    // asserted here as byte-identical placement, not merely as "no handoff to review".
-    expect(store.moveTask).not.toHaveBeenCalled();
-    expect(live.column).toBe("in-progress");
     // The run's checkout is released with the run, exactly as the other committing terminal parks do.
     expect(activeWorktrees.has(live.id)).toBe(false);
   });

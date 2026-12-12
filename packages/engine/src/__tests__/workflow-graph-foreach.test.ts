@@ -8,6 +8,7 @@ import {
   type WorkflowLegacySeams,
 } from "../workflows/workflow-node-handlers.js";
 import type { WorkflowStepInstanceState } from "../workflows/workflow-graph-foreach.js";
+import { runForeach } from "../workflows/workflow-graph-foreach.js";
 
 const settingsOn = () => ({ experimentalFeatures: { workflowGraphExecutor: true } });
 
@@ -711,6 +712,51 @@ describe("WorkflowGraphExecutor foreach (U3)", () => {
     const executor2 = new WorkflowGraphExecutor({ seams: seamsNoReview });
     await executor2.run(taskWithSteps(1), settingsOn(), foreachIr(singleExecuteTemplate()));
     expect(observedNoReviewDefer).toBe(false);
+  });
+
+  /*
+  FNXC:StepDependencyDiagnostics 2026-12-12-02:42 (RUFU-1019):
+  Producer-seam pin for the foreach DAG refusal, at the same seam `fast-lane-foreach-route.test.ts`
+  pins its sibling refusal: the value matches the `invalid-plan-dependency:` prefix the failure handler
+  consumes, ZERO template instances are dispatched (the gate runs before any instance is materialized),
+  and the producer's OWN returned `visitedNodeIds` is the empty list measured at Step 0. The executor
+  disposition of this refusal is asserted at the run level in
+  executor-invalid-plan-dependency-replan.test.ts Case B; the run-level visited list names the
+  container id, which is the executor's push, not this seam's.
+  */
+  it("fails expansion with invalid-plan-dependency on a persisted DAG violation, dispatching no instance", async () => {
+    const ir = foreachIr(singleExecuteTemplate());
+    const foreachNode = ir.nodes.find((node) => node.id === "fe")!;
+    const steps: TaskStep[] = [
+      { name: "Step 1", status: "pending", dependsOn: [1] },
+      { name: "Step 2", status: "pending" },
+    ];
+    const task = { id: "FN-FOREACH-DAG", steps } as unknown as TaskDetail;
+    let dispatched = 0;
+    const result = await runForeach(foreachNode, {
+      task,
+      runId: "FN-FOREACH-DAG:run",
+      steps,
+      getLiveSteps: () => steps,
+      context: {},
+      runTemplateNode: async () => {
+        dispatched += 1;
+        return { outcome: "success" as const };
+      },
+      shouldTraverseEdge: (edge, source) => !edge.condition
+        ? source.outcome === "success"
+        : edge.condition === "success"
+          ? source.outcome === "success"
+          : edge.condition.startsWith("outcome:")
+            ? source.value === edge.condition.slice("outcome:".length)
+            : source.outcome === "failure",
+    });
+
+    expect(result.outcome).toBe("failure");
+    expect(String(result.value)).toMatch(/^invalid-plan-dependency:/);
+    expect(dispatched).toBe(0);
+    // The producer's own seam returns the empty list: the gate runs before any instance materializes.
+    expect(result.visitedNodeIds).toEqual([]);
   });
 });
 
