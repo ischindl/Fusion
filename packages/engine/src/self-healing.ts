@@ -330,8 +330,10 @@ import { prefetchWorkflowSelections, type WorkflowSelectionCache,
   completeReviewerRunForTask,
   listStrandedLiveReviewerRuns,
   isReviewerRunLeaseDefended,
-  REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
+  deriveReviewerRunCloseReason,
+  composeEngineLossReviewerRunCloseReason,
   REVIEWER_RUN_LIVENESS_FLOOR_MS,
+  type ReviewerRunCloseReason,
   type ReviewerRunRow,
 } from "@fusion/core";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX, classifyStaleContentPark, type StaleContentParkShape } from "./merge/stale-content-park.js";
@@ -20944,6 +20946,16 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         const task = await this.store.getTask(run.taskId).catch(() => null);
         if (!task || task.deletedAt || task.userPaused === true) continue;
         candidateCount++;
+        /*
+        FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+        The close-reason class, derived from the ONE already-fetched task read (no second read). A card carrying
+        neither `worktree` nor `branch` is named `engine-lost:checkout-unrecorded` instead of the generic
+        sentence, so the class is countable in `failure_reasons` and mirrored into the audit row's `closeReason`
+        enum key. The naming limit is the predicate's own: the sweep proves only that the row RECORDS no
+        checkout, never who cleared it - "never had one" and "removed" are indistinguishable here and stay one
+        reason, and the acquisition-time proof belongs to the dispatch containment writer's wake decline.
+        */
+        const closeReasonClass: ReviewerRunCloseReason = deriveReviewerRunCloseReason(task);
 
         const startedAt = Date.parse(run.startedAt);
         const stalenessMs = Number.isFinite(startedAt) ? Date.now() - startedAt : Number.NaN;
@@ -20986,7 +20998,7 @@ durable record of "the automatic revival was spent here" stays distinguishable f
               id: run.id,
               status: "failed",
               at: new Date().toISOString(),
-              failureReasons: [`${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX} no live session behind the attempt at reconcile`],
+              failureReasons: [composeEngineLossReviewerRunCloseReason(closeReasonClass, "no live session behind the attempt at reconcile")],
             });
             if (!transitioned) outcome = "already-settled";
           } catch (error) {
@@ -21021,6 +21033,13 @@ durable record of "the automatic revival was spent here" stays distinguishable f
               : null,
             leaseUnattributed: run.leaseExpiresAt == null,
             outcome,
+            /*
+            FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559): the fixed-enum mirror of the close reason.
+            The enum (never prose) is what makes the checkout-unrecorded class countable without a reason
+            column; `outcome` above still says whether a close actually happened, so a live/defended/settled
+            row carries its classification without claiming a close.
+            */
+            closeReason: closeReasonClass,
             source: "self-healing",
           },
         }).catch(() => undefined);

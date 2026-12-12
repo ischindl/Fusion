@@ -5075,6 +5075,8 @@ export {
   listReviewerRunsForTask,
   invalidateReviewerRunsForTask,
   listStrandedLiveReviewerRuns,
+  countStrandedLiveReviewerRuns,
+  countStrandedLiveReviewerRunsByTask,
   isEngineLossReviewerRun,
   isReviewerRunLeaseDefended,
   REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
@@ -5084,8 +5086,13 @@ export {
   isEpochClosedReviewerRun,
   REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX,
   REVIEWER_RUN_LIVENESS_FLOOR_MS,
+  REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN,
+  REVIEWER_RUN_CLOSE_REASONS,
+  isReviewerCheckoutUnrecorded,
+  deriveReviewerRunCloseReason,
+  composeEngineLossReviewerRunCloseReason,
 } from "./task-store/reviewer-run-ledger.js";
-export type { ReviewerRunRow, ReviewerRunStatus } from "./task-store/reviewer-run-ledger.js";
+export type { ReviewerRunRow, ReviewerRunStatus, ReviewerRunCloseReason } from "./task-store/reviewer-run-ledger.js";
 
 export { buildConsumerId } from "./task-store/task-lifecycle-consumer-identity.js";
 export {

@@ -861,3 +861,176 @@ describe("domain arm cadence — FUSION_METRICS_DOMAIN_INTERVAL_MS", () => {
     expect(armedIntervals({ tick: { pgMs: 1111, domainMs: 7000 } })).toEqual([1111, 7000]);
   });
 });
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The stranded-reviewer-run gauge contract, asserted across the states the spec enumerates: a seeded
+per-project value with its label, a failed read that zeroes ONE project without dropping it or its
+siblings, the absent-series shape for an unmeasured project (never a fake zero), the unanswerable-store
+degrade through the DEFAULT reader (this is the degrade assertion the spec names - `domain-projects-total-
+registry.test.ts` is deliberately left untouched because its doubles exercise this path), and the
+concentration series proven with a seeded shape the per-project gauge CANNOT distinguish: two projects
+both totalling 12 stranded rows, one from a single looping card and one from twelve idle cards, must show
+different bucket and max-per-card values.
+*/
+describe("stranded reviewer-run gauges (RUFU-559)", () => {
+  function strandedInit(options: {
+    strandedByProject: Record<string, number>;
+    cardsByTask?: Record<string, Record<string, number>>;
+    failTotals?: Set<string>;
+    failGrouped?: Set<string>;
+  }): DomainSamplerInit {
+    return {
+      countAgentsInStore: async () => 0,
+      listTasksInStore: async () => [],
+      countStrandedReviewerRunsInStore: async (store: unknown) => {
+        const projectId = (store as { __projectId: string }).__projectId;
+        if (options.failTotals?.has(projectId)) throw new Error("store cannot answer");
+        return options.strandedByProject[projectId] ?? 0;
+      },
+      strandedReviewerRunsByTaskInStore: async (store: unknown) => {
+        const projectId = (store as { __projectId: string }).__projectId;
+        if (options.failGrouped?.has(projectId)) throw new Error("store cannot answer");
+        return options.cardsByTask?.[projectId] ?? {};
+      },
+    };
+  }
+
+  function strandedStore(projectId: string) {
+    return { __projectId: projectId };
+  }
+
+  it("renders one labeled series per measured project at the seeded value", async () => {
+    const sampler = helper({
+      registeredStores: () => [
+        { projectId: "proj-a", store: strandedStore("proj-a") },
+        { projectId: "proj-b", store: strandedStore("proj-b") },
+      ],
+      ...strandedInit({ strandedByProject: { "proj-a": 3, "proj-b": 0 } }),
+    });
+    await sampler.sampleDomain();
+
+    expect(sampler.state.strandedReviewerRunsByProject).toEqual({ "proj-a": 3, "proj-b": 0 });
+    const family = sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_runs")!;
+    expect(family.labels).toEqual(["project"]);
+    expect(family.samples).toEqual([
+      { labelValues: ["proj-a"], value: 3 },
+      { labelValues: ["proj-b"], value: 0 },
+    ]);
+  });
+
+  it("zeroes a failing project without dropping it or its siblings, and never throws", async () => {
+    const sampler = helper({
+      registeredStores: () => [
+        { projectId: "proj-a", store: strandedStore("proj-a") },
+        { projectId: "proj-b", store: strandedStore("proj-b") },
+      ],
+      ...strandedInit({
+        strandedByProject: { "proj-a": 5, "proj-b": 7 },
+        failTotals: new Set(["proj-a"]),
+      }),
+    });
+    await expect(sampler.sampleDomain()).resolves.toBeUndefined();
+
+    expect(sampler.state.strandedReviewerRunsByProject).toEqual({ "proj-a": 0, "proj-b": 7 });
+    const family = sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_runs")!;
+    expect(family.samples).toHaveLength(2);
+    expect(family.samples.find((s) => s.labelValues?.[0] === "proj-a")!.value).toBe(0);
+  });
+
+  it("renders zero series for an empty registry, never a fake zero", async () => {
+    const sampler = helper({
+      registeredStores: () => [],
+      ...strandedInit({ strandedByProject: {} }),
+    });
+    await sampler.sampleDomain();
+
+    const family = sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_runs")!;
+    expect(family.samples).toHaveLength(0);
+    expect(sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_run_card_buckets")!.samples)
+      .toHaveLength(0);
+  });
+
+  it("degrades the DEFAULT reader for a store that cannot answer, without a bucket record", async () => {
+    // No stranded seams injected: the defaults hit the real resolver, which refuses a store double with no
+    // project-bound layer. The fan-out must turn that into a zeroed total and an ABSENT grouped record.
+    const sampler = helper({
+      registeredStores: () => [{ projectId: "proj-a", store: makeStore([], 0) }],
+      countAgentsInStore: async () => 0,
+      listTasksInStore: async () => [],
+    });
+    await expect(sampler.sampleDomain()).resolves.toBeUndefined();
+
+    expect(sampler.state.strandedReviewerRunsByProject).toEqual({ "proj-a": 0 });
+    expect(sampler.state.strandedReviewerRunCardsByTask).toEqual({});
+    expect(sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_run_card_buckets")!.samples)
+      .toHaveLength(0);
+  });
+
+  it("separates one looping card from twelve idle cards at the same project total", async () => {
+    const twelveCards: Record<string, number> = {};
+    for (let i = 0; i < 12; i += 1) twelveCards[`card-${i}`] = 1;
+    const sampler = helper({
+      registeredStores: () => [
+        { projectId: "proj-loop", store: strandedStore("proj-loop") },
+        { projectId: "proj-spread", store: strandedStore("proj-spread") },
+      ],
+      ...strandedInit({
+        strandedByProject: { "proj-loop": 12, "proj-spread": 12 },
+        cardsByTask: { "proj-loop": { "card-loop": 12 }, "proj-spread": twelveCards },
+      }),
+    });
+    await sampler.sampleDomain();
+
+    // The per-project gauge CANNOT tell these apart - both read 12.
+    const totals = sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_runs")!;
+    expect(totals.samples.find((s) => s.labelValues?.[0] === "proj-loop")!.value).toBe(12);
+    expect(totals.samples.find((s) => s.labelValues?.[0] === "proj-spread")!.value).toBe(12);
+
+    // The concentration family can: one card in the 10-19 bucket vs twelve in 1-2, and max 12 vs 1.
+    const buckets = sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_run_card_buckets")!;
+    expect(buckets.labels).toEqual(["project", "bucket"]);
+    expect(buckets.samples).toContainEqual({ labelValues: ["proj-loop", "10-19"], value: 1 });
+    expect(buckets.samples).toContainEqual({ labelValues: ["proj-loop", "max-per-card"], value: 12 });
+    expect(buckets.samples).toContainEqual({ labelValues: ["proj-spread", "1-2"], value: 12 });
+    expect(buckets.samples).toContainEqual({ labelValues: ["proj-spread", "max-per-card"], value: 1 });
+    // No bucket sample may carry a task id: the label set is closed on both axes.
+    for (const sample of buckets.samples) {
+      expect(sample.labelValues).toHaveLength(2);
+      expect(["1-2", "3-4", "5-9", "10-19", "20+", "max-per-card"]).toContain(sample.labelValues![1]);
+    }
+  });
+
+  it("omits bucket samples for a project whose grouped read failed, but keeps its total series", async () => {
+    const sampler = helper({
+      registeredStores: () => [{ projectId: "proj-a", store: strandedStore("proj-a") }],
+      ...strandedInit({
+        strandedByProject: { "proj-a": 4 },
+        cardsByTask: { "proj-a": { "card-1": 4 } },
+        failGrouped: new Set(["proj-a"]),
+      }),
+    });
+    await sampler.sampleDomain();
+
+    expect(sampler.state.strandedReviewerRunsByProject).toEqual({ "proj-a": 4 });
+    expect(sampler.state.strandedReviewerRunCardsByTask).toEqual({});
+    const buckets = sampleByName(sampler.buildSnapshot(), "fusion_domain_project_zombie_reviewer_run_card_buckets")!;
+    expect(buckets.samples).toHaveLength(0);
+  });
+
+  it("buckets a card's stranded count into the closed set (pure boundary check)", async () => {
+    const { strandedReviewerRunBucketOf } = await import("../domain-sampler.js");
+    expect(strandedReviewerRunBucketOf(0)).toBeNull();
+    expect(strandedReviewerRunBucketOf(-1)).toBeNull();
+    expect(strandedReviewerRunBucketOf(1)).toBe("1-2");
+    expect(strandedReviewerRunBucketOf(2)).toBe("1-2");
+    expect(strandedReviewerRunBucketOf(3)).toBe("3-4");
+    expect(strandedReviewerRunBucketOf(4)).toBe("3-4");
+    expect(strandedReviewerRunBucketOf(5)).toBe("5-9");
+    expect(strandedReviewerRunBucketOf(9)).toBe("5-9");
+    expect(strandedReviewerRunBucketOf(10)).toBe("10-19");
+    expect(strandedReviewerRunBucketOf(19)).toBe("10-19");
+    expect(strandedReviewerRunBucketOf(20)).toBe("20+");
+    expect(strandedReviewerRunBucketOf(387)).toBe("20+");
+  });
+});

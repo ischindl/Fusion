@@ -38,6 +38,40 @@ export const HEARTBEAT_PRE_SESSION_DECLINE_REASONS = {
 export type HeartbeatPreSessionDeclineReason =
   (typeof HEARTBEAT_PRE_SESSION_DECLINE_REASONS)[keyof typeof HEARTBEAT_PRE_SESSION_DECLINE_REASONS];
 
+/*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The producer-side CHECKOUT class of the pre-session declines: the members whose refusal proves the wake could
+not reach the card's checkout. Derived member-by-member from `HEARTBEAT_PRE_SESSION_DECLINE_REASONS` above,
+never re-typed: the module header's drift rule applies with full force here - a consumer that re-types a
+string silently stops seeing the refusal the moment a producer renames one, which is exactly what the
+existing source ratchet in `review-dispatch-session-decline.test.ts` catches. This subset lives in the
+PRODUCING module because the decline vocabulary is owned here; the RUFU-559 close-naming tests read it from
+here and nowhere else.
+
+The deliberately-excluded reasons stay excluded: each of them can be written while a real session exists or
+existed (see the header list), so none of them is checkout evidence. This subset adds no member and removes
+none - it is a partition of the existing set, not a widening of it.
+*/
+export const HEARTBEAT_CHECKOUT_DECLINE_REASONS = {
+  checkoutConflict: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.checkoutConflict,
+  worktreeBaseRefreshBlocked: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.worktreeBaseRefreshBlocked,
+  taskBaseDiverged: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.taskBaseDiverged,
+  overlapAcquisitionParked: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.overlapAcquisitionParked,
+  worktreeAcquisitionFailed: HEARTBEAT_PRE_SESSION_DECLINE_REASONS.worktreeAcquisitionFailed,
+} as const;
+
+export type HeartbeatCheckoutDeclineReason =
+  (typeof HEARTBEAT_CHECKOUT_DECLINE_REASONS)[keyof typeof HEARTBEAT_CHECKOUT_DECLINE_REASONS];
+
+const CHECKOUT_DECLINE_REASONS: ReadonlySet<string> = new Set<string>(
+  Object.values(HEARTBEAT_CHECKOUT_DECLINE_REASONS),
+);
+
+/** Whether a named decline is one of the producer-side checkout-class refusals. */
+export function isHeartbeatCheckoutDeclineReason(reason: string): reason is HeartbeatCheckoutDeclineReason {
+  return CHECKOUT_DECLINE_REASONS.has(reason);
+}
+
 const PRE_SESSION_DECLINE_REASONS: ReadonlySet<string> = new Set<string>(
   Object.values(HEARTBEAT_PRE_SESSION_DECLINE_REASONS),
 );

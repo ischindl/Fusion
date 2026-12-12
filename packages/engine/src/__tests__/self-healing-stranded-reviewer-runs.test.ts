@@ -51,6 +51,14 @@ function task(overrides: Record<string, unknown> = {}) {
     column: "in-review",
     userPaused: false,
     deletedAt: null,
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+    The shared fixture states its intent: a card WITH a checkout. Every pre-existing close case therefore
+    keeps the generic `engine-lost:` reason; the checkout-less class is asserted by the case that overrides
+    these two fields explicitly, so the fixture cannot silently flip the whole file to the new reason.
+    */
+    worktree: "/wt/sane-1",
+    branch: "fusion/SANE-1",
     ...overrides,
   };
 }
@@ -98,7 +106,55 @@ describe("reconcileStrandedReviewerRuns closes attempts whose session is provabl
         mutationType: "task:reconcile-stranded-reviewer-runs",
         target: "SANE-1",
         domain: "database",
-        metadata: expect.objectContaining({ taskId: "SANE-1", outcome: "closed", source: "self-healing" }),
+        metadata: expect.objectContaining({ taskId: "SANE-1", outcome: "closed", closeReason: "engine-lost", source: "self-healing" }),
+      }),
+    );
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+  The residual this card owns: a proven-dead attempt on a card recording NEITHER checkout is named with its
+  own token instead of the generic sentence, and the audit row's fixed-enum `closeReason` mirror says so.
+  The reason prose stays on the task row; the enum is what makes the class countable without it.
+  */
+  it("names a checkout-less card's close with the checkout-unrecorded reason and enum", async () => {
+    scanMock.mockResolvedValue([strandedRun()] as never);
+    const store = storeFor({ task: task({ worktree: null, branch: null }) });
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    await expect(manager.reconcileStrandedReviewerRuns()).resolves.toBe(1);
+
+    expect(completeMock).toHaveBeenCalledWith(
+      store,
+      expect.objectContaining({
+        taskId: "SANE-1",
+        status: "failed",
+        failureReasons: [expect.stringMatching(/^engine-lost:checkout-unrecorded/)],
+      }),
+    );
+    expect(store.recordRunAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({ outcome: "closed", closeReason: "checkout-unrecorded" }),
+      }),
+    );
+  });
+
+  it("takes the generic reason when only ONE checkout field is unset", async () => {
+    scanMock.mockResolvedValue([strandedRun()] as never);
+    const store = storeFor({ task: task({ worktree: null }) });
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    await expect(manager.reconcileStrandedReviewerRuns()).resolves.toBe(1);
+
+    expect(completeMock).toHaveBeenCalledWith(
+      store,
+      expect.objectContaining({
+        failureReasons: [expect.stringMatching(/^engine-lost: no live session/)],
+      }),
+    );
+    expect(store.recordRunAuditEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: expect.objectContaining({ closeReason: "engine-lost" }),
       }),
     );
   });

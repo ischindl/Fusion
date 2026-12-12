@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX } from "@fusion/core";
+import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX, REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX, REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN } from "@fusion/core";
 import type { AgentHeartbeatRun, ReviewerRunRow, Task, WorkflowStepResult } from "@fusion/core";
 import {
   countOptionalStepRevisionAttempts,
@@ -214,6 +214,57 @@ describe("review-lane dispatch sweep classification", () => {
     ];
     const decision = decide(engineLost as never);
     expect(decision.bucket).not.toBe("parked");
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+  The new close value inherits the exemption BY CONSTRUCTION: `isEngineLossReviewerRun` is a prefix
+  `startsWith` on `REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX`, so any `engine-lost:`-prefixed reason is exempt.
+  The new token is asserted at the dispatch layer anyway, because an exemption nobody asserts is an exemption
+  a future refactor of the filter can silently delete. The reasons are composed from the exported constants,
+  never re-typed.
+  */
+  it("does not spend the attempt budget on the checkout-unrecorded close value", () => {
+    const checkoutUnrecordedReason = `${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX}${REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN}: no live session behind the attempt at reconcile`;
+    const mixed = [
+      { ...finished("failed"), failureReasons: ["engine-lost: no live session behind the attempt at reconcile"] },
+      { ...finished("failed"), failureReasons: [checkoutUnrecordedReason] },
+      { ...finished("failed"), failureReasons: [checkoutUnrecordedReason] },
+      { ...finished("failed"), failureReasons: [checkoutUnrecordedReason] },
+    ];
+    const decision = decide(mixed as never);
+    expect(decision.bucket).not.toBe("parked");
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+  The ROUND-COUNT branch: the exemption is unbounded, not merely present. Seven closed engine-lost rounds on
+  ONE card - seven rounds the card paid nothing for, against a declared budget of
+  DEFAULT_REVIEW_MAX_ATTEMPTS = 3 - still dispatch alongside one stranded live row, while the identical seven
+  built from `dispatch-failed:` rows park. The assertion counts rounds attributed to that card; it deliberately
+  reads neither the row's lease nor `claim_run_id`, because a lease-based case would prove the lease path and
+  stay green if the budget exemption were deleted.
+  */
+  it("still dispatches past many engine-lost rounds and parks past the same count of dispatch failures", () => {
+    const checkoutUnrecordedReason = `${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX}${REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN}: no live session behind the attempt at reconcile`;
+    const stranded = attempt();
+    const engineLostRounds = Array.from({ length: 7 }, (_, i) => ({
+      ...finished("failed"),
+      id: `revrun_lost_${i}`,
+      failureReasons: [i % 2 === 0 ? checkoutUnrecordedReason : "engine-lost: no live session behind the attempt at reconcile"],
+    }));
+    const dispatched = decide([...engineLostRounds, stranded] as never);
+    expect(dispatched.bucket).toBe("stalled-attempt");
+    expect(dispatched.dispatch).toBe(true);
+
+    const dispatchFailedRounds = Array.from({ length: 7 }, (_, i) => ({
+      ...finished("failed"),
+      id: `revrun_refused_${i}`,
+      failureReasons: ["dispatch-failed: reviewer agent unavailable"],
+    }));
+    const parked = decide([...dispatchFailedRounds, stranded] as never);
+    expect(parked.bucket).toBe("parked");
+    expect(parked.dispatch).toBe(false);
   });
 
   it("still counts a dispatch-failed refusal against the attempt budget", () => {

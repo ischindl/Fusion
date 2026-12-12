@@ -42,7 +42,7 @@ import type { TaskListReadField } from "@fusion/core";
 import type { MetricFamily, MetricSample } from "./prometheus-text.js";
 
 const sql = drizzleSql;
-import { listRegisteredProjectStores, countRunningAgentsInStore } from "../project-store-resolver.js";
+import { listRegisteredProjectStores, countRunningAgentsInStore, countStrandedReviewerRunsInStore, countStrandedReviewerRunsByTaskInStore } from "../project-store-resolver.js";
 import type { RegisteredProjectIdReader } from "./served-project-stores.js";
 
 /** Per-database cumulative counters for one `pg_stat_database` probe row. */
@@ -144,6 +144,33 @@ export interface SlimTaskLike {
 export type RegisteredStoreRegistry = () => Array<{ projectId: string; store: unknown }>;
 
 /*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The CLOSED bucket set for the per-card concentration of stranded reviewer runs. A project total alone cannot
+show the shape the class actually has (measured 2026-12-07T03:15Z: 37 of 812 cards carried 2 889 of 4 041
+engine-lost closes), so a project reading 12 stranded rows can be one card in a loop or twelve cards with one
+round each, and only the per-card read tells those apart. Bucket values are card counts; the reserved
+`max-per-card` label value is a ROW count (the busiest single card), which is why the family's help text says
+which is which. The label set is closed on both axes - an unbounded label on a 5 s scrape is a memory leak
+dressed as observability.
+*/
+export const STRANDED_REVIEWER_RUN_BUCKETS = ["1-2", "3-4", "5-9", "10-19", "20+"] as const;
+
+export type StrandedReviewerRunBucket = (typeof STRANDED_REVIEWER_RUN_BUCKETS)[number];
+
+/** Label value carrying the busiest single card's row count (a rows-per-card value, not a card count). */
+export const STRANDED_REVIEWER_RUN_MAX_LABEL = "max-per-card";
+
+/** Which closed bucket a card's stranded-row count falls in, or null for a non-positive count. */
+export function strandedReviewerRunBucketOf(count: number): StrandedReviewerRunBucket | null {
+  if (!Number.isFinite(count) || count <= 0) return null;
+  if (count <= 2) return "1-2";
+  if (count <= 4) return "3-4";
+  if (count <= 9) return "5-9";
+  if (count <= 19) return "10-19";
+  return "20+";
+}
+
+/*
 FNXC:MetricsProjectPopulation 2026-11-09-21:52 (RUFU-912):
 This is the seam that separates "how many projects exist" from "how many stores this process happens
 to have opened". RUFU-911 widened the fan-out from the secondary store cache to every already-open
@@ -181,6 +208,21 @@ export interface DomainSamplerState {
   projectCounts: { total: number; active: number; idle: number };
   /** projectId -> number of running agents in that project's open store (served stores only). */
   runningAgentsByProject: Record<string, number>;
+  /**
+   * projectId -> stranded reviewer-run CANDIDATES past the liveness floor in that project's open store
+   * (RUFU-559). Key presence means the project was measured; a failed read zeroes that project, never
+   * drops it. A registered project with no open store gets NO series - not measured, never a fake zero.
+   * The value is a candidate count, not a liveness proof: the liveness triple is engine state this
+   * sampler does not own.
+   */
+  strandedReviewerRunsByProject: Record<string, number>;
+  /**
+   * projectId -> per-task stranded counts from the SAME grouped read (GROUP BY task_id over the sweep's
+   * candidate predicate). A key exists only when the grouped read succeeded; an empty record means the
+   * read answered "nothing stranded", a MISSING key means it was never answered. Buckets and
+   * max-per-card are derived from this at render time.
+   */
+  strandedReviewerRunCardsByTask: Record<string, Record<string, number>>;
   /** columnId -> number of tasks in that column across all registered projects. */
   columnCounts: Record<string, number>;
   /**
@@ -205,6 +247,13 @@ export interface DomainSamplerInit {
   registeredProjectIds?: RegisteredProjectIdReader;
   /** Per-store running-agent counter (defaults to `countRunningAgentsInStore`). */
   countAgentsInStore?: (store: unknown) => Promise<number>;
+  /**
+   * Per-store stranded-reviewer-run total (defaults to `countStrandedReviewerRunsInStore`, RUFU-559).
+   * One aggregate count over the sweep's own candidate predicate, never a list-plus-count.
+   */
+  countStrandedReviewerRunsInStore?: (store: unknown) => Promise<number>;
+  /** Per-store per-card stranded counts (defaults to `countStrandedReviewerRunsByTaskInStore`, RUFU-559). */
+  strandedReviewerRunsByTaskInStore?: (store: unknown) => Promise<Record<string, number>>;
   /**
    * Per-store slim task listing. Defaults to `defaultListTasks` above, which asks the store for
    * `listTasks({ slim: true, fields: [] })` — the empty declared field set is what keeps comment
@@ -308,6 +357,18 @@ function defaultRegistry(): RegisteredStoreRegistry {
 /** Default per-store running-agent counter. */
 async function defaultCountAgents(store: unknown): Promise<number> {
   return countRunningAgentsInStore(store as Parameters<typeof countRunningAgentsInStore>[0]);
+}
+
+/** Default per-store stranded-reviewer-run total (RUFU-559). */
+async function defaultCountStrandedReviewerRuns(store: unknown): Promise<number> {
+  return countStrandedReviewerRunsInStore(store as Parameters<typeof countStrandedReviewerRunsInStore>[0]);
+}
+
+/** Default per-store per-card stranded counts (RUFU-559). */
+async function defaultStrandedReviewerRunsByTask(store: unknown): Promise<Record<string, number>> {
+  return countStrandedReviewerRunsByTaskInStore(
+    store as Parameters<typeof countStrandedReviewerRunsByTaskInStore>[0],
+  );
 }
 
 /**
@@ -512,6 +573,8 @@ export function createDomainSampler(init: DomainSamplerInit = {}): DomainSampler
   const registry = init.registeredStores ?? defaultRegistry();
   const registeredIdsReader = init.registeredProjectIds;
   const countAgents = init.countAgentsInStore ?? defaultCountAgents;
+  const countStranded = init.countStrandedReviewerRunsInStore ?? defaultCountStrandedReviewerRuns;
+  const strandedByTaskReader = init.strandedReviewerRunsByTaskInStore ?? defaultStrandedReviewerRunsByTask;
   const listTasks = init.listTasksInStore ?? defaultListTasks;
   const pgReader = init.pgStatsReader ?? defaultPgStatsReader(registry);
   const poolReader = init.poolStatsReader ?? defaultPoolStatsReader();
@@ -522,6 +585,8 @@ export function createDomainSampler(init: DomainSamplerInit = {}): DomainSampler
     pgQueriesPerSecond: 0,
     projectCounts: { total: 0, active: 0, idle: 0 },
     runningAgentsByProject: {},
+    strandedReviewerRunsByProject: {},
+    strandedReviewerRunCardsByTask: {},
     columnCounts: {},
     poolBackendsByProject: {},
     poolMaxByProject: {},
@@ -692,6 +757,14 @@ export function createDomainSampler(init: DomainSamplerInit = {}): DomainSampler
     // Use the deduped keys so both per-project and aggregate counts agree.
     const projectIds = [...entries.keys()];
     const runningByProject: Record<string, number> = {};
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+    Stranded reviewer runs, keyed per project like the agent gauge: a key is assigned for EVERY measured
+    project (a failed read zeroes it, never drops it), and the grouped read only assigns its key when it
+    actually answered, so "measured zero" and "never answered" stay distinguishable at render time.
+    */
+    const strandedByProject: Record<string, number> = {};
+    const strandedCardsByTask: Record<string, Record<string, number>> = {};
     const columnCounts: Record<string, number> = {};
     /*
      * RUFU-483 pool occupancy, keyed per project so a failed read keeps THAT store's last-known rows
@@ -719,6 +792,26 @@ export function createDomainSampler(init: DomainSamplerInit = {}): DomainSampler
             running = 0;
           }
           runningByProject[projectId] = running;
+
+          /*
+          FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+          Two independent aggregate reads per measured project, each with its own degradation: a store that
+          cannot answer (a double without a project-bound layer, a cold store, a failed query) yields 0 for
+          THAT project's total and no grouped record, and never throws out of the tick - the same shape the
+          fan-out already gives `countAgents`. A store is never booted to answer this.
+          */
+          let stranded = 0;
+          try {
+            stranded = await countStranded(store);
+          } catch {
+            stranded = 0;
+          }
+          strandedByProject[projectId] = stranded;
+          try {
+            strandedCardsByTask[projectId] = await strandedByTaskReader(store);
+          } catch {
+            // A failed grouped read leaves the key absent: never answered, not answered "empty".
+          }
 
           let poolSample: PoolOccupancySample | null = null;
           try {
@@ -793,6 +886,8 @@ export function createDomainSampler(init: DomainSamplerInit = {}): DomainSampler
     // series is simply absent — see the running-agents help text.
     const active = population.filter((id) => (runningByProject[id] ?? 0) > 0).length;
     state.runningAgentsByProject = runningByProject;
+    state.strandedReviewerRunsByProject = strandedByProject;
+    state.strandedReviewerRunCardsByTask = strandedCardsByTask;
     state.columnCounts = columnCounts;
     state.projectCounts = { total, active, idle: total - active };
   }
@@ -900,6 +995,60 @@ export function createDomainSampler(init: DomainSamplerInit = {}): DomainSampler
       type: "gauge",
       labels: ["project"],
       samples: agentProjectSamples,
+    });
+
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+    The deploy-freeze visibility the operator asked for: how many reviewer rows sit live past the liveness
+    floor per project, counted by the exact SQL the reap sweep selects from. Both honesty boundaries are in
+    the help text: the value is a CANDIDATE count, not a liveness proof, and an absent series means the
+    project was never measured (no open store), never zero.
+    */
+    const strandedProjectSamples = Object.entries(state.strandedReviewerRunsByProject).map(([projectId, count]) => ({
+      labelValues: [projectId],
+      value: count,
+    }));
+    families.push({
+      name: "fusion_domain_project_zombie_reviewer_runs",
+      help: "Stranded reviewer-run candidates per project (rows still running past the 30-minute liveness floor with no completion or invalidation), counted by the reap sweep's own predicate; a candidate count is not a liveness proof, and a registered project with no series here has no open store and was not measured",
+      type: "gauge",
+      labels: ["project"],
+      samples: strandedProjectSamples,
+    });
+
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+    Concentration, derived from the SAME grouped read (GROUP BY task_id, never a second predicate): bucket
+    samples count CARDS per closed bucket, the reserved max-per-card sample counts ROWS on the busiest
+    single card. Rendered as gauge families of counts - never a Prometheus histogram - because the fan-out
+    ratchet asserts `# TYPE <name> gauge` over every registered family.
+    */
+    const strandedBucketSamples: MetricSample[] = [];
+    for (const [projectId, cards] of Object.entries(state.strandedReviewerRunCardsByTask)) {
+      const cardsPerBucket: Partial<Record<StrandedReviewerRunBucket, number>> = {};
+      let maxPerCard = 0;
+      for (const count of Object.values(cards)) {
+        maxPerCard = Math.max(maxPerCard, count);
+        const bucket = strandedReviewerRunBucketOf(count);
+        if (bucket) cardsPerBucket[bucket] = (cardsPerBucket[bucket] ?? 0) + 1;
+      }
+      for (const bucket of STRANDED_REVIEWER_RUN_BUCKETS) {
+        const cardsInBucket = cardsPerBucket[bucket];
+        if (cardsInBucket) {
+          strandedBucketSamples.push({ labelValues: [projectId, bucket], value: cardsInBucket });
+        }
+      }
+      strandedBucketSamples.push({
+        labelValues: [projectId, STRANDED_REVIEWER_RUN_MAX_LABEL],
+        value: maxPerCard,
+      });
+    }
+    families.push({
+      name: "fusion_domain_project_zombie_reviewer_run_card_buckets",
+      help: "Per-card concentration of stranded reviewer runs: bucket samples (1-2, 3-4, 5-9, 10-19, 20+) count CARDS whose stranded rows fall in that bucket, and the max-per-card sample counts ROWS on the busiest single card; a project total alone cannot distinguish one looping card from many idle ones",
+      type: "gauge",
+      labels: ["project", "bucket"],
+      samples: strandedBucketSamples,
     });
 
     // ── Board task counts per column ───────────────────────────────────────

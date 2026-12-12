@@ -27,6 +27,80 @@ so a refusal to even start a session never reads as engine loss.
 export const REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX = "engine-lost:";
 
 /*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The close-reason vocabulary a stranded-run close may claim. Two facts, one closed enum:
+
+- `engine-lost` — the generic engine loss: the liveness triple proved no session behind the attempt. This is
+  the pre-existing sentence; it stays byte-identical so existing rows and assertions keep their meaning.
+- `checkout-unrecorded` — the SAME proof plus one metadata fact the row itself carries: the card the attempt
+  belonged to records neither a `worktree` nor a `branch`. The name claims only that. Nothing in the startup
+  or maintenance path proves WHO cleared those fields, so "the checkout was removed" and "the checkout never
+  existed" are indistinguishable here and are deliberately NOT split into invented reasons (RUFU-425: a
+  persisted path is a claim about the past, and its absence is a claim about nothing). The acquisition-time
+  proof of the checkout class belongs to the wake's own named decline, which `containUndispatchedReviewAttempt`
+  interpolates into its close reason; that writer draws its class from the SAME prefix and needs no arm here.
+
+The token is namespaced by `REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX` at composition time, so it never collides
+with the three pre-existing `no-checkout` vocabularies in other domains (checkoutIdentity, the zero-commit
+landing proof, the execution-rearm verdicts) or with the `*Unrecorded` i18n key family in the WIP-admission
+stall surface. Because `isEngineLossReviewerRun` is a prefix `startsWith`, any `engine-lost:`-prefixed value -
+including this one - inherits the dispatch-budget exemption by construction, and the value stays countable in
+`failure_reasons` without prose ever entering run-audit.
+*/
+export const REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN = "checkout-unrecorded";
+
+/**
+ * The CLOSED set of close-reason classes a reviewer-run close may record. Both writers of `engine-lost:`
+ * closes (the stranded-run sweep and the dispatch containment) compose their reasons from this vocabulary via
+ * the prefix constant, so a durable ledger row from either writer is countable by one query. Typed, not
+ * re-typed: the sweep's audit mirror (`closeReason`) is typed as this enum, never as a fresh literal union.
+ */
+export const REVIEWER_RUN_CLOSE_REASONS = {
+  engineLost: "engine-lost",
+  checkoutUnrecorded: REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN,
+} as const;
+
+export type ReviewerRunCloseReason =
+  (typeof REVIEWER_RUN_CLOSE_REASONS)[keyof typeof REVIEWER_RUN_CLOSE_REASONS];
+
+/** Whether a card row records NO checkout at all. An empty or whitespace-only field counts as unset. */
+export function isReviewerCheckoutUnrecorded(fields: {
+  worktree?: string | null;
+  branch?: string | null;
+}): boolean {
+  const unset = (value: string | null | undefined): boolean =>
+    value == null || String(value).trim().length === 0;
+  return unset(fields.worktree) && unset(fields.branch);
+}
+
+/**
+ * Derive the close-reason class from the proven facts of the card row the sweep re-reads. Pure: the caller
+ * supplies the already-fetched task, and the predicate reads only the two checkout fields.
+ */
+export function deriveReviewerRunCloseReason(task: {
+  worktree?: string | null;
+  branch?: string | null;
+}): ReviewerRunCloseReason {
+  return isReviewerCheckoutUnrecorded(task)
+    ? REVIEWER_RUN_CLOSE_REASONS.checkoutUnrecorded
+    : REVIEWER_RUN_CLOSE_REASONS.engineLost;
+}
+
+/**
+ * Compose an `engine-lost:` close reason from the closed enum. The generic class keeps the pre-existing
+ * sentence shape verbatim; the checkout class carries its token so `isEngineLossReviewerRun` (a prefix
+ * `startsWith`) still exempts it from the dispatch budget and the class stays countable.
+ */
+export function composeEngineLossReviewerRunCloseReason(
+  classification: ReviewerRunCloseReason,
+  detail: string,
+): string {
+  return classification === REVIEWER_RUN_CLOSE_REASONS.checkoutUnrecorded
+    ? `${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX}${REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN}: ${detail}`
+    : `${REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX} ${detail}`;
+}
+
+/*
 FNXC:ReviewDispatchBudgetEpoch 2026-11-28-12:05 (RUFU-532):
 A supersession and an epoch close are two different facts, and the dispatch budget must see them apart.
 `invalidateReviewerRunsForTask` without a reason means "this attempt is evidence about an older tip, and a new
@@ -548,15 +622,81 @@ export async function listStrandedLiveReviewerRunsInTransaction(
     SELECT id, task_id, reviewer_agent_id, status, rework_round, started_at, completed_at, invalidated_at, failure_reasons,
            claim_run_id, lease_owner, lease_expires_at
       FROM project.task_reviewer_runs
-     WHERE project_id = ${input.projectId}
-       AND status = 'running'
-       AND invalidated_at IS NULL
-       AND completed_at IS NULL
-       AND started_at < ${input.cutoff}
+     WHERE ${strandedReviewerRunCandidateWhere(input.projectId, input.cutoff)}
      ORDER BY started_at, id
      LIMIT ${input.limit}
   `) as unknown as Array<Record<string, unknown>>;
   return rows.map(reviewerRunRow).filter((row): row is ReviewerRunRow => row !== null);
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The ONE candidate predicate. The list, the count, and the per-card grouped count below are three projections
+of this single fragment, never three hand-written opinions: a second predicate is how a metric starts
+claiming a population the sweep does not select (and the sweep's own registrations are source-pinned, so
+moving them would break a tested contract). Text comparison of `started_at` matches every other time window
+in this module.
+*/
+function strandedReviewerRunCandidateWhere(projectId: string, cutoff: string) {
+  return sql`project_id = ${projectId}
+       AND status = 'running'
+       AND invalidated_at IS NULL
+       AND completed_at IS NULL
+       AND started_at < ${cutoff}`;
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The operator-visible count beside the shipped list. ONE aggregate `count(*)` over the SAME extracted WHERE
+fragment - never a list plus `.length`, because RUFU-871's note in the dashboard's store resolver documents
+what a per-project 5 s read costs when it hydrates rows it then reduces to a number. Claim boundary, stated
+for the metric's help text as well: this counts CANDIDATES past the age floor, never liveness-proved deaths -
+the liveness triple is in-process engine state this reader does not own. Like the list, it returns candidates
+and closes nothing.
+*/
+export async function countStrandedLiveReviewerRuns(
+  store: TaskStore,
+  input: { floorMs?: number } = {},
+): Promise<number> {
+  const { layer, projectId } = requireProjectId(store, "countStrandedLiveReviewerRuns", "*");
+  const cutoff = new Date(Date.now() - (input.floorMs ?? REVIEWER_RUN_LIVENESS_FLOOR_MS)).toISOString();
+  return layer.transactionImmediate(async (tx: DbTransaction) => {
+    const rows = await tx.execute(sql`
+      SELECT count(*)::int AS count
+        FROM project.task_reviewer_runs
+       WHERE ${strandedReviewerRunCandidateWhere(projectId, cutoff)}
+    `) as unknown as Array<Record<string, unknown>>;
+    return Number(rows[0]?.count ?? 0);
+  });
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+The per-card concentration of the same population: `GROUP BY task_id` over the SAME extracted WHERE fragment,
+one aggregate query, no list and no second predicate. This is what lets the dashboard tell a project whose
+stranded rows sit on ONE looping card from one whose rows are spread thin - a project total cannot. The
+result is keyed by task id and counted in rows; the dashboard derives its closed bucket set from it.
+*/
+export async function countStrandedLiveReviewerRunsByTask(
+  store: TaskStore,
+  input: { floorMs?: number } = {},
+): Promise<Record<string, number>> {
+  const { layer, projectId } = requireProjectId(store, "countStrandedLiveReviewerRunsByTask", "*");
+  const cutoff = new Date(Date.now() - (input.floorMs ?? REVIEWER_RUN_LIVENESS_FLOOR_MS)).toISOString();
+  return layer.transactionImmediate(async (tx: DbTransaction) => {
+    const rows = await tx.execute(sql`
+      SELECT task_id, count(*)::int AS count
+        FROM project.task_reviewer_runs
+       WHERE ${strandedReviewerRunCandidateWhere(projectId, cutoff)}
+       GROUP BY task_id
+    `) as unknown as Array<Record<string, unknown>>;
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      if (row?.task_id == null) continue;
+      counts[String(row.task_id)] = Number(row.count ?? 0);
+    }
+    return counts;
+  });
 }
 
 function reviewerRunRow(row: Record<string, unknown> | undefined): ReviewerRunRow | null {

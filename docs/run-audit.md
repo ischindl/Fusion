@@ -612,10 +612,30 @@ for the task, the executing-task lock, `isTaskActive`), and the row is never del
 through the ledger's one-way completion, so a verdict that lands during the pass wins and the pass reports
 `already-settled`. The close reason carries the shared `engine-lost:` prefix, which is also the prefix exempted
 from the dispatch attempt budget — an attempt the engine orphaned was never an attempted review, and counting it
-would turn "stranded" into "attempts exhausted, parked forever". Metadata is ids/counts/fixed enums only:
+would turn "stranded" into "attempts exhausted, parked forever".
+
+Since the checkout-unrecorded widening (2026-12-12), the close reason is composed from the ledger's closed
+`REVIEWER_RUN_CLOSE_REASONS` enum and the audit row mirrors it in a fixed-enum `closeReason` key with exactly
+two values:
+
+- `engine-lost` — the generic engine loss: the liveness triple proved no session behind the attempt. The
+  durable reason keeps the pre-existing sentence shape verbatim.
+- `checkout-unrecorded` — the same proof plus one metadata fact the card row itself carries: the card records
+  neither a `worktree` nor a `branch` (an empty or whitespace-only field counts as unset). The name claims
+  only that. Nothing in the startup or maintenance path proves WHO cleared those fields, so "never had a
+  checkout" and "checkout was removed" are indistinguishable at this seam and are deliberately NOT split into
+  invented reasons (RUFU-425: a persisted path is a claim about the past, and its absence is a claim about
+  nothing). The acquisition-time proof of the checkout class belongs to the dispatch containment writer's own
+  wake decline, which it interpolates into its close reason; that writer draws its class from the same prefix
+  constant and records no run-audit row, so its countable record is the durable `failure_reasons` value.
+
+Metadata is ids/counts/fixed enums only:
 `taskId`, `reviewerRunId`, `reworkRound`, `stalenessMs`, `outcome` (`closed` / `already-settled` /
-`live-session` / `unparseable-start`), `source`. The registered sweep runs at startup and in maintenance batch 2,
-alongside `reconcile-orphaned-pending-step-results`, whose FN-8492 rules it deliberately mirrors.
+`live-session` / `unparseable-start`), `closeReason` (`engine-lost` / `checkout-unrecorded`), the lease
+attribution keys (`leaseOwner`, `claimRunId`, `leaseStalenessMs`, `leaseUnattributed`), and `source`.
+Reason prose never enters the row — the sentence lives on the task row, the enum lives here. The registered
+sweep runs at startup and in maintenance batch 2, alongside `reconcile-orphaned-pending-step-results`, whose
+FN-8492 rules it deliberately mirrors.
 
 ### The reviewer reap that looked and found nothing (stranded-reap-noaction, 2026-11-30)
 

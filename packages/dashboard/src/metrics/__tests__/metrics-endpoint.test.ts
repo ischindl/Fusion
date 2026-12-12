@@ -175,6 +175,44 @@ describe("GET /metrics (app-level route)", () => {
     expect(body).toContain("# TYPE fusion_postgres_pool_max gauge");
     expect(body).not.toContain("fusion_postgres_pool_backends{");
     expect(body).not.toContain("fusion_postgres_pool_max{");
+
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+    The stranded-reviewer-run pair is declared on every scrape so a monitor can reference them
+    unconditionally. The route's server has not ticked the domain arm at scrape time, so both families
+    render HELP/TYPE with no sample lines - the same honest shape the pool pair above proves. The LABELED
+    lines are asserted through the real serializer in the seeded test below.
+    */
+    expect(body).toContain("# HELP fusion_domain_project_zombie_reviewer_runs");
+    expect(body).toContain("# TYPE fusion_domain_project_zombie_reviewer_runs gauge");
+    expect(body).toContain("# HELP fusion_domain_project_zombie_reviewer_run_card_buckets");
+    expect(body).toContain("# TYPE fusion_domain_project_zombie_reviewer_run_card_buckets gauge");
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+  Labeled lines for BOTH families through the real scrape serialization: one sampled tick, then
+  `render()` - the same synchronous body the `/metrics` route sends. The seeded shape is the one the
+  per-project gauge cannot distinguish on its own: three stranded rows all sitting on ONE card.
+  */
+  it("renders labeled stranded-reviewer-run lines for both families through the real scrape body", async () => {
+    const sampler = createMetricsSampler({
+      domain: {
+        registeredStores: () => [{ projectId: "proj-a", store: {} }],
+        countAgentsInStore: async () => 0,
+        listTasksInStore: async () => [],
+        countStrandedReviewerRunsInStore: async () => 3,
+        strandedReviewerRunsByTaskInStore: async () => ({ "card-1": 3 }),
+      },
+    });
+    await sampler.domain.sampleDomain();
+    const body = sampler.render();
+
+    expect(body).toContain('fusion_domain_project_zombie_reviewer_runs{project="proj-a"} 3');
+    expect(body).toContain('fusion_domain_project_zombie_reviewer_run_card_buckets{project="proj-a",bucket="3-4"} 1');
+    expect(body).toContain('fusion_domain_project_zombie_reviewer_run_card_buckets{project="proj-a",bucket="max-per-card"} 3');
+    // No unbounded label ever reaches the body: the bucket set is closed.
+    expect(body).not.toContain("card-1");
   });
 
   it("records a served request through the real pipeline and the latency quantiles reflect it", async () => {

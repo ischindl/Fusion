@@ -47,6 +47,11 @@ const REQUIRED_DOMAIN_FAMILIES = [
   "fusion_domain_board_tasks",
   "fusion_postgres_pool_backends",
   "fusion_postgres_pool_max",
+  // RUFU-559: the deploy-freeze visibility pair. Both are gauge families of COUNTS (the bucket family's
+  // reserved max-per-card label value is a rows-per-card value, never a Prometheus histogram), which is
+  // the shape this ratchet's `# TYPE <name> gauge` loop asserts.
+  "fusion_domain_project_zombie_reviewer_runs",
+  "fusion_domain_project_zombie_reviewer_run_card_buckets",
 ];
 
 function familyOf(families: MetricFamily[], name: string): MetricFamily {
@@ -177,6 +182,27 @@ describe("domain sampler fan-out width", () => {
     // Non-zero agent count, per project — not one global line.
     expect(agents.samples.every((s) => s.value === 2)).toBe(true);
     expect(familyOf(families, "fusion_domain_projects_active").samples[0].value).toBe(FLEET_SIZE);
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+  Width for the stranded pair, through the SAME fleet doubles the agent width assertion uses: the doubles
+  carry no project-bound layer, so the DEFAULT stranded readers refuse them and the fan-out must zero every
+  project (25 series, never dropped) while the grouped read leaves the bucket family with no samples at
+  all - "never answered" is not "answered empty".
+  */
+  it("stranded reviewer-run families render one series per measured project, zeroed on a refused read", async () => {
+    const { sampler, projectIds } = fleetSampler();
+    await sampler.sampleDomain();
+    const families = sampler.buildSnapshot();
+
+    const stranded = familyOf(families, "fusion_domain_project_zombie_reviewer_runs");
+    expect(stranded.samples).toHaveLength(FLEET_SIZE);
+    expect(new Set(stranded.samples.map((s) => s.labelValues?.[0]))).toEqual(new Set(projectIds));
+    expect(stranded.samples.every((s) => s.value === 0)).toBe(true);
+
+    const buckets = familyOf(families, "fusion_domain_project_zombie_reviewer_run_card_buckets");
+    expect(buckets.samples).toHaveLength(0);
   });
 
   it("Shape B reproduction: an empty registry renders the agent family with HELP/TYPE and ZERO series", async () => {

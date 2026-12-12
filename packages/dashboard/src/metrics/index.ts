@@ -51,7 +51,11 @@ export {
   defaultPoolStatsReader,
   resolveProjectPopulation,
   REGISTRY_CENSUS_BOUND_MS,
+  STRANDED_REVIEWER_RUN_BUCKETS,
+  STRANDED_REVIEWER_RUN_MAX_LABEL,
+  strandedReviewerRunBucketOf,
 } from "./domain-sampler.js";
+export type { StrandedReviewerRunBucket } from "./domain-sampler.js";
 
 export {
   createServedProjectStoreRegistry,

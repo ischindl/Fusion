@@ -27,7 +27,9 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   HEARTBEAT_PRE_SESSION_DECLINE_REASONS,
+  HEARTBEAT_CHECKOUT_DECLINE_REASONS,
   heartbeatWakeDeclinedBeforeSession,
+  isHeartbeatCheckoutDeclineReason,
 } from "../agents/heartbeat-session-decline.js";
 import {
   REVIEW_DISPATCH_BUDGET_KEY,
@@ -310,6 +312,41 @@ describe("an attempt the wake declined before opening a session cannot hold the 
     for (const stranded of strandedBefore) {
       const row = ledger.find((candidate) => candidate.id === stranded.id)!;
       expect(completeMock.mock.calls.some((call) => call[1].id === row.id)).toBe(false);
+    }
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+  The decline-table over the producer-side CHECKOUT class. Each member must be named in the containment
+  close's reason, so a producer rename cannot silently un-name the class: the table reads the exported subset,
+  never a re-typed literal, and the subset is derived member-by-member from the pre-session vocabulary. A
+  member that stops being a named pre-session decline breaks `heartbeatWakeDeclinedBeforeSession` first, which
+  is the drift the module's header rule exists to catch.
+  */
+  it("names every member of the exported checkout decline class in the containment close", async () => {
+    for (const [memberName, memberReason] of Object.entries(HEARTBEAT_CHECKOUT_DECLINE_REASONS)) {
+      expect(HEARTBEAT_PRE_SESSION_DECLINE_REASONS[memberName as keyof typeof HEARTBEAT_PRE_SESSION_DECLINE_REASONS]).toBe(memberReason);
+      expect(isHeartbeatCheckoutDeclineReason(memberReason), memberName).toBe(true);
+
+      ledger = [];
+      completeMock.mockClear();
+      openMock.mockClear();
+      clockAt = TICK_AT;
+      const { sweep } = makeHarness({
+        wake: { resolve: wakeRunForCard({ reason: memberReason }) },
+        maxBudgetRevivals: 0,
+      });
+
+      await pass(sweep);
+
+      const closes = completeMock.mock.calls.map((call) => call[1]);
+      expect(closes.length, memberName).toBeGreaterThanOrEqual(1);
+      for (const close of closes) {
+        expect(close.status, memberName).toBe("failed");
+        expect(close.failureReasons?.[0], memberName).toMatch(/^engine-lost:/);
+        expect(close.failureReasons?.[0], memberName).toContain("no reviewer session opened behind the attempt");
+        expect(close.failureReasons?.[0], memberName).toContain(memberReason);
+      }
     }
   });
 

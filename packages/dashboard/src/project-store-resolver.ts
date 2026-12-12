@@ -14,7 +14,7 @@
  *   const store = await getOrCreateProjectStore(projectId);
  */
 
-import { buildConsumerId, countRunningAgentTasks, enrichRunningAgentTaskShape, prefetchWorkflowSelections, resolveWorkflowIrForTask, type TaskStore, type WorkflowSelectionCache } from "@fusion/core";
+import { buildConsumerId, countRunningAgentTasks, countStrandedLiveReviewerRuns, countStrandedLiveReviewerRunsByTask, enrichRunningAgentTaskShape, prefetchWorkflowSelections, resolveWorkflowIrForTask, type TaskStore, type WorkflowSelectionCache } from "@fusion/core";
 
 /**
  * Internal cache: projectId → TaskStore instance.
@@ -397,6 +397,25 @@ export async function countRunningAgentsInStore(store: TaskStore): Promise<numbe
     enrichRunningAgentTaskShape(task, await resolveWorkflowIrForTask(store, task.id, irCache, selectionCache)),
   ));
   return countRunningAgentTasks(enriched);
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-12-10:42 (RUFU-559):
+Per-store stranded-reviewer-run readers for the domain sampler, sitting beside `countRunningAgentsInStore`.
+Both delegate to the ledger's own readers, which share the sweep's single candidate WHERE clause - one
+aggregate query each, never a list-plus-count on the 5 s tick (RUFU-871's cost note above is the reason).
+The count is a CANDIDATE count past the liveness floor, not a liveness proof: the liveness triple is
+in-process engine state these readers do not own. A store without a project-bound layer throws, exactly
+like every other ledger entry point; the sampler's fan-out turns that into a zeroed project, never a
+dropped one.
+*/
+export async function countStrandedReviewerRunsInStore(store: TaskStore): Promise<number> {
+  return countStrandedLiveReviewerRuns(store);
+}
+
+/** Per-card concentration of the same population: task id -> stranded rows on that card. */
+export async function countStrandedReviewerRunsByTaskInStore(store: TaskStore): Promise<Record<string, number>> {
+  return countStrandedLiveReviewerRunsByTask(store);
 }
 
 /**
