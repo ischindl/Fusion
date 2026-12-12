@@ -84,6 +84,14 @@ export const UNRUN_GATE_PARK_REFUSAL_REASONS = [
   `taskId`/`workflowStepId`/`missingGateCount`/`notice`/`outcome`/`parkShape`/`refusalReason`/`source`.
   */
   "unreported-dispatch-budget-exhausted",
+  /*
+  FNXC:PlanReviewTerminalCloseSeedRefusal 2026-12-12-08:05 (RUFU-1026):
+  The seed lane's terminal-plan-review-close refusal. It reaches the `-no-action` row the same way every
+  other refusal does: the self-healing park-repair arm forwards the seed lane's refusal verbatim. Listed
+  here in the same commit that widened the union - RUFU-318's census is what makes "a new guard cannot
+  enter the row uncounted" true.
+  */
+  "plan-review-terminal-no-op",
   "workflow-selection-changed",
   "park-signature-drift",
 ] as const satisfies readonly UnrunGateParkRefusalReason[];

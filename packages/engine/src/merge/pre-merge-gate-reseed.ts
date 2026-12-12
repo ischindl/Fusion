@@ -86,6 +86,7 @@ import {
   isWorkflowDriftParkError,
   isPreMergeStepsNotRunRefusal,
   isWorkspaceTask,
+  acceptedTerminalPlanReviewClose,
   resolveWorkflowIrForTask,
   type MergeContentDescriptor,
   type Task,
@@ -237,6 +238,22 @@ export type UnrunPreMergeGateRerouteReason =
   withheld-refusal census in `notification/unrun-gate-park-notice.ts` names it in the same commit.
   */
   | "already-landed"
+  /*
+  FNXC:PlanReviewTerminalCloseSeedRefusal 2026-12-12-08:05 (RUFU-1026):
+  The card's Plan Review lane ACCEPTED a terminal close (`passed` + `CLOSE_NO_OP` + a leading sentinel,
+  latest non-superseded row - the identity single-sourced in core's `no-op-completion-marker.ts` and already
+  consumed by the merge door, the complete-column gate evidence, and resume placement). A terminal close is
+  the card's END, not a gate it passed on the way to executing, so no content gate may be seeded for it:
+  the seed would spend a real reviewer session over content that does not exist, then park with a Retry
+  remedy that re-arms the very loop the Plan Review lane ended. Like `already-landed`, this is a cheap
+  per-pass admission refusal: it charges nothing, writes nothing, and parks nothing, and its visibility
+  comes from the existing bounded refusal surfaces (the RUFU-318 census, the withheld-row audit family,
+  window-deduped notices) plus the RUFU-180 stall notice. It is NOT a bypass of a required gate for cards
+  WITH content: a `noCommitsExpected` card whose plan review said `APPROVE` still deserves its gate, and a
+  sentinel-less `CLOSE_NO_OP` row, a superseded close, or a later `APPROVE` all fall through to normal
+  bounded seeding. Listed in the census (`notification/unrun-gate-park-notice.ts`) in the same commit.
+  */
+  | "plan-review-terminal-no-op"
   | "workflow-selection-changed";
 
 /*
@@ -1137,6 +1154,16 @@ export async function rerouteUnrunPreMergeGateToReview(
   card has nothing left for a pre-merge gate to decide.
   */
   if (task.mergeDetails?.mergeConfirmed) return { rerouted: false, reason: "already-landed" };
+  /*
+  FNXC:PlanReviewTerminalCloseSeedRefusal 2026-12-12-08:05 (RUFU-1026):
+  A card whose latest Plan Review evidence is an ACCEPTED terminal close has already decided implementation
+  must not proceed, so this lane refuses it before any classification, budget read, or seed - mirroring the
+  merge door's RUFU-1097 consumption of the SAME core identity (`acceptedTerminalPlanReviewClose`), never a
+  second opinion or a re-derived row shape. The guard reads the same task input `evaluatePreMergeApprovals`
+  consumes; on a slim row that lacks `workflowStepResults` the identity resolves `undefined` and the lane
+  proceeds to the durable-register budget (bounded either way) - no second read path is added here.
+  */
+  if (acceptedTerminalPlanReviewClose(task.workflowStepResults)) return { rerouted: false, reason: "plan-review-terminal-no-op" };
   if (requiredPreMergeStepIds.size === 0) return { rerouted: false, reason: "no-unrun-gate" };
 
   /*
@@ -1803,6 +1830,14 @@ export type UnrunGateHoldExhaustionRefusal =
   | "already-paused"
   | "already-statused"
   | "already-landed"
+  /*
+  FNXC:PlanReviewTerminalCloseSeedRefusal 2026-12-12-08:05 (RUFU-1026):
+  The door-side mirror of the seed lane's terminal-close refusal, at the same position in the chain. A card
+  whose Plan Review accepted a terminal close must be refused here too, or the RUFU-499 deferral escalation
+  would park a closed card the seed lane stopped serving. Same core identity, same cheap read: a named
+  refusal, never `exhausted: true`.
+  */
+  | "plan-review-terminal-close"
   | "no-required-gate"
   | "no-missing-gate"
   | "no-holder"
@@ -1846,6 +1881,10 @@ export async function evaluateUnrunGateHoldExhaustion(
   if (task.paused === true) return { exhausted: false, reason: "already-paused" };
   if (task.status !== null && task.status !== undefined) return { exhausted: false, reason: "already-statused" };
   if (task.mergeDetails?.mergeConfirmed) return { exhausted: false, reason: "already-landed" };
+  // FNXC:PlanReviewTerminalCloseSeedRefusal 2026-12-12-08:05 (RUFU-1026): mirror of the seed lane's
+  // terminal-close guard, same position after `already-landed`. A closed card is refused by name here so no
+  // automatic door route parks it; identity comes from the shared core predicate, never re-derived.
+  if (acceptedTerminalPlanReviewClose(task.workflowStepResults)) return { exhausted: false, reason: "plan-review-terminal-close" };
   if (requiredPreMergeStepIds.size === 0) return { exhausted: false, reason: "no-required-gate" };
   const missingGateIds = findUnrunRequiredPreMergeStepIds(task, { requiredPreMergeStepIds });
   if (missingGateIds.length === 0) return { exhausted: false, reason: "no-missing-gate" };

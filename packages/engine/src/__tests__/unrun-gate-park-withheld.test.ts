@@ -225,6 +225,13 @@ describe("withheld never-ran gate repair — paired -no-action signal", () => {
       */
       "reviewer-attempt-live",
       "reroute-budget-parked",
+      /*
+      FNXC:PlanReviewTerminalCloseSeedRefusal 2026-12-12-08:05 (RUFU-1026):
+      The seed lane's terminal-plan-review-close refusal joins the closed vocabulary in the same commit that
+      widened the union - a card whose Plan Review accepted a terminal close is refused by name before any
+      seed, and the census is what keeps that refusal countable instead of silent.
+      */
+      "plan-review-terminal-no-op",
       "workflow-selection-changed",
       "park-signature-drift",
     ]));
