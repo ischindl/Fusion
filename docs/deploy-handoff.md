@@ -603,7 +603,7 @@ Postup pri kazdom kole:
        ticho: karta v terminal lane ma merge dokonceny, tak jej running ridok je opusteny stav;
    (c) `MERGE_STATUS != measured` je NOT MEASURED a to je dovod REFUSED s tymto kodom, nie dovod hadat;
    (d) karta MIMO terminal lane si svoj running ridok drzi aj bez procesu (RUFU-642) a pre tento guard je
-       to ziva fronta - demovat ho moze iba engine sweep (karta RUFU-1173), nie deployer.
+       to ziva fronta - demovat ho moze iba engine sweep `reconcile-expired-work-item-claims`, nie deployer.
 
 3b. Freeze okna (povinne, tesne pred aktivaciou): napis PUT /api/settings s {"enginePaused": true}
    (project scope, daemon token) a zaznamenal vek zamrazenia do
