@@ -25,6 +25,17 @@ Boundary, stated for both consumers: a `running` row whose lease died with its s
 (over-count), which is the conservative direction for a CAP and the honest direction for a visible
 count — liveness proof is in-process engine state this reader does not own. Paused and deleted task
 rows are excluded: a paused card holds no live session.
+
+FNXC:PlanningSessionCountPausedType 2026-12-12-16:36 (RUFU-1440 hotfix):
+`tasks.paused` is an INTEGER flag column (0/1), not boolean — `t.paused IS NOT TRUE` raises
+`argument of IS NOT TRUE must be type boolean, not type integer` in PostgreSQL and the query dies.
+Measured 2026-12-12T16:2xZ in production after the RUFU-1440/1441 deploy: the dashboard route's
+try/catch swallowed the raise and published `planningSessionsRunning: null` (footer fell back to the
+persisted counter alone), and the engine's admission paths took their fail-open arms (triage fell
+back to the persisted status loop, the drain fence counted 0), so the planning cap bound nothing.
+The unit suite never caught it because its fake replaces `store.asyncLayer` and never executes SQL;
+the regression pin is the .pg.test.ts companion, which runs this exact query against a real
+database with a planted paused task. Use the integer-safe predicate, never `IS [NOT] TRUE`.
 */
 
 /** The closed built-in planning-node set this counter recognizes. */
@@ -53,7 +64,7 @@ export async function countRunningPlanningSessions(store: TaskStore): Promise<nu
          AND w.state = 'running'
          AND w.node_id IN (${sql.join(PLANNING_SESSION_NODE_IDS.map((node) => sql`${node}`), sql`, `)})
          AND t.deleted_at IS NULL
-         AND t.paused IS NOT TRUE
+         AND COALESCE(t.paused, 0) <> 1
     `) as unknown as Array<Record<string, unknown>>;
     return Number(rows[0]?.count ?? 0);
   });
