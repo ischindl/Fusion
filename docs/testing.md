@@ -2224,7 +2224,7 @@ pnpm --filter @fusion/engine exec vitest run <lane-files> \
   --outputFile.json=.fusion/suite-baseline/<card>/raw/card.json
 
 node scripts/suite-baseline.mjs capture --phase after \
-  --scratch .fusion/suite-baseline/<card> 
+  --scratch .fusion/suite-baseline/<card> \
   --report .fusion/suite-baseline/<card>/raw/card.json \
   --cwd <card-worktree> --command "<the lane command verbatim>"
 
