@@ -22,11 +22,16 @@ export interface TaskAgentActivityOptions {
   FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
   The task ids holding a counted planning session (the footer's Running numerator includes them since
   RUFU-1441; the board only outlined the persisted holders, so the operator saw 8/27 and 4 blue cards).
-  When supplied, a card in this set glows like a running one. The suppression gates above still subtract:
-  a queued/paused/failed/complete-column card never glows even when its planning session is counted,
-  preserving the documented invariant that card glow is a SUBSET of the slot-holding population — the
-  counted planning session holds the slot, so including its card does not widen the glow past the
-  population the engine's capacity gate actually enforces.
+  When supplied, a card in this set glows like a running one. The suppression gates above still subtract,
+  with ONE measured exception (2026-12-12T19:5xZ census): `status === "queued"` does NOT suppress a
+  planning-set member, because a RUNNING planning work item is durable evidence that contradicts the
+  queued label — `queued` is the scheduler's dispatch transient (retry/replan re-queue), and the engine's
+  own admission counts these cards as slot holders via the planning-live-probe arm. Measured consequence
+  of the old shape: 6 of 10 counted planning cards (RUFU-1048/270/553/664/776/951, all `queued` +
+  running planning WI) were counted in the footer numerator but suppressed from the glow, reopening the
+  exact numerator-vs-glow mismatch this set exists to close. Every OTHER gate still subtracts (paused /
+  failed / complete-column / global pause), so card glow stays a SUBSET of the slot-holding population —
+  the bypass never adds a card outside the counted population, it stops the glow from subtracting one.
   */
   planningSessionTaskIds?: ReadonlySet<string>;
   // FNXC:StuckTagRemoval 2026-08-17-22:30: the isStuck gate was deleted with the dashboard's stuck-task tagging; the engine-written "stuck-killed" status below still suppresses the pulse.
@@ -74,10 +79,18 @@ export function isTaskAgentActive(
 ): boolean {
   const status = task.status;
 
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-20:05 (RUFU-1445):
+  A planning-set member's own `queued` label does not suppress its glow — see the option's docstring for
+  the measured 6-card census that made this the one exception. The render-context `queued` option and all
+  other gates are unchanged.
+  */
+  const planningSetMember = options.planningSessionTaskIds?.has(task.id) ?? false;
+
   if (
     options.globalPaused === true ||
     options.queued === true ||
-    status === "queued" ||
+    (status === "queued" && !planningSetMember) ||
     status === "stuck-killed" ||
     task.paused === true ||
     task.userPaused === true ||

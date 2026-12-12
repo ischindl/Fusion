@@ -7,8 +7,9 @@ halves of the fix: the predicate arm (isTaskAgentActive with planningSessionTask
 store that feeds it without prop-drilling (planningSessionsStore).
 
 Invariant under test (TaskActivity 2026-08-01): glow stays a SUBSET of the slot-holding population —
-the suppression gates (queued/paused/failed/complete column) still subtract even for a counted
-planning-session card, and an idle card outside the set never glows.
+the suppression gates (paused/failed/complete column/global pause) still subtract even for a counted
+planning-session card, with the one measured exception that a planning-set member's own stale `queued`
+label does not (RUFU-1445, 2026-12-12T20:0xZ census), and an idle card outside the set never glows.
 */
 import { beforeEach, describe, expect, it } from "vitest";
 import { act, renderHook } from "@testing-library/react";
@@ -53,19 +54,35 @@ describe("isTaskAgentActive — planning-session glow arm (RUFU-1445)", () => {
     expect(isTaskAgentActive(task, { planningSessionTaskIds: new Set(["RUFU-1445-A"]) })).toBe(false);
   });
 
-  it("keeps every suppression gate: queued, paused, failed and complete-column cards never glow", () => {
+  it("keeps every suppression gate except the planning-set queued exception: paused, failed and complete-column cards never glow", () => {
     const set = new Set(["RUFU-1445-C"]);
-    const queued = { ...idleTask("RUFU-1445-C"), status: "queued" as const };
     const paused = { ...idleTask("RUFU-1445-C"), paused: true };
     const userPaused = { ...idleTask("RUFU-1445-C"), userPaused: true };
     const failed = { ...idleTask("RUFU-1445-C"), status: "failed" as const };
     const complete = idleTask("RUFU-1445-C", "done");
-    expect(isTaskAgentActive(queued, { planningSessionTaskIds: set })).toBe(false);
     expect(isTaskAgentActive(paused, { planningSessionTaskIds: set })).toBe(false);
     expect(isTaskAgentActive(userPaused, { planningSessionTaskIds: set })).toBe(false);
     expect(isTaskAgentActive(failed, { planningSessionTaskIds: set })).toBe(false);
     expect(isTaskAgentActive(complete, { planningSessionTaskIds: set, columnFlags: { complete: true } })).toBe(false);
     expect(isTaskAgentActive(idleTask("RUFU-1445-C"), { globalPaused: true, planningSessionTaskIds: set })).toBe(false);
+  });
+
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-20:05 (RUFU-1445):
+  The measured 6-card census (queued planning cards counted in the footer numerator but suppressed from
+  the glow) made `queued` the one gate a planning-set member bypasses: a running planning work item is
+  durable evidence that contradicts the scheduler's dispatch transient. The render-context `queued`
+  option is NOT bypassed — it is a view-level flag, not the task's own stale label.
+  */
+  it("a queued planning-set member glows (the live session contradicts the queued label)", () => {
+    const queued = { ...idleTask("RUFU-1445-Q"), status: "queued" as const };
+    expect(isTaskAgentActive(queued, { planningSessionTaskIds: new Set(["RUFU-1445-Q"]) })).toBe(true);
+  });
+
+  it("a queued card outside the set stays dark, and the render-context queued option still subtracts a member", () => {
+    const queued = { ...idleTask("RUFU-1445-Q"), status: "queued" as const };
+    expect(isTaskAgentActive(queued, { planningSessionTaskIds: new Set(["RUFU-1445-X"]) })).toBe(false);
+    expect(isTaskAgentActive(queued, { queued: true, planningSessionTaskIds: new Set(["RUFU-1445-Q"]) })).toBe(false);
   });
 
   it("an omitted set changes nothing (back-compat: the persisted predicate alone)", () => {
