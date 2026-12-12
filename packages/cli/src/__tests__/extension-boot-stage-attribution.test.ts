@@ -66,8 +66,9 @@ describe("a stalled boot names the stage it reached, not just the budget it burn
 
     expect(error).toBeInstanceOf(TaskStoreBootTransientError);
     /* The point of the record is that it names where the time went, so an operator does not have to
-       re-run the boot to learn which stage is slow. */
-    expect(error.stages).toEqual([
+       re-run the boot to learn which stage is slow. The collector stamps `observedAtMs` on each row
+       (RUFU-988); the assertion projects it away so the intent — the factory's measured rows — stays. */
+    expect(error.stages.map(({ phase, durationMs, ok }) => ({ phase, durationMs, ok }))).toEqual([
       { phase: "connect", durationMs: 4, ok: true },
       { phase: "applySchema", durationMs: 31, ok: true },
     ]);
@@ -87,8 +88,72 @@ describe("a stalled boot names the stage it reached, not just the budget it burn
     expect(text).toContain("Retry this same call");
     expect(text).toContain("Boot attribution: connect=4ms applySchema=31ms");
 
-    expect(result.details.attribution).toBe("connect=4ms applySchema=31ms");
+    /* RUFU-988: details.attribution is the SAME account-closed string the content renders, and the
+       machine-readable pair sums to elapsed exactly — one honest account, not two. */
+    expect(result.details.attribution).toContain("connect=4ms applySchema=31ms");
+    expect(result.details.coveredMs + result.details.unattributedMs).toBe(result.details.elapsedMs);
     expect(result.details.stages).toHaveLength(2);
+  });
+
+  it("names the phase running at the deadline IN-FLIGHT instead of leaving the account open", async () => {
+    /*
+    RUFU-988's required proof: the factory completes connect and ANNOUNCES applySchema as started,
+    then never settles. The deadline must name applySchema with IN-FLIGHT and its measured-so-far
+    time, and the account must close: coveredMs + unattributedMs === elapsedMs.
+    */
+    __setExtensionStoreBootFactoryForTesting(bootFactory((options) => {
+      options.onBootStage?.({ phase: "connect", durationMs: 4, ok: true });
+      options.onBootStage?.({ phase: "applySchema", durationMs: 0, ok: true, state: "started" });
+      return new Promise<never>(() => {});
+    }));
+
+    const error = await reject(__getStoreForTesting(PROJECT_ROOT, TINY_BUDGET_MS)) as TaskStoreBootTransientError;
+    expect(error).toBeInstanceOf(TaskStoreBootTransientError);
+    const result = buildStoreBootStallResult("fn_task_update", error);
+
+    expect(result.details.inFlightPhase).toBe("applySchema");
+    expect(result.details.coveredMs + result.details.unattributedMs).toBe(result.details.elapsedMs);
+    const text = String(result.content[0]?.text);
+    expect(text).toContain("applySchema=");
+    expect(text).toContain("IN-FLIGHT");
+  });
+
+  it("carries the named in-flight phase to a caller arriving inside the backoff window", async () => {
+    /* Observed live call 2: the cooldown entry must tell the second caller the SAME named in-flight
+       phase the first caller's deadline named, not merely that the boot stalled. */
+    __setExtensionStoreBootFactoryForTesting(bootFactory((options) => {
+      options.onBootStage?.({ phase: "connect", durationMs: 4, ok: true });
+      options.onBootStage?.({ phase: "applySchema", durationMs: 0, ok: true, state: "started" });
+      return new Promise<never>(() => {});
+    }));
+
+    await reject(__getStoreForTesting(PROJECT_ROOT, TINY_BUDGET_MS));
+    const second = await reject(__getStoreForTesting(PROJECT_ROOT, TINY_BUDGET_MS)) as TaskStoreBootTransientError;
+
+    expect(second).toBeInstanceOf(TaskStoreBootTransientError);
+    const result = buildStoreBootStallResult("fn_task_update", second);
+    expect(result.details.inFlightPhase).toBe("applySchema");
+    expect(result.details.coveredMs + result.details.unattributedMs).toBe(result.details.elapsedMs);
+  });
+
+  it("keeps a stage landing after the deadline out of the frozen account", async () => {
+    /* Snapshot integrity: the orphan boot may land stages long after the deadline reported.
+       The frozen record and its account must never pair a late row with the earlier elapsedMs. */
+    __setExtensionStoreBootFactoryForTesting(bootFactory((options) => {
+      options.onBootStage?.({ phase: "connect", durationMs: 4, ok: true });
+      /* Lands after the tiny budget has already fired; the event-loop timer is not a wall-clock wait. */
+      setTimeout(() => options.onBootStage?.({ phase: "applySchema", durationMs: 1, ok: true }), TINY_BUDGET_MS + 30);
+      return new Promise<never>(() => {});
+    }));
+
+    const error = await reject(__getStoreForTesting(PROJECT_ROOT, TINY_BUDGET_MS)) as TaskStoreBootTransientError;
+    await new Promise((resolve) => setTimeout(resolve, TINY_BUDGET_MS + 80));
+    const result = buildStoreBootStallResult("fn_task_update", error);
+
+    /* The snapshot was taken at the deadline: the late row is in the live array, not in this record. */
+    expect(error.stages).toHaveLength(1);
+    expect(result.details.coveredMs).toBeLessThanOrEqual(result.details.elapsedMs);
+    expect(result.details.coveredMs + result.details.unattributedMs).toBe(result.details.elapsedMs);
   });
 
   it("marks a stage that did not finish as failed, so the failing stage stays visible", () => {

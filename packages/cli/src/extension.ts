@@ -286,13 +286,22 @@ the two finish in. Node cannot cancel a store boot, so the deadline's job is to 
 report the elapsed time, name the reason, and stop every later caller from re-paying the
 same budget against the same stalled attempt.
 */
+/*
+FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+A stage recorded by the CLI collector carries `observedAtMs`: the offset from the attempt's own
+start clock at which the row landed, so every boundary shares the ONE clock `elapsedMs` uses.
+Rows without it cannot be placed on that timeline, which is why the account arithmetic consumes
+`ObservedBootStage` and not the bare core `BootStage`.
+*/
+export type ObservedBootStage = BootStage & { readonly observedAtMs: number };
+
 interface StoreBootAttempt {
   readonly promise: Promise<TaskStore>;
   readonly startedAtMs: number;
   /** Records the abandoned deadline, arms the shared backoff, and relabels the orphan's own outcome as late-*. */
   reportDeadline(budgetMs: number): void;
   /** The stages measured so far, so an abandoned waiter can report where the boot actually stood. */
-  stages(): readonly BootStage[];
+  stages(): readonly ObservedBootStage[];
 }
 
 /**
@@ -304,7 +313,7 @@ type StoreBootCooldownEntry = {
   untilMs: number;
   error: string;
   fromDeadline?: boolean;
-  stages?: readonly BootStage[];
+  stages?: readonly ObservedBootStage[];
   elapsedMs?: number;
 };
 
@@ -375,10 +384,10 @@ export class TaskStoreBootTransientError extends Error {
   readonly transient = true as const;
   readonly bootTimeoutMs: number;
   /** Per-stage attribution measured up to the moment the waiter gave up; empty when nothing finished. */
-  readonly stages: readonly BootStage[];
+  readonly stages: readonly ObservedBootStage[];
   /** How long the attempt had actually been running when the deadline fired. */
   readonly elapsedMs: number;
-  constructor(message: string, bootTimeoutMs: number, stages: readonly BootStage[] = [], elapsedMs = 0) {
+  constructor(message: string, bootTimeoutMs: number, stages: readonly ObservedBootStage[] = [], elapsedMs = 0) {
     super(message);
     this.name = "TaskStoreBootTransientError";
     this.bootTimeoutMs = bootTimeoutMs;
@@ -394,11 +403,143 @@ not what was slow, and told an operator nothing at all once the process-local co
 discarded. Naming the stages here is credential-safe by construction: phase labels and durations
 only — never SQL text, parameters, connection URLs, or the `detail` strings a driver may fill with
 server-side paths.
+
+FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+The attribution is now ACCOUNT-CLOSED: it answers where the boot IS, not only where it ended. The
+phase running at the deadline renders with an `IN-FLIGHT` marker and its measured-so-far time; when
+no phase is open the line names the unattributed remainder and the boundary measurement ends at.
+`coveredMs + unattributedMs === elapsedMs` holds by integer arithmetic for EVERY input, so the
+printed account can never disagree with the elapsed budget it claims to explain. The RUFU-275 /
+RUFU-377 retry contract (transient classification, cooldown, "call again") is unchanged: this widens
+what the number says, never how the stall is classified or retried.
 */
-/** One-line per-stage attribution for a stalled or failed store boot. */
-export function formatBootStages(stages: readonly BootStage[]): string {
-  if (stages.length === 0) return "no boot stage completed before the deadline";
-  return stages.map((stage) => `${stage.phase}=${stage.durationMs}ms${stage.ok ? "" : " FAILED"}`).join(" ");
+/** The closed account of where the boot's time went: disjoint coverage plus the in-flight term. */
+export interface BootStageAccountSummary {
+  readonly elapsedMs: number;
+  /** Measure of the UNION of phase intervals; nesting and repeated emissions never double-count. */
+  readonly coveredMs: number;
+  /** elapsedMs minus coveredMs; the time no phase row accounts for. */
+  readonly unattributedMs: number;
+  /** The innermost open (started, never terminal) phase name, or null when nothing is open. */
+  readonly inFlightPhase: string | null;
+  /** How long the innermost open phase had been running at the elapsed boundary. */
+  readonly inFlightMs: number;
+}
+
+/*
+FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+The equality `coveredMs + unattributedMs === elapsedMs` is over DISJOINT COVERAGE, not the sum of
+the printed numbers. Phases nest (taskStore.init inside taskStore.construct, connect/applySchema
+inside schemaBackend), so a naive sum of the witnessed live line is 15512ms against 7756ms of real
+work; the union of intervals is the only measure that can close the account without double-counting.
+*/
+export function summarizeBootStageAccount(
+  stages: readonly ObservedBootStage[],
+  elapsedMs: number,
+): BootStageAccountSummary {
+  const total = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs)) : 0;
+  const intervals: Array<[number, number]> = [];
+  /* Open start offsets per phase name; stacks keep last-open-wins pairing for repeated emissions. */
+  const openStarts = new Map<string, number[]>();
+
+  for (const stage of stages) {
+    /* Defensive: a plain BootStage row (no observed offset) can never yield NaN intervals. */
+    const observed = Number.isFinite(stage.observedAtMs) ? Math.max(0, Math.floor(stage.observedAtMs)) : 0;
+    if (stage.state === "started") {
+      const stack = openStarts.get(stage.phase);
+      if (stack) stack.push(observed);
+      else openStarts.set(stage.phase, [observed]);
+      continue;
+    }
+    /* Terminal row: pair with the most recent open start of the same phase, else back-derive from its
+       own duration (every existing mock emits terminal rows with no start row). */
+    let start: number;
+    const stack = openStarts.get(stage.phase);
+    if (stack && stack.length > 0) {
+      start = stack.pop()!;
+      if (stack.length === 0) openStarts.delete(stage.phase);
+    } else {
+      start = observed - Math.max(0, Math.floor(stage.durationMs));
+    }
+    if (observed > start) intervals.push([start, observed]);
+  }
+
+  /* Open phases: each truncated at the next open start; only the innermost reaches elapsed. */
+  const openEntries: Array<{ phase: string; offset: number }> = [];
+  for (const [phase, stack] of openStarts) {
+    for (const offset of stack) openEntries.push({ phase, offset });
+  }
+  openEntries.sort((a, b) => a.offset - b.offset);
+  for (let i = 0; i < openEntries.length; i++) {
+    const end = i + 1 < openEntries.length ? openEntries[i + 1].offset : total;
+    if (end > openEntries[i].offset) intervals.push([openEntries[i].offset, end]);
+  }
+  const innermost = openEntries.length > 0 ? openEntries[openEntries.length - 1] : null;
+
+  /* Clip to [0, total], merge overlaps, sum: covered is the union's measure, so empty intervals and
+     nesting drop out and the invariant covered + unattributed === total holds by construction. */
+  const clipped = intervals
+    .map(([s, e]): [number, number] => [Math.max(0, Math.min(s, total)), Math.max(0, Math.min(e, total))])
+    .filter(([s, e]) => e > s)
+    .sort((a, b) => a[0] - b[0]);
+  let coveredMs = 0;
+  let runStart = -1;
+  let runEnd = -1;
+  for (const [s, e] of clipped) {
+    if (runEnd < 0) {
+      runStart = s;
+      runEnd = e;
+      continue;
+    }
+    if (s <= runEnd) {
+      runEnd = Math.max(runEnd, e);
+    } else {
+      coveredMs += runEnd - runStart;
+      runStart = s;
+      runEnd = e;
+    }
+  }
+  if (runEnd >= 0) coveredMs += runEnd - runStart;
+
+  return {
+    elapsedMs: total,
+    coveredMs,
+    unattributedMs: total - coveredMs,
+    inFlightPhase: innermost?.phase ?? null,
+    inFlightMs: innermost ? Math.max(0, total - innermost.offset) : 0,
+  };
+}
+
+/**
+ * One-line per-stage attribution for a stalled or failed store boot.
+ *
+ * With `elapsedMs` absent or 0 the output is byte-identical to the pre-RUFU-988 renderer: terminal
+ * rows only, `phase=NNNms` (plus ` FAILED` when the row is not ok). With `elapsedMs > 0` the line
+ * closes the account: terminal rows in emission order, then at most two account terms in timeline
+ * order — the unattributed remainder named against its boundary, then the innermost open phase
+ * with its measured-so-far time and an `IN-FLIGHT` marker.
+ */
+export function formatBootStages(stages: readonly BootStage[], elapsedMs = 0): string {
+  /* `started` rows are announcements, not measurements; they never render as a duration term. */
+  const terminals = stages.filter((stage) => stage.state !== "started");
+  const renderTerminal = (stage: BootStage): string => `${stage.phase}=${stage.durationMs}ms${stage.ok ? "" : " FAILED"}`;
+  if (elapsedMs <= 0) {
+    if (terminals.length === 0) return "no boot stage completed before the deadline";
+    return terminals.map(renderTerminal).join(" ");
+  }
+  const account = summarizeBootStageAccount(stages as readonly ObservedBootStage[], elapsedMs);
+  const parts = terminals.map(renderTerminal);
+  if (parts.length === 0) parts.push("no boot stage completed before the deadline");
+  if (account.unattributedMs > 0) {
+    const lastCompleted = terminals.length > 0 ? terminals[terminals.length - 1].phase : null;
+    parts.push(lastCompleted !== null
+      ? `unattributed=${account.unattributedMs}ms after ${lastCompleted}`
+      : `unattributed=${account.unattributedMs}ms from boot start (no boot stage started)`);
+  }
+  if (account.inFlightPhase !== null) {
+    parts.push(`${account.inFlightPhase}=${account.inFlightMs}ms IN-FLIGHT`);
+  }
+  return parts.join(" ");
 }
 
 /** @internal Whether a store-boot rejection is a momentary stall the caller should retry. */
@@ -428,9 +569,17 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
     bootTimeoutMs: number;
     tool: string;
     error: string;
-    stages: readonly BootStage[];
+    stages: readonly ObservedBootStage[];
     elapsedMs: number;
-    /** Credential-safe per-stage attribution: phase labels and durations only. */
+    /**
+     * FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+     * The machine-readable closed account. `coveredMs + unattributedMs === elapsedMs` exactly;
+     * `inFlightPhase` names the phase running when the deadline fired (null when none was open).
+     */
+    coveredMs: number;
+    unattributedMs: number;
+    inFlightPhase: string | null;
+    /** Credential-safe account-closed attribution: the same string the agent reads in content. */
     attribution: string;
   };
   isError: true;
@@ -443,8 +592,15 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
   */
   const stages = error instanceof TaskStoreBootTransientError ? error.stages : [];
   const elapsedMs = error instanceof TaskStoreBootTransientError ? error.elapsedMs : 0;
+  /*
+  FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+  One honest string, not two: the content sentence and `details.attribution` render from the same
+  account-closed call, so what the agent reads and what the caller inspects cannot disagree.
+  */
+  const account = summarizeBootStageAccount(stages, elapsedMs);
+  const attributionLine = formatBootStages(stages, elapsedMs);
   const attribution = stages.length > 0 || elapsedMs > 0
-    ? `\nBoot attribution: ${formatBootStages(stages)} (elapsed ${elapsedMs}ms of the ${budgetMs}ms budget).`
+    ? `\nBoot attribution: ${attributionLine} (elapsed ${elapsedMs}ms of the ${budgetMs}ms budget).`
     : "";
   return {
     content: [
@@ -467,7 +623,10 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
       error: message,
       stages,
       elapsedMs,
-      attribution: formatBootStages(stages),
+      coveredMs: account.coveredMs,
+      unattributedMs: account.unattributedMs,
+      inFlightPhase: account.inFlightPhase,
+      attribution: attributionLine,
     },
     isError: true as const,
   };
@@ -722,7 +881,7 @@ function reportStoreBoot(
   outcome: "ok" | "failed" | "deadline" | "late-success" | "late-failure" | "aborted",
   durationMs: number,
   detail?: string,
-  stages?: readonly BootStage[],
+  stages?: readonly ObservedBootStage[],
 ): void {
   console.warn(
     `[taskstore-boot] ${JSON.stringify({
@@ -747,7 +906,7 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
   /* Set when a waiter reports the deadline; the orphan then labels itself late-* instead of ok. */
   let deadlineReported = false;
   /* STAS-335: the factory reports each stage as it lands, so an abandoned waiter can say how far it got. */
-  const stages: BootStage[] = [];
+  const stages: ObservedBootStage[] = [];
 
   const promise = (async () => {
     try {
@@ -766,7 +925,12 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
         skipArchiveReintegrationOnInit: true,
         skipPatchnodeReconcileOnInit: true,
         onBootStage: (stage) => {
-          stages.push(stage);
+          /*
+          FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+          Stamp the observed offset on the attempt's own clock at the moment the row lands, so the
+          account renderer can place every boundary on the same timeline `elapsedMs` measures.
+          */
+          stages.push({ ...stage, observedAtMs: Date.now() - startedAtMs });
         },
       });
       storeBootFailureCooldown.delete(projectRoot);
@@ -786,7 +950,8 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
       storeBootFailureCooldown.set(projectRoot, {
         untilMs: Date.now() + BOOT_FAILURE_COOLDOWN_MS,
         error: message,
-        stages,
+        // Snapshot: a stage landing after this write must not mutate a record with a frozen clock.
+        stages: stages.slice(),
         elapsedMs: Date.now() - startedAtMs,
       });
       reportStoreBoot(projectRoot, deadlineReported ? "late-failure" : "failed", Date.now() - startedAtMs, message, stages);
@@ -801,7 +966,8 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
   return {
     promise,
     startedAtMs,
-    stages: () => stages,
+    // Snapshot: a stage landing after the deadline can never pair with an earlier frozen elapsedMs.
+    stages: () => stages.slice(),
     reportDeadline(budgetMs: number): void {
       deadlineReported = true;
       const elapsedMs = Date.now() - startedAtMs;
@@ -810,7 +976,7 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
         untilMs: Date.now() + BOOT_FAILURE_COOLDOWN_MS,
         error: detail,
         fromDeadline: true,
-        stages,
+        stages: stages.slice(),
         elapsedMs,
       });
       reportStoreBoot(projectRoot, "deadline", elapsedMs, detail, stages);

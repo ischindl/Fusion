@@ -2322,16 +2322,32 @@ and its deadline are shared by all of them rather than paid per surface:
   is still refused immediately instead of re-paying the 30 000 ms boot, it is simply refused as
   *retryable*. A real policy denial stays a hard deny and a boot failure with a named cause stays
   a failure; only those two deadline-derived shapes change register.
-- **The stage record rides the answer (STAS-335).** The factory takes an `onBootStage` observer
-  (the `onMigrationProgress` precedent) and reports every stage — options/backend resolution,
-  embedded start, connection set, schema-baseline apply, data layer, store construct, post-open
-  passes — as `{ phase, durationMs, ok }`. The extension collects the stages of the attempt a caller
-  was waiting on, appends `Boot attribution: backend.applySchema=2628ms … (elapsed 2727ms of the
-  30000ms budget).` to the deadline shape and to the cooldown shape, carries them as
-  `details.bootStages` / `details.elapsedMs`, and stores them on the cooldown entry so a caller
-  arriving inside the backoff learns where the abandoned attempt stalled instead of only that it
-  stalled. That text is credential-safe by construction: phase labels and durations, never SQL text,
-  bound parameters, connection URLs, or a driver's `detail`.
+- **The stage record rides the answer, and the account is closed (STAS-335, RUFU-988).** The
+  factory takes an `onBootStage` observer (the `onMigrationProgress` precedent). Every phase
+  announces its **start** (`state: "started"`, no meaningful `durationMs`) and emits a terminal
+  row `{ phase, durationMs, ok }` on both exits, so the shipped phase list is exactly
+  `resolveDatabaseOptions`, `embeddedStart`, `connect`, `applySchema`, `schemaBackend`,
+  `joinedInstanceRetryBackoff`, `sqliteAutoMigration`, `projectIdentity`, `connectionRebind`,
+  `taskStore.construct`, `taskStore.init`, `backupSettingsMigration`, and `factory.total` (the
+  last is an aggregate, so it has no start row). The extension collects the observed stages of the
+  attempt a caller was waiting on — each stamped with the attempt clock as `observedAtMs`, snapshotted
+  so a late stage can never pair with a frozen `elapsedMs` — and renders an **account-closed**
+  attribution: `summarizeBootStageAccount` turns the rows into disjoint time intervals (the union,
+  so nesting and the embedded retry loop's repeated emits cannot double-count) and adds exactly one
+  closing term: the phase running at the deadline with its measured-so-far time and an `IN-FLIGHT`
+  marker, or `unattributed=<n>ms` naming the last completed phase (or the boot start when nothing
+  completed) as the boundary. The invariant for EVERY input, empty list included,
+  is `coveredMs + unattributedMs === elapsedMs` by integer arithmetic; those numbers ride the
+  tool result as `details.coveredMs` / `details.unattributedMs` / `details.inFlightPhase` next to
+  `details.stages` / `details.elapsedMs`, `details.attribution` is the same string the agent reads,
+  and the cooldown entry stores them so a caller arriving inside the backoff learns the named
+  in-flight phase, not merely that a boot stalled. Attribution answers **where the boot IS**, not
+  only where it ended: a completed-phase-only listing reads a 7.7 s phase as the culprit of a 30 s
+  stall, and a stale phase claim is a defect, not a diagnostic. A spec-conforming line may print
+  more numbers than it elapsed — the equality is over disjoint coverage, never the naive sum.
+  The text stays credential-safe by construction: phase labels and integers, never SQL text, bound
+  parameters, connection URLs, or a driver's `detail`. The RUFU-275/RUFU-377 retry contract is
+  unchanged: `isTransientStoreBootFailure`, the cooldown, and the 30 000 ms budget all stand.
 
 - **A stage can SUCCEED past the budget (the third budget-exhaustion shape, measured 2026-12-05).** The
   same answer text (`fn extension TaskStore boot timed out after 30000ms`) now arrives with three

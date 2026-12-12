@@ -481,6 +481,38 @@ to finish; a genuinely dead target still fails, just slightly later.
 */
 const JOINED_INSTANCE_RETRY_DELAYS_MS: readonly number[] = [500, 2_000, 4_000, 8_000];
 
+/*
+FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+Start/terminal pairing is expressed ONCE here, not at a dozen call sites: a region announces its
+start (so a phase holding the clock at the deadline is nameable), then emits its terminal row on
+BOTH the success and the failure exit. Regions with more than one exit use the pair directly;
+regions wrapping a single await use `withBootStage`.
+*/
+function emitBootStart(
+  onBootStage: CreateTaskStoreForBackendOptions["onBootStage"],
+  phase: string,
+): void {
+  onBootStage?.({ phase, durationMs: 0, ok: true, state: "started" });
+}
+
+/** Announce a phase's start, run it, and emit its terminal row on both exits before rethrowing. */
+async function withBootStage<T>(
+  onBootStage: CreateTaskStoreForBackendOptions["onBootStage"],
+  phase: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  emitBootStart(onBootStage, phase);
+  const t0 = Date.now();
+  try {
+    const result = await run();
+    onBootStage?.({ phase, durationMs: Date.now() - t0, ok: true });
+    return result;
+  } catch (error) {
+    onBootStage?.({ phase, durationMs: Date.now() - t0, ok: false });
+    throw error;
+  }
+}
+
 /** Matches PostgreSQL's encoding-conversion failure raised by a non-UTF-8 cluster. */
 export function isEncodingConversionError(chainText: string): boolean {
   return /has no equivalent in encoding/i.test(chainText);
@@ -535,7 +567,20 @@ async function bootSchemaBackend(
         FNXC:PostgresLifecycle 2026-07-29-17:43:
         A replacement backend waits for the shared registry's actual owner-stop completion. Fixed backoff budgets can expire during a valid slow shutdown and turn orderly handoff into startup failure.
         */
-        await error.completion;
+        /*
+        FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+        The completion handoff wait is an anonymous sleep inside schemaBackend; naming it keeps the
+        account closed when a boot stalls on a valid slow owner-stop rather than on connect or schema.
+        */
+        emitBootStart(options.onBootStage, "joinedInstanceRetryBackoff");
+        const backoffT0 = Date.now();
+        try {
+          await error.completion;
+          options.onBootStage?.({ phase: "joinedInstanceRetryBackoff", durationMs: Date.now() - backoffT0, ok: true });
+        } catch (waitError) {
+          options.onBootStage?.({ phase: "joinedInstanceRetryBackoff", durationMs: Date.now() - backoffT0, ok: false });
+          throw waitError;
+        }
         continue;
       }
       if (
@@ -550,7 +595,16 @@ async function bootSchemaBackend(
             "see FNXC:PostgresStartupRace 2026-07-20-22:10 and FNXC:PostgresEmbedded 2026-07-23-10:40). " +
             `Retrying in ${delayMs}ms (attempt ${joinedRetryAttempt}/${JOINED_INSTANCE_RETRY_DELAYS_MS.length}).`,
         );
+        /*
+        FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+        The bounded retry sleep is the second anonymous wait in this loop; both are named
+        `joinedInstanceRetryBackoff` so repeated emissions remain attributable and the CLI account
+        keeps its disjoint-coverage invariant.
+        */
+        emitBootStart(options.onBootStage, "joinedInstanceRetryBackoff");
+        const retrySleepT0 = Date.now();
         await new Promise((resolve) => setTimeout(resolve, delayMs));
+        options.onBootStage?.({ phase: "joinedInstanceRetryBackoff", durationMs: Date.now() - retrySleepT0, ok: true });
         continue;
       }
       if (!(error instanceof NonUtf8EmbeddedClusterError)) throw error;
@@ -611,65 +665,79 @@ async function bootSchemaBackendOnce(
   this side of the branch and must keep working untouched.
   */
   if (backend.mode === "embedded") {
-    const { EmbeddedPostgresLifecycle, defaultEmbeddedDataDir, DEFAULT_EMBEDDED_DATABASE, resolveEmbeddedMaxConnections } =
-      await import("./embedded-lifecycle.js");
-    const { GlobalSettingsStore } = await import("../config/global-settings.js");
-    // Tests that boot an embedded backend intentionally do not have an
-    // operator global-settings directory. Production always reads the shared
-    // global preference before it starts the server.
-    const configuredMaxConnections = process.env.VITEST === "true" && !options.globalSettingsDir
-      ? undefined
-      : (await new GlobalSettingsStore(options.globalSettingsDir).getSettings()).embeddedPostgresMaxConnections;
     /*
-    FNXC:PostgresEmbedded 2026-07-22-23:55:
-    Issue #2411: the unset default is platform-aware (win32 150, else 500) because
-    Windows backends are separate processes and a 500-connection cap exhausts the
-    desktop heap under load, killing forked backends with 0xC0000142 and taking the
-    dashboard down. embeddedPostgresMaxConnections is deliberately undefined in
-    DEFAULT_GLOBAL_SETTINGS so this server-side resolution can see "operator never
-    set it" — a concrete schema default would be merged in by getSettings() and
-    mask the platform choice.
+    FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+    The embedded-PG bring-up (initdb/start/wait) previously emitted nothing, so a boot
+    stalled there was unattributable. `embeddedStart` announces before it runs and emits
+    its terminal on BOTH exits, so a deadline inside initdb names this phase IN-FLIGHT.
     */
-    const maxConnections = resolveEmbeddedMaxConnections(configuredMaxConnections);
-    const dataDir = resolve(options.embeddedDataDir ?? defaultEmbeddedDataDir());
-    embeddedDataDir = dataDir;
-    log.log(`startup-factory: starting embedded PostgreSQL (data dir ${dataDir})`);
-    embeddedLifecycle = new EmbeddedPostgresLifecycle({
-      dataDir,
-      database: DEFAULT_EMBEDDED_DATABASE,
-      postgresFlags: ["-c", `max_connections=${maxConnections}`],
-      onLog: (message) => log.log(message),
-      onError: (error) => log.error(String(error)),
-      /*
-      FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
-      This is the wiring the stop decision needs and cannot fetch for itself:
-      `connection.ts` is off-limits to the lifecycle, which has no handle on the
-      application's pools, and the six `stopEmbeddedRuntime()` call sites inherit
-      the seam from here without each being edited to pass one.
-      */
-      quiesceLocalClients: () => drainPoolQuiescers(poolQuiescers),
-      /*
-      FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
-      Late-bound for the same reason the pools are: the store that would carry the
-      refusal row is opened on top of the cluster this object may decline to stop.
-      */
-      resolveAuditStore: () => clusterAuditHost.store,
-    });
+    emitBootStart(options.onBootStage, "embeddedStart");
+    const embeddedStartT0 = Date.now();
     try {
-      resolvedBackend = await embeddedLifecycle.start();
-      if (resolvedBackend.runtimeUrl) {
-        embeddedRuntimeUrl = resolvedBackend.runtimeUrl;
-        embeddedOwnsProcess = embeddedLifecycle.getOwnsProcess();
-        embeddedRuntimeLease = registerEmbeddedRuntimeUrl(embeddedRuntimeUrl, {
-          ownsProcess: embeddedOwnsProcess,
-        });
+      const { EmbeddedPostgresLifecycle, defaultEmbeddedDataDir, DEFAULT_EMBEDDED_DATABASE, resolveEmbeddedMaxConnections } =
+        await import("./embedded-lifecycle.js");
+      const { GlobalSettingsStore } = await import("../config/global-settings.js");
+      // Tests that boot an embedded backend intentionally do not have an
+      // operator global-settings directory. Production always reads the shared
+      // global preference before it starts the server.
+      const configuredMaxConnections = process.env.VITEST === "true" && !options.globalSettingsDir
+        ? undefined
+        : (await new GlobalSettingsStore(options.globalSettingsDir).getSettings()).embeddedPostgresMaxConnections;
+      /*
+      FNXC:PostgresEmbedded 2026-07-22-23:55:
+      Issue #2411: the unset default is platform-aware (win32 150, else 500) because
+      Windows backends are separate processes and a 500-connection cap exhausts the
+      desktop heap under load, killing forked backends with 0xC0000142 and taking the
+      dashboard down. embeddedPostgresMaxConnections is deliberately undefined in
+      DEFAULT_GLOBAL_SETTINGS so this server-side resolution can see "operator never
+      set it" — a concrete schema default would be merged in by getSettings() and
+      mask the platform choice.
+      */
+      const maxConnections = resolveEmbeddedMaxConnections(configuredMaxConnections);
+      const dataDir = resolve(options.embeddedDataDir ?? defaultEmbeddedDataDir());
+      embeddedDataDir = dataDir;
+      log.log(`startup-factory: starting embedded PostgreSQL (data dir ${dataDir})`);
+      embeddedLifecycle = new EmbeddedPostgresLifecycle({
+        dataDir,
+        database: DEFAULT_EMBEDDED_DATABASE,
+        postgresFlags: ["-c", `max_connections=${maxConnections}`],
+        onLog: (message) => log.log(message),
+        onError: (error) => log.error(String(error)),
+        /*
+        FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
+        This is the wiring the stop decision needs and cannot fetch for itself:
+        `connection.ts` is off-limits to the lifecycle, which has no handle on the
+        application's pools, and the six `stopEmbeddedRuntime()` call sites inherit
+        the seam from here without each being edited to pass one.
+        */
+        quiesceLocalClients: () => drainPoolQuiescers(poolQuiescers),
+        /*
+        FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
+        Late-bound for the same reason the pools are: the store that would carry the
+        refusal row is opened on top of the cluster this object may decline to stop.
+        */
+        resolveAuditStore: () => clusterAuditHost.store,
+      });
+      try {
+        resolvedBackend = await embeddedLifecycle.start();
+        if (resolvedBackend.runtimeUrl) {
+          embeddedRuntimeUrl = resolvedBackend.runtimeUrl;
+          embeddedOwnsProcess = embeddedLifecycle.getOwnsProcess();
+          embeddedRuntimeLease = registerEmbeddedRuntimeUrl(embeddedRuntimeUrl, {
+            ownsProcess: embeddedOwnsProcess,
+          });
+        }
+      } catch (error) {
+        await embeddedLifecycle.stop().catch(() => undefined);
+        if (error instanceof EmbeddedRuntimeStoppingError) throw error;
+        throw new Error(
+          `startup-factory: failed to start embedded PostgreSQL: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
+      options.onBootStage?.({ phase: "embeddedStart", durationMs: Date.now() - embeddedStartT0, ok: true });
     } catch (error) {
-      await embeddedLifecycle.stop().catch(() => undefined);
-      if (error instanceof EmbeddedRuntimeStoppingError) throw error;
-      throw new Error(
-        `startup-factory: failed to start embedded PostgreSQL: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      options.onBootStage?.({ phase: "embeddedStart", durationMs: Date.now() - embeddedStartT0, ok: false });
+      throw error;
     }
   }
 
@@ -681,6 +749,9 @@ async function bootSchemaBackendOnce(
   }
   let connections: PostgresConnections | undefined;
   const openT0 = Date.now();
+  /* FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988): the connect phase announces its start
+     so a stall inside pool creation is nameable at the deadline, not only after it completes. */
+  emitBootStart(options.onBootStage, "connect");
   try {
     connections = resolvedBackend.mode === "external"
       ? await createConnectionSet(env, {
@@ -709,6 +780,9 @@ async function bootSchemaBackendOnce(
     */
     log.log(`startup phase backend.connect: ${Date.now() - openT0}ms`);
     options.onBootStage?.({ phase: "connect", durationMs: Date.now() - openT0, ok: true });
+    /* FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988): applySchema announces its start the
+       moment connect ends, so a slow schema apply is IN-FLIGHT and attributable while it runs. */
+    emitBootStart(options.onBootStage, "applySchema");
     const applyT0 = Date.now();
     /*
     FNXC:BootSchemaVerification 2026-11-28-06:32 (RUFU-1235):
@@ -997,11 +1071,22 @@ budget could never say which stage ate it. This observer hands the identical num
 that owns the budget, which is what lets the boot report and the typed error carry per-stage
 attribution out to the agent instead of leaving it in a console nobody retains.
 */
-/** One measured boot stage: which phase, how long it took, and whether it completed. */
+/*
+FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+A boot stage is a record of WHERE the boot WAS, not only where it ended. A row WITHOUT `state` is a
+terminal row: it completed and `ok` says whether it succeeded. A row WITH `state: "started"`
+announces that the phase began; it carries no meaningful `durationMs` (the collector owns the
+clock, so `durationMs` is 0 by convention there) and must never be read as a finished measurement.
+Every terminal row now has a preceding `started` row for the same phase name, which is what lets
+the attribution answer where the boot is when the deadline fires, not only where it got to.
+*/
+/** One measured boot stage: which phase, how long it took, and whether it completed (or merely started). */
 export interface BootStage {
   readonly phase: string;
   readonly durationMs: number;
   readonly ok: boolean;
+  /** `"started"` marks an announcement row; absent means the row is terminal per `ok`. */
+  readonly state?: "started";
 }
 
 export interface CreateTaskStoreForBackendOptions {
@@ -1117,7 +1202,14 @@ export async function createTaskStoreForBackend(
   options: CreateTaskStoreForBackendOptions,
 ): Promise<BackendBootResult> {
   const env = options.env ?? process.env;
-  const databaseOptions = await resolveStartupDatabaseOptions(options);
+  /*
+  FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+  Options/backend resolution runs before factoryT0 and emitted nothing (the zero-stage
+  stall case). `resolveDatabaseOptions` names it with a terminal on both exits.
+  */
+  const databaseOptions = await withBootStage(options.onBootStage, "resolveDatabaseOptions", () =>
+    resolveStartupDatabaseOptions(options),
+  );
   const backend = databaseOptions.backend;
   const effectiveOptions: CreateTaskStoreForBackendOptions = {
     ...options,
@@ -1156,6 +1248,9 @@ export async function createTaskStoreForBackend(
   const factoryT0 = Date.now();
   let boot: SchemaBackendBootResult;
   const schemaT0 = Date.now();
+  /* FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988): schemaBackend announces its start so a
+     stall inside schema work is IN-FLIGHT and attributable at the deadline, not only after it ends. */
+  emitBootStart(options.onBootStage, "schemaBackend");
   try {
     boot = await bootSchemaBackend(effectiveOptions);
     log.log(`startup phase backend.schemaBackend: ${Date.now() - schemaT0}ms`);
@@ -1217,6 +1312,13 @@ export async function createTaskStoreForBackend(
   // A test database starts clean by definition. Never seed it from the
   // operator's retained production SQLite files.
   if (rootDir && !databaseOptions.testDatabaseMode) {
+    /*
+    FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+    The Step 5.5 SQLite auto-migration copied rows before emitting nothing, so a
+    slow first-boot migration was unattributable. Terminal fires on BOTH exits.
+    */
+    emitBootStart(options.onBootStage, "sqliteAutoMigration");
+    const sqliteMigrationT0 = Date.now();
     try {
       const fusionDir = join(rootDir, ".fusion");
       const legacySqlitePath = join(fusionDir, "fusion.db");
@@ -1468,10 +1570,12 @@ export async function createTaskStoreForBackend(
         embeddedRuntimeUrl,
         embeddedOwnsProcess,
       ).catch(() => undefined);
+      options.onBootStage?.({ phase: "sqliteAutoMigration", durationMs: Date.now() - sqliteMigrationT0, ok: false });
       throw new Error(
         `startup-factory: SQLite → PostgreSQL first-boot auto-migration failed (refusing to boot an empty database over existing SQLite data; restore the retained backup and run 'fn db migrate' manually): ${describeErrorChain(err)}`,
       );
     }
+    options.onBootStage?.({ phase: "sqliteAutoMigration", durationMs: Date.now() - sqliteMigrationT0, ok: true });
   }
 
   // Step 6: construct the AsyncDataLayer.
@@ -1491,36 +1595,50 @@ export async function createTaskStoreForBackend(
   Unregistered paths resolve to undefined and boot unbound, preserving legacy
   single-project behavior.
   */
-  let resolvedProjectId = options.projectId
-    ?? (rootDir
-      ? (await lookupRegisteredProjectIdByPath(connections.migration, rootDir))
-        ?? fallbackProjectIdForRoot(rootDir)
-      : undefined);
+  /*
+  FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+  The project-identity leg (registry lookup + partition rekey) emitted nothing, so a boot
+  stalled in its queries was unattributable. Terminal fires on BOTH exits.
+  */
+  let resolvedProjectId: string | undefined;
+  emitBootStart(options.onBootStage, "projectIdentity");
+  const identityT0 = Date.now();
+  try {
+    resolvedProjectId = options.projectId
+      ?? (rootDir
+        ? (await lookupRegisteredProjectIdByPath(connections.migration, rootDir))
+          ?? fallbackProjectIdForRoot(rootDir)
+        : undefined);
 
-  if (rootDir && resolvedProjectId) {
-    const fallbackProjectId = fallbackProjectIdForRoot(rootDir);
-    if (fallbackProjectId !== resolvedProjectId) {
-      try {
-        await rekeyFallbackProjectPartition(connections.migration, fallbackProjectId, resolvedProjectId);
-      } catch (error) {
-        /*
-        FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
-        Same measured decision as the Step 5 leg above — one authority, two call sites, so neither can
-        refuse a project the other would have bound.
-        */
-        const decision = await decidePartitionDegradedBinding(connections.migration, fallbackProjectId, resolvedProjectId, error);
-        const target = decision.target;
-        if (target === "fallback") {
-          /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: A rolled-back merge has a reliable ownership snapshot on its typed error. Bind fallback rather than deepening a split by writing the registered scaffold. */
-          log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); binding fallback data for this session (${error instanceof ProjectPartitionRekeyError ? error.reason : "unknown"})`);
-          resolvedProjectId = fallbackProjectId;
-        } else if (target === "registered") {
-          log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); fallback was empty, retaining registered binding`);
-        } else {
-          throw new Error(describePartitionReconciliationRefusal({ rootDir, fallbackProjectId, registeredProjectId: resolvedProjectId, decision }), { cause: error });
+    if (rootDir && resolvedProjectId) {
+      const fallbackProjectId = fallbackProjectIdForRoot(rootDir);
+      if (fallbackProjectId !== resolvedProjectId) {
+        try {
+          await rekeyFallbackProjectPartition(connections.migration, fallbackProjectId, resolvedProjectId);
+        } catch (error) {
+          /*
+          FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
+          Same measured decision as the Step 5 leg above — one authority, two call sites, so neither can
+          refuse a project the other would have bound.
+          */
+          const decision = await decidePartitionDegradedBinding(connections.migration, fallbackProjectId, resolvedProjectId, error);
+          const target = decision.target;
+          if (target === "fallback") {
+            /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: A rolled-back merge has a reliable ownership snapshot on its typed error. Bind fallback rather than deepening a split by writing the registered scaffold. */
+            log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); binding fallback data for this session (${error instanceof ProjectPartitionRekeyError ? error.reason : "unknown"})`);
+            resolvedProjectId = fallbackProjectId;
+          } else if (target === "registered") {
+            log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); fallback was empty, retaining registered binding`);
+          } else {
+            throw new Error(describePartitionReconciliationRefusal({ rootDir, fallbackProjectId, registeredProjectId: resolvedProjectId, decision }), { cause: error });
+          }
         }
       }
     }
+    options.onBootStage?.({ phase: "projectIdentity", durationMs: Date.now() - identityT0, ok: true });
+  } catch (error) {
+    options.onBootStage?.({ phase: "projectIdentity", durationMs: Date.now() - identityT0, ok: false });
+    throw error;
   }
 
   /*
@@ -1528,17 +1646,31 @@ export async function createTaskStoreForBackend(
   Schema application and SQLite copy require an administrative connection, but application stores must never inherit that bypass. Replace the bootstrap pools with project-bound sessions before constructing any store so every agent and satellite query is constrained by forced RLS.
   */
   if (resolvedProjectId) {
-    const runtimeRoleRows = (await connections.migration.execute(sql`
+    /*
+    FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+    The connection-rebind leg (runtime-role probe, pool close, replacement connection
+    set) emitted nothing. Terminal fires on BOTH exits so a stall in the rebind is
+    attributable at the deadline.
+    */
+    emitBootStart(options.onBootStage, "connectionRebind");
+    const rebindT0 = Date.now();
+    try {
+      const runtimeRoleRows = (await connections.migration.execute(sql`
       SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fusion_runtime')
         AND pg_has_role(current_user, 'fusion_runtime', 'MEMBER') AS usable
     `)) as unknown as Array<{ usable: boolean }>;
-    await connections.close();
-    connections = await createConnectionSetFromUrl(resolvedBackend, {
-      poolMax: options.poolMax,
-      env,
-      projectId: resolvedProjectId,
-      useRuntimeRole: runtimeRoleRows[0]?.usable === true,
-    });
+      await connections.close();
+      connections = await createConnectionSetFromUrl(resolvedBackend, {
+        poolMax: options.poolMax,
+        env,
+        projectId: resolvedProjectId,
+        useRuntimeRole: runtimeRoleRows[0]?.usable === true,
+      });
+      options.onBootStage?.({ phase: "connectionRebind", durationMs: Date.now() - rebindT0, ok: true });
+    } catch (error) {
+      options.onBootStage?.({ phase: "connectionRebind", durationMs: Date.now() - rebindT0, ok: false });
+      throw error;
+    }
   }
   const asyncLayer = createAsyncDataLayer(connections, { projectId: resolvedProjectId });
   /*
@@ -1564,6 +1696,9 @@ export async function createTaskStoreForBackend(
   */
   let taskStore: TaskStore;
   const constructT0 = Date.now();
+  /* FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988): taskStore.construct announces its start
+     so a stall inside construction or nested init is attributable at the deadline. */
+  emitBootStart(options.onBootStage, "taskStore.construct");
   try {
     if (options.projectId && !options.rootDir) {
       taskStore = await TaskStore.getOrCreateForProject(
@@ -1578,10 +1713,18 @@ export async function createTaskStoreForBackend(
         asyncLayer,
         ...(options.consumerId ? { consumerId: options.consumerId } : {}),
       });
-      await taskStore.init({
-        skipArchiveReintegration: options.skipArchiveReintegrationOnInit,
-        skipPatchnodeReconcile: options.skipPatchnodeReconcileOnInit,
-      });
+      /*
+      FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
+      The nested TaskStore.init (archive reintegration, patchnode reconcile, the store:open
+      stamp) previously emitted nothing inside the taskStore.construct window. Naming it
+      distinguishes "construct is slow" from "init is slow"; terminal fires on BOTH exits.
+      */
+      await withBootStage(options.onBootStage, "taskStore.init", () =>
+        taskStore.init({
+          skipArchiveReintegration: options.skipArchiveReintegrationOnInit,
+          skipPatchnodeReconcile: options.skipPatchnodeReconcileOnInit,
+        }),
+      );
     }
     /*
     FNXC:ClusterOwnership 2026-11-23-08:25 (RUFU-929):
@@ -1615,6 +1758,9 @@ export async function createTaskStoreForBackend(
   has neither capability and must not attempt this cross-storage migration.
   */
   const backupMigrationT0 = Date.now();
+  /* FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988): backupSettingsMigration announces its
+     start before the cross-storage migration runs, so a stall there is attributable. */
+  emitBootStart(options.onBootStage, "backupSettingsMigration");
   await (await import("../backup/backup-settings-migration.js")).migrateBackupSettingsToGlobalOnce(
     taskStore.getAsyncLayer(),
     taskStore.getGlobalSettingsStore(),

@@ -1061,4 +1061,84 @@ pgDescribe("startup-factory: external PostgreSQL boot (integration)", () => {
       await verifyClient.end();
     }
   });
+
+  /*
+  FNXC:BootStageAccountClosure 2026-12-11-08:20 (RUFU-988):
+  Reachability leg: proves a REAL boot through createTaskStoreForBackend emits the start/terminal
+  pairs the CLI account consumes. The always-running leg is Step 4's fake-factory cases in
+  packages/cli; this case is skipped when no database is provisioned (pgDescribe), so a green
+  merge gate never depends on it. When it DOES execute, name which state was measured — executed,
+  skipped for want of a database, or refused by provisioning — never claim a green PostgreSQL lane
+  without saying which.
+  */
+  it("announces every phase start and pairs every terminal row on a real boot", async () => {
+    rootDir = await mkdtemp(join(tmpdir(), "startup-factory-stages-"));
+    const globalSettingsDir = await mkdtemp(join(tmpdir(), "startup-factory-stages-global-"));
+    dbName = uniqueDbName();
+    adminExec(`CREATE DATABASE "${dbName}"`);
+    const testUrl = `${PG_TEST_URL_BASE}/${dbName}`;
+
+    const stages: Array<{ phase: string; ok: boolean; state?: string }> = [];
+    const result = await createTaskStoreForBackend({
+      rootDir,
+      globalSettingsDir,
+      env: { DATABASE_URL: testUrl },
+      poolMax: 2,
+      onBootStage: (stage) => {
+        stages.push({ phase: stage.phase, ok: stage.ok, ...(stage.state ? { state: stage.state } : {}) });
+      },
+    });
+    try {
+      expect(result).not.toBeNull();
+
+      /* Every terminal row has a preceding started row for the same phase name, and no start is
+         left dangling on a successful boot: the pairing invariant the CLI account depends on. */
+      const open = new Set<string>();
+      for (const stage of stages) {
+        if (stage.state === "started") {
+          open.add(stage.phase);
+        } else {
+          /* factory.total is an aggregate over the whole factory window and deliberately carries
+             no start row (RUFU-988 spec); every other terminal must be announced. */
+          if (stage.phase === "factory.total") continue;
+          expect(open.has(stage.phase), `terminal ${stage.phase} without a preceding started row`).toBe(true);
+          open.delete(stage.phase);
+        }
+      }
+      expect([...open], `dangling started rows after a successful boot: ${[...open].join(", ")}`).toEqual([]);
+
+      /* The phase-name set a rootDir boot ALWAYS produces, with factory.total last. */
+      const phases = stages.filter((stage) => stage.state !== "started").map((stage) => stage.phase);
+      for (const required of [
+        "resolveDatabaseOptions",
+        "schemaBackend",
+        "connect",
+        "applySchema",
+        "sqliteAutoMigration",
+        "projectIdentity",
+        "connectionRebind",
+        "taskStore.construct",
+        "taskStore.init",
+        "backupSettingsMigration",
+      ]) {
+        expect(phases, `required phase ${required} never emitted`).toContain(required);
+      }
+      expect(phases[phases.length - 1]).toBe("factory.total");
+
+      /* Conditional phases, whenever present, are correctly paired — the loop above already proves
+         pairing for every row, so this only pins that embeddedStart (external boot) is absent and
+         no unknown phase name leaks into the record. */
+      expect(phases).not.toContain("embeddedStart");
+      const known = new Set([
+        "resolveDatabaseOptions", "schemaBackend", "connect", "applySchema", "embeddedStart",
+        "joinedInstanceRetryBackoff", "sqliteAutoMigration", "projectIdentity", "connectionRebind",
+        "taskStore.construct", "taskStore.init", "backupSettingsMigration", "factory.total",
+      ]);
+      for (const phase of phases) {
+        expect(known.has(phase), `unknown phase name ${phase}`).toBe(true);
+      }
+    } finally {
+      await result!.shutdown();
+    }
+  });
 });
