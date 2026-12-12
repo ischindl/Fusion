@@ -428,3 +428,47 @@ silently restyle the other.
   align-items: center;
   gap: var(--space-xs);
 }
+
+/*
+FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+The node-scoped work view. Tokens only (repo styling rule); the owner role chip is tinted through
+color-mix over the existing border token so the two legs stay visually distinguishable without a
+hardcoded hex.
+*/
+.node-detail-modal__work-project {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  padding: var(--space-sm) 0;
+  border-top: 1px solid var(--border);
+}
+
+.node-detail-modal__work-project:first-of-type {
+  border-top: none;
+}
+
+.node-detail-modal__work-project-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.node-detail-modal__work-role {
+  font-size: calc(var(--space-sm) + var(--space-xs));
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-xs);
+}
+
+.node-detail-modal__work-role[data-role="owner"] {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.node-detail-modal__work-path {
+  color: var(--text-muted);
+  font-size: calc(var(--space-sm) + var(--space-xs));
+  overflow-wrap: anywhere;
+}

@@ -191,9 +191,49 @@ export interface NodeInfo {
   status: NodeStatus;
   capabilities?: NodeConfig["capabilities"];
   maxConcurrent: NodeConfig["maxConcurrent"];
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): undefined = not configured on the node. */
+  maxPlanningConcurrency?: NodeConfig["maxPlanningConcurrency"];
   createdAt: NodeConfig["createdAt"];
   updatedAt: NodeConfig["updatedAt"];
   dockerConfig?: DockerNodeConfigInfo;
+}
+
+/*
+FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+The node-scoped work view (GET /api/nodes/:id/work). "This node's work" is OWNED ∪ MAPPED:
+`role` says which leg made a project visible, because a stray path mapping is the operator's data
+decision, not something the route may hide. Tasks are the rows pinned to the node
+(`node_id`/`effective_node_id`) inside each responsible project, capped server-side with an
+explicit truncation flag.
+*/
+export interface NodeWorkTask {
+  id: string;
+  title: string;
+  column: string;
+  status: string | null;
+}
+
+export interface NodeWorkProject {
+  id: string;
+  name: string;
+  path: string;
+  status: string;
+  role: "owner" | "mapped";
+  tasks: NodeWorkTask[];
+  tasksTruncated: boolean;
+  tasksError: boolean;
+}
+
+export interface NodeWorkView {
+  node: {
+    id: string;
+    name: string;
+    type: NodeConfig["type"];
+    status: NodeStatus;
+    maxConcurrent: number;
+    maxPlanningConcurrency: number | null;
+  };
+  projects: NodeWorkProject[];
 }
 
 /** Managed Docker node information returned by docker node endpoints */
@@ -272,6 +312,12 @@ export interface NodeCreateInput {
   url?: string;
   apiKey?: string;
   maxConcurrent?: number;
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  Per-node planning-session cap. Undefined = "not configured here" (the engine falls back to the
+  project setting `maxPlanningConcurrency`, then the shipped default).
+  */
+  maxPlanningConcurrency?: number;
   dockerConfig?: DockerNodeConfigInfo;
 }
 
@@ -307,6 +353,12 @@ export interface NodeOnboardingInput extends NodeCreateInput {
 export type NodeUpdateInput = Partial<Pick<NodeCreateInput, "name" | "type" | "url" | "apiKey" | "maxConcurrent" | "dockerConfig">> & {
   status?: NodeStatus;
   capabilities?: string[];
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  `null` clears the per-node parameter (back to the project-setting fallback). Widened beyond the
+  Pick because NodeCreateInput carries `number` only — clearing is an update-only shape.
+  */
+  maxPlanningConcurrency?: number | null;
 };
 
 /** Result from a node health check */
@@ -581,6 +633,11 @@ export function fetchNode(id: string): Promise<NodeInfo> {
 /** Fetch all project path mappings for a node */
 export function fetchNodePathMappings(nodeId: string): Promise<ProjectNodePathMapping[]> {
   return api<ProjectNodePathMapping[]>(`/nodes/${encodeURIComponent(nodeId)}/path-mappings`);
+}
+
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the node-scoped work view reader. */
+export function fetchNodeWork(nodeId: string): Promise<NodeWorkView> {
+  return api<NodeWorkView>(`/nodes/${encodeURIComponent(nodeId)}/work`);
 }
 
 /** Update an existing node */

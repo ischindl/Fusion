@@ -1016,6 +1016,8 @@ export {
   fetchNode,
   fetchNodeMetrics,
   fetchNodePathMappings,
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): node-scoped work view reader. */
+  fetchNodeWork,
   fetchNodeSystemStats,
   fetchNodes,
   fetchProject,
@@ -1076,6 +1078,10 @@ export type {
   NodeOnboardingInput,
   NodeProjectMappingInput,
   NodeUpdateInput,
+  /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): node-scoped work view types. */
+  NodeWorkView,
+  NodeWorkProject,
+  NodeWorkTask,
   ProjectCreateInput,
   ProjectHealth,
   ProjectInfo,

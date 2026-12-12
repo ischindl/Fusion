@@ -4,6 +4,8 @@ import { NodeDetailModal } from "../NodeDetailModal";
 import { assertModalGeometryRecoveryAndSheetContracts, assertRenderedModalTouchGeometry } from "./floatingWindowMigration.test-helpers";
 import { expectStableTyping } from "./typingStability.test-helpers";
 import { fetchRemoteNodeMetrics, fetchRemoteNodeAgents } from "../../api-node";
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): static import of the mocked barrel member. */
+import { fetchNodeWork } from "../../api";
 import type { Agent, DockerNodeConfig, ManagedDockerNodeInfo, NodeInfo, ProjectInfo } from "../../api";
 
 /*
@@ -20,11 +22,31 @@ vi.mock("../../api-node", () => ({
 const mockFetchMetrics = vi.mocked(fetchRemoteNodeMetrics);
 const mockFetchAgents = vi.mocked(fetchRemoteNodeAgents);
 
+/*
+FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+The work view reads through the api barrel; spread the actual module so every other export the
+modal graph uses stays real, and only fetchNodeWork becomes a per-test mock.
+*/
+vi.mock("../../api", async () => {
+  const actual = await vi.importActual<typeof import("../../api")>("../../api");
+  return { ...actual, fetchNodeWork: vi.fn() };
+});
+
+const mockFetchNodeWork = vi.mocked(fetchNodeWork);
+
 beforeEach(() => {
   mockFetchMetrics.mockReset();
   mockFetchAgents.mockReset();
   mockFetchMetrics.mockResolvedValue({ inFlightTasks: 0, activeAgents: 0, lastActivityAt: "2026-12-10T09:00:00.000Z" });
   mockFetchAgents.mockResolvedValue([]);
+});
+
+beforeEach(() => {
+  mockFetchNodeWork.mockReset();
+  mockFetchNodeWork.mockResolvedValue({
+    node: { id: "node-1", name: "Node 1", type: "remote", status: "online", maxConcurrent: 2, maxPlanningConcurrency: null },
+    projects: [],
+  });
 });
 
 vi.mock("lucide-react", () => ({
@@ -325,5 +347,105 @@ describe("NodeDetailModal node runtime section", () => {
     await waitFor(() => expect(mockFetchMetrics).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByRole("button", { name: /refresh node runtime/i }));
     await waitFor(() => expect(mockFetchMetrics).toHaveBeenCalledTimes(2));
+  });
+});
+
+/*
+FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+The per-node planning cap field and the node-scoped work view. These are the operator-facing half
+of the card: the cap edit must round-trip through onUpdate (set AND clear), and the work view must
+name which leg made each project visible (owner vs mapped) because a stray path mapping is the
+operator's data decision, not something the view may hide.
+*/
+describe("NodeDetailModal planning cap and node work (RUFU-1446)", () => {
+  it("shows the project-default fallback when no per-node cap is set", () => {
+    render(<NodeDetailModal {...baseProps} />);
+    expect(screen.getByText("Planning Cap (node)")).toBeInTheDocument();
+    expect(screen.getByText("not set (project default)")).toBeInTheDocument();
+  });
+
+  it("edits and saves a per-node planning cap", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(<NodeDetailModal {...baseProps} onUpdate={onUpdate} />);
+    fireEvent.click(screen.getByRole("button", { name: /Edit/ }));
+    const input = screen.getByPlaceholderText("empty = project default") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith("node-1", expect.objectContaining({ maxPlanningConcurrency: 3 })),
+    );
+  });
+
+  it("clears the per-node planning cap with an empty input", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(<NodeDetailModal {...baseProps} node={makeNode({ maxPlanningConcurrency: 4 })} onUpdate={onUpdate} />);
+    fireEvent.click(screen.getByRole("button", { name: /Edit/ }));
+    const input = screen.getByPlaceholderText("empty = project default") as HTMLInputElement;
+    expect(input.value).toBe("4");
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() =>
+      expect(onUpdate).toHaveBeenCalledWith("node-1", expect.objectContaining({ maxPlanningConcurrency: null })),
+    );
+  });
+
+  it("refuses a non-integer planning cap before the round-trip", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const addToast = vi.fn();
+    render(<NodeDetailModal {...baseProps} onUpdate={onUpdate} addToast={addToast} />);
+    fireEvent.click(screen.getByRole("button", { name: /Edit/ }));
+    const input = screen.getByPlaceholderText("empty = project default") as HTMLInputElement;
+    // A number input can carry "1.5" programmatically even though spinners step by 1.
+    fireEvent.change(input, { target: { value: "1.5" } });
+    fireEvent.click(screen.getByRole("button", { name: /save/i }));
+    await waitFor(() => expect(addToast).toHaveBeenCalledWith(
+      expect.stringContaining("Planning cap must be an integer"),
+      "error",
+    ));
+    expect(onUpdate).not.toHaveBeenCalled();
+  });
+
+  it("renders the node work view with role legs and node-pinned tasks", async () => {
+    mockFetchNodeWork.mockResolvedValue({
+      node: { id: "node-1", name: "Node 1", type: "remote", status: "online", maxConcurrent: 2, maxPlanningConcurrency: null },
+      projects: [
+        {
+          id: "proj-runfusion",
+          name: "RunFusion",
+          path: "/srv/runfusion",
+          status: "active",
+          role: "mapped",
+          tasks: [{ id: "RUFU-1392", title: "Pinned work", column: "in-progress", status: null }],
+          tasksTruncated: false,
+          tasksError: false,
+        },
+        {
+          id: "proj-other",
+          name: "Other Project",
+          path: "/srv/other",
+          status: "active",
+          role: "owner",
+          tasks: [],
+          tasksTruncated: false,
+          tasksError: false,
+        },
+      ],
+    });
+    render(<NodeDetailModal {...baseProps} />);
+    await waitFor(() => expect(screen.getByText("Node Work")).toBeInTheDocument());
+    expect(screen.getByText("RunFusion")).toBeInTheDocument();
+    expect(screen.getByText("mapped")).toBeInTheDocument();
+    expect(screen.getByText("owner")).toBeInTheDocument();
+    expect(screen.getByText("Pinned work")).toBeInTheDocument();
+    expect(screen.getByText("No tasks pinned to this node.")).toBeInTheDocument();
+    expect(mockFetchNodeWork).toHaveBeenCalledWith("node-1");
+  });
+
+  it("renders an error line when the work view fails without breaking the modal", async () => {
+    mockFetchNodeWork.mockRejectedValue(new Error("store unavailable"));
+    render(<NodeDetailModal {...baseProps} />);
+    await waitFor(() => expect(screen.getByText(/Failed to load node work/)).toBeInTheDocument());
+    // The prop-driven parameters section stays live next to the failed fetch.
+    expect(screen.getByText("Node 1")).toBeInTheDocument();
   });
 });

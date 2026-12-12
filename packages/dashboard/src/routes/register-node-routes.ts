@@ -1,6 +1,8 @@
 import { AsyncCentralClaimStore, CentralCore, sanitizeDockerNodeConfigForResponse, validateDockerNodeConfig } from "@fusion/core";
 import type { NodeConfig, NodeStatus } from "@fusion/core";
 import { ApiError, badRequest, notFound } from "../api-error.js";
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the /work route reads per-project stores. */
+import { getOrCreateProjectStore } from "../project-store-resolver.js";
 import type { ApiRouteRegistrar } from "./types.js";
 
 const REMOTE_DISCOVERY_TIMEOUT_MS = 5000;
@@ -106,11 +108,11 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
   /**
    * POST /api/nodes
    * Register a new node.
-   * Body: { name, type, url?, apiKey?, maxConcurrent?, capabilities? }
+   * Body: { name, type, url?, apiKey?, maxConcurrent?, maxPlanningConcurrency?, capabilities? }
    */
   router.post("/nodes", async (req, res) => {
     try {
-      const { name, type, url, apiKey, maxConcurrent, capabilities, dockerConfig } = req.body;
+      const { name, type, url, apiKey, maxConcurrent, maxPlanningConcurrency, capabilities, dockerConfig } = req.body;
 
       if (!name || typeof name !== "string" || !name.trim()) {
         throw badRequest("name is required and must be a non-empty string");
@@ -130,6 +132,19 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
         throw badRequest("maxConcurrent must be a number >= 1");
       }
 
+      /*
+      FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+      Same positive-integer shape as maxConcurrent, but OPTIONAL: undefined = "not configured here"
+      (the engine resolves the project-setting fallback). A non-integer or < 1 is refused here AND
+      by the core seam, so the API can never accept a value the resolver would silently drop.
+      */
+      if (
+        maxPlanningConcurrency !== undefined
+        && (typeof maxPlanningConcurrency !== "number" || !Number.isInteger(maxPlanningConcurrency) || maxPlanningConcurrency < 1)
+      ) {
+        throw badRequest("maxPlanningConcurrency must be an integer >= 1");
+      }
+
       if (
         capabilities !== undefined
         && (!Array.isArray(capabilities) || capabilities.some((capability) => typeof capability !== "string"))
@@ -143,6 +158,8 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
         url: typeof url === "string" ? url.trim() : undefined,
         apiKey: typeof apiKey === "string" ? apiKey : undefined,
         maxConcurrent,
+        /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): per-node planning cap at registration. */
+        maxPlanningConcurrency,
         capabilities,
         dockerConfig,
       }));
@@ -266,19 +283,138 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
     }
   });
 
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  GET /api/nodes/:id/work — the node-scoped view the operator asked for: "select a node and see its
+  parameters AND its work". Acceptance example: `local` -> RunFusion NOT shown; `workhorse-01` ->
+  RunFusion shown with exactly its pinned task.
+
+  THE READING, stated because the spec flagged it as an open point: "this node's work" is
+  OWNED ∪ MAPPED — projects whose `central.projects.node_id` is this node (owner) OR that hold a
+  `central.project_node_path_mappings` row for it (a working directory on this node). Owned-only
+  would fail the acceptance example on the mapped side (workhorse-01 does not OWN RunFusion), and
+  mapped-only would fail it on the owner side; the union is the only reading under which one node
+  sees both kinds and `local` still shows nothing it is responsible for. A stray mapping (e.g. a
+  central->RunFusion path row) therefore DOES make the project appear — that is the mapping's
+  declared meaning, and removing a stray is a data decision for the operator, surfaced here by the
+  `role` field ("owner" vs "mapped") rather than hidden by the route.
+
+  Tasks are the rows PINNED to this node (`tasks.node_id` or the derived `effective_node_id`) inside
+  each responsible project, capped at 200 per project with an explicit `tasksTruncated` flag — a
+  view that silently truncates is how a board reads as empty. A project whose store cannot be
+  opened reports `tasksError: true` and never fails the whole view: the node's parameters and its
+  other projects are still answerable.
+  */
+  const NODE_WORK_TASKS_PER_PROJECT_CAP = 200;
+
+  router.get("/nodes/:id/work", async (req, res) => {
+    try {
+      const nodeId = req.params.id;
+      const node = await withCentralCore((central) => central.getNode(nodeId));
+      if (!node) {
+        throw notFound("Node not found");
+      }
+
+      const { projects, mappings } = await withCentralCore(async (central) => {
+        const [allProjects, nodeMappings] = await Promise.all([
+          central.listProjects(),
+          central.listProjectNodePathMappingsForNode(nodeId),
+        ]);
+        return { projects: allProjects, mappings: nodeMappings };
+      });
+
+      const mappedIds = new Set(mappings.map((mapping) => mapping.projectId));
+      const responsible = projects
+        .filter((project) => project.nodeId === nodeId || mappedIds.has(project.id))
+        .map((project) => ({
+          id: project.id,
+          name: project.name,
+          path: project.path,
+          status: project.status,
+          role: (project.nodeId === nodeId ? "owner" : "mapped") as "owner" | "mapped",
+        }));
+
+      const results: Array<{
+        id: string;
+        name: string;
+        path: string;
+        status: string;
+        role: "owner" | "mapped";
+        tasks: Array<{ id: string; title: string; column: string; status: string | null }>;
+        tasksTruncated: boolean;
+        tasksError: boolean;
+      }> = [];
+      for (const project of responsible) {
+        let tasks: Array<{ id: string; title: string; column: string; status: string | null }> = [];
+        let tasksTruncated = false;
+        let tasksError = false;
+        try {
+          const store = await getOrCreateProjectStore(project.id);
+          const rows = await store.listTasks({ slim: true, includeArchived: false, derive: false, excludeLog: true });
+          const pinned = rows.filter((task) => task.nodeId === nodeId || task.effectiveNodeId === nodeId);
+          tasksTruncated = pinned.length > NODE_WORK_TASKS_PER_PROJECT_CAP;
+          tasks = pinned.slice(0, NODE_WORK_TASKS_PER_PROJECT_CAP).map((task) => ({
+            id: task.id,
+            /* The slim view types `title` as optional; the id is the honest fallback. */
+            title: task.title ?? task.id,
+            column: task.column,
+            status: task.status ?? null,
+          }));
+        } catch {
+          // A project whose store cannot be opened here reports the error flag; the view survives.
+          tasksError = true;
+        }
+        results.push({ ...project, tasks, tasksTruncated, tasksError });
+      }
+
+      res.json({
+        node: {
+          id: node.id,
+          name: node.name,
+          type: node.type,
+          status: node.status,
+          maxConcurrent: node.maxConcurrent,
+          maxPlanningConcurrency: node.maxPlanningConcurrency ?? null,
+        },
+        projects: results,
+      });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes("Node not found") ? 404 : 500;
+      throw new ApiError(status, message);
+    }
+  });
+
   /**
    * PATCH /api/nodes/:id
    * Update node config.
    */
   router.patch("/nodes/:id", async (req, res) => {
     try {
-      const { name, url, apiKey, maxConcurrent, status, capabilities, dockerConfig } = req.body;
+      const { name, url, apiKey, maxConcurrent, maxPlanningConcurrency, status, capabilities, dockerConfig } = req.body;
 
       const updates: Partial<Omit<NodeConfig, "id" | "createdAt">> = {};
       if (name !== undefined) updates.name = name;
       if (url !== undefined) updates.url = url;
       if (apiKey !== undefined) updates.apiKey = apiKey;
       if (maxConcurrent !== undefined) updates.maxConcurrent = maxConcurrent;
+      /*
+      FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+      `null` CLEARS the per-node parameter (back to the project-setting fallback); a set value must
+      be a positive integer. Central-core validation is the backstop for every shape below.
+      */
+      if (maxPlanningConcurrency !== undefined) {
+        if (
+          maxPlanningConcurrency !== null
+          && (typeof maxPlanningConcurrency !== "number" || !Number.isInteger(maxPlanningConcurrency) || maxPlanningConcurrency < 1)
+        ) {
+          throw badRequest("maxPlanningConcurrency must be an integer >= 1 or null");
+        }
+        updates.maxPlanningConcurrency = maxPlanningConcurrency;
+      }
       if (status !== undefined) updates.status = status as NodeStatus;
       if (capabilities !== undefined) updates.capabilities = capabilities;
       if (dockerConfig !== undefined) updates.dockerConfig = dockerConfig;

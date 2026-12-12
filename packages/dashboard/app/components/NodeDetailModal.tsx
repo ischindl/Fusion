@@ -17,7 +17,9 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { Agent, ContainerStatusInfo, DockerNodeConfigInfo, ManagedDockerNodeInfo, NodeInfo, NodeUpdateInput, ProjectInfo } from "../api";
+import type { Agent, ContainerStatusInfo, DockerNodeConfigInfo, ManagedDockerNodeInfo, NodeInfo, NodeUpdateInput, NodeWorkView, ProjectInfo } from "../api";
+/* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the node-scoped work view reader. */
+import { fetchNodeWork } from "../api";
 import type { ToastType } from "../hooks/useToast";
 import { getProjectsForNode } from "../utils/nodeProjectAssignment";
 import { formatBytes } from "../utils/formatBytes";
@@ -166,7 +168,17 @@ export function NodeDetailModal({
   const [url, setUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [maxConcurrent, setMaxConcurrent] = useState(2);
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  Per-node planning cap draft. `null` = "not configured here" (empty input clears the column, the
+  engine falls back to the project setting). Number input yields "" for empty — mapped to null at
+  the change handler, never stored as NaN.
+  */
+  const [maxPlanningConcurrency, setMaxPlanningConcurrency] = useState<number | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [nodeWork, setNodeWork] = useState<NodeWorkView | null>(null);
+  const [nodeWorkLoading, setNodeWorkLoading] = useState(false);
+  const [nodeWorkError, setNodeWorkError] = useState<string | null>(null);
 
   const [isPushing, setIsPushing] = useState(false);
   const [isPulling, setIsPulling] = useState(false);
@@ -215,6 +227,8 @@ export function NodeDetailModal({
     setUrl(node.url ?? "");
     setApiKey(node.apiKey ?? "");
     setMaxConcurrent(node.maxConcurrent);
+    /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): undefined persists as "not configured". */
+    setMaxPlanningConcurrency(node.maxPlanningConcurrency ?? null);
     setEditMode(false);
     setDockerConfigDraft(node.dockerConfig ?? null);
     setDockerConfigExpanded(false);
@@ -450,6 +464,20 @@ export function NodeDetailModal({
       return;
     }
 
+    /*
+    FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+    The optional parameter keeps the API's shape at the form: a set value must be a positive
+    integer, empty (null) clears it. The server validates the same rule; this check exists so the
+    toast names the field before a round-trip.
+    */
+    if (
+      maxPlanningConcurrency !== null
+      && (!Number.isInteger(maxPlanningConcurrency) || maxPlanningConcurrency < 1)
+    ) {
+      addToast(t("nodes.planningCapInvalid", "Planning cap must be an integer >= 1 or empty (project default)"), "error");
+      return;
+    }
+
     setIsSaving(true);
     try {
       await onUpdate(node.id, {
@@ -457,6 +485,7 @@ export function NodeDetailModal({
         url: node.type === "remote" ? url.trim() || undefined : undefined,
         apiKey: node.type === "remote" ? apiKey || undefined : undefined,
         maxConcurrent,
+        maxPlanningConcurrency,
       });
       addToast(t("nodes.updateSuccess", "Updated {{name}}", { name: trimmedName }), "success");
       setEditMode(false);
@@ -466,7 +495,47 @@ export function NodeDetailModal({
     } finally {
       setIsSaving(false);
     }
-  }, [addToast, apiKey, isSaving, maxConcurrent, name, node, onUpdate, url]);
+  }, [addToast, apiKey, isSaving, maxConcurrent, maxPlanningConcurrency, name, node, onUpdate, url]);
+
+  /*
+  FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+  The node-scoped work view loader. One fetch per modal open + an explicit Refresh button: the view
+  answers "what is this node responsible for", and a stale answer is worse than a manual reload —
+  the operator edits node rows and mappings in this same modal. Failure renders an error line and
+  never breaks the rest of the modal (the parameters section above is prop-driven and stays live).
+  */
+  const refreshNodeWork = useCallback(() => {
+    if (!node) return;
+    let cancelled = false;
+    setNodeWorkLoading(true);
+    setNodeWorkError(null);
+    fetchNodeWork(node.id)
+      .then((view) => {
+        if (!cancelled && isMountedRef.current) setNodeWork(view);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled && isMountedRef.current) {
+          setNodeWorkError(error instanceof Error ? error.message : String(error));
+          setNodeWork(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled && isMountedRef.current) setNodeWorkLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [node]);
+
+  useEffect(() => {
+    if (!isOpen || !node) {
+      setNodeWork(null);
+      setNodeWorkError(null);
+      setNodeWorkLoading(false);
+      return;
+    }
+    return refreshNodeWork();
+  }, [isOpen, node, refreshNodeWork]);
 
   useEffect(() => {
     if (!node?.dockerConfig || !onFetchDockerConfigDiff || !isOpen) return;
@@ -513,6 +582,8 @@ export function NodeDetailModal({
     setUrl(node.url ?? "");
     setApiKey(node.apiKey ?? "");
     setMaxConcurrent(node.maxConcurrent);
+    /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): cancel restores the persisted parameter too. */
+    setMaxPlanningConcurrency(node.maxPlanningConcurrency ?? null);
     setEditMode(false);
   }, [node]);
 
@@ -582,6 +653,34 @@ export function NodeDetailModal({
                   />
                 ) : (
                   <strong>{node.maxConcurrent}</strong>
+                )}
+              </label>
+
+              {/*
+              FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+              The per-node planning cap. Empty = "not configured here" — the engine's ladder then
+              resolves the project setting and the shipped default, so the read-only view says what
+              the gate will actually do instead of showing a bare dash.
+              */}
+              <label className="node-detail-modal__field">
+                <span>{t("nodes.fieldMaxPlanningConcurrency", "Planning Cap (node)")}</span>
+                {editMode ? (
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    value={maxPlanningConcurrency ?? ""}
+                    onChange={(event) => {
+                      const raw = event.target.value;
+                      setMaxPlanningConcurrency(raw === "" ? null : Number(raw));
+                    }}
+                    placeholder={t("nodes.planningCapPlaceholder", "empty = project default")}
+                    disabled={isSaving}
+                  />
+                ) : (
+                  <strong>
+                    {node.maxPlanningConcurrency ?? t("nodes.planningCapUnset", "not set (project default)")}
+                  </strong>
                 )}
               </label>
 
@@ -657,6 +756,74 @@ export function NodeDetailModal({
                 ))}
               </ul>
             )}
+          </section>
+
+          {/*
+          FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
+          The node-scoped work view: projects this node is RESPONSIBLE for and the tasks pinned to
+          it. `role` names the leg (owner vs mapped) because "this node's work" is owned ∪ mapped:
+          a stray path mapping makes a project visible here, and removing it is the operator's data
+          decision — the view surfaces the leg instead of hiding it.
+          */}
+          <section className="node-detail-modal__section node-detail-modal__work">
+            <div className="node-detail-modal__section-header">
+              <h4>{t("nodes.sectionWork", "Node Work")}</h4>
+              <button className="btn btn-sm" onClick={() => void refreshNodeWork()} disabled={nodeWorkLoading}>
+                <RotateCcw size={14} />
+                {nodeWorkLoading ? t("nodes.workLoading", "Loading...") : t("nodes.workRefresh", "Refresh")}
+              </button>
+            </div>
+            {nodeWorkError && (
+              <p className="node-detail-modal__empty">
+                {t("nodes.workFailed", "Failed to load node work")}: {nodeWorkError}
+              </p>
+            )}
+            {!nodeWorkError && nodeWorkLoading && !nodeWork && (
+              <p className="node-detail-modal__empty">{t("nodes.workLoading", "Loading...")}</p>
+            )}
+            {nodeWork && nodeWork.projects.length === 0 && (
+              <p className="node-detail-modal__empty">
+                {t("nodes.noWork", "This node is not responsible for any project.")}
+              </p>
+            )}
+            {nodeWork?.projects.map((project) => (
+              <div key={project.id} className="node-detail-modal__work-project">
+                <div className="node-detail-modal__work-project-header">
+                  <strong>{project.name}</strong>
+                  <span className="node-detail-modal__work-role" data-role={project.role}>
+                    {project.role === "owner"
+                      ? t("nodes.roleOwner", "owner")
+                      : t("nodes.roleMapped", "mapped")}
+                  </span>
+                </div>
+                <code className="node-detail-modal__work-path">{project.path}</code>
+                {project.tasksError ? (
+                  <p className="node-detail-modal__empty">
+                    {t("nodes.tasksFailed", "Tasks unavailable for this project.")}
+                  </p>
+                ) : project.tasks.length === 0 ? (
+                  <p className="node-detail-modal__empty">
+                    {t("nodes.noPinnedTasks", "No tasks pinned to this node.")}
+                  </p>
+                ) : (
+                  <ul className="node-detail-modal__project-list">
+                    {project.tasks.map((task) => (
+                      <li key={task.id} className="node-detail-modal__project-item">
+                        <span>{task.title}</span>
+                        <code>
+                          {task.id} · {task.column}{task.status ? ` · ${task.status}` : ""}
+                        </code>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {project.tasksTruncated && (
+                  <p className="node-detail-modal__empty">
+                    {t("nodes.tasksTruncated", "Task list truncated at 200.")}
+                  </p>
+                )}
+              </div>
+            ))}
           </section>
 
           {/* FNXC:NodeRuntimePanel 2026-12-10-10:05: Node-local runtime, rendered only for remote nodes — the wildcard proxy refuses `type: "local"` ("Cannot proxy to local node"), so a local section would be a permanent error line. */}
