@@ -1,4 +1,5 @@
 import { isTaskAgentActive } from "../utils/taskActivity";
+import { usePlanningSessionTaskIds } from "../hooks/planningSessionsStore";
 import { sortTasksForDisplayColumn, type Task, type TaskDetail, type Column as ColumnType, type ColumnId, type TaskCreateInput, type GithubIssueAction, type MergeResult } from "@fusion/core";
 import { Column } from "./Column";
 import { UiSurface } from "./ui";
@@ -260,6 +261,12 @@ function BoardWorkflowSkeleton({ empty = false, t }: { empty?: boolean; t: TFunc
 
 function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, archivedTasks = [], onLoadArchived, archivedHasMore = false, archivedLoadingMore = false, onLoadMoreArchived, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
   const { t } = useTranslation("app");
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+  Column-header executing counts derive from the same predicate as the card glow; planning-session
+  holders (counted in the footer numerator since RUFU-1441) must be visible in both. Module store.
+  */
+  const planningSessionTaskIds = usePlanningSessionTaskIds();
   /*
   FNXC:TaskColumnSorting 2026-08-18-21:24:
   Board owns independent local modes per rendered lane. The arrival mode is the durable
@@ -833,7 +840,7 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
     for (const column of selectedWorkflow.columns) {
       grouped[column.id] = sortTasksForDisplayColumn(grouped[column.id] ?? [], column.id, {
         columnFlags: column.flags,
-        isActive: (candidate) => isTaskAgentActive(candidate as Task, { globalPaused, columnFlags: column.flags }),
+        isActive: (candidate) => isTaskAgentActive(candidate as Task, { globalPaused, columnFlags: column.flags, planningSessionTaskIds }),
       });
     }
     return grouped;
@@ -1045,7 +1052,7 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
     for (const column of aggregateBoardColumns) {
       grouped[column.id] = sortTasksForDisplayColumn(grouped[column.id] ?? [], column.id, {
         columnFlags: column.flags,
-        isActive: (candidate) => isTaskAgentActive(candidate as Task, { globalPaused, columnFlags: column.flags }),
+        isActive: (candidate) => isTaskAgentActive(candidate as Task, { globalPaused, columnFlags: column.flags, planningSessionTaskIds }),
       });
     }
     return grouped;

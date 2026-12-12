@@ -18,6 +18,17 @@ export const ACTIVE_STATUSES = new Set([
 export interface TaskAgentActivityOptions {
   globalPaused?: boolean;
   queued?: boolean;
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+  The task ids holding a counted planning session (the footer's Running numerator includes them since
+  RUFU-1441; the board only outlined the persisted holders, so the operator saw 8/27 and 4 blue cards).
+  When supplied, a card in this set glows like a running one. The suppression gates above still subtract:
+  a queued/paused/failed/complete-column card never glows even when its planning session is counted,
+  preserving the documented invariant that card glow is a SUBSET of the slot-holding population — the
+  counted planning session holds the slot, so including its card does not widen the glow past the
+  population the engine's capacity gate actually enforces.
+  */
+  planningSessionTaskIds?: ReadonlySet<string>;
   // FNXC:StuckTagRemoval 2026-08-17-22:30: the isStuck gate was deleted with the dashboard's stuck-task tagging; the engine-written "stuck-killed" status below still suppresses the pulse.
   /*
   FNXC:WorkflowResolvedColumns 2026-07-29-00:00 (U12 — R8 drift conversion):
@@ -58,7 +69,7 @@ Stuck-killed and Complete columns are never active, even when stale execution st
 Model-resolution and routing locks intentionally import only ACTIVE_STATUSES and retain their status-or-in-progress policy; using this rendering predicate there would change lock behavior during status-null workflow steps.
 */
 export function isTaskAgentActive(
-  task: Pick<Task, "column" | "status" | "paused" | "userPaused" | "steps" | "enabledWorkflowSteps" | "workflowStepResults" | "recentAgentActivityAt" | "sessionFile" | "checkedOutBy">,
+  task: Pick<Task, "id" | "column" | "status" | "paused" | "userPaused" | "steps" | "enabledWorkflowSteps" | "workflowStepResults" | "recentAgentActivityAt" | "sessionFile" | "checkedOutBy">,
   options: TaskAgentActivityOptions = {},
 ): boolean {
   const status = task.status;
@@ -80,5 +91,8 @@ export function isTaskAgentActive(
     return false;
   }
 
-  return isRunningAgentTask(enrichRunningAgentTaskShapeFromFlags(task, options.columnFlags));
+  return isRunningAgentTask(enrichRunningAgentTaskShapeFromFlags(task, options.columnFlags))
+    /* FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445): the counted planning-session population
+       glows too — the same slot-holding truth the footer numerator counts. */
+    || (options.planningSessionTaskIds?.has(task.id) ?? false);
 }

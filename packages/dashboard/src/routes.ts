@@ -31,8 +31,11 @@ import {
   columnsWithFlag,
   resolveEffectiveConcurrency,
   /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441): the footer must show the planning
-     sessions the engine-side cap counts, not only the persisted task-row holders. */
-  countRunningPlanningSessions,
+     sessions the engine-side cap counts, not only the persisted task-row holders.
+     FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445): the ids ride beside the count so the board
+     can outline exactly the cards the numerator counts; the count is DERIVED from the ids here so the
+     two can never disagree at one read. */
+  listRunningPlanningSessionTaskIds,
   deliverTaskCommentFromStore,
   type TaskCommentDeliveryResult,
 } from "@fusion/core";
@@ -1437,11 +1440,21 @@ export function createApiRoutes(store: TaskStore, options?: ServerOptions): Rout
       persisted task-row predicate the footer counts. Publish the durable planning-session count and
       the cap beside the existing numbers so the operator can SEE the capacity the gate enforces.
       The count is best-effort: a failed read publishes null rather than failing the whole stats route.
+
+      FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+      The count alone left the board silent: the operator saw 8/27 with only the 4 persisted holders
+      glowing. Publish the holding task IDs beside the count from the SAME read (one query, not two),
+      and derive the count from the ids so the numerator and the glow set are identical by construction.
+      A failed read still publishes null + [] — the footer falls back to the persisted half and no card
+      glows for a population the server could not name.
       */
+      let planningSessionTaskIds: string[] = [];
       let planningSessionsRunning: number | null = null;
       try {
-        planningSessionsRunning = await countRunningPlanningSessions(scopedStore);
+        planningSessionTaskIds = await listRunningPlanningSessionTaskIds(scopedStore);
+        planningSessionsRunning = planningSessionTaskIds.length;
       } catch {
+        planningSessionTaskIds = [];
         planningSessionsRunning = null;
       }
       res.json({
@@ -1451,6 +1464,7 @@ export function createApiRoutes(store: TaskStore, options?: ServerOptions): Rout
         maxWorktrees: capacity.worktreeLimit ?? settings.maxWorktrees,
         worktreeLimitEnabled: settings.worktreeLimitEnabled !== false,
         planningSessionsRunning,
+        planningSessionTaskIds,
         maxPlanningConcurrency: capacity.maxPlanningConcurrency,
         lastActivityAt,
       });

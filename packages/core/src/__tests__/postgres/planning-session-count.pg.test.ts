@@ -26,7 +26,7 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../../__test-utils__/pg-test-harness.js";
 import * as schema from "../../postgres/schema/index.js";
-import { countRunningPlanningSessions } from "../../task-store/planning-session-count.js";
+import { countRunningPlanningSessions, listRunningPlanningSessionTaskIds } from "../../task-store/planning-session-count.js";
 import type { Task, WorkflowWorkItemState } from "../../types.js";
 
 const OWN_PROJECT = "proj_planning_session_count";
@@ -158,5 +158,94 @@ pgDescribe("countRunningPlanningSessions", () => {
 
   it("counts zero on an empty board without throwing", async () => {
     expect(await countRunningPlanningSessions(h.store())).toBe(0);
+  });
+});
+
+/*
+FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+The glow-set companion. Same population, same exclusions, ids instead of a count — the board outlines
+exactly the cards the footer numerator counts. The cases mirror the count suite's load-bearing
+convergent surfaces (four nodes, dedupe, integer paused flag, soft delete, empty board) and add the
+agreement assertion that makes the route's derived count identical by construction.
+*/
+pgDescribe("listRunningPlanningSessionTaskIds", () => {
+  const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
+    prefix: "fusion_planning_session_ids",
+    projectId: OWN_PROJECT,
+  });
+
+  beforeAll(h.beforeAll);
+  beforeEach(h.beforeEach);
+  afterEach(h.afterEach);
+  afterAll(h.afterAll);
+
+  const plantWi = async (
+    taskId: string,
+    nodeId: string,
+    state: WorkflowWorkItemState = "running",
+  ): Promise<void> => {
+    await h.store().upsertWorkflowWorkItem({
+      runId: `${taskId}:run:${nodeId}`,
+      taskId,
+      nodeId,
+      kind: "task",
+      state,
+    });
+  };
+
+  it("lists one sorted id per distinct live planning session across the four built-in nodes", async () => {
+    const nodes = ["parse", "plan", "plan-review", "plan-replan"] as const;
+    const ids: string[] = [];
+    for (const nodeId of nodes) {
+      const task = await h.createTestTask();
+      await plantWi(task.id, nodeId);
+      ids.push(task.id);
+    }
+    const listed = await listRunningPlanningSessionTaskIds(h.store());
+    expect([...listed].sort()).toEqual([...ids].sort());
+    expect(listed).toEqual([...listed].sort()); // sorted at the seam
+  });
+
+  it("agrees with the count on the same planted population (the route derives one from the other)", async () => {
+    for (let i = 0; i < 3; i++) {
+      const task = await h.createTestTask();
+      await plantWi(task.id, "plan");
+    }
+    const task4 = await h.createTestTask();
+    await plantWi(task4.id, "plan");
+    await plantWi(task4.id, "plan-review", "succeeded"); // terminal twin does not double-list
+    expect(await listRunningPlanningSessionTaskIds(h.store())).toHaveLength(
+      await countRunningPlanningSessions(h.store()),
+    );
+  });
+
+  it("excludes paused (integer flag) and soft-deleted tasks exactly as the count does", async () => {
+    const paused = await h.createTestTask();
+    await plantWi(paused.id, "plan");
+    await h.adminDb()
+      .update(schema.project.tasks)
+      .set({ paused: 1 })
+      .where(eq(schema.project.tasks.id, paused.id));
+    const deleted = await h.createTestTask();
+    await plantWi(deleted.id, "plan");
+    await h.adminDb()
+      .update(schema.project.tasks)
+      .set({ deletedAt: new Date().toISOString() })
+      .where(eq(schema.project.tasks.id, deleted.id));
+    const live = await h.createTestTask();
+    await plantWi(live.id, "plan");
+    expect(await listRunningPlanningSessionTaskIds(h.store())).toEqual([live.id]);
+  });
+
+  it("excludes non-planning nodes and non-running states", async () => {
+    const exec = await h.createTestTask();
+    await plantWi(exec.id, "step-execute");
+    const held = await h.createTestTask();
+    await plantWi(held.id, "plan", "held");
+    expect(await listRunningPlanningSessionTaskIds(h.store())).toEqual([]);
+  });
+
+  it("returns an empty list on an empty board without throwing", async () => {
+    expect(await listRunningPlanningSessionTaskIds(h.store())).toEqual([]);
   });
 });

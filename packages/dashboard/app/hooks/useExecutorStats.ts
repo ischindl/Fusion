@@ -4,6 +4,7 @@ import { DEFAULT_PROJECT_SETTINGS, type Task, type TraitFlags } from "@fusion/co
 import { enrichRunningAgentTaskShapeFromFlags, isRunningAgentTask, isWaitingAgentTask } from "../../../core/src/agents/live-agent-count";
 import { fetchExecutorStats } from "../api";
 import type { ExecutorStats, ExecutorState } from "../api";
+import { setPlanningSessionTaskIds } from "./planningSessionsStore";
 import { isLikelyTabSuspensionError, isVisibilityResumeError, useTabVisibilitySuspension, useVisibilityAwarePoll } from "./visibilitySuspension";
 
 const POLL_INTERVAL_MS = 5000; // 5 seconds - different from useProjectHealth's 10s
@@ -143,6 +144,8 @@ const DEFAULT_API_DATA: Pick<ExecutorStats, "maxConcurrent" | "maxWorktrees" | "
   enginePaused: boolean;
   /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441): null until the first poll lands. */
   planningSessionsRunning: number | null;
+  /* FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445): empty until the first poll lands — no glow from unknown. */
+  planningSessionTaskIds: string[];
 } = {
   globalPause: false,
   enginePaused: false,
@@ -151,6 +154,7 @@ const DEFAULT_API_DATA: Pick<ExecutorStats, "maxConcurrent" | "maxWorktrees" | "
   worktreeLimitEnabled: true,
   maxPlanningConcurrency: DEFAULT_PROJECT_SETTINGS.maxPlanningConcurrency ?? 10,
   planningSessionsRunning: null,
+  planningSessionTaskIds: [],
 };
 
 export function useExecutorStats(tasks: Task[], projectId?: string, columnFlagsByTaskId?: ReadonlyMap<string, ExecutorColumnFlags>): UseExecutorStatsResult {
@@ -270,9 +274,25 @@ export function useExecutorStats(tasks: Task[], projectId?: string, columnFlagsB
     worktreeLimitEnabled: apiData.worktreeLimitEnabled,
     /* FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441): carry the planning visibility fields. */
     planningSessionsRunning: apiData.planningSessionsRunning,
+    /* FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445): the holding ids ride beside the count. */
+    planningSessionTaskIds: apiData.planningSessionTaskIds,
     maxPlanningConcurrency: apiData.maxPlanningConcurrency,
     lastActivityAt: apiData.lastActivityAt,
   };
+
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+  Feed the glow population into the module store so card-glow consumers (TaskCard, ListView, Board
+  headers) read it without prop-drilling. The writer is conditional on THIS instance having fresh data
+  for the CURRENT project: three components poll this hook independently, and an instance that is still
+  loading (or whose cached state belongs to another project) must not clear a sibling's fresh write —
+  the store keeps the last known population instead. Stale ids from a previous project glow nothing
+  (no card on the current board carries them), so retaining is safe in both directions.
+  */
+  const planningIdsFromFreshRead = currentProjectApiDataState ? apiData.planningSessionTaskIds : null;
+  useEffect(() => {
+    if (planningIdsFromFreshRead) setPlanningSessionTaskIds(planningIdsFromFreshRead);
+  }, [planningIdsFromFreshRead]);
 
   return {
     stats,

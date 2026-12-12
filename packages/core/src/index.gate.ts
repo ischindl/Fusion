@@ -1354,7 +1354,7 @@ export type { ReviewerRunRow, ReviewerRunStatus, ReviewerRunCloseReason } from "
 FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440/RUFU-1441):
 Mirrored export so the gate bundle carries the same durable planning-session count as the full index.
 */
-export { countRunningPlanningSessions, PLANNING_SESSION_NODE_IDS } from "./task-store/planning-session-count.js";
+export { countRunningPlanningSessions, listRunningPlanningSessionTaskIds, PLANNING_SESSION_NODE_IDS } from "./task-store/planning-session-count.js";
 export { evaluateNoCommitsNoOpFinalize, WORKTREE_CONTENT_UNPROVEN_REASON } from "./merge/no-commits-finalize-guard.js";
 export type { NoCommitsNoOpFinalizeEvaluation, NoCommitsNoOpFinalizeEvidence, NoCommitsDeliveryUnproven } from "./merge/no-commits-finalize-guard.js";
 /*

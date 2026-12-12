@@ -35,6 +35,7 @@ import {
   isNonPlanningOptionalGateBadge,
 } from "../utils/taskProgress";
 import { isTaskAgentActive } from "../utils/taskActivity";
+import { usePlanningSessionTaskIds } from "../hooks/planningSessionsStore";
 import { getTaskStatusBadgeLabel, getTaskNamedBlockerId, getTaskWipLifecycleBadgeLabel, hasTaskStatusBadge, isTaskPlanningActive, type TaskStatusBadgeContext } from "../utils/taskStatusBadgeLabel";
 import { isReviewBudgetExhaustedApproval } from "../utils/reviewBudgetApproval";
 import { useConfirm } from "../hooks/useConfirm";
@@ -423,6 +424,12 @@ export function ListView({
 }: ListViewProps) {
   const { t } = useTranslation("app");
   const columnLabel = useColumnLabel();
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+  The list rows must outline the same cards the footer Running numerator counts: planning sessions
+  hold capacity slots (RUFU-1441) and now glow like running ones. Module store, no prop-drilling.
+  */
+  const planningSessionTaskIds = usePlanningSessionTaskIds();
   const [sortField, setSortField] = useState<SortField | null>(null);
   const [sortDirection, setSortDirection] = useState<SortDirection>("asc");
   const [selectedColumn, setSelectedColumn] = useState<ColumnId | null>(null);
@@ -2678,7 +2685,7 @@ export function ListView({
                           const visualStatus = isDoneColumn ? "done" : task.status;
                           const isFailed = !isDoneColumn && task.status === "failed" && !hasPendingAutomaticRecovery(task, lastFetchTimeMs);
                           const isPaused = !isDoneColumn && task.paused === true;
-                          const isAgentActive = isTaskAgentActive(task, { globalPaused, columnFlags: getTaskColumnFlags(task) });
+                          const isAgentActive = isTaskAgentActive(task, { globalPaused, columnFlags: getTaskColumnFlags(task), planningSessionTaskIds });
                           // FNXC:TaskStatusBadge 2026-07-28-12:00: FN-8300 renders the same transient Planning badge as TaskCard so fresh planner logs never make grouped-list cards appear idle.
                           const isTransientPlannerActive = isIntakeColumnForTask(task)
                             && !visualStatus
@@ -3017,7 +3024,7 @@ export function ListView({
                             const visualStatus = isDoneColumn ? "done" : task.status;
                             const isFailed = !isDoneColumn && task.status === "failed" && !hasPendingAutomaticRecovery(task, lastFetchTimeMs);
                             const isPaused = !isDoneColumn && task.paused === true;
-                            const isAgentActive = isTaskAgentActive(task, { globalPaused, columnFlags: getTaskColumnFlags(task) });
+                            const isAgentActive = isTaskAgentActive(task, { globalPaused, columnFlags: getTaskColumnFlags(task), planningSessionTaskIds });
                             const isReviewBudgetExhausted = isReviewBudgetExhaustedApproval(task);
                             const isTransientPlannerActive = isIntakeColumnForTask(task)
                               && !visualStatus

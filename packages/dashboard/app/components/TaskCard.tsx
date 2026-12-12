@@ -70,6 +70,7 @@ import {
   isPlanReviewRunning,
 } from "../utils/taskProgress";
 import { ACTIVE_STATUSES, isTaskAgentActive } from "../utils/taskActivity";
+import { usePlanningSessionTaskIds } from "../hooks/planningSessionsStore";
 import { getPrBadgeModifierClass } from "../utils/prBadgeClass";
 import { getTaskRuntimeBreakdown, parseTimestampToMs } from "../utils/taskTiming";
 import { getTaskStatusBadgeLabel, getTaskNamedBlockerId, getTaskWipLifecycleBadgeLabel, type TaskStatusBadgeContext, hasTaskStatusBadge, isTaskPlanningActive } from "../utils/taskStatusBadgeLabel";
@@ -2140,7 +2141,14 @@ function TaskCardComponent({
   optional-gate activity and the column's executing count all read idle. Threading
   ListView alone left this path — the board cards — still broken.
   */
-  const isAgentActive = isTaskAgentActive(task, { globalPaused, queued, columnFlags: taskColumnFlags });
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+  The footer counts planning sessions into its Running numerator (RUFU-1441); the blue outline must
+  count the same cards, or the operator sees 8/27 and four glowing borders. The set comes from the
+  module store fed by the stats poll — no prop-drilling through Board/App.
+  */
+  const planningSessionTaskIds = usePlanningSessionTaskIds();
+  const isAgentActive = isTaskAgentActive(task, { globalPaused, queued, columnFlags: taskColumnFlags, planningSessionTaskIds });
   /*
   FNXC:TaskQueueOrder 2026-09-17-12:07:
   FN-509 removed the card's priority BADGE and replaced it with the Boost ACTION. The badge named a

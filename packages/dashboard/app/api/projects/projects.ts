@@ -136,6 +136,13 @@ export interface ExecutorStats {
   */
   /** Live planning sessions (running planning work items); null when the count could not be read. */
   planningSessionsRunning: number | null;
+  /*
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+  The task ids holding the counted planning sessions, from the SAME read as the count (derived, so the
+  two never disagree). The board outlines exactly this population so the footer numerator and the blue
+  card borders count the same cards. Empty when the read failed or no session is live.
+  */
+  planningSessionTaskIds: string[];
   /** Configured maximum concurrent planning sessions (the planning-lane cap). */
   maxPlanningConcurrency: number;
   /** Configured maximum execution-worktree holders. */
@@ -800,8 +807,10 @@ export function fetchExecutorStats(projectId?: string): Promise<{
   FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1441):
   Durable planning-session count and the planning cap the engine enforces. `null` when the count
   could not be read (the route publishes null rather than failing the whole stats response).
+  FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445): the holding task ids ride beside the count.
   */
   planningSessionsRunning: number | null;
+  planningSessionTaskIds: string[];
   maxPlanningConcurrency: number;
   lastActivityAt?: string;
 }> {
@@ -813,6 +822,7 @@ export function fetchExecutorStats(projectId?: string): Promise<{
     maxWorktrees: number;
     worktreeLimitEnabled: boolean;
     planningSessionsRunning: number | null;
+    planningSessionTaskIds: string[];
     maxPlanningConcurrency: number;
     lastActivityAt?: string;
   }>(path));

@@ -41,6 +41,47 @@ database with a planted paused task. Use the integer-safe predicate, never `IS [
 /** The closed built-in planning-node set this counter recognizes. */
 export const PLANNING_SESSION_NODE_IDS = ["parse", "plan", "plan-review", "plan-replan"] as const;
 
+/*
+FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
+The count answers "how many planning sessions hold a capacity slot"; the dashboard ALSO needs to answer
+"WHICH cards hold them" so the board can outline exactly the population the footer numerator counts
+(RUFU-1441 published the count, and the operator saw 8/27 with only 4 cards glowing blue — the counted
+planning sessions were invisible on the board). One closed query returns the DISTINCT task ids of the
+SAME population this file counts, with the SAME exclusions (deleted rows, paused rows) and the SAME
+closed node set — the two readers may never diverge on what "a running planning session" means.
+Sorted at the seam so every consumer compares stable bytes, never query order.
+*/
+
+/**
+ * List the task ids holding a live planning session: distinct tasks with a `running` work item on a
+ * built-in planning node. The glow-set companion of {@link countRunningPlanningSessions}: identical
+ * population, identical exclusions, ids instead of a count.
+ *
+ * Returns an empty array (never throws on an empty board) when the store has no async data layer, and
+ * is sorted for referential stability at every consumer. A caller that needs ONLY the number must keep
+ * using the count function: hydrating an id list it reduces to a number is the cost RUFU-871 documents.
+ */
+export async function listRunningPlanningSessionTaskIds(store: TaskStore): Promise<string[]> {
+  const layer = store.asyncLayer;
+  if (!layer) return [];
+  const projectId = layer.projectId;
+  if (!projectId) return [];
+  return layer.transactionImmediate(async (tx: DbTransaction) => {
+    const rows = await tx.execute(sql`
+      SELECT DISTINCT w.task_id
+        FROM project.workflow_work_items w
+        JOIN project.tasks t ON t.id = w.task_id
+       WHERE w.project_id = ${projectId}
+         AND w.state = 'running'
+         AND w.node_id IN (${sql.join(PLANNING_SESSION_NODE_IDS.map((node) => sql`${node}`), sql`, `)})
+         AND t.deleted_at IS NULL
+         AND COALESCE(t.paused, 0) <> 1
+       ORDER BY w.task_id
+    `) as unknown as Array<Record<string, unknown>>;
+    return rows.map((row) => String(row.task_id));
+  });
+}
+
 /**
  * Count live planning sessions: distinct tasks with a `running` work item on a built-in planning
  * node. ONE aggregate `count(DISTINCT task_id)` — never a list plus `.length`, because a per-project

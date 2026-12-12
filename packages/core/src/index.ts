@@ -5121,7 +5121,7 @@ FNXC:PlanningConcurrencyCap 2026-12-12-14:31 (RUFU-1440/RUFU-1441):
 The durable planning-session count is shared by the engine's continuation-admission cap and the
 dashboard's executor-stats route, so it is exported from the one core surface both import.
 */
-export { countRunningPlanningSessions, PLANNING_SESSION_NODE_IDS } from "./task-store/planning-session-count.js";
+export { countRunningPlanningSessions, listRunningPlanningSessionTaskIds, PLANNING_SESSION_NODE_IDS } from "./task-store/planning-session-count.js";
 
 export { buildConsumerId } from "./task-store/task-lifecycle-consumer-identity.js";
 export {
