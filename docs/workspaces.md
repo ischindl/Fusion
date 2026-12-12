@@ -315,6 +315,7 @@ Reset retains the task ID, title, confirmed description, dependencies, workflow 
 - With `pushAfterMerge` off, cross-node land exclusivity rests on the durable per-repository lease and local ref compare-and-swap because no shared remote write occurs.
 - Detection is intentionally shallow. A Git repository nested below a non-repository direct child is not a workspace member until you restructure or configure a valid direct-child entry.
 - A root that is itself a Git repository, including a superproject that declares its members as submodules, is not a supported variant and is refused at every write boundary with `root-is-git-repository`. The member directories of such a shape own no git directory of their own, so member acquisition, per-member evidence, and root refresh all reason against the enclosing repository — see [Lane geometry: a lane folder is not always a repository](#lane-geometry-a-lane-folder-is-not-always-a-repository) and the RUFU-379 owning-repository rule.
+- A member may be a submodule gitlink rather than an ordinary clone. Detection neither requires nor forbids it, and nothing reads `.gitmodules`, so the shape is admitted by configuration. Its identity is resolved against the enclosing superproject worktree that owns the registration, and a member whose HEAD disagrees with its recorded gitlink is judged by the DIRECTION of that disagreement: a member purely behind the gitlink is synced forward, while one that is ahead, diverged, or on a named branch is reused exactly where it stands, because Fusion never rewinds commits a task produced. See `docs/solutions/reliability/workspace-gitlink-member-identity-loop.md`.
 
 ## Troubleshooting
 
@@ -329,6 +330,10 @@ Fusion acquires the complete configured member set when the task starts. If a me
 ### A task is failed after partial land
 
 A branch-gone member without landing proof requires manual intervention. Inspect every member's integration history and the task log; determine which work landed, restore or recreate any missing task branch as appropriate, and then retry only when repository state is consistent.
+
+### A member checkout is called missing although it is present
+
+A member that is populated and clean but whose HEAD disagrees with the gitlink its superproject records is normal after the base branch moved, and the direction of the disagreement decides the remedy: a member that is purely BEHIND the recorded gitlink with a detached HEAD is synced forward and reused, while one that is ahead, diverged, on a named branch, or whose direction cannot be proven is reused where it stands and its commits reach the review diff. When no automatic repair applies, the card parks once under a named external block that states the remedy (initialize the member, correct the member layout, reconcile the gitlink, or release a holder Fusion cannot claim a right to) and keeps its column, steps, worktree, and branch, so Retry resumes instead of restarting. The same state produces the same code every time and is recorded as one `worktree:workspace-member-blocked` audit row naming the two commits it compared; a later dispatch that finds the identical condition standing adds no second row, no second History line, and no card update.
 
 ### Workspace mode appears to re-enable after being toggled off
 

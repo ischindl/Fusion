@@ -138,6 +138,16 @@ export type GitMutationType =
   fallbackReason? }; operator-supplied ref names are excluded from both metadata and target.
   */
   | "worktree:workspace-repo-base-branch"
+  /*
+  FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+  The terminal named state that replaced the silent per-dispatch loop, and the repair that replaced the
+  false "unusable" verdict. Metadata is { taskId, repoRelPath, code, ownership, presence, column,
+  resumeNodeId } / { taskId, repoRelPath, from, to } — ids and fixed enums only. Absolute member paths,
+  superproject paths, and git stderr are excluded from both metadata and target: the remedy sentence
+  lives on the task block and the History line, where an operator reads it.
+  */
+  | "worktree:workspace-member-blocked"
+  | "worktree:workspace-member-gitlink-synced"
   /* FNXC:Workspace 2026-08-15-07:05: Main-checkout guard reports only ids/counts/fixed outcomes. */
   | "worktree:workspace-main-checkout-edit"
   /*

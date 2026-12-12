@@ -8,6 +8,17 @@ import { promisify } from "node:util";
 import { acquireWorktreePathReservation, assertWorkspaceRepoRelPath, canonicalizeWorktreePath, classifyTaskBranchOrigin, isLegacyWorkspaceWorktreeLayout, isTaskExternallyBlocked, isWorkspaceTask, resolveEngineIncarnationId, resolveEngineNodeId, resolveWorkspaceRepoWorktreePath, resolveWorkspaceTaskWorktreeDir, workspaceWorktreeGroupSegment, WORKSPACE_GROUP_MARKER_FILENAME, type RunMutationContext, type Settings, type Task, type TaskStore, type SecretsStore, type WorkspaceConfig, type WorkspaceLeaseHandle, type WorkspaceWorktreeContext } from "@fusion/core";
 import { resolveTaskWorkingBranchWithOrigin } from "./worktree-names.js";
 import { findWorktreeHoldingBranch, resolveWorkspaceRootMembership } from "./workspace-root-member.js";
+import {
+  assessGitlinkDrift,
+  classifyWorkspaceMemberIdentity,
+  memberSyncLaneIsProven,
+  parkWorkspaceMemberBlock,
+  resolveMemberReleaseTargets,
+  resolveWorkspaceMemberIdentity,
+  syncMemberToRecordedGitlink,
+  type WorkspaceMemberBlockCode,
+  type WorkspaceMemberIdentity,
+} from "./workspace-member-identity.js";
 import { resolveTaskWorktreePathForBackend, resolveWorktreesDir, WORKTREE_RECOVERY_DIRNAME } from "./worktree-paths.js";
 import { hydrateWorktreeDb } from "./worktree-db-hydrate.js";
 import { formatError } from "../logger.js";
@@ -1919,6 +1930,145 @@ export async function isRememberedWorkspaceWorktreeLive(repoRootDir: string, wor
   }
 }
 
+/**
+ * Why a remembered workspace member checkout was or was not reusable, from a closed vocabulary the
+ * card's History line, the log sentence, and the audit row all quote.
+ */
+export type RememberedMemberOutcome =
+  | "usable"
+  /** Drift was repaired by syncing the member to the recorded gitlink; the checkout is reused. */
+  | "gitlink-synced"
+  /**
+   * The checkout holds commits the recorded gitlink lacks, or sits on a branch that must not be moved, so
+   * the engine reuses it exactly where it stands. A reuse, never a failure: nothing was changed.
+   */
+  | "gitlink-drift-preserved"
+  | "missing"
+  | "unreadable"
+  /** A gitlink with no checkout in it. Materializing belongs to RUFU-519 / RUFU-425, not to us. */
+  | "member-uninitialized"
+  /** The drift could not be repaired; re-acquiring would loop, so this names the terminal state. */
+  | "gitlink-sync-failed"
+  /** Ownership or readability could not be established: neither usable nor missing. */
+  | "indeterminate";
+
+/*
+FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+The old probe asked one question of one repository and got the wrong answer for a gitlink member:
+`classifyTaskWorktree(repoAbsPath, <taskWorktree>/<member>)`, where `repoAbsPath` is the member in the
+ROOT checkout. Measured against real git, that administration (`<root>/.git/modules/<member>`) lists
+exactly one entry, its own admin directory, and can NEVER list the task's member checkout, whose `.git`
+points at `<root>/.git/worktrees/<worktree>/modules/<member>`. So a populated directory whose `git
+status` is clean was reported `is missing/unusable`, the card re-acquired, `git worktree add` refused
+because the SUPERPROJECT's own list does hold the task worktree on `fusion/<id>`, and the card looped -
+measured twelve times for one card between 2026-09-26T18:47Z and 2026-09-27T21:21Z.
+
+The probe now asks the member-identity seam WHO owns the checkout and only then what it is:
+- `member-administration` keeps the pre-existing classifier call verbatim, so today's supported shape is
+  byte-identical and RUFU-390's root-member reuse arm is untouched;
+- `root-administration` is judged as a submodule checkout, and a HEAD that merely disagrees with the
+  recorded gitlink is SYNCED rather than declared unusable - the checkout is populated and clean, and
+  re-acquisition could never replace it anyway;
+- a directory that walks up without a gitlink, an unreadable administration, or an uninitialized gitlink
+  are named, never folded into "missing": each has a different remedy and none of them is a re-acquire.
+*/
+async function inspectRememberedWorkspaceMember(input: {
+  repoRelPath: string;
+  workspaceRootDir: string;
+  repoAbsPath: string;
+  worktreePath: string;
+  /**
+   * The lane directories the TASK says are its own, for the destructive-write proof. Never derived from
+   * `worktreePath` - see `memberSyncLaneIsProven`.
+   */
+  taskLaneDirs: readonly string[];
+}): Promise<{ outcome: RememberedMemberOutcome; identity: WorkspaceMemberIdentity; syncFromSha?: string }> {
+  const resolveIdentity = () =>
+    resolveWorkspaceMemberIdentity({
+      memberPath: input.worktreePath,
+      workspaceRootDir: input.workspaceRootDir,
+      taskWorktreeDir: dirname(input.worktreePath),
+    });
+  let identity = await resolveIdentity();
+  const verdict = classifyWorkspaceMemberIdentity(identity);
+  const wrap = (outcome: RememberedMemberOutcome): { outcome: RememberedMemberOutcome; identity: WorkspaceMemberIdentity } => ({ outcome, identity });
+
+  if (verdict.kind === "identity-settled") {
+    if (!existsSync(input.worktreePath)) return wrap("missing");
+    try {
+      return wrap((await classifyTaskWorktree(input.repoAbsPath, input.worktreePath)).ok ? "usable" : "unreadable");
+    } catch {
+      return wrap("unreadable");
+    }
+  }
+  if (verdict.kind === "usable") return wrap("usable");
+  if (verdict.kind === "unusable") return wrap(verdict.detail);
+  if (verdict.kind === "member-uninitialized") return wrap("member-uninitialized");
+  if (verdict.kind === "indeterminate") return wrap("indeterminate");
+
+  /*
+  FNXC:WorkspaceMemberIdentity 2026-11-12-04:24 (RUFU-379, code-review P0):
+  A `gitlink`/HEAD disagreement is judged by DIRECTION before anything may move. `ahead` and `diverged`
+  hold commits the recorded gitlink lacks, which is the NORMAL condition of a card that has committed
+  inside a gitlink member (the merger refuses to stage a `160000` entry, RUFU-528's subject), and an
+  attached HEAD names a branch that must not be moved out from under anyone. Those states are reused
+  exactly where they stand; only a detached checkout that is purely BEHIND is synced, and the sync
+  primitive refuses anything else a second time from inside itself. The pre-fix code synced on any
+  inequality, so every dispatch after a task's first member commit checked that commit back out.
+
+  The lane proof is asked against the lane directories the TASK says are its own (`taskLaneDirs`), not a
+  directory derived from the stored `worktreePath`. Deriving it there was self-referential - the proof
+  then asked "is this path inside the directory its own path claims it is in?", which a stored path
+  pointing at the PRIMARY checkout (`<workspaceRoot>/<member>`) answers yes to, and the engine would have
+  run `submodule update` in the developer's own checkout.
+  */
+  const gitlinkSha = identity.gitlinkSha;
+  if (!gitlinkSha) return wrap("indeterminate");
+  // The sha the sync is about to move the checkout away from, captured before anything can move it.
+  const syncFromSha = identity.headSha;
+  if (!(await memberSyncLaneIsProven({ memberPath: input.worktreePath, taskLaneDirs: input.taskLaneDirs, workspaceRootDir: input.workspaceRootDir }))) {
+    return wrap("indeterminate");
+  }
+  const drift = await assessGitlinkDrift(input.worktreePath, gitlinkSha);
+  if (!drift.syncSafe) return wrap("gitlink-drift-preserved");
+  const synced = await syncMemberToRecordedGitlink({
+    superprojectWorktreeDir: identity.repoDir,
+    memberRelPath: identity.memberRelPath,
+    memberPath: input.worktreePath,
+    gitlinkSha,
+    drift,
+  });
+  if (!synced.ok) return wrap("gitlink-sync-failed");
+  // Post-condition: the repair only counts if the member now reports agreement, re-asked from disk.
+  identity = await resolveIdentity();
+  if (classifyWorkspaceMemberIdentity(identity).kind !== "usable") return wrap("gitlink-sync-failed");
+  // The row names the sha the sync moved FROM, which the post-sync identity can no longer tell anyone.
+  return { outcome: "gitlink-synced", identity, ...(syncFromSha ? { syncFromSha } : {}) };
+}
+
+/*
+FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+The outcomes that have no automatic remedy, mapped to the code the card and the audit row carry. `missing`
+and `unreadable` are absent from this map on purpose: they still re-acquire, because for those two the
+re-acquire genuinely can succeed. The three below can never succeed by re-acquiring - that is exactly
+what made the loop endless - so they terminate instead.
+*/
+const MEMBER_BLOCK_CODE: Partial<Record<RememberedMemberOutcome, WorkspaceMemberBlockCode>> = {
+  "member-uninitialized": "workspace-member-uninitialized",
+  indeterminate: "workspace-member-identity-indeterminate",
+  "gitlink-sync-failed": "workspace-member-gitlink-sync-failed",
+};
+
+/*
+FNXC:WorkspaceMemberIdentity 2026-11-12-04:24 (RUFU-379, code-review P2):
+`gitlink-drift-preserved` is absent from that map on purpose. A member whose checkout carries commits the
+recorded gitlink lacks is not stuck - it is a submodule card doing its job while the recorded gitlink
+lags behind it, the condition RUFU-528 exists to report at landing. Parking it would trade the P0 (a
+rewind) for a new stall, and one audit row per dispatch per card would be exactly the per-dispatch noise
+this card removes. Where the divergence actually lives is git; what the card must NOT do is keep
+reporting a populated directory as missing.
+*/
+
 /*
 FNXC:Workspace 2026-06-21-20:10:
 Acquisition-time exclusivity owner key for the same-sub-repo lock (U2/KTD4). The
@@ -1938,6 +2088,17 @@ export async function acquireWorkspaceRepoWorktree(
   // FNXC:WorkspaceWorktree 2026-06-22-00:00: reject absolute / `..`-escaping repo paths before resolving.
   assertInRootRepoRelPath(repoRelPath);
   const repoAbsPath = join(workspaceRootDir, repoRelPath);
+
+  /*
+  FNXC:WorkspaceMemberIdentity 2026-11-12-04:22 (RUFU-379, code-review P2):
+  The lane roots a destructive member write has to prove itself against, taken from the task row and the
+  layout rule - never from the stored member path. Both are offered because a legacy-layout card's members
+  genuinely sit outside the canonical directory; `memberSyncLaneIsProven` refuses the workspace root
+  itself, so the primary checkout can never be its own lane.
+  */
+  const taskLaneDirs = [
+    ...new Set([resolveWorkspaceTaskWorktreeDir(workspaceRootDir, settings, task.id), ...(task.worktree ? [task.worktree] : [])]),
+  ];
 
   let durableAcquireLease: WorkspaceLeaseHandle | undefined;
   let acquireLeaseLost = false;
@@ -1966,12 +2127,94 @@ export async function acquireWorkspaceRepoWorktree(
     returns the persisted entry verbatim — no second identity-guard install, no
     re-capture of the base SHA, no second exclusivity registration.
     */
-    const live = await isRememberedWorkspaceWorktreeLive(repoAbsPath, existing.worktreePath);
-    if (live) {
+    const remembered = await inspectRememberedWorkspaceMember({
+      repoRelPath,
+      workspaceRootDir,
+      repoAbsPath,
+      worktreePath: existing.worktreePath,
+      taskLaneDirs,
+    });
+    if (remembered.outcome === "usable" || remembered.outcome === "gitlink-synced" || remembered.outcome === "gitlink-drift-preserved") {
+      if (remembered.outcome === "gitlink-synced") {
+        // The repair that replaced the false "unusable" verdict, so the fix's success is countable and
+        // not only its failure. Best-effort: telemetry must never be what fails an acquisition, and the
+        // row carries shas and the configured member name only - never paths and never git stderr.
+        try {
+          await emitBoundedRunAudit(store, {
+            taskId: task.id,
+            agentId: "workspace-acquire",
+            runId: runContext?.runId ?? generateSyntheticRunId("workspace-acquire", task.id),
+            domain: "git",
+            mutationType: "worktree:workspace-member-gitlink-synced",
+            target: repoRelPath,
+            metadata: {
+              taskId: task.id,
+              repoRelPath,
+              from: remembered.syncFromSha ?? remembered.identity.headSha ?? "unknown",
+              to: remembered.identity.gitlinkSha ?? "unknown",
+            },
+          });
+        } catch (auditErr) {
+          logger?.warn(`${task.id}: failed to audit gitlink sync for ${repoRelPath}: ${formatError(auditErr).message}`);
+        }
+      }
       return { ...existing, alreadyAcquired: true };
     }
-    logger?.warn(`${task.id}: remembered workspace worktree for ${repoRelPath} is missing/unusable (${existing.worktreePath}); re-acquiring`);
-    await store.logEntry(task.id, `Remembered workspace worktree for ${repoRelPath} is no longer usable; re-acquiring`, existing.worktreePath, runContext);
+    /*
+    FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+    The `is missing/unusable` sentence is reserved for the two states that name it. It previously fired
+    for a gitlink member that was populated and status-clean, which is how a card spent twelve dispatches
+    chasing a directory that was never missing.
+    */
+    if (remembered.outcome === "missing" || remembered.outcome === "unreadable") {
+      logger?.warn(`${task.id}: remembered workspace worktree for ${repoRelPath} is missing/unusable (${existing.worktreePath}); re-acquiring`);
+      await store.logEntry(task.id, `Remembered workspace worktree for ${repoRelPath} is no longer usable; re-acquiring`, existing.worktreePath, runContext);
+    } else {
+      /*
+      FNXC:WorkspaceRootMember 2026-12-12-05:37 (RUFU-379 merge, RUFU-568 reconciliation):
+      A non-re-acquirable outcome is still a REUSE when a LIVE registered worktree already holds the
+      task's working branch in the registry the member resolves through: the creation path's reuse
+      arms below repoint the member entry there with no `git worktree add`, which is exactly the
+      state this park exists NOT to freeze (RUFU-568's SANE-480 shape: an uninitialized member
+      resolves through the parent, and the parent's registry holds the lane). The probe mirrors the
+      two creation-path arms — the root arm asks the workspace root's registry, the member-claim
+      arm asks the member's resolved registry and requires the holder to exist on disk — so this
+      escape only opens when one of those arms would actually repoint. When no live claim exists
+      the park below runs byte-identically, which is RUFU-379's bounded terminal state.
+      */
+      const workingBranch = resolveTaskWorkingBranchWithOrigin(task).branch;
+      const membership = await resolveWorkspaceRootMembership(repoAbsPath, workspaceRootDir);
+      let liveClaimHolder: string | undefined;
+      if (membership.kind === "workspace-root-repository") {
+        liveClaimHolder = await findWorktreeHoldingBranch(workspaceRootDir, workingBranch);
+      }
+      if (
+        !liveClaimHolder &&
+        (membership.kind === "member-repository" ||
+          (membership.kind === "workspace-root-repository" && membership.sharesRootCommonDir))
+      ) {
+        const holderPath = await findWorktreeHoldingBranch(repoAbsPath, workingBranch);
+        if (holderPath && existsSync(holderPath)) liveClaimHolder = holderPath;
+      }
+      if (!liveClaimHolder) {
+        /*
+         * One bounded, named, audited terminal state replaces the silent per-dispatch loop. The freeze
+         * keeps column, steps, worktree, and branch so Retry resumes instead of restarting, and the throw
+         * afterwards tells the caller preparation genuinely failed — in that order, so the card is frozen
+         * whatever the caller does with the error.
+         */
+        const code = MEMBER_BLOCK_CODE[remembered.outcome] ?? "workspace-member-identity-indeterminate";
+        const blockMessage = await parkWorkspaceMemberBlock(store, {
+          taskId: task.id,
+          repoRelPath,
+          code,
+          identity: remembered.identity,
+          runContext,
+        });
+        logger?.warn(`${task.id}: workspace member ${repoRelPath} blocked (${code}); ${blockMessage}`);
+        throw new WorkspaceMemberBlockedError(repoRelPath, code, blockMessage);
+      }
+    }
   }
 
   /*
@@ -2337,9 +2580,18 @@ export async function acquireWorkspaceRepoWorktree(
           }) as TaskStore;
 
           const concurrentExisting = freshTask.workspaceWorktrees?.[repoRelPath];
-          if (concurrentExisting && await isRememberedWorkspaceWorktreeLive(repoAbsPath, concurrentExisting.worktreePath)) {
-            acquisitionResult = { ...concurrentExisting, alreadyAcquired: true };
-            return concurrentExisting;
+          if (concurrentExisting) {
+            const concurrentRemembered = await inspectRememberedWorkspaceMember({
+              repoRelPath,
+              workspaceRootDir,
+              repoAbsPath,
+              worktreePath: concurrentExisting.worktreePath,
+              taskLaneDirs,
+            });
+            if (concurrentRemembered.outcome === "usable" || concurrentRemembered.outcome === "gitlink-synced" || concurrentRemembered.outcome === "gitlink-drift-preserved") {
+              acquisitionResult = { ...concurrentExisting, alreadyAcquired: true };
+              return concurrentExisting;
+            }
           }
 
           await validateTaskBeforeCreate?.(freshTask);
@@ -2359,6 +2611,40 @@ export async function acquireWorkspaceRepoWorktree(
     and canonical assignments retain the existing per-repository behavior.
     */
     const workspaceWorkingBranch = resolveTaskWorkingBranchWithOrigin(freshTask);
+    /*
+    FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+    Release the stale holder from the administration that OWNS its registration, before the create.
+
+    `git worktree prune` reconciles only the store it runs in, so pruning the root checkout's member
+    directory can never clear a registration held by the enclosing superproject's per-worktree
+    administration - and that is the registration blocking `git worktree add` for a gitlink member with
+    `Branch fusion/<id> is already checked out at <path>`. Every resolved administration is pruned
+    explicitly; indeterminate ownership refuses the release outright, because a release that cannot name
+    its owner cannot prove it is not destroying another lane.
+
+    Prune is the chosen primitive, not a forced `worktree remove`: prune only drops registrations whose
+    working tree is genuinely gone, so a member that still holds content keeps it and the create refusal
+    stays honest instead of becoming silent data loss.
+    */
+    const releaseMemberPath = opts.worktreePath
+      ?? resolveWorkspaceRepoWorktreePath(resolveWorkspaceTaskWorktreeDir(workspaceRootDir, settings, freshTask.id), repoRelPath);
+    const releaseTargets = await resolveMemberReleaseTargets({
+      memberPath: releaseMemberPath,
+      workspaceRootDir,
+      taskWorktreeDir: taskLaneDirs.find((laneDir) => existsSync(laneDir)) ?? dirname(releaseMemberPath),
+    });
+    if (!releaseTargets.ok) {
+      throw new WorkspaceMemberReleaseRefusedError(repoRelPath, releaseMemberPath, releaseTargets.reason);
+    }
+    for (const target of releaseTargets.targets) {
+      await pruneWorktreeAdminEntries({
+        rootDir: target.adminRepoDir,
+        auditor: audit,
+        reason: "workspace-member-release",
+        target: target.worktreePath,
+        logger,
+      });
+    }
     const result = await acquireTaskWorktree({
       task: {
         ...freshTask,
@@ -2545,11 +2831,26 @@ export async function acquireWorkspaceRepoWorktree(
     }
     if (mergeError) {
       /*
-      FNXC:WorkspaceWorktree 2026-08-20-07:08:
-      A cross-process lifecycle move can win while filesystem preparation runs outside the database
-      transaction. If authoritative pre-persist validation then refuses the row update, remove only
-      the newly created, not-yet-published worktree so the rejected acquisition cannot leave an orphan.
+      FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+      A release that refused because no administration could be named as the owner is the same terminal
+      class as an unresolvable identity, and it is parked HERE rather than inside the creation callback:
+      that callback holds a non-reentrant task lock and forwards only audited read seams, so a park that
+      writes `updateTask` from in there would deadlock the very acquisition it is trying to end.
       */
+      if (mergeError instanceof WorkspaceMemberReleaseRefusedError) {
+        const blockMessage = await parkWorkspaceMemberBlock(store, {
+          taskId: task.id,
+          repoRelPath,
+          code: "workspace-member-release-refused",
+          identity: await resolveWorkspaceMemberIdentity({
+            memberPath: mergeError.memberPath,
+            workspaceRootDir,
+            taskWorktreeDir: dirname(mergeError.memberPath),
+          }),
+          runContext,
+        });
+        logger?.warn(`${task.id}: workspace member ${repoRelPath} release refused; ${blockMessage}`);
+      }
       if (acquisitionResult && !acquisitionResult.alreadyAcquired) {
         await removeWorktree({
           rootDir: repoAbsPath,
@@ -2670,6 +2971,42 @@ export class WorkspacePreparationError extends Error {
   ) {
     super(`Workspace repository preparation failed for ${repoRelPath} during ${stage}: ${causeMessage}`);
     this.name = "WorkspacePreparationError";
+  }
+}
+
+/*
+FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+A release whose owning administration cannot be named is REFUSED, never attempted. Guessing a store for
+`worktree prune`/`worktree remove` either no-ops (and the create refusal returns next dispatch) or
+releases a registration belonging to someone else. It extends WorkspacePreparationError so every caller
+that already understands a failed workspace preparation keeps understanding this one, and carries the
+machine-readable reason the bounded terminal state and the audit row quote.
+*/
+export class WorkspaceMemberReleaseRefusedError extends WorkspacePreparationError {
+  constructor(
+    repoRelPath: string,
+    public readonly memberPath: string,
+    public readonly refusalReason: "indeterminate-ownership",
+  ) {
+    super(repoRelPath, "acquire", `member checkout ${memberPath} release refused: ${refusalReason}`);
+    this.name = "WorkspaceMemberReleaseRefusedError";
+  }
+}
+
+/*
+FNXC:WorkspaceMemberIdentity 2026-11-12-03:26 (RUFU-379):
+Thrown only AFTER the card has already been parked, so the freeze survives whatever the caller does with
+the error. This is the named, bounded end of the loop: the same state produces the same code, and the
+card is paused rather than re-dispatched, so one terminal row replaces the twelve identical lines.
+*/
+export class WorkspaceMemberBlockedError extends WorkspacePreparationError {
+  constructor(
+    repoRelPath: string,
+    public readonly blockCode: WorkspaceMemberBlockCode,
+    causeMessage: string,
+  ) {
+    super(repoRelPath, "acquire", causeMessage);
+    this.name = "WorkspaceMemberBlockedError";
   }
 }
 

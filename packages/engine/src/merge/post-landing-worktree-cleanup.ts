@@ -21,6 +21,7 @@ import { worktreePreservationRefusal } from "../worktree/worktree-preservation.j
 import type { MergeWriteFence } from "./merge-write-fence.js";
 import { activeSessionRegistry } from "../agents/active-session-registry.js";
 import { canonicalizePath } from "../worktree/worktree-pool.js";
+import { resolveMemberRegistrationAdministrations } from "../worktree/workspace-member-identity.js";
 import {
   cleanupRegistrationsUnderRemovedWorktree,
   type ContainedRegistrationCleanup,
@@ -303,6 +304,33 @@ a backward card move.
 async function reapNestedRegistrationsAfterRemoval(
   input: Pick<CleanupLandedTaskWorktreeInput, "store" | "taskId" | "rootDir" | "audit" | "log" | "nestedRegistrationSeams">,
   worktreePath: string,
+  ownerRepoDirs?: string[],
+): Promise<LandedNestedRegistrations | undefined> {
+  if (!input.rootDir) return undefined;
+  /*
+  FNXC:WorkspaceMemberIdentity 2026-11-12-03:41 (RUFU-379):
+  This lane deletes, so it is the lane where "ask the repository that owns the answer" has to be true.
+  It previously enumerated from exactly one `rootDir`, and for a gitlink member that directory's own
+  administration lists only itself - the registration of a checkout nested under the removed member path
+  lives in the enclosing superproject worktree's store. That is the measured shape where removing the
+  parent directory did not clear the next acquisition's refusal: the residue stayed registered somewhere
+  the sweep never looked. Each owning administration is now asked, and their tallies summed, so one pass
+  reports the truth of every store rather than the one the caller happened to be holding. An empty
+  resolution keeps the pre-existing single-repository question: widening discovery must never turn a lane
+  that used to report something into one that reports nothing.
+  */
+  const asked = [...new Set(ownerRepoDirs && ownerRepoDirs.length > 0 ? ownerRepoDirs : [input.rootDir])];
+  const passes: LandedNestedRegistrations[] = [];
+  for (const rootDir of asked) {
+    const combined = await reapRegistrationsInOneAdministration({ ...input, rootDir }, worktreePath);
+    if (combined) passes.push(combined);
+  }
+  return combineNestedRegistrations(passes);
+}
+
+async function reapRegistrationsInOneAdministration(
+  input: Pick<CleanupLandedTaskWorktreeInput, "store" | "taskId" | "rootDir" | "audit" | "log" | "nestedRegistrationSeams">,
+  worktreePath: string,
 ): Promise<LandedNestedRegistrations | undefined> {
   if (!input.rootDir) return undefined;
   const seams = input.nestedRegistrationSeams ?? {};
@@ -482,6 +510,9 @@ export async function cleanupLandedWorkspaceTaskWorktrees(
 
   const outcomes = new Map<string, WorkspacePathOutcome>();
   const nestedPasses: LandedNestedRegistrations[] = [];
+  // The identity resolution needs the card's own workspace directory to tell a member of THIS card from
+  // one belonging to a sibling card; it is derived, never guessed from the member path's parent.
+  const taskDir = resolveWorkspaceTaskWorktreeDir(input.workspaceRootDir, settings, input.task.id);
   for (const [, entry] of entries) {
     const worktreePath = entry.worktreePath;
     const key = canonicalizePath(worktreePath);
@@ -517,6 +548,17 @@ export async function cleanupLandedWorkspaceTaskWorktrees(
       });
       outcomes.set(key, { kind: "settled", removed: removal.removed });
       if (removal.removed) {
+        /*
+        FNXC:WorkspaceMemberIdentity 2026-11-12-03:41 (RUFU-379):
+        The member that was just removed can be registered in more stores than the one this loop is
+        holding, so the residue sweep is aimed at every store named by the resolution instead of at
+        `memberRootDir` alone.
+        */
+        const ownerRepoDirs = await resolveMemberRegistrationAdministrations({
+          memberPath: worktreePath,
+          workspaceRootDir: input.workspaceRootDir,
+          taskWorktreeDir: taskDir,
+        });
         const nested = await reapNestedRegistrationsAfterRemoval(
           {
             store: input.store,
@@ -527,6 +569,7 @@ export async function cleanupLandedWorkspaceTaskWorktrees(
             nestedRegistrationSeams: input.nestedRegistrationSeams,
           },
           worktreePath,
+          ownerRepoDirs,
         );
         if (nested) nestedPasses.push(nested);
       }
@@ -564,7 +607,6 @@ export async function cleanupLandedWorkspaceTaskWorktrees(
   const nestedTotals = combineNestedRegistrations(nestedPasses);
   if (nestedTotals) result.nestedRegistrations = nestedTotals;
 
-  const taskDir = resolveWorkspaceTaskWorktreeDir(input.workspaceRootDir, settings, input.task.id);
   if (!everyEntrySettled || isLegacyWorkspaceWorktreeLayout(input.task, taskDir)) return result;
 
   result.taskDirectoryRemoved = removeEmptyWorkspaceTaskDirectory(taskDir, entries.map(([, entry]) => entry.worktreePath));

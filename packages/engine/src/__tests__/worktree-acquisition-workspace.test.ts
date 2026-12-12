@@ -9,7 +9,7 @@ root. The TaskStore is an in-memory fake (no DB / no network) per FN-5048 — re
 git only where the invariant needs it; everything else is a narrow seam.
 */
 import { execSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -843,6 +843,64 @@ describeIfGit("acquireWorkspaceRepoWorktree (U2 per-repo hardening)", { timeout:
     expect(result.alreadyAcquired).toBe(false);
     expect(current().workspaceWorktrees?.["repo-a"]?.worktreePath).toBe(result.worktreePath);
     expect(patches.every((patch) => !patch.worktree && !patch.branch)).toBe(true);
+  });
+
+  /*
+  FNXC:WorkspaceMemberIdentity 2026-11-12-04:32 (RUFU-379, code-review P1):
+  The residue of an aborted `git worktree add`: a present but EMPTY member directory in an ordinary
+  (non-git-root) workspace. Before the member-identity seam existed, acquisition walked straight past it -
+  `git worktree add` accepts an existing empty directory - and produced the worktree. The seam's first cut
+  read that same directory as an ownership it could not name and refused the whole acquisition, turning
+  recoverable residue into a hard failure. Ownership stays unnamed (nothing above the path is a
+  repository, and nothing records a gitlink), and the answer the pre-existing create path always gave is
+  the answer it still gives: create the worktree.
+  */
+  it("creates the worktree over a leftover empty member directory in an ordinary workspace", async () => {
+    fixture = await createWorkspaceFixture(["repo-a"]);
+    // The member lane is inside the MEMBER repository: `<root>/repo-a/.fusion/worktrees/<task>`.
+    const leftoverMember = join(fixture.rootDir, "repo-a", ".fusion", "worktrees", "fn-8b");
+    mkdirSync(leftoverMember, { recursive: true });
+    expect(existsSync(leftoverMember)).toBe(true);
+
+    const initial = makeTask("FN-8b");
+    const { store, current } = makeFakeStore(initial);
+
+    const result = await acquireWorkspaceRepoWorktree({
+      repoRelPath: "repo-a", workspaceRootDir: fixture.rootDir, task: initial, store,
+      settings: SETTINGS, registry: new ActiveSessionRegistry(),
+    });
+
+    // The create went through the residue instead of refusing it, and the result is a real work tree.
+    expect(result.alreadyAcquired).toBe(false);
+    expect(result.worktreePath).toBe(leftoverMember);
+    expect(gitWorkTreeVerdict(result.worktreePath).ok).toBe(true);
+    expect(current().workspaceWorktrees?.["repo-a"]?.worktreePath).toBe(leftoverMember);
+  });
+
+  it("re-acquires over a leftover empty member directory a remembered entry still points at", async () => {
+    fixture = await createWorkspaceFixture(["repo-a"]);
+    const leftoverMember = join(fixture.rootDir, "repo-a", ".fusion", "worktrees", "fn-8c");
+    mkdirSync(leftoverMember, { recursive: true });
+
+    const initial = {
+      ...makeTask("FN-8c"),
+      workspaceWorktrees: {
+        "repo-a": { worktreePath: leftoverMember, branch: "fusion/fn-8c" },
+      },
+    };
+    const { store, current } = makeFakeStore(initial);
+
+    const result = await acquireWorkspaceRepoWorktree({
+      repoRelPath: "repo-a", workspaceRootDir: fixture.rootDir, task: initial, store,
+      settings: SETTINGS, registry: new ActiveSessionRegistry(),
+    });
+
+    // Nothing there could be reused, so the entry is rebuilt in place rather than parked on an
+    // `indeterminate` ownership the fixture never had.
+    expect(result.alreadyAcquired).toBe(false);
+    expect(result.worktreePath).toBe(leftoverMember);
+    expect(gitWorkTreeVerdict(result.worktreePath).ok).toBe(true);
+    expect(current().workspaceWorktrees?.["repo-a"]?.worktreePath).toBe(leftoverMember);
   });
 
   it("never exposes a singular worktree assignment while acquiring a workspace repo", async () => {
