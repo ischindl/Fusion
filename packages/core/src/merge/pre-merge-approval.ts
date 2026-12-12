@@ -9,6 +9,13 @@ import { isTerminalPlanReviewCloseRow } from "./no-op-completion-marker.js";
 import { PLAN_REVIEW_GROUP_ID } from "../workflows/builtin-plan-review-group.js";
 import { FAST_MODE_BYPASS_ACTOR } from "../workflows/workflow-fast-lane.js";
 import { deriveStaleReviewCallbackAttemptId, isRequiredGateOwedVerdictReason, isWorkflowStepNotRun } from "../workflows/workflow-step-results.js";
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+The classifier reads the destruction witness through the module's VALIDATED reader only - a malformed
+stored payload degrades to `undefined` here exactly as everywhere else, so a hand-edited `sourceMetadata`
+can never manufacture a witnessed claim.
+*/
+import { hasWitnessedPriorSatisfaction } from "../workflows/gate-evidence-witness.js";
 import type { MergeContentDescriptor } from "./merge-content-descriptor.js";
 
 export type PreMergeApprovalState = "approved" | "missing" | "not-approved" | "stale-content" | "unprovable-content";
@@ -44,6 +51,19 @@ export type PreMergeApproval = {
   repositories?: string[];
   verdictLessFailed?: true;
   owedVerdictSkip?: true;
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+  THE FOURTH RECOVERY-ROUTING SIGNAL, AND THE FIRST THAT CLASSIFIES THE ABSENCE ITSELF. `state:
+  "missing"` alone cannot tell "this gate never ran" from "this gate ran, completed, and a reopen
+  move destroyed its rows" - the merge door answers both with the same canonical not-run refusal, so
+  the two classes looked identical to every reader. `gateEvidenceWiped` is PRESENT-TRUE only (the
+  same discipline as `verdictLessFailed` / `owedVerdictSkip`): it appears ONLY where the card's
+  validated destruction witness names THIS gate, and only in the singular `missing` arm. It never
+  approves, never fabricates a verdict, and the merge door keeps refusing byte-for-byte - it names
+  which authority and which remedy a sentence should offer (re-run the gate, or the FN-7720 audited
+  bypass).
+  */
+  gateEvidenceWiped?: true;
 };
 
 
@@ -217,6 +237,26 @@ export function findUnrunRequiredPreMergeStepIds(
   if (!options.requiredPreMergeStepIds?.size) return [];
   return evaluatePreMergeApprovals(task, options)
     .filter((approval) => approval.state === "missing")
+    .map((approval) => approval.workflowStepId);
+}
+
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+The witness discriminator over the same finder family: which REQUIRED gates answer `missing` AND
+carry a validated destruction witness naming them. Mirrors `findUnrunRequiredPreMergeStepIds`
+option-for-option (same options object, same empty-set short-circuit, same derived-through-
+`evaluatePreMergeApprovals` resolution) so the two finders can never disagree about which row is
+live. The superset is intentionally overlapping: a wiped gate is ALSO "unrun" in the row sense, and
+this finder is the subset that says WHY. A task with no `sourceMetadata` resolves none (absence is
+the never-ran class, not the wiped class).
+*/
+export function findGateEvidenceWipedRequiredStepIds(
+  task: Pick<Task, "workflowStepResults" | "repositoryScope"> & Partial<Pick<Task, "sourceMetadata">>,
+  options: { requiredPreMergeStepIds?: ReadonlySet<string> } = {},
+): string[] {
+  if (!options.requiredPreMergeStepIds?.size) return [];
+  return evaluatePreMergeApprovals(task, options)
+    .filter((approval) => approval.gateEvidenceWiped === true)
     .map((approval) => approval.workflowStepId);
 }
 
@@ -743,7 +783,7 @@ audit history only: allowing them to reopen approval after a retry, reset, or wo
 let stale review evidence authorize current content.
 */
 export function evaluatePreMergeApprovals(
-  task: Pick<Task, "workflowStepResults" | "repositoryScope"> & Partial<Pick<Task, "id" | "noCommitsExpected">>,
+  task: Pick<Task, "workflowStepResults" | "repositoryScope"> & Partial<Pick<Task, "id" | "noCommitsExpected" | "sourceMetadata">>,
   options: {
     requiredPreMergeStepIds?: ReadonlySet<string>;
     mergeContent?: MergeContentDescriptor;
@@ -771,7 +811,7 @@ function latestResultForStep(results: readonly WorkflowStepResult[], workflowSte
 }
 
 export function evaluatePreMergeAdmissionDecision(
-  task: Pick<Task, "workflowStepResults" | "repositoryScope"> & Partial<Pick<Task, "id" | "noCommitsExpected">>,
+  task: Pick<Task, "workflowStepResults" | "repositoryScope"> & Partial<Pick<Task, "id" | "noCommitsExpected" | "sourceMetadata">>,
   options: {
     requiredPreMergeStepIds?: ReadonlySet<string>;
     mergeContent?: MergeContentDescriptor;
@@ -809,7 +849,7 @@ export function evaluatePreMergeAdmissionDecision(
 function evaluateStep(
   workflowStepId: string,
   results: readonly WorkflowStepResult[],
-  task: Pick<Task, "repositoryScope"> & Partial<Pick<Task, "id" | "noCommitsExpected">>,
+  task: Pick<Task, "repositoryScope"> & Partial<Pick<Task, "id" | "noCommitsExpected" | "sourceMetadata">>,
   descriptor: MergeContentDescriptor | undefined,
   options: {
     requiredPreMergeStepIds?: ReadonlySet<string>;
@@ -825,7 +865,22 @@ function evaluateStep(
   const result = latestResultForStep(results, workflowStepId);
   // Workspace Code Review persists its positive proof in repositoryScope so it survives
   // the intentional workflow-result remediation wipe; singular tasks have no such carrier.
-  if (!result && descriptor?.kind !== "workspace") return { workflowStepId, state: "missing" };
+  if (!result && descriptor?.kind !== "workspace") {
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+    The singular `missing` arm is the ONLY arm that may carry the witness claim, and the workspace
+    `missing` arm below is deliberately untouched: a workspace gate's positive proof lives in
+    repositoryScope precisely so it survives the wipe, so a workspace "missing" is a different fact
+    and gets no claim. The witness must NAME this gate (validated reader, ids only): a witness that
+    names a different gate, a `pending`-only empty `priorSatisfied`, or a malformed payload all
+    leave this approval byte-identical to today's `{ workflowStepId, state: "missing" }`.
+    */
+    return {
+      workflowStepId,
+      state: "missing",
+      ...(hasWitnessedPriorSatisfaction(task, workflowStepId) ? { gateEvidenceWiped: true as const } : {}),
+    };
+  }
   if (result) {
     /*
     FNXC:ReviewVerdictAuthority 2026-09-02-19:25:

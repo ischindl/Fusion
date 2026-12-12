@@ -797,8 +797,14 @@ describe("unrun-gate stall-park admission agreement (RUFU-641)", () => {
   }
 
   it("classifies the engine's own stall park and names the never-ran gate", () => {
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+    `classifyUnrunGatePark` now also reports the evidence class beside shape and missing gates. This card
+    carries no destruction witness, so the class is the un-witnessed default `never-ran` — an honest
+    record of the change, not a weakening: the shape and the gate list are asserted exactly as before.
+    */
     expect(classifyUnrunGatePark(parked(), gates))
-      .toEqual({ shape: "raw-blocker", missingGateIds: ["code-review"] });
+      .toEqual({ shape: "raw-blocker", missingGateIds: ["code-review"], evidenceState: "never-ran" });
   });
 
   it("keeps the pair control identical: the same card unpaused classifies the same way", () => {

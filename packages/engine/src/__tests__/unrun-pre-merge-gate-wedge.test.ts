@@ -746,7 +746,9 @@ describe("stall-parked never-ran gate admission (RUFU-641)", () => {
     expect(isPreMergeStepsNotRunRefusal(live.error)).toBe(true);
     expect(findUnrunRequiredPreMergeStepIds(live, { requiredPreMergeStepIds: REQUIRED_GATE_IDS })).toEqual(["code-review"]);
     expect(isEngineAuthoredInReviewStallPark(live)).toBe(true);
-    expect(classifyUnrunGatePark(live, REQUIRED_GATE_IDS)).toEqual({ shape: "raw-blocker", missingGateIds: ["code-review"] });
+    // RUFU-908 widened `classifyUnrunGatePark` with the additive `evidenceState` class key (this card
+    // carries no witness, so the honest class is "never-ran"); the shape and the gate names are unchanged.
+    expect(classifyUnrunGatePark(live, REQUIRED_GATE_IDS)).toEqual({ shape: "raw-blocker", missingGateIds: ["code-review"], evidenceState: "never-ran" });
     // Hall 1 admits this shape through its own dictionary and then hands it over: the LIVE blocker it
     // re-proves names plan-review, so it is not the bare never-ran sentence it was sent to clear.
     expect(isRecoverableUnrunGatePark(live)).toBe(true);
@@ -774,8 +776,11 @@ describe("stall-parked never-ran gate admission (RUFU-641)", () => {
       })]));
     const repaired = auditRows(store, "task:merge-unrun-gate-park-repaired");
     expect(repaired).toHaveLength(1);
+    // RUFU-908: the paired park-repair rows carry the additive `evidenceState` class key (fixed enum,
+    // ids/counts/enums only); this card carries no witness, so the honest class is "never-ran".
     expect(repaired[0].metadata).toEqual({
       taskId: live.id, workflowStepId: "code-review", missingGateCount: 1, source: "self-healing", outcome: "repaired",
+      evidenceState: "never-ran",
     });
   });
 

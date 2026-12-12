@@ -42,6 +42,7 @@ import {
   isPlanReviewSatisfied,
   isReviewGateNode,
   evaluateGateRelease,
+  hasWitnessedPriorSatisfaction,
   isStaleContentApprovalBlocker,
   isTerminalPlanReviewCloseRow,
   requiresContentReviewProof,
@@ -739,6 +740,18 @@ first gate, or a pin whose preceding gates all authorise, is unchallenged and re
 An unjudgable pair also returns undefined: a v1 IR, a pinned node the current IR no longer declares, or
 a node unreachable in forward order (a rework target, a lane the main path never enters) carries no
 readable position, and inventing a contradiction from an unreadable pair is how a false alarm is born.
+
+/*
+FNXC:GateEvidenceWitness 2026-12-11-06:20 (RUFU-908):
+One narrow exception to ABSENCE IS NOT CONTRADICTION, and only where absence is a LIE: a gate with no
+row whose completion record a reopen move DESTROYED carries the move seam's own durable witness
+(`gate-evidence-witness.ts`). The pin claims the card legitimately sat past that gate while its evidence
+was intact - and it did - but re-homing the card forward now would advance it past a required gate it
+can never satisfy again, which is exactly the RUFU-225 shape. So a witnessed absence contradicts the
+pin and a plain absence still does not. The branch reads key presence and the fixed enum ONLY, never
+verdict text, and it cannot fire on an FN-295 archived row, a remediation-archived row, or a gate that
+legitimately re-ran after the wipe: every one of those shapes has a LATEST ROW, so the row branch above
+answers first and the witness is never consulted for them.
 */
 export function pinContradictedByGateEvidence(input: {
   ir: WorkflowIr;
@@ -759,6 +772,15 @@ export function pinContradictedByGateEvidence(input: {
     // The same refusal the placement reads, so the pin claim and the graph can never disagree about
     // whether a gate ahead of the pin was ever released (RUFU-604: two answers to one question is the bug).
     if (row && !isGateReleased(row, mergeContentRefusalFor(task, node.id, row, content))) return node.id;
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-06:20 (RUFU-908):
+    No row, but the move seam witnessed this gate complete before a reopen destroyed its record. The pin
+    cannot be honored: following it would carry the card past a required gate whose row can only be
+    recreated by a re-run the forward placement never reaches. A MALFORMED witness degrades to no
+    witness (the reader returns undefined), so a hand-edited payload can never manufacture a
+    contradiction.
+    */
+    if (!row && hasWitnessedPriorSatisfaction(task, node.id)) return node.id;
   }
   return undefined;
 }

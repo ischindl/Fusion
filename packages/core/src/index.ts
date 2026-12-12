@@ -2536,6 +2536,7 @@ export {
   isVerdictLessFailedGateRow,
   findVerdictLessFailedRequiredGates,
   findUnrunRequiredPreMergeStepIds,
+  findGateEvidenceWipedRequiredStepIds,
   findOwedVerdictRequiredPreMergeGates,
   isVerdictLessSkippedOwedVerdictRow,
   countOwedVerdictRequiredGateAttempts,
@@ -2557,6 +2558,21 @@ name the receipt rows it read; until this export the type existed only inside `m
 re-declare it, which is how a caller ends up matching a shape the store never writes.
 */
 export type { StaleReviewCallbackWaiverReceipt } from "./merge/pre-merge-approval.js";
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+The destruction witness is a core-owned value: the move seam writes it, the classifier family and the
+engine lanes read it. Exported as a module family so the key, the builder, and the readers leave the
+barrel together - a consumer reaching the raw key without the validated readers would re-derive the
+malformed-payload contract and drift from it.
+*/
+export {
+  GATE_EVIDENCE_WITNESS_METADATA_KEY,
+  captureGateEvidencePriorSatisfied,
+  buildGateEvidenceWipedSourceMetadata,
+  readGateEvidenceWitness,
+  hasWitnessedPriorSatisfaction,
+} from "./workflows/gate-evidence-witness.js";
+export type { GateEvidenceWitness, GateEvidenceWitnessPriorSatisfied } from "./workflows/gate-evidence-witness.js";
 export { getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, getPostMergeEvidenceGateStatuses, isNotRunPostMergeEvidence, postMergeGateWaiverReason, resolveRequiredPostMergeGateIds, planConfirmedMergeChecklistReconciliation } from "./merge/confirmed-merge-reconciliation.js";
 export type { ConfirmedMergeChecklistReconciliation, PostMergeEvidenceGateState, PostMergeEvidenceGateStatus, PostMergeEvidenceNotApplicableReason, PostMergeGateWaiverReason } from "./merge/confirmed-merge-reconciliation.js";
 /*
@@ -2752,6 +2768,12 @@ the refresh/firstAt/stallCount discipline, so the two lanes cannot disagree abou
 export {
   deriveTaskStallReason,
   HELD_HUMAN_REVIEW_STALL_REASON,
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+  The witnessed unrun-gate stall sentence is exported from BOTH barrels so every consumer that renders
+  or compares it resolves ONE builder, never a restatement of the sentence and its canonical tail.
+  */
+  gateEvidenceWipedStallReason,
   readPlanAdmissionStallEpisode,
   planAdmissionStallWrite,
   clearPlanAdmissionStallPatch,

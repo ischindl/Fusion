@@ -30,7 +30,7 @@ import {
 } from "@fusion/core";
 import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "./mailbox-delivery.js";
 import { resolveStallParkAgeMs } from "./review-escalation-notice.js";
-import type { UnrunPreMergeGateRefusalReason } from "../merge/pre-merge-gate-reseed.js";
+import type { UnrunGateEvidenceState, UnrunPreMergeGateRefusalReason } from "../merge/pre-merge-gate-reseed.js";
 
 /**
  * The paired `-no-action` counterpart of `task:merge-unrun-gate-park-repaired`, emitted when the arm admits a
@@ -141,6 +141,16 @@ export function unrunGateParkNoticeKey(
   return `system:unrun-gate-park-withheld:${taskId}:${outcome}:${refusalReason}:${workflowStepId ?? "unknown"}:${bucket}`;
 }
 
+/*
+FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+One class clause separates the two missing-evidence classes in the withheld sentence: an
+`evidence-wiped` gate ran and had its completion record destroyed by a reopen move, so the operator is
+sent to a re-run or the FN-7720 audited bypass instead of hunting a gate that "never ran". The
+un-witnessed sentence stays byte-identical, the mailbox `metadata` gains NO key, and `evidenceState`
+joins none of the three dedupe keys - a class inside a wait identity makes every poll a new episode
+and re-floods the notice and History line (the RUFU-442 failure).
+*/
+
 /** The withheld sentence is fixed text over ids and a gate name; the blocker prose never reaches it. */
 export function unrunGateParkNoticeContent(input: {
   taskId: string;
@@ -148,6 +158,10 @@ export function unrunGateParkNoticeContent(input: {
   refusalReason: UnrunGateParkRefusalReason;
   workflowStepId: string | null;
   withheldAgeMs?: number;
+  /** Evidence class of the missing gate. Omitted or `never-ran` keeps today's sentence byte-identically. */
+  evidenceState?: UnrunGateEvidenceState;
+  /** The node that owns the missing gate's record, when the repair lane resolved one. */
+  owningNodeId?: string;
 }): string {
   const gate = input.workflowStepId ?? "unknown";
   const ageHours = typeof input.withheldAgeMs === "number"
@@ -156,8 +170,15 @@ export function unrunGateParkNoticeContent(input: {
   const why = input.outcome === "signature-drift"
     ? `the card's row changed under the repair, so its ${input.refusalReason === "park-signature-drift" ? "park signature" : input.refusalReason} clear was withheld`
     : `re-seeding it was refused (${input.refusalReason})`;
+  const age = ageHours !== undefined ? ` (park waiting ${ageHours} h)` : "";
+  if (input.evidenceState === "evidence-wiped") {
+    const owner = input.owningNodeId ? ` (owned by node '${input.owningNodeId}')` : "";
+    return `Self-healing is holding ${input.taskId} in review: the completion evidence for pre-merge gate '${gate}'${owner} `
+      + `was destroyed by a reopen move (evidence-wiped) and the repair was withheld: ${why}${age}. `
+      + `The card keeps its failed park — a re-run of the gate recreates its record, or an operator may file the audited bypass.`;
+  }
   return `Self-healing is holding ${input.taskId} in review with a pre-merge gate that never ran ('${gate}') `
-    + `and the repair was withheld: ${why}${ageHours !== undefined ? ` (park waiting ${ageHours} h)` : ""}. `
+    + `and the repair was withheld: ${why}${age}. `
     + `The card keeps its failed park — retry it, or run the gate by hand.`;
 }
 
@@ -182,6 +203,10 @@ export async function notifyUnrunGateParkWithheld(input: {
   workflowStepId: string | null;
   /** Age of the failed park. Caller derives it from durable timestamps, never from this pass. */
   withheldAgeMs?: number;
+  /** Evidence class of the missing gate; `never-ran` (or omitted) keeps today's sentence byte-identically. */
+  evidenceState?: UnrunGateEvidenceState;
+  /** The node that owns the missing gate's record, when the repair lane resolved one. */
+  owningNodeId?: string;
   now?: number;
   timeoutMs?: number;
 }): Promise<MailboxNoticeOutcome> {
@@ -200,6 +225,8 @@ export async function notifyUnrunGateParkWithheld(input: {
         refusalReason: input.refusalReason,
         workflowStepId: input.workflowStepId,
         ...(typeof input.withheldAgeMs === "number" ? { withheldAgeMs: input.withheldAgeMs } : {}),
+        ...(input.evidenceState !== undefined ? { evidenceState: input.evidenceState } : {}),
+        ...(input.owningNodeId !== undefined ? { owningNodeId: input.owningNodeId } : {}),
       }),
       metadata: {
         kind: "unrun-gate-park-withheld",

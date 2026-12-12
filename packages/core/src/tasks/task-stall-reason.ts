@@ -34,6 +34,14 @@ import {
   isPreMergeStepsNotRunRefusal,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
 } from "../merge/task-merge.js";
+/*
+FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+The stall projection resolves the evidence class through the SAME finder the repair lane uses, so a
+card can never render `evidence-wiped` on the chip while the seed lane calls it `never-ran` (or the
+reverse). Reporting only: the code stays `pre-merge-gate-pending` and the refusal authority is
+untouched.
+*/
+import { findGateEvidenceWipedRequiredStepIds } from "../merge/pre-merge-approval.js";
 /* FNXC:ReviewRevisionWait 2026-09-29-14:12 (RUFU-280): the chip and the stall ladder must reach the same verdict from ONE predicate, so the derived reason imports the classifier instead of restating its conjuncts. */
 import {
   AWAITING_REVIEW_REVISION_STALL_REASON,
@@ -370,6 +378,24 @@ about the card rather than claiming a task-level setting caused it.
 */
 export const HELD_HUMAN_REVIEW_STALL_REASON =
   "Waiting on a human: automatic merge processing is withheld for this card, so review completion does not merge it";
+
+/*
+FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+One exported helper builds the WITNESSED unrun-gate stall sentence so it is stable and greppable and
+no surface restates it. Contract:
+- It names the gate, what happened to its evidence (destroyed by a reopen move), and the two remedies
+  (a re-run of the gate, or the FN-7720 operator audited bypass). It never claims a re-run happened.
+- THE CANONICAL SENTENCE STAYS THE SUFFIX: `isPreMergeStepsNotRunRefusal` matches by `includes`, so
+  every wrap-aware consumer of the stall reason keeps answering; editing the tail would silently
+  deafen them (the RUFU-604 `namedMergeRefusal` precedent for the stale-content blocker).
+- The caller resolves the gate ids through `findGateEvidenceWipedRequiredStepIds`, the same finder the
+  repair lane uses, so chip and seed lane can never disagree about the class.
+*/
+export function gateEvidenceWipedStallReason(gateId: string | undefined): string {
+  const gate = gateId ? `Gate '${gateId}'` : "A required pre-merge gate";
+  return `${gate} ran and completed, but a reopen move destroyed its completion record (evidence-wiped); `
+    + `a re-run of the gate or the operator audited bypass is the remedy: ${PRE_MERGE_STEPS_NOT_RUN_BLOCKER}`;
+}
 
 /*
 FNXC:PlanningAdmissionStall 2026-09-25-17:48 (RUFU-273):
@@ -1445,9 +1471,25 @@ export async function deriveTaskStallReason(
       stale-content claim on a sentence that means something else.
       */
       const decline = mergeLaneDeclineState(task);
+      /*
+      FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+      A WITNESSED gate does not get the bare "never ran" sentence: the reopen move destroyed the
+      completion record, and an operator reading that sentence would hunt for a gate that ran and
+      finished once. The witnessed sentence names the gate, the destruction and the two remedies, and
+      keeps the canonical blocker sentence as its TAIL - `isPreMergeStepsNotRunRefusal` matches by
+      `includes`, so every wrap-aware consumer of the stall reason keeps answering. Un-witnessed
+      cards keep the two strings byte-identically; `code` never changes, so no new chip appears.
+      */
+      const wipedGateIds = unrunGate
+        ? findGateEvidenceWipedRequiredStepIds(task, { requiredPreMergeStepIds: context.requiredPreMergeStepIds })
+        : [];
       return {
         code: unrunGate ? "pre-merge-gate-pending" : "merge-blocker",
-        reason: unrunGate && !isPreMergeStepsNotRunBlocker(blocker) ? PRE_MERGE_STEPS_NOT_RUN_BLOCKER : blocker,
+        reason: unrunGate
+          ? (wipedGateIds.length > 0
+            ? gateEvidenceWipedStallReason(wipedGateIds[0])
+            : (isPreMergeStepsNotRunBlocker(blocker) ? blocker : PRE_MERGE_STEPS_NOT_RUN_BLOCKER))
+          : blocker,
         observedAt,
         ...(decline?.open
           ? {

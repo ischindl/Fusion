@@ -106,7 +106,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   /* FNXC:SelfHealing 2026-09-10-23:14 (merge origin/main 2026-09-10): upstream's stall-deadlock
      repetition logic calls these two in-review-stall helpers; the union import carries them. */
   getLatestFailedPreMergeStepProgressAt, resolveInReviewStallDeadlockThreshold,
-  detectDependencyCycle, detectSelfDefeatingDependency, /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451): the partial-land sweep builds and reads its own park sentence through ONE core fact, so a wording change can never silently orphan the waiver that lets a zero-commit card reach `done`. */ evaluateNoCommitsNoOpFinalize, hasZeroCommitDeliveryAuthorization, isWorkspacePartialLandParkError, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, evaluateCompletedPromotionFailureProvenance, evaluateSkipBypassTaint, evaluatePreMergeAdmissionDecision, getInReviewStalledSignal, getInReviewStallReason, getPrimaryPrInfo, getStalePausedReviewSignal, getStalePausedTodoSignal, getTaskHardMergeBlocker, getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, /* FNXC:PostMergeRecovery 2026-12-02-02:10 (RUFU-465 Step 4): the report-only sweep counts its unreported gates over core's OWN per-gate requirement statuses, so it can never hold a second opinion about what the IR owes. */ getPostMergeEvidenceGateStatuses, planConfirmedMergeChecklistReconciliation, getTaskMergeBlocker, resolvePreMergeGateForTask, /* FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2): the no-op finalize lane tolerates the not-run answer on purpose, so it consumes the classifier rather than matching the sentence. */ isPreMergeStepsNotRunRefusal,
+  detectDependencyCycle, detectSelfDefeatingDependency, /* FNXC:ZeroCommitWorkspaceDelivery 2026-09-30-20:43 (RUFU-451): the partial-land sweep builds and reads its own park sentence through ONE core fact, so a wording change can never silently orphan the waiver that lets a zero-commit card reach `done`. */ evaluateNoCommitsNoOpFinalize, hasZeroCommitDeliveryAuthorization, isWorkspacePartialLandParkError, WORKSPACE_PARTIAL_LAND_UNRECOVERABLE_PREFIX, WORKSPACE_PARTIAL_LAND_EVIDENCE_UNAVAILABLE_PREFIX, evaluateCompletedPromotionFailureProvenance, evaluateSkipBypassTaint, evaluatePreMergeAdmissionDecision, getInReviewStalledSignal, getInReviewStallReason, getPrimaryPrInfo, getStalePausedReviewSignal, getStalePausedTodoSignal, getTaskHardMergeBlocker, getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, /* FNXC:PostMergeRecovery 2026-12-02-02:10 (RUFU-465 Step 4): the report-only sweep counts its unreported gates over core's OWN per-gate requirement statuses, so it can never hold a second opinion about what the IR owes. */ getPostMergeEvidenceGateStatuses, planConfirmedMergeChecklistReconciliation, /* FNXC:GateEvidenceWitness 2026-12-11-06:20 (RUFU-908): the advanced-triage D4 branch reads the move seam's destruction witness by key presence only. */ hasWitnessedPriorSatisfaction, getTaskMergeBlocker, resolvePreMergeGateForTask, /* FNXC:OrphanGateRowScope 2026-11-29-05:55 (RUFU-1071, code-review P2): the no-op finalize lane tolerates the not-run answer on purpose, so it consumes the classifier rather than matching the sentence. */ isPreMergeStepsNotRunRefusal,
   /* FNXC:SelfHealing 2026-09-06-09:47 (merge origin/main dd808ed2c6): FN-295 collateral-archive restore helpers + stale-content predicate — the auto-merged sweep bodies call all three. */
   resolveCollateralArchivedReviewGate,
   COLLATERAL_ARCHIVED_REVIEW_GATE_DIAGNOSTIC,
@@ -496,6 +496,14 @@ import {
   rerouteFailedNoVerdictPreMergeGateToReview,
   rerouteUnrunPreMergeGateToReview,
   type UnrunGateParkShape,
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+  The evidence class the park classifier already computes rides the paired audit rows as a fixed two-value
+  enum, so `task:merge-unrun-gate-park-repaired` / `-no-action` can say WHICH missing evidence the card
+  carries - destroyed by a reopen move (re-run or FN-7720 audited bypass) versus genuinely never produced.
+  Reporting only: it joins no dedupe identity and changes no admission.
+  */
+  type UnrunGateEvidenceState,
 } from "./merge/pre-merge-gate-reseed.js";
 import {
   type PostMergeGateReseedReason,
@@ -7938,6 +7946,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           remediation must still be rescued, which is the whole reason this sweep exists. A contradicted pin
           stands the sweep down — the card stays where its evidence says it is — announced once per
           (card, pin, contradicting gate) so a sustained disagreement cannot flood the History.
+
+          FNXC:GateEvidenceWitness 2026-12-11-06:20 (RUFU-908, D4): the "absence is NOT a refusal" rule
+          above keeps its meaning for a PLAIN absence, and a WITNESSED absence is now a contradiction
+          (the move seam proved the row existed and a reopen destroyed it). For that class a stand-down
+          alone would strand a card with no claimant, so the branch below replans it in place instead of
+          standing down or re-homing forward. See the witness branch inside the contradiction handler.
           */
           const placementIr = await resolveWorkflowIrForTask(this.store, live.id, preWipCache, preWipSelection);
           const contradictedGate = placementIr
@@ -7948,15 +7962,42 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             })
             : undefined;
           if (contradictedGate) {
-            const signature = `${live.workflowIrPinNodeId}:${contradictedGate}`;
+            /*
+            FNXC:GateEvidenceWitness 2026-12-11-06:20 (RUFU-908, D4):
+            A WITNESSED contradiction is a different animal from a positive-evidence one. The positive
+            stand-down is correct as-is: the card's own evidence refuses the pin and the card stays put.
+            But a card whose gate record a reopen move DESTROYED, standing down here, has no claimant at
+            all - the candidate filter never re-admits it (it already carried the pin), and the forward
+            re-home is exactly the move that carried RUFU-225 past its destroyed plan gate. So the
+            witnessed branch does not stand down silently and does not re-home: it writes
+            `status: "needs-replan"` IN PLACE under the planning lifecycle lock, and triage's
+            needs-replan re-admission (the intake/hold discovery filters re-admit a durable parked-for-
+            replan status; `hasAdvancedPastPlanning` gives it precedence over sticky execution stamps)
+            is the proven claimant that replans the card so the gate re-runs and recreates its record.
+            The signature gains a FIXED class token (never a changing value - RUFU-442), so a positive
+            stand-down and a witnessed replan signal are distinct episodes and neither floods.
+            */
+            const evidenceWiped = hasWitnessedPriorSatisfaction(live, contradictedGate);
+            const signature = `${live.workflowIrPinNodeId}:${contradictedGate}${evidenceWiped ? ":evidence-wiped" : ""}`;
             if (this.pinDisagreementSignatures.get(live.id) !== signature) {
               this.pinDisagreementSignatures.set(live.id, signature);
-              await this.store.logEntry(
-                live.id,
-                `[self-healing] ${live.id}: advanced-triage recovery stood down — the pin names` 
-                + ` '${live.workflowIrPinNodeId}' in '${resumeColumn}' but gate '${contradictedGate}' before it`
-                + " has a latest result that does not authorise that position. The card stays where its evidence says it is.",
-              );
+              if (evidenceWiped) {
+                const signalled = await this.signalNeedsReplanForWipedGateEvidence(live.id, liveColumns.intake);
+                await this.store.logEntry(
+                  live.id,
+                  `[self-healing] ${live.id}: advanced-triage recovery signalled a replan - a reopen move destroyed the completion record of required pre-merge gate '${contradictedGate}' (evidence-wiped) and the pin '${live.workflowIrPinNodeId}' claims a position past it. `
+                  + (signalled
+                    ? "Status set to needs-replan; triage's needs-replan re-admission owns the replan that re-creates the gate record."
+                    : "Replan signalling did not land (the card left the planning lane or a live owner holds it); the card stays where its evidence says it is."),
+                );
+              } else {
+                await this.store.logEntry(
+                  live.id,
+                  `[self-healing] ${live.id}: advanced-triage recovery stood down — the pin names` 
+                  + ` '${live.workflowIrPinNodeId}' in '${resumeColumn}' but gate '${contradictedGate}' before it`
+                  + " has a latest result that does not authorise that position. The card stays where its evidence says it is.",
+                );
+              }
             }
             continue;
           }
@@ -8007,6 +8048,44 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       log.error(`Advanced triage recovery failed: ${errorMessage}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-06:20 (RUFU-908, D4):
+  The witnessed-contradiction replan signal: `status: "needs-replan"` written IN PLACE (no column move,
+  no lifecycle lane change - the card stays in the planning lane where triage's needs-replan re-admission
+  discovers it) under the same planning lifecycle lock triage's claim path takes. Mirrors the
+  `reconcileUnclaimedGraphWork` replan seam: re-read the live row under the lock, refuse on a vanished,
+  moved-out-of-lane, status-bearing or live-planning card so the signal is only ever written to a card
+  nothing else owns. The claimant is proven, not assumed: `hasAdvancedPastPlanning` gives a durable
+  parked-for-replan status precedence over sticky execution stamps (replan-target.ts FNXC:WorkflowReplan
+  2026-07-26-06:10), so triage's intake discovery filter re-admits exactly this shape.
+  */
+  private async signalNeedsReplanForWipedGateEvidence(taskId: string, planningColumn: string): Promise<boolean> {
+    const writeReplanSignal = async (): Promise<boolean> => {
+      const fresh = await this.store.getTask(taskId);
+      if (!fresh || fresh.deletedAt) return false;
+      // The signal is a claim about the PLANNING lane; a card that left it during the sweep must not
+      // receive it, and a status-bearing card already has another lane's disposition.
+      if (fresh.column !== planningColumn || fresh.status != null) return false;
+      if (isTaskPlanningOrExecutionLive(fresh.id, {
+        isTaskActive: this.options.isTaskActive,
+        getPlanningTaskIds: this.options.getPlanningTaskIds,
+      })) return false;
+      await this.store.updateTaskAtomic(fresh.id, () => ({ status: "needs-replan" as const }));
+      return true;
+    };
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-07:00 (RUFU-908):
+    Existence-checked duck-typed call: the `Partial<TaskStore>` probe keeps the method optional for
+    store shapes that never grew it, while the actual call goes through the instance so TypeScript
+    keeps the method's generic `<T>` and the boolean return stays a boolean (a detached `.call` on a
+    generic method degrades the result to unknown, which is not a claimant answer).
+    */
+    const lifecycleLock = (this.store as Partial<TaskStore>).withPlanningLifecycleLock;
+    return typeof lifecycleLock === "function"
+      ? await (this.store as TaskStore).withPlanningLifecycleLock(taskId, writeReplanSignal, { holderLabel: "sweep" })
+      : await writeReplanSignal();
   }
 
   /**
@@ -22430,7 +22509,12 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       requiredPreMergeStepIds: mergeGate.requiredPreMergeStepIds,
       mergeContent,
       expectedWorkflowSelection,
-    }).catch(() => ({ rerouted: false, reason: "no-unrun-gate" as const, nodeId: undefined, workflowStepId: undefined }));
+    }).catch(() => ({ rerouted: false, reason: "no-unrun-gate" as const, nodeId: undefined, workflowStepId: undefined, /*
+    FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+    The throw fallback carries the never-ran default so the union stays uniform for the wiped-class
+    read below. It is never observed: the fallback reports `rerouted: false` and the class sentence is
+    only written on the seeded arm.
+    */ evidenceState: "never-ran" as const }));
     if (reroute.reason === "workflow-selection-changed" && failedPark) {
       /*
       FNXC:PreMergeGateRecovery 2026-09-22-02:03:
@@ -22457,7 +22541,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         // FNXC:OwedVerdictSkipSeedable 2026-12-02-08:52 (RUFU-1212): honest shape, see the merge-lane twin.
         : reroute.reason === "owed-verdict-skip-seeded"
           ? "[pre-merge] Self-healing re-seeded the workflow graph at a required pre-merge gate whose terminal `skipped` row recorded no verdict and no operator waiver."
-          : "[pre-merge] Self-healing re-seeded the workflow graph at an enabled pre-merge gate that never ran.");
+          /*
+          FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+          A WITNESSED gate did not "never run": a reopen move destroyed its completion record. The seed
+          sentence says what happened and that the fresh run recreates the record - it never claims a
+          re-run already finished. Un-witnessed cards keep today's string byte-identically.
+          */
+          : reroute.evidenceState === "evidence-wiped"
+            ? `[pre-merge] Self-healing re-seeded the workflow graph: a required pre-merge gate's completion record was destroyed by a reopen move (evidence-wiped${reroute.workflowStepId ? `: '${reroute.workflowStepId}'` : ""}); the fresh run recreates its record.`
+            : "[pre-merge] Self-healing re-seeded the workflow graph at an enabled pre-merge gate that never ran.");
       log.warn(`Unrun pre-merge gate for ${task.id} re-seeded at ${reroute.nodeId ?? "unknown"}`);
     }
     const auditKey = `${task.id}:${reroute.reason}:${reroute.nodeId ?? ""}`;
@@ -22603,7 +22695,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     task: Task,
     mergeGate: ResolvedMergeRecoveryGate,
     mergeContent: CapturedMergeRecoveryContent,
-    park: { shape: UnrunGateParkShape; missingGateIds: string[] },
+    park: { shape: UnrunGateParkShape; missingGateIds: string[]; evidenceState?: UnrunGateEvidenceState },
   ): Promise<void> {
     /*
     FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
@@ -22646,9 +22738,21 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         };
       });
       const gateId = reroute.workflowStepId ?? park.missingGateIds[0] ?? "unknown";
-      await this.store.logEntry(task.id, `[pre-merge] Self-healing re-seeded the workflow graph at the never-ran pre-merge gate '${gateId}' that had parked this card.`);
+      /*
+      FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+      The two park-repair seed sentences state the truth for the WITNESSED class: a reopen move
+      destroyed the gate's completion record and the fresh run recreates it. They never claim a re-run
+      already finished. An un-witnessed card keeps both strings byte-identically, which is what keeps
+      the existing exact assertions green.
+      */
+      const evidenceWiped = park.evidenceState === "evidence-wiped";
+      await this.store.logEntry(task.id, evidenceWiped
+        ? `[pre-merge] Self-healing re-seeded the workflow graph at pre-merge gate '${gateId}' whose completion evidence a reopen move destroyed (evidence-wiped); the fresh run recreates its record.`
+        : `[pre-merge] Self-healing re-seeded the workflow graph at the never-ran pre-merge gate '${gateId}' that had parked this card.`);
       if (parkCleared) {
-        await this.store.logEntry(task.id, `[pre-merge] Cleared the ${park.shape} merge park after re-seeding a fresh run of the never-ran gate '${gateId}'.`);
+        await this.store.logEntry(task.id, evidenceWiped
+          ? `[pre-merge] Cleared the ${park.shape} merge park after re-seeding a fresh run of the evidence-wiped gate '${gateId}'.`
+          : `[pre-merge] Cleared the ${park.shape} merge park after re-seeding a fresh run of the never-ran gate '${gateId}'.`);
       }
       log.warn(`Never-ran pre-merge gate park for ${task.id} re-seeded at ${reroute.nodeId ?? "unknown"} (park cleared: ${parkCleared})`);
     }
@@ -22705,6 +22809,14 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             missingGateCount: park.missingGateIds.length,
             source: "self-healing",
             outcome,
+            /*
+            FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+            Fixed two-value enum, ids-and-enums-only. Present on EVERY repaired row (the class is always
+            resolvable; `never-ran` is the un-witnessed default), so a consumer never has to guess an
+            absent value. It never enters `repairAuditKey` - a reporting key inside a dedupe identity
+            would re-announce a stable episode (RUFU-442).
+            */
+            evidenceState: park.evidenceState ?? "never-ran",
           },
         });
       }
@@ -22721,6 +22833,14 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       refusalReason,
       workflowStepId: gateId,
       ...(withheldAgeMs !== undefined ? { withheldAgeMs } : {}),
+      /*
+      FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+      The withheld sentence names the evidence class and, when the repair lane resolved one, the node
+      that owns the gate's record. CONTENT only: the mailbox metadata and all three dedupe keys are
+      unchanged, so a stable episode stays one notice per window.
+      */
+      ...(park.evidenceState !== undefined ? { evidenceState: park.evidenceState } : {}),
+      ...(reroute.nodeId !== undefined ? { owningNodeId: reroute.nodeId } : {}),
       now: withheldAt,
     });
     /*
@@ -22758,6 +22878,13 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           missingGateCount: park.missingGateIds.length,
           parkShape: park.shape,
           outcome,
+          /*
+          FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+          Same fixed enum on the withheld counterpart. The mailbox notice metadata and all three dedupe
+          keys (episode, log, notice) are deliberately UNCHANGED - the class names the remedy, it does
+          not identify the wait.
+          */
+          evidenceState: park.evidenceState ?? "never-ran",
           refusalReason,
           notice,
           source: "self-healing",

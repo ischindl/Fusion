@@ -67,6 +67,12 @@ import {
 } from "../workflows/complete-column-gate-evidence.js";
 import { OUTSIDE_WORKFLOW_CLOSURE_KEY } from "../workflows/closure-disposition.js";
 import {type DefaultWorkflowMoveContext, applyDefaultWorkflowMoveEffects, isReopenIntoPlanning} from "../workflows/default-workflow-hooks.js";
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+The witness builder and the prior-satisfaction capture come from the witness module; the move seam
+owns only the OBSERVATION of the hooks' effect (D1), never a re-derivation of the hooks' predicate.
+*/
+import {buildGateEvidenceWipedSourceMetadata, captureGateEvidencePriorSatisfied} from "../workflows/gate-evidence-witness.js";
 import {columnsWithFlag, resolveLifecycleColumns, resolveReviewColumns, toTaskMoveLanes} from "../workflows/workflow-lifecycle-traits.js";
 import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
 import {makeTransitionRejection, makeTransitionPending} from "../tasks/transition-types.js";
@@ -1388,6 +1394,17 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
             hadStepResults: (task.workflowStepResults?.length ?? 0) > 0,
           }
         : undefined;
+      /*
+      FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908, D1):
+      UNGATED pre-hook snapshot of the rows the reopen hooks may destroy. `approvalHoldEntry` /
+      `hadStepResults` above are gated on `isTaskBlockedOnApproval` and keep their exact semantics
+      (E1 byte-intact); this snapshot is deliberately NOT gated, because RUFU-225's shape - an
+      engine-sourced reopen that was never approval-held - is witnessed by nothing today. The
+      witness below is written from the OBSERVED effect (snapshot non-empty, post-hook value
+      `undefined`), never by re-deriving `applyReopenFieldClears`' predicate: one predicate copied
+      into two files drifts, and the hooks own it.
+      */
+      const preMoveWorkflowStepResults = task.workflowStepResults;
       const { warnings } = applyDefaultWorkflowMoveEffects(ctx);
       for (const warning of warnings) {
         storeLog.warn("Default-workflow trait hook degraded to no-op", {
@@ -1556,6 +1573,26 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
     // roll back atomically (VAL-DATA-002/003/013). The transition guards and
     // side effects above are pure JS and already ran unchanged.
         const layer = store.asyncLayer!;
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908, D2):
+    The destruction witness commits INSIDE this move's own transaction: `createTaskPersistSerializationContext`
+    serializes the whole in-memory row, so assigning `task.sourceMetadata` as a fresh key-preserving
+    object HERE is what makes the witness durable on the same committed row the wipe landed on. No
+    second write, no migration, no best-effort `void ... .catch()` - deliberately NOT modeled on the
+    post-commit clears later in this function, because a witness written after the commit can be lost
+    to a crash between the two writes and would then read as "never ran" on the very card that proves
+    otherwise. Ungated by `isTaskBlockedOnApproval` and by `moveSource` (D1): any move whose hooks
+    destroyed non-empty rows leaves the record.
+    */
+    if (preMoveWorkflowStepResults && preMoveWorkflowStepResults.length > 0 && task.workflowStepResults === undefined) {
+      task.sourceMetadata = buildGateEvidenceWipedSourceMetadata(task.sourceMetadata, {
+        wipedAt: movedAt,
+        movedFrom: fromColumn,
+        movedTo: toColumn,
+        moveSource,
+        priorSatisfied: captureGateEvidencePriorSatisfied(preMoveWorkflowStepResults),
+      });
+    }
     const context = store.createTaskPersistSerializationContext(task);
     await layer.transactionImmediate(async (tx) => {
       // Capacity check (KTD-10). In backend mode, count active tasks in the

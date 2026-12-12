@@ -177,6 +177,7 @@ describe("withheld never-ran gate repair — paired -no-action signal", () => {
     }));
     // AC2: ids, counts and fixed enums only — the row's key set is closed, so no prose can enter it.
     expect(Object.keys(rows[0]!.metadata!).sort()).toEqual([
+      "evidenceState",
       "missingGateCount",
       "notice",
       "outcome",

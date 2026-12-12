@@ -2025,6 +2025,7 @@ export {
   evaluatePreMergeApprovals,
   isAuditedOperatorBypass,
   findUnrunRequiredPreMergeStepIds,
+  findGateEvidenceWipedRequiredStepIds,
   findOwedVerdictRequiredPreMergeGates,
   isVerdictLessSkippedOwedVerdictRow,
   countOwedVerdictRequiredGateAttempts,
@@ -2047,6 +2048,19 @@ the typecheck stay green. `hasValidStaleReviewCallbackWaiver` is consumed as a V
 parity resolver, which the same sweep calls.
 */
 export type { StaleReviewCallbackWaiverReceipt } from "./merge/pre-merge-approval.js";
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+The gate barrel mirrors the full barrel's witness family: the gate-bundle closure rebuilds from this
+file, so an export missing here is invisible to every gate-lane consumer.
+*/
+export {
+  GATE_EVIDENCE_WITNESS_METADATA_KEY,
+  captureGateEvidencePriorSatisfied,
+  buildGateEvidenceWipedSourceMetadata,
+  readGateEvidenceWitness,
+  hasWitnessedPriorSatisfaction,
+} from "./workflows/gate-evidence-witness.js";
+export type { GateEvidenceWitness, GateEvidenceWitnessPriorSatisfied } from "./workflows/gate-evidence-witness.js";
 export { getPostMergeFinalizeBlocker, getRequiredPostMergeEvidenceBlocker, getRequiredPostMergeEvidenceDecision, planConfirmedMergeChecklistReconciliation } from "./merge/confirmed-merge-reconciliation.js";
 export type { RequiredPostMergeEvidenceDecision } from "./merge/confirmed-merge-reconciliation.js";
 export type { ConfirmedMergeChecklistReconciliation } from "./merge/confirmed-merge-reconciliation.js";
@@ -2174,6 +2188,12 @@ export type { ExecutorEscalationTarget, InReviewStallSignal, InReviewStallCode, 
 export {
   deriveTaskStallReason,
   HELD_HUMAN_REVIEW_STALL_REASON,
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-05:45 (RUFU-908):
+  Mirrored into the GATE barrel for the reason RUFU-547 states for any shared name: a gate slice that
+  could not import the builder would restate the sentence and drift from its canonical tail.
+  */
+  gateEvidenceWipedStallReason,
   readPlanAdmissionStallEpisode,
   planAdmissionStallWrite,
   clearPlanAdmissionStallPatch,

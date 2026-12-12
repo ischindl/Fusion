@@ -78,6 +78,14 @@ import {
   describeMergeContentShape,
   evaluatePreMergeApprovals,
   findUnrunRequiredPreMergeStepIds,
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+  The seed lane's evidence discriminator. A wiped gate is ALREADY seedable (its `missing` approval
+  joins the seedable set above), so this finder changes no admission: it only lets every result and
+  every sentence this lane produces name WHY the gate is missing - destroyed evidence names the
+  re-run remedy and the FN-7720 audited bypass, never-ran evidence names neither.
+  */
+  findGateEvidenceWipedRequiredStepIds,
   IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
   /*
   FNXC:WorkflowDriftPark 2026-11-29-20:40 (RUFU-1252): the drift-park class is recognised through the
@@ -284,6 +292,15 @@ export type UnrunPreMergeGateRerouteResult =
     assertion cannot double-count. Additive; no existing consumer reads it.
     */
     reseedAttempt: number;
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+    WHICH evidence class the seeded/refused gate belongs to, REQUIRED on every arm and computed by the
+    exported wrapper from `findGateEvidenceWipedRequiredStepIds` - never re-derived per return site.
+    Fixed enum, ids-and-enums-only: a closed two-value class token the paired audit rows and the seed
+    History sentences name, so "never ran" and "evidence wiped by a reopen move" can never share one
+    sentence. It changes no admission: the seedable set is unchanged, the refusals are unchanged.
+    */
+    evidenceState: UnrunGateEvidenceState;
   }
   | {
     rerouted: false;
@@ -305,7 +322,22 @@ export type UnrunPreMergeGateRerouteResult =
     existing consumer compares `reason`, never the shape of the refusal arm.
     */
     reseedAttempts?: number;
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+    Required on the refusal arm too: a refusal sentence for a WIPED card must not claim the gate
+    "never ran" either. Same computation, same fixed enum, same no-admission-change contract.
+    */
+    evidenceState: UnrunGateEvidenceState;
   };
+
+/**
+ * FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+ * The two evidence classes a missing required gate can belong to. `never-ran` is the default and the
+ * only value an un-witnessed card resolves to; `evidence-wiped` requires the validated destruction
+ * witness to NAME the gate. Closed two-value enum: never widen it with a class the classifier family
+ * cannot prove from ids alone.
+ */
+export type UnrunGateEvidenceState = "never-ran" | "evidence-wiped";
 
 /*
 FNXC:MergeRerouteBound 2026-11-29-22:16 (RUFU-588):
@@ -1097,7 +1129,56 @@ decides whether THIS row really is that pause. Before this note the lane carried
 the rule while `classifyUnrunGatePark` vetoed every pause, and the two answers cancelled each other into an
 unrecoverable card (see that function's note).
 */
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+The exported seed entry keeps its exact name and signature; the evidence class is attached HERE, once,
+by wrapping the ~15 inner return sites instead of editing each one. One computation, one enum, and no
+inner guard can forget the key - a required key edited per-return-site is a required key some arm drops.
+*/
 export async function rerouteUnrunPreMergeGateToReview(
+  store: TaskStore,
+  task: Task,
+  options: {
+    requiredPreMergeStepIds: ReadonlySet<string>;
+    mergeContent: MergeContentDescriptor;
+    allowDeadlockPark?: boolean;
+    expectedWorkflowSelection?: { workflowId: string; stepIds: string[] } | null;
+    liveReviewerAttempt?: LiveReviewerAttemptReader;
+    reseedLane?: GateReseedLane;
+    reseedNow?: number;
+  },
+): Promise<UnrunPreMergeGateRerouteResult> {
+  const result = await rerouteUnrunPreMergeGateToReviewImpl(store, task, options);
+  const evidenceState = resolveUnrunGateEvidenceState(task, options.requiredPreMergeStepIds);
+  // Object spread over the union distributes: each arm keeps its literal `rerouted` discriminant and the
+  // result stays a valid member of the discriminated union. The impl's annotated base type (a distributive
+  // Omit of the declared union) is what keeps the discriminants intact for the spread.
+  return { ...result, evidenceState };
+}
+
+/*
+FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+Distributive Omit: applies the removal to EACH union member instead of collapsing the union to one
+object type, so the `rerouted` discriminant survives. A plain `Omit` on the union erases it and the
+wrapper's narrowing spread stops typechecking.
+*/
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+/** The inner seed result before the wrapper attaches the evidence class. */
+type UnrunPreMergeGateRerouteBase = DistributiveOmit<UnrunPreMergeGateRerouteResult, "evidenceState">;
+
+/**
+ * Which evidence class the card's required gates resolve to. Wiped requires the validated witness to
+ * name a REQUIRED gate that answers `missing`; everything else is the never-ran default. Reporting only:
+ * the caller's admission, guard chain and budgets are decided by the inner function, byte-for-byte.
+ */
+function resolveUnrunGateEvidenceState(task: Task, requiredPreMergeStepIds: ReadonlySet<string>): UnrunGateEvidenceState {
+  return findGateEvidenceWipedRequiredStepIds(task, { requiredPreMergeStepIds }).length > 0
+    ? "evidence-wiped"
+    : "never-ran";
+}
+
+async function rerouteUnrunPreMergeGateToReviewImpl(
   store: TaskStore,
   task: Task,
   options: {
@@ -1125,7 +1206,7 @@ export async function rerouteUnrunPreMergeGateToReview(
     */
     reseedNow?: number;
   },
-): Promise<UnrunPreMergeGateRerouteResult> {
+): Promise<UnrunPreMergeGateRerouteBase> {
   const { mergeContent, requiredPreMergeStepIds, expectedWorkflowSelection } = options;
   const reseedLane: GateReseedLane = options.reseedLane ?? "seed-seam";
   if (mergeContent.kind !== "singular" || task.workspaceWorktrees !== undefined) return { rerouted: false, reason: "not-singular" };
@@ -1942,7 +2023,7 @@ export type UnrunGateParkShape = "retry-rejected" | "raw-blocker";
 export function classifyUnrunGatePark(
   task: Task,
   requiredPreMergeStepIds: ReadonlySet<string>,
-): { shape: UnrunGateParkShape; missingGateIds: string[] } | undefined {
+): { shape: UnrunGateParkShape; missingGateIds: string[]; evidenceState: UnrunGateEvidenceState } | undefined {
   if (task.status !== "failed") return undefined;
   if (task.userPaused === true || task.deletedAt) return undefined;
   /*
@@ -1967,5 +2048,15 @@ export function classifyUnrunGatePark(
   return {
     shape: error.startsWith(AUTO_MERGE_RETRY_REJECTED_PREFIX) ? "retry-rejected" : "raw-blocker",
     missingGateIds,
+    /*
+    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+    The park classifier names the evidence class of the gates it found missing, so the paired
+    `task:merge-unrun-gate-park-repaired` / `-no-action` rows and the withheld notice can quote the
+    class without a second read. Same finder, same fixed enum, no admission change: the shape and the
+    missing gate list are decided above, byte-for-byte as before.
+    */
+    evidenceState: findGateEvidenceWipedRequiredStepIds(task, { requiredPreMergeStepIds }).length > 0
+      ? "evidence-wiped" as const
+      : "never-ran" as const,
   };
 }
