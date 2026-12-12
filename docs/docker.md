@@ -337,6 +337,32 @@ RUFU-1425:
 6. `docker compose up -d`, then verify with measurements: the container's image id equals the pulled image
    id, `/api/health` returns `ok` with `database.healthy: true`, and the log tail is a clean boot.
 
-Rollback caveat: the new image applies any pending schema migrations to the node's own embedded database
-volume on first boot, so rolling back to the old image is only safe while no forward-only migration has
-been applied. Re-point the compose `image:` line at the old reference and `docker compose up -d` again.
+Rollback caveat — **measure where the node's database lives before trusting any rollback claim.** Whether
+an image rollback is a real rollback depends entirely on the node's `DATABASE_URL`, and that is a
+measurement, not an assumption:
+
+```bash
+docker inspect <container> --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -E 'DATABASE_URL|PGHOST'
+```
+
+Then compare the host in that URL against the hosts the OTHER nodes of this deployment use.
+
+**A node with its own isolated database** (embedded volume, or a server no other node reads) makes the
+classic caveat true: the new image applies any pending schema migrations to that volume on first boot, so
+rolling back to the old image is only safe while no forward-only migration has been applied. Re-point the
+compose `image:` line at the old reference and `docker compose up -d` again.
+
+**A node that shares the deployment's central database does NOT.** Measured 2026-12-12 on the
+`runfusion-workhorse` container: its `DATABASE_URL` targets `192.168.12.5:54321/fusion`, which is the same
+PostgreSQL server the local engine and the `local-2` bridge use — so it owns no database of its own, it
+operates on the tasks of the shared registry. For such a node the first boot applies its pending migrations
+to the schema **every other node also reads**, and re-pointing the compose `image:` line at the old
+reference restores the old code against a schema the old code may not understand. **The image rollback is
+then not a rollback of the upgrade**: it moves one node, and leaves the schema change in place for all of
+them. Treat that as the case it is — an upgrade of a shared-database node is a deployment-wide event, its
+rollback needs a schema decision as well as an image decision, and the previous image kept on the box is
+rollback material for the code only.
+
+The distinction is not cosmetic. A doc that asserts the isolated-database sentence for a shared-database
+topology tells the next operator that a safe rollback path exists when it does not, which is how a
+single-node image swap turns into a deployment-wide schema incident nobody planned for.
