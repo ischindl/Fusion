@@ -2784,6 +2784,7 @@ export {
   formatAgentTextCodePoint,
   AgentTextCharsetError,
   AGENT_TEXT_REJECTION_MAX_ENUMERATED,
+  AGENT_TEXT_GUARANTEED_SLOVAK_ROSTER,
   type AgentTextDisallowedChar,
 } from "./agent-text-charset.js";
 export {

@@ -35,6 +35,12 @@ documented as U+XXXX escapes only), so the validator scans its own home.
 Membership: appended to root pretest, pretest:full, and the blocking test:gate:static chain, so
 every pnpm test entrypoint, verify:fast, and the CI Gate fail on a violation with path, line,
 and code point. See docs/testing.md.
+
+FNXC:AgentTextCharsetAgreement 2026-12-12-14:40 (RUFU-1020): the agent-text guard in
+packages/core/src/agent-text-charset.ts now decides by the SAME letter class (RUFU-1020 Route A
+aligned it here, not the other way round), and both test files carry one duplicated agreement
+probe corpus pinning the pair. This comment is documentation only: the detection lines below
+are the shared reference and must stay byte-intact.
 */
 
 import { readFileSync } from "node:fs";

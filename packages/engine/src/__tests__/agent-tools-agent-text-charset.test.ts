@@ -70,6 +70,17 @@ appeasing the fake.
 */
 /** A printable-ASCII-only acceptance fixture: no diacritics, no em dash, no arrow, no tab. */
 const PLAIN_ASCII = "Agent creates a process on the card and logs what it verified.";
+/*
+FNXC:AgentTextCharsetAgreement 2026-12-12-14:55 (RUFU-1020):
+The punctuated fixture carries the glyph classes the old enumerated roster warned about and Route A now
+accepts (em dash, arrow, typographic quotes, math signs, emoji), built as `\uXXXX` escapes per this file's
+convention. It is the negative control for the widening: a representative refusing surface must accept it
+unchanged, and the same string with ONE Han letter inserted must still be refused — so a green run proves
+the guard widened on punctuation and did not surrender on the incident class.
+*/
+const PUNCTUATED = "Spr\u00E1va \u2014 pred \u2192 po, \u201Euvodzovky\u201C, 3 \u00D7 4 \u2264 5, hotovo \u{1F44D}";
+/** The punctuated fixture plus one Han letter — the widening must not bleed into the refused class. */
+const PUNCTUATED_PLUS_HAN = `${PUNCTUATED} \u521B`;
 
 /**
  * The acceptance matrix: one surface, both alphabets, identical expected outcome. The trailing two members
@@ -79,6 +90,8 @@ const PLAIN_ASCII = "Agent creates a process on the card and logs what it verifi
 const PAYLOADS = [
   ["plain ASCII", PLAIN_ASCII, "Report", "Findings"],
   ["full Slovak diacritics", CLEAN, "Správa", "Nález"],
+  // RUFU-1020: the punctuation class the old roster warned about must now pass every positive leg too.
+  ["punctuated glyphs (RUFU-1020)", PUNCTUATED, "Správa s \u2014", "Nález \u2192"],
 ] as const;
 
 function text(result: { content?: Array<{ type: string; text?: string }> }): string {
@@ -782,6 +795,136 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
     }
   });
 
+  /*
+  FNXC:AgentTextCharsetAgreement 2026-12-12-15:00 (RUFU-1020):
+  The widening is only half a change: a guard that accepts punctuation must still refuse the incident
+  class, and the refusal sentence must keep its shape (offenders as U+XXXX with indices, total count,
+  never the raw glyph). Four representative refusing surfaces are driven through their real `execute`
+  with the punctuated-plus-Han fixture; the remaining surfaces inherit the same predicate and are
+  already pinned by their own refusal cases above.
+  */
+  describe("RUFU-1020 widening: punctuation accepted, Han still refused on representative surfaces", () => {
+    it("fn_send_message accepts the punctuated content and refuses it with one Han letter inserted", async () => {
+      const { messageStore, sendMessage } = (() => {
+        const sendMessage = vi.fn(async () => ({ id: "msg-1" }));
+        return { messageStore: { getMessage: vi.fn(async () => null), sendMessage }, sendMessage };
+      })();
+      const tool = createSendMessageTool(messageStore as never, "agent-a", {} as never);
+
+      const accepted = await tool.execute("c", { to_id: "agent-b", content: PUNCTUATED, type: "agent-to-agent" } as never);
+      expectNoCharsetRefusal(accepted);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      const refused = await tool.execute("c", { to_id: "agent-b", content: PUNCTUATED_PLUS_HAN, type: "agent-to-agent" } as never);
+      expectCharsetRefusal(refused, ["U+521B"]);
+      expect(text(refused)).toContain("contains 1 disallowed code point(s): U+521B (index");
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it("fn_memory_append accepts the punctuated prose and refuses it with one Han letter inserted", async () => {
+      const root = await mkdtemp(join(tmpdir(), "rufu1020-memory-"));
+      const tool = createMemoryAppendTool(root, undefined, undefined);
+
+      const accepted = await tool.execute("c", { scope: "project", layer: "long-term", content: PUNCTUATED } as never);
+      expectNoCharsetRefusal(accepted);
+      const written = await readFile(join(root, ".fusion", "memory", "MEMORY.md"), "utf-8");
+      expect(written).toContain(PUNCTUATED);
+
+      const refused = await tool.execute("c", { scope: "project", layer: "long-term", content: PUNCTUATED_PLUS_HAN } as never);
+      expectCharsetRefusal(refused, ["U+521B"]);
+      expect(text(refused)).toContain("contains 1 disallowed code point(s): U+521B (index");
+    });
+
+    it("fn_task_done accepts the punctuated summary and refuses it with one Han letter inserted", async () => {
+      const buildTool = () => {
+        const task = {
+          id: TASK_ID,
+          column: "in-progress",
+          steps: [{ name: "Implement", status: "done" }],
+        } as Task;
+        const store = {
+          getTask: vi.fn(async () => task),
+          getSettings: vi.fn(async () => ({})),
+          updateTask: vi.fn(async (_id: string, patch: Partial<Task>) => Object.assign(task, patch)),
+          moveTask: vi.fn(async () => ({})),
+          logEntry: vi.fn(async () => {}),
+        } as unknown as TaskStore;
+        const deps = {
+          store,
+          getRunContextFor: () => undefined,
+          persistTokenUsage: vi.fn(),
+          markGraphExecuteSelfRequeued: vi.fn(),
+          deleteActiveSession: vi.fn(),
+          clearTokenUsageBaseline: vi.fn(),
+          workflowLifecycleMovesInFlight: new Set<string>(),
+          getTaskCompletionBlocker: async () => undefined,
+          evaluateTaskVerdictProviders: async () => ({ ok: true as const }),
+          verifyWorktreeInvariants: async () => ({ ok: true as const }),
+          evaluateTaskDoneScopeLeak: async () => ({ blocked: false as const }),
+          scheduleCompletedTaskWatchdog: vi.fn(),
+          finalizeAcceptedNoOpCompletion: vi.fn(),
+        };
+        const onDone = vi.fn();
+        const tool = createTaskDoneTool(deps as never, TASK_ID, "/repo/.worktrees/x", "", new Map(), onDone);
+        return { tool, onDone };
+      };
+
+      const accepted = buildTool();
+      const acceptedResult = await accepted.tool.execute("c", { summary: PUNCTUATED } as never);
+      expect(text(acceptedResult)).not.toContain("disallowed code point");
+
+      const refused = buildTool();
+      const refusedResult = await refused.tool.execute("c", { summary: PUNCTUATED_PLUS_HAN } as never);
+      expectCharsetRefusal(refusedResult, ["U+521B"]);
+      expect(text(refusedResult)).toContain("contains 1 disallowed code point(s): U+521B (index");
+      expect(refused.onDone).not.toHaveBeenCalled();
+    });
+
+    it("fn_task_update (executor copy) accepts the punctuated title and refuses it with one Han letter inserted", async () => {
+      const fixture = (() => ({
+        id: TASK_ID,
+        title: "Guard agent text",
+        description: "Refuse foreign-script code points.",
+        priority: "normal",
+        column: "in-progress",
+        currentStep: 1,
+        steps: [{ name: "Preflight", status: "done" }, { name: "Implement", status: "in-progress" }],
+        dependencies: [],
+        log: [],
+        createdAt: "2026-09-26T00:00:00.000Z",
+        updatedAt: "2026-09-26T00:00:00.000Z",
+      }))() as Task;
+      const updateTask = vi.fn(async () => fixture);
+      const fake = {
+        isBackendMode: () => false,
+        updateTask,
+        updateStep: vi.fn(async () => fixture),
+        getTask: vi.fn(async () => fixture),
+        getSettings: vi.fn(async () => ({ autoSummarizeTitles: false })),
+        updateTaskCustomFields: vi.fn(async () => ({ ok: true })),
+      } as unknown as TaskStore;
+
+      const accepted = await createExecutorTaskUpdateTool(
+        { store: fake, resolveTaskCustomFieldDefs: async () => undefined, loopRecoveryState: new Map() } as never,
+        TASK_ID,
+        new Map(),
+        { current: null } as never,
+      ).execute("c", { title: PUNCTUATED } as never);
+      expectNoCharsetRefusal(accepted);
+      expect(updateTask).toHaveBeenCalledTimes(1);
+
+      const refused = await createExecutorTaskUpdateTool(
+        { store: fake, resolveTaskCustomFieldDefs: async () => undefined, loopRecoveryState: new Map() } as never,
+        TASK_ID,
+        new Map(),
+        { current: null } as never,
+      ).execute("c", { title: PUNCTUATED_PLUS_HAN } as never);
+      expectCharsetRefusal(refused, ["U+521B"]);
+      expect(text(refused)).toContain("contains 1 disallowed code point(s): U+521B (index");
+      expect(updateTask).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("fn_task_prompt_write — saves with warning instead of refusing", () => {
     function promptStore(prompt: string) {
       const recordRunAuditEvent = vi.fn(async () => {});
@@ -867,6 +1010,59 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       expect(event.runId).toContain(TASK_ID);
       expect(event.runId).not.toBe(TASK_ID);
       expect(event.agentId).toBe("agent");
+    });
+
+    /*
+    FNXC:AgentTextCharsetAgreement 2026-12-12-15:05 (RUFU-1020):
+    The card's symptom pair. The product's own plan contract (AGENTS.md line 84 and both planning prompts)
+    mandates the heading "Before U+2192 After Transformation", so every plan write used to answer with a
+    charset WARNING and a task:agent-text-charset-warned audit row for content the product requires — 90
+    percent of the guard's dead-letter output. After the Route A widening the mandated heading publishes
+    silently; the same heading with one Han letter inserted still warns and still records exactly one row
+    with the unchanged metadata shape. The arrow is built at runtime from its escape, never as a raw glyph.
+    */
+    const MANDATED_HEADING = "## Before \u2192 After Transformation";
+
+    it("publishes the mandated arrow heading with an em dash and no warning or audit row", async () => {
+      const mandatedPlan = `# Plan\n\n${MANDATED_HEADING}\n\nThe body \u2014 explains the shift between the two states.\n`;
+      const { store, updateTask, recordRunAuditEvent } = promptStore(mandatedPlan);
+      const result = await createTaskPromptWriteTool(store, TASK_ID).execute("c", { content: mandatedPlan } as never);
+
+      expect(updateTask).toHaveBeenCalledTimes(1);
+      // Byte-identical success line: no WARNING, no charsetWarning detail, zero audit rows.
+      expect(text(result)).toBe(`Updated PROMPT.md for ${TASK_ID}.`);
+      expect(text(result)).not.toContain("WARNING");
+      expect((result.details as Record<string, unknown> | undefined)?.charsetWarning).toBeUndefined();
+      expect(recordRunAuditEvent).not.toHaveBeenCalled();
+    });
+
+    it("still warns and records exactly one audit row when the same heading carries one Han letter", async () => {
+      const contaminatedPlan = `# Plan\n\n## Before \u2192 \u521B After Transformation\n\nThe body explains the shift.\n`;
+      const { store, updateTask, recordRunAuditEvent } = promptStore(contaminatedPlan);
+      const result = await createTaskPromptWriteTool(store, TASK_ID).execute("c", { content: contaminatedPlan } as never);
+
+      expect(updateTask).toHaveBeenCalledTimes(1);
+      expect(text(result)).toContain("WARNING");
+      // The save-with-warning lane keeps its literal sentence; only the code points reaching it narrowed.
+      expect(text(result)).toContain("Saved with disallowed code points");
+      expect(text(result)).toContain("U+521B");
+      expect((result.details as Record<string, unknown> | undefined)?.charsetWarning).toBe(true);
+
+      expect(recordRunAuditEvent).toHaveBeenCalledTimes(1);
+      const event = recordRunAuditEvent.mock.calls[0][0] as {
+        mutationType: string;
+        target: string;
+        metadata: Record<string, unknown>;
+      };
+      expect(event.mutationType).toBe("task:agent-text-charset-warned");
+      expect(event.target).toBe(`task:${TASK_ID}`);
+      expect(event.metadata).toEqual({
+        source: "fn_task_prompt_write",
+        field: "content",
+        disallowedCodePointCount: 1,
+        disallowedCodePoints: ["U+521B"],
+        persisted: true,
+      });
     });
 
     /*

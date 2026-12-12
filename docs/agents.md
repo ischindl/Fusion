@@ -78,15 +78,15 @@ For the user-facing gallery and notification UX, see [Artifacts View](./dashboar
 
 ### Agent-authored text character set
 
-A model can substitute a look-alike glyph from another alphabet into the middle of a word and leave the rest of the word intact, and the operator then reads a half-replaced word on the card. Measured on 2026-09-22..24, seven cards and one shared-memory line carried Han or Cyrillic code points inside Slovak words, across two lanes and two agents, and because project memory is loaded into every agent prompt, the damage re-entered later sessions. Fusion therefore validates agent-authored text against an **explicitly enumerated allowlist** before it can be stored or delivered (`packages/core/src/agent-text-charset.ts`).
+A model can substitute a look-alike glyph from another alphabet into the middle of a word and leave the rest of the word intact, and the operator then reads a half-replaced word on the card. Measured on 2026-09-22..24, seven cards and one shared-memory line carried Han or Cyrillic code points inside Slovak words, across two lanes and two agents, and because project memory is loaded into every agent prompt, the damage re-entered later sessions. Fusion therefore validates agent-authored text before it can be stored or delivered (`packages/core/src/agent-text-charset.ts`).
 
-The allowed set is an enumeration, not a deny-list, so legitimate diacritics cannot be erased by the fix:
+The allowed set is an **inclusion test over Unicode script properties**, deliberately the same three-clause rule the repository's tracked-text gate (`scripts/check-nonlatin-tracked-text.mjs`, the enforcement of the AGENTS.md rule "Tracked Text Carries No Letter Outside The Latin Script") uses, so the two character gates can never disagree about which code points are legitimate (RUFU-1020): text is allowed when
 
-- printable ASCII (`U+0020`-`U+007E`)
-- the newline pair (`U+000A`, `U+000D`) — LF and CRLF both pass
-- the Slovak diacritic letters, lowercase `áäčďéíĺľňóôŕšťúýž` and uppercase `ÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ`
+- it is printable ASCII (`U+0020`-`U+007E`) or the newline pair (`U+000A`, `U+000D`) — LF and CRLF both pass
+- the character is a Latin-script letter with any diacritic (`Script_Extensions=Latin`) — the Slovak diacritic letters `áäčďéíĺľňóôŕšťúýž` / `ÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ` remain a guaranteed subset, and non-Slovak Latin letters such as Czech `U+011B` or Polish `U+0105` are accepted (AGENTS.md classifies them as legitimate, and a Latin letter cannot be the mid-word code-switch the guard was built for)
+- the character is `Script=Common` and not a control character — script-less dashes, arrows, typographic quotes, ellipses, math symbols, check marks, and emoji
 
-Everything else is refused by contract, including characters that render fine — Tab (`U+0009`), em dash (`U+2014`), typographic quotes, emoji, CJK, Cyrillic. Prose that must survive a non-ASCII character writes it as `U+XXXX` notation instead.
+Everything else is refused by contract: every true letter whose script is neither Latin nor Common (Han, Hiragana, Katakana, Hangul, Cyrillic, Greek, Hebrew, Arabic, Thai, Devanagari, …), plus Tab (`U+0009`) and every other control character except newline — a deliberate local hygiene extra with no cross-gate counterpart, because operator-visible prose is single-run text and a stray tab is a paste artifact. Prose that must survive a non-ASCII letter writes it as `U+XXXX` notation instead.
 
 **Guarded surfaces** (agent tool parameters only, checked before the first store or file write):
 
@@ -100,7 +100,7 @@ Everything else is refused by contract, including characters that render fine �
 **Rejection contract.** A refusing surface answers a tool result, never an exception, so the agent's session survives and can rewrite and retry. The sentence names each offender as `U+XXXX` with its index — never the raw glyph, which would put the contamination back in front of the operator who has to read the refusal — enumerates at most 12 distinct code points, and always reports the total count:
 
 ```text
-ERROR: Agent text rejected: field "description" contains 2 disallowed code point(s): U+521B (index 11), U+5EFA (index 12). Allowed: printable ASCII, newline, and Slovak diacritics (lowercase and uppercase). Rewrite with allowed characters and retry. Nothing was persisted.
+ERROR: Agent text rejected: field "description" contains 2 disallowed code point(s): U+521B (index 11), U+5EFA (index 12). Allowed: printable ASCII, the newline pair, any Latin-script letter with any diacritic, and script-less characters such as dashes, arrows, typographic quotes, ellipses, math symbols, and emoji (Tab and other control characters except newline stay rejected). Rewrite with allowed characters and retry. Nothing was persisted.
 ```
 
 **The plan lane saves instead of refusing.** `fn_task_prompt_write` persists the content, appends a `WARNING` naming the code points to its success text, and records one bounded `task:agent-text-charset-warned` run-audit row whose metadata is code points and counts only (`source`, `field`, `disallowedCodePointCount`, `disallowedCodePoints` capped at 20, `persisted`). Refusing a `PROMPT.md` write would dead-lock a card whose stored description already contains a rejected character, because the plan contract requires `## Original Description` to be copied verbatim — a guard that breaks the card lifecycle is the worse defect.

@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  AGENT_TEXT_GUARANTEED_SLOVAK_ROSTER,
   AGENT_TEXT_REJECTION_MAX_ENUMERATED,
   AgentTextCharsetError,
   assertAgentTextAllowed,
   describeAgentTextAllowlist,
   findDisallowedAgentTextChars,
+  formatAgentTextCodePoint,
   formatAgentTextRejection,
   isAgentTextAllowed,
 } from "../index.js";
 import {
+  AGENT_TEXT_GUARANTEED_SLOVAK_ROSTER as AgentTextGuaranteedSlovakRosterGate,
   AgentTextCharsetError as AgentTextCharsetErrorGate,
   assertAgentTextAllowed as assertAgentTextAllowedGate,
   describeAgentTextAllowlist as describeAgentTextAllowlistGate,
@@ -42,10 +45,10 @@ describe("agent text charset allowlist", () => {
   });
 
   it("accepts a Slovak sentence carrying every allowed diacritic letter, lower and upper", () => {
-    // Built from the two allowlist literals themselves, so a letter dropped from the allowlist fails here
-    // rather than silently narrowing what agents may write (operator requirement 2).
-    const lower = "áäčďéíĺľňóôŕšťúýž";
-    const upper = "ÁÄČĎÉÍĹĽŇÓÔŔŠŤÚÝŽ";
+    // Rebuilt from the exported guaranteed-subset roster constant (RUFU-1020), so a letter dropped from
+    // the source of truth fails here rather than silently narrowing what agents may write (operator
+    // requirement 2: the widening must never be a narrowing of Slovak prose).
+    const { lower, upper } = AGENT_TEXT_GUARANTEED_SLOVAK_ROSTER;
     for (const ch of lower) expect(isAgentTextAllowed(`písmeno ${ch}`)).toBe(true);
     for (const ch of upper) expect(isAgentTextAllowed(`${ch} na zaciatku`)).toBe(true);
 
@@ -70,22 +73,25 @@ describe("agent text charset allowlist", () => {
   });
 
   it("rejects the remaining code points named in the incident evidence", () => {
-    expect(findDisallowedAgentTextChars("z\u0105kaz")).toEqual([{ index: 1, codePoint: "U+0105" }]);
-    // The two code points measured on the shared-memory line that feeds every agent prompt.
+    // The two code points measured on the shared-memory line that feeds every agent prompt. Polish U+0105
+    // used to sit here as a refusal; RUFU-1020 (Route A) accepts it as a Latin-script letter, exactly as
+    // AGENTS.md's tracked-text rule always did.
+    expect(isAgentTextAllowed("z\u0105kaz")).toBe(true);
     expect(findDisallowedAgentTextChars("stopa \u8DDF\u8FDB").map((f) => f.codePoint))
       .toEqual(["U+8DDF", "U+8FDB"]);
   });
 
-  it("rejects emoji, em dash, and tab even though they render fine", () => {
-    // Rejected by contract, not by accident: the allowlist has no slot for them.
-    expect(findDisallowedAgentTextChars("hotovo \u{1F44D}")).toEqual([
-      { index: 7, codePoint: "U+1F44D" },
-    ]);
-    expect(findDisallowedAgentTextChars("lomivena \u2014 ciarka")).toEqual([
-      { index: 9, codePoint: "U+2014" },
-    ]);
+  it("accepts em dash and emoji while still refusing tab and control characters", () => {
+    // RUFU-1020 (Route A): em dash, typographic quotes, and emoji are Script=Common and AGENTS.md blesses
+    // them; the warning noise they produced was 90 percent of the guard's output. Tab stays a deliberate
+    // local hygiene extra with no cross-gate counterpart: a paste artifact, not content.
+    expect(findDisallowedAgentTextChars("lomivena \u2014 ciarka")).toEqual([]);
+    expect(findDisallowedAgentTextChars("hotovo \u{1F44D}")).toEqual([]);
     expect(findDisallowedAgentTextChars("tab\u0009marker")).toEqual([
       { index: 3, codePoint: "U+0009" },
+    ]);
+    expect(findDisallowedAgentTextChars("nul\u0000")).toEqual([
+      { index: 3, codePoint: "U+0000" },
     ]);
   });
 
@@ -98,10 +104,12 @@ describe("agent text charset allowlist", () => {
   });
 
   it("keeps UTF-16 indices aligned across a surrogate pair", () => {
-    // A BMP offender AFTER a pair must report the UTF-16 index, which is what `indexOf` returns.
-    const findings = findDisallowedAgentTextChars("\u{1F44D}\u521B");
+    // A BMP offender AFTER a surrogate pair must report the UTF-16 index, which is what `indexOf`
+    // returns. The prefix is a plane-2 Han ideograph (still refused), not an emoji: RUFU-1020 made
+    // emoji allowed, and an allowed prefix would no longer exercise the alignment of a refusal.
+    const findings = findDisallowedAgentTextChars("\u{20000}\u521B");
     expect(findings).toEqual([
-      { index: 0, codePoint: "U+1F44D" },
+      { index: 0, codePoint: "U+20000" },
       { index: 2, codePoint: "U+521B" },
     ]);
   });
@@ -162,7 +170,83 @@ describe("agent text charset allowlist", () => {
     expect(assertAgentTextAllowedGate).toBe(assertAgentTextAllowed);
     expect(describeAgentTextAllowlistGate).toBe(describeAgentTextAllowlist);
     expect(AgentTextCharsetErrorGate).toBe(AgentTextCharsetError);
+    expect(AgentTextGuaranteedSlovakRosterGate).toBe(AGENT_TEXT_GUARANTEED_SLOVAK_ROSTER);
     expect(findDisallowedAgentTextCharsGate(incidentDescription).length).toBe(2);
     expect(describeAgentTextAllowlistGate()).toBe(describeAgentTextAllowlist());
+  });
+});
+
+/*
+FNXC:AgentTextCharsetAgreement 2026-12-12-14:30 (RUFU-1020):
+The probe table below is DELIBERATELY DUPLICATED in scripts/__tests__/check-nonlatin-tracked-text.test.mjs
+instead of imported: a `scripts/*.mjs` test cannot import @fusion/core TypeScript, and `pretest` must run
+before any build produces the artifact. Do not "fix" the duplication into a broken import. Both copies
+assert the same verdicts, so drift between the two gates fails a build on one side or the other.
+
+Every offender is a `\uXXXX` escape, never a raw glyph: this file is itself scanned by the tracked-text
+gate, whose self-clean rule is escapes only.
+
+`agent` is the expected agent-text verdict; `tracked` is the expected tracked-text verdict. The two may
+differ for exactly ONE class: control characters (Tab), which the agent-text guard refuses as a deliberate
+local hygiene extra with no cross-gate counterpart. Every other row must agree on both sides.
+*/
+const AGREEMENT_PROBES: ReadonlyArray<{
+  codePoint: number;
+  label: string;
+  agent: "allowed" | "refused";
+  tracked: "allowed" | "refused";
+}> = [
+  // Clause 1 adjacency + guaranteed-subset corpus: Slovak, then the non-Slovak Latin letters Route A accepts.
+  { codePoint: 0x00e1, label: "Slovak a-acute", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x017d, label: "Slovak Z-caron", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x011b, label: "Czech e-caron", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x0105, label: "Polish a-ogonek", agent: "allowed", tracked: "allowed" },
+  // Script=Common, non-control: every glyph class the old roster warned about and AGENTS.md blesses.
+  { codePoint: 0x2014, label: "em dash", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x2013, label: "en dash", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x201c, label: "left double quote", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x201e, label: "double low-9 quote", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x2026, label: "ellipsis", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x2192, label: "rightwards arrow (mandated PROMPT.md heading)", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x00d7, label: "multiplication sign", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x2264, label: "less-than or equal", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x00a9, label: "copyright sign", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x2713, label: "check mark", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x00bd, label: "vulgar one half", agent: "allowed", tracked: "allowed" },
+  { codePoint: 0x1f44d, label: "thumbs-up emoji", agent: "allowed", tracked: "allowed" },
+  // The one deliberate divergence: a control character the agent-text guard refuses with no cross-gate counterpart.
+  { codePoint: 0x0009, label: "tab (control char, local hygiene extra)", agent: "refused", tracked: "allowed" },
+  // The still-refused letter class: one letter each from the scripts the guard exists to catch.
+  { codePoint: 0x4e0d, label: "Han", agent: "refused", tracked: "refused" },
+  { codePoint: 0x3042, label: "Hiragana", agent: "refused", tracked: "refused" },
+  { codePoint: 0x30a2, label: "Katakana", agent: "refused", tracked: "refused" },
+  { codePoint: 0xd55c, label: "Hangul", agent: "refused", tracked: "refused" },
+  { codePoint: 0x043d, label: "Cyrillic", agent: "refused", tracked: "refused" },
+  { codePoint: 0x03a3, label: "Greek", agent: "refused", tracked: "refused" },
+  { codePoint: 0x05d0, label: "Hebrew", agent: "refused", tracked: "refused" },
+  { codePoint: 0x0627, label: "Arabic", agent: "refused", tracked: "refused" },
+  { codePoint: 0x0905, label: "Devanagari", agent: "refused", tracked: "refused" },
+];
+
+describe("agent text charset agreement corpus (RUFU-1020, agent-text side)", () => {
+  it("every probe gets its expected agent-text verdict", () => {
+    for (const probe of AGREEMENT_PROBES) {
+      const text = `pred ${String.fromCodePoint(probe.codePoint)} po`;
+      if (probe.agent === "allowed") {
+        expect(isAgentTextAllowed(text), `${probe.label} must be allowed`).toBe(true);
+      } else {
+        const findings = findDisallowedAgentTextChars(text);
+        expect(findings.map((f) => f.codePoint), `${probe.label} must be refused`).toContain(
+          formatAgentTextCodePoint(probe.codePoint),
+        );
+      }
+    }
+  });
+
+  it("the two gates agree on every probe except the documented control-character extra", () => {
+    for (const probe of AGREEMENT_PROBES) {
+      if (probe.codePoint === 0x0009) continue; // the one divergence, named in the table comment above
+      expect(probe.agent, probe.label).toBe(probe.tracked);
+    }
   });
 });

@@ -198,4 +198,65 @@ describe("check-nonlatin-tracked-text", () => {
     assert.deepEqual(violations.map((v) => `${v.filePath}:${v.lineNumber}`), []);
     assert.equal(isAllowlisted("scripts/check-nonlatin-tracked-text.mjs"), null, "the validator must not need its own exemption");
   });
+
+  /*
+  FNXC:AgentTextCharsetAgreement 2026-12-12-14:35 (RUFU-1020):
+  The probe table below is DELIBERATELY DUPLICATED from
+  packages/core/src/__tests__/agent-text-charset.test.mjs instead of imported: a `scripts/*.mjs` test
+  cannot import @fusion/core TypeScript, and `pretest` must run before any build produces the artifact.
+  Do not "fix" the duplication into a broken import. Both copies assert the same verdicts over the same
+  code points, so drift between the two character gates fails a build on one side or the other.
+
+  Every offender is a `\u` escape (or String.fromCodePoint of an escape), never a raw glyph: this file
+  is itself scanned by the validator, whose self-clean rule is escapes only.
+
+  `tracked` is the expected verdict of THIS gate (scanPaths over an in-memory tree). The sibling
+  agent-text guard may diverge on exactly one class: control characters (Tab), which it refuses as a
+  deliberate local hygiene extra with no cross-gate counterpart. Every other row must agree.
+  */
+  const AGREEMENT_PROBES = [
+    { codePoint: 0x00e1, label: "Slovak a-acute", tracked: "allowed" },
+    { codePoint: 0x017d, label: "Slovak Z-caron", tracked: "allowed" },
+    { codePoint: 0x011b, label: "Czech e-caron", tracked: "allowed" },
+    { codePoint: 0x0105, label: "Polish a-ogonek", tracked: "allowed" },
+    { codePoint: 0x2014, label: "em dash", tracked: "allowed" },
+    { codePoint: 0x2013, label: "en dash", tracked: "allowed" },
+    { codePoint: 0x201c, label: "left double quote", tracked: "allowed" },
+    { codePoint: 0x201e, label: "double low-9 quote", tracked: "allowed" },
+    { codePoint: 0x2026, label: "ellipsis", tracked: "allowed" },
+    { codePoint: 0x2192, label: "rightwards arrow (mandated PROMPT.md heading)", tracked: "allowed" },
+    { codePoint: 0x00d7, label: "multiplication sign", tracked: "allowed" },
+    { codePoint: 0x2264, label: "less-than or equal", tracked: "allowed" },
+    { codePoint: 0x00a9, label: "copyright sign", tracked: "allowed" },
+    { codePoint: 0x2713, label: "check mark", tracked: "allowed" },
+    { codePoint: 0x00bd, label: "vulgar one half", tracked: "allowed" },
+    { codePoint: 0x1f44d, label: "thumbs-up emoji", tracked: "allowed" },
+    { codePoint: 0x0009, label: "tab (control char, agent-text local extra only)", tracked: "allowed" },
+    { codePoint: 0x4e0d, label: "Han", tracked: "refused" },
+    { codePoint: 0x3042, label: "Hiragana", tracked: "refused" },
+    { codePoint: 0x30a2, label: "Katakana", tracked: "refused" },
+    { codePoint: 0xd55c, label: "Hangul", tracked: "refused" },
+    { codePoint: 0x043d, label: "Cyrillic", tracked: "refused" },
+    { codePoint: 0x03a3, label: "Greek", tracked: "refused" },
+    { codePoint: 0x05d0, label: "Hebrew", tracked: "refused" },
+    { codePoint: 0x0627, label: "Arabic", tracked: "refused" },
+    { codePoint: 0x0905, label: "Devanagari", tracked: "refused" },
+  ];
+
+  it("agreement corpus: this gate refuses exactly the non-Latin letter class over the shared probes", () => {
+    // One in-memory file per probe, one line each: no disk, no git, no child process.
+    for (const probe of AGREEMENT_PROBES) {
+      const letter = String.fromCodePoint(probe.codePoint);
+      const violations = scan(planted(`const label = 'pred${letter}po';`));
+      if (probe.tracked === "allowed") {
+        assert.deepEqual(violations, [], `${probe.label} must not be flagged by this gate`);
+      } else {
+        assert.equal(violations.length, 1, `${probe.label} must be flagged by this gate`);
+        assert.deepEqual(
+          violations[0].hits.map((hit) => hit.codePointLabel),
+          [`U+${probe.codePoint.toString(16).toUpperCase().padStart(4, "0")}`],
+        );
+      }
+    }
+  });
 });
