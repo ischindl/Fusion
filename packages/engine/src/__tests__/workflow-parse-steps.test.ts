@@ -331,7 +331,9 @@ describe("parse-steps node handler (U12, KTD-12)", () => {
 
     expect(result.outcome).toBe("failure");
     expect(result.context["node:parse:value"]).toBe("missing-implementation-steps");
-    expect(written).toEqual([[]]);
+    // RUFU-1018: the refusal now decides before the replacement, so the refused plan commits NO
+    // ledger write; this case used to assert the destructive `expect(written).toEqual([[]])`.
+    expect(written).toHaveLength(0);
     expect(audits).toContainEqual(expect.objectContaining({ reason: "missing-implementation-steps" }));
   });
 

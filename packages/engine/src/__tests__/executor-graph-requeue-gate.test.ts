@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { TaskDetail } from "@fusion/core";
+import type { TaskDetail, TaskStep } from "@fusion/core";
 import { BUILTIN_STEPWISE_CODING_WORKFLOW_IR } from "@fusion/core";
 import "./executor-test-helpers.js";
 import { TaskExecutor } from "../executor.js";
@@ -144,12 +144,20 @@ describe("executor graph execute self-requeue gate", () => {
   holds the opposite direction: an unreadable artifact is infrastructure and must keep taking the ladder.
   */
 
-  /** Runs the shipped coding IR through the real parse node and returns the result shape the executor acts on. */
-  async function runRealParseNode(live: TaskDetail, readArtifact: () => Promise<string>) {
+  /**
+   * Runs the shipped coding IR through the real parse node and returns the result shape the executor
+   * acts on. `writeSteps` records every committed ledger write by default, so a case can prove the
+   * parse node replaced (or refused to replace) the step list (RUFU-1018).
+   */
+  async function runRealParseNode(
+    live: TaskDetail,
+    readArtifact: () => Promise<string>,
+    writeSteps: (steps: TaskStep[]) => Promise<void> = async () => {},
+  ) {
     const graph = new WorkflowGraphExecutor({
       seams: createNoopLegacySeams(),
       getTaskSteps: () => [],
-      parseStepsDeps: { readArtifact, writeSteps: async () => {} },
+      parseStepsDeps: { readArtifact, writeSteps },
       runCustomNode: async () => ({ outcome: "success" as const }),
     });
     const result = await graph.run(
@@ -284,6 +292,56 @@ describe("executor graph execute self-requeue gate", () => {
       undefined,
     );
     expect(store.moveTask).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:ParseRefusalLedgerPreservation 2026-12-12-19:44 (RUFU-1018):
+  Cross-seam proof for the shipped defect: the real parse node of the shipped stepwise IR answers
+  `missing-implementation-steps` for a zero-step plan, and the REAL failure handler then runs.
+  Neither seam may touch the card's step ledger — the parse node must not replace it before
+  refusing (the defect this card fixes), and the handler must never write a `steps` key, which is
+  the measured form of its "no step progress was cleared" contract. The ledger is all-`pending`
+  deliberately: a card whose ledger carries `done`/`in-progress` progress is placed at the foreach
+  consumer by RUFU-300's `ledger-progress` refinement BEFORE this node runs, so a progress-bearing
+  fixture here would measure the placement guard, not the parse refusal. The invariant under test —
+  a refusal replaces nothing — is stated on the rows the run started from.
+  */
+  it("a real zero-step plan refusal replaces no ledger rows across parse node and failure handler", async () => {
+    resetExecutorMocks();
+    const store = createMockStore();
+    const live = task({
+      id: "FN-PARSE-ZERO-STEP-LEDGER",
+      worktree: "/tmp/fusion-parse-zero-step-ledger",
+      steps: [
+        { name: "Preflight", status: "pending" },
+        { name: "Implement", status: "pending" },
+        { name: "Testing & Verification", status: "pending" },
+      ],
+    });
+    store.getTask.mockResolvedValue(live);
+    const executor = new TaskExecutor(store, "/tmp/test");
+
+    const committed: TaskStep[][] = [];
+    const result = await runRealParseNode(
+      live,
+      async () => "prose published without any step headings",
+      async (steps) => { committed.push(steps); },
+    );
+    // The run entered the parse node (no ledger progress → no foreach redirection) and it refused.
+    expect(result.context?.["node:parse:value"]).toBe("missing-implementation-steps");
+    // The parse node refused: it committed no replacement of the ledger.
+    expect(committed).toEqual([]);
+
+    await (executor as any).handleGraphFailure(live, result);
+
+    // The failure handler also never writes the `steps` key: no update patch carries it.
+    const stepsWrites = store.updateTask.mock.calls.filter(([, patch]) => patch && "steps" in (patch as object));
+    expect(stepsWrites).toEqual([]);
+    // And the refusal returns before the generic ladder, so no fenced atomic write runs at all
+    // (updateTaskAtomic's second argument is a reducer, so its absence is the honest assertion).
+    expect(store.updateTaskAtomic).not.toHaveBeenCalled();
+    // The ledger the run started from still carries its rows: the refusal stripped nothing.
+    expect(live.steps.map((s) => s.name)).toEqual(["Preflight", "Implement", "Testing & Verification"]);
   });
 
   it("keeps in-review graph failures in review without a REVISE handoff", async () => {

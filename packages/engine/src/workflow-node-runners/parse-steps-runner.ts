@@ -54,6 +54,18 @@ export class ParseStepsNodeRunner implements WorkflowNodeRunner {
      * FNXC:ReviewGatedRemediation 2026-08-23-05:06:
      * writeSteps replaces the whole list. Preserve live appended remediation before every parser,
      * artifact, or empty-list path so re-entry cannot wipe pending correction work.
+     *
+     * FNXC:ParseRefusalLedgerPreservation 2026-12-12-19:29 (RUFU-1018):
+     * The shipped invariant this file states for the happy path holds on EVERY path: a refusal
+     * replaces nothing; only a committed outcome writes. `writeSteps` is a whole-list replacement,
+     * so an empty-list write before the `requireStepsUnlessNoCommits` decision (the shipped defect)
+     * left the `missing-implementation-steps` refusal sitting on an already-emptied ledger — the
+     * same shape a freshly created or Reset card has, and the erasure silently removed the
+     * `done`/`in-progress` evidence `hasLedgerProgress` reads for RUFU-300 resume placement.
+     * The zero-step branch therefore decides BEFORE it replaces: the refusal returns with the
+     * ledger exactly as it found it, and the empty-list write lives on the committed `no-steps`
+     * success path only. Routable values and audit reasons are unchanged — the refusal still
+     * refuses.
      */
     const liveTask = this.deps.getLiveTask ? await this.deps.getLiveTask(ctx.task.id) : ctx.task;
     if (liveTask.steps.some(isRemediationStep)) {
@@ -156,6 +168,20 @@ export class ParseStepsNodeRunner implements WorkflowNodeRunner {
     }
 
     if (parsedSteps.length === 0) {
+      /*
+      FNXC:ParseRefusalLedgerPreservation 2026-12-12-19:29 (RUFU-1018):
+      The decision precedes the replacement, so `missing-implementation-steps` returns with the
+      ledger untouched. The no-commits exemption deliberately keeps reading `ctx.task` (the run's
+      own input) and never the live re-read: switching it to `liveTask.noCommitsExpected` would
+      silently widen the guard's input on this card, and that is a separate semantic question.
+      */
+      if (cfg.requireStepsUnlessNoCommits === true && ctx.task.noCommitsExpected !== true) {
+        this.audit(
+          "missing-implementation-steps",
+          `parse-steps node '${node.id}' found no executable steps for task ${ctx.task.id} without explicit no-commits authorization`,
+        );
+        return { outcome: "failure", value: "missing-implementation-steps" };
+      }
       try {
         await this.deps.writeSteps(ctx.task, []);
       } catch (err) {
@@ -165,13 +191,6 @@ export class ParseStepsNodeRunner implements WorkflowNodeRunner {
           `parse-steps node '${node.id}' failed to write empty step list: ${message}`,
         );
         return { outcome: "failure", value: "parse-error" };
-      }
-      if (cfg.requireStepsUnlessNoCommits === true && ctx.task.noCommitsExpected !== true) {
-        this.audit(
-          "missing-implementation-steps",
-          `parse-steps node '${node.id}' found no executable steps for task ${ctx.task.id} without explicit no-commits authorization`,
-        );
-        return { outcome: "failure", value: "missing-implementation-steps" };
       }
       return { outcome: "success", value: "no-steps" };
     }

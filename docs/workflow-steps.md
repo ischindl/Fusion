@@ -528,6 +528,7 @@ The **step-inversion** track makes task *steps* themselves workflow-modelable. T
   `needs-replan` parked in an execution lane is read by nobody -- measured at 8+ minutes unclaimed. `failed` is
   therefore never written for this outcome, and the card does move. A card with `No commits expected: true`, a
   fast-mode card, or a `DUPLICATE:` redirect keeps its own route and still parses to `outcome:no-steps` success.
+- **A refusal writes nothing to the step list (RUFU-1018).** Only committed outcomes replace `Task.steps[]`: the parsed plan, the Fast-mode single synthetic step, or a zero-step plan that commits to `outcome:no-steps`. Every refusal — `outcome:parse-error`, `invalid-plan-dependency:<diagnostic>`, `missing-implementation-steps`, and `pin-mismatch` — returns before the ledger is touched, so a refused plan leaves the card with the step list it already had and an empty ledger still means only that the card is new, Reset, or legitimately declares no steps. The replan lane's `no step progress was cleared` History line for `outcome:missing-implementation-steps` is therefore a measured fact, and the `ledger-progress` evidence RUFU-300 resume placement reads survives every refusal.
 - It is the **only** graph-side writer of the step list, and **must dominate** (precede on all paths) any `foreach(source:"task-steps")` — a validator rule that prevents merging a task that reached the foreach before steps were parsed.
 
 #### Publishing a specification — one generation per section
