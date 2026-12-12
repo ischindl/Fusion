@@ -507,12 +507,22 @@ describe("TaskCard mobile", () => {
     expect(fetchTaskDetail).not.toHaveBeenCalled();
   });
 
+  /*
+  FNXC:TaskColumnFlagsFixture 2026-12-10-23:35 (RUFU-907 Group C):
+  `0db4bf4d83` (FN-391) made `canEdit` read `isDescriptionEditableColumnRole`, whose legacy fallback
+  resolves ONLY the `ideas` id — so a bare-TaskCard fixture in `column: "todo"` renders no "Edit task"
+  button and the case failed before its tap claim could run. The green precedent (TaskCard.test.tsx
+  Start-affordance cases) states the resolved trait explicitly: `taskColumnFlags={{ intake: true,
+  manualIntake: true }}`. Every real caller (Column, WorktreeGroup, DockTaskList, right-dock
+  controller) passes `taskColumnFlags`; a bare render is not a real surface.
+  */
   it("does not open task detail when tapping the edit button", async () => {
     const task = createTask({ id: "FN-204", column: "todo" });
 
     render(
       <TaskCard
         task={task}
+        taskColumnFlags={{ intake: true, manualIntake: true }}
         onOpenDetail={vi.fn()}
         addToast={vi.fn()}
         onUpdateTask={vi.fn().mockResolvedValue(task)}
@@ -594,6 +604,7 @@ describe("TaskCard mobile", () => {
     render(
       <TaskCard
         task={task}
+        taskColumnFlags={{ intake: true, manualIntake: true }}
         onOpenDetail={vi.fn()}
         addToast={vi.fn()}
         onUpdateTask={vi.fn().mockResolvedValue(task)}

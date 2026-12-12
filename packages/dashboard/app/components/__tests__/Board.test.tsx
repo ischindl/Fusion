@@ -56,7 +56,6 @@ vi.mock("../Column", () => ({
     collapsed,
     onToggleCollapse,
     onQuickCreate,
-    onNewTask,
     onToggleAutoMerge,
     planAutoApproveEnabled,
     onTogglePlanAutoApprove,
@@ -84,7 +83,6 @@ vi.mock("../Column", () => ({
     collapsed?: boolean;
     onToggleCollapse?: () => void;
     onQuickCreate?: unknown;
-    onNewTask?: unknown;
     onToggleAutoMerge?: () => void;
     planAutoApproveEnabled?: boolean;
     onTogglePlanAutoApprove?: () => void;
@@ -107,8 +105,19 @@ vi.mock("../Column", () => ({
     onRestoreRevertTask?: (id: string, body?: { mode?: string }) => Promise<unknown>;
   }) => {
     columnRenderCounts[column] = (columnRenderCounts[column] ?? 0) + 1;
+    /*
+    FNXC:NewTaskConsolidation 2026-12-10-23:28 (RUFU-907 Group B):
+    The mock used to mirror a `data-has-new-task` attribute and a `mock-new-task-*` button fed by the
+    `onNewTask` prop. `aa0482b422` (FN-367) removed Board's `onNewTask` forwarding — the Header owns the
+    sole New Task action now — so both arms asserted a prop production no longer passes: the button never
+    rendered and every "no" assertion was vacuous. The arms are retired; the surviving create-column
+    contract is the quick-create affordance (`data-has-quick-create`, `data-workflow-id`,
+    `data-default-workflow-id`, and the `mock-quick-create-*` buttons). A bare variant without a
+    workflowId drives the resolution fallbacks in `handleWorkflowQuickCreate` /
+    `handleAggregateWorkflowQuickCreate` instead of overriding them.
+    */
     return (
-      <div data-testid={`column-${column}`} data-tasks={JSON.stringify(tasks)} data-workflow-badges={JSON.stringify(Object.fromEntries(taskWorkflowBadges ?? new Map()))} data-collapsed={collapsed ? "true" : "false"} data-has-quick-create={onQuickCreate ? "yes" : "no"} data-has-new-task={onNewTask ? "yes" : "no"} data-has-auto-merge-toggle={onToggleAutoMerge ? "yes" : "no"} data-has-plan-auto-approve-toggle={onTogglePlanAutoApprove ? "yes" : "no"} data-plan-auto-approve-enabled={planAutoApproveEnabled ? "true" : "false"} data-favorite-providers={JSON.stringify(favoriteProviders ?? [])} data-favorite-models={JSON.stringify(favoriteModels ?? [])} data-has-toggle-favorite={onToggleFavorite ? "yes" : "no"} data-has-toggle-model-favorite={onToggleModelFavorite ? "yes" : "no"} data-is-search-active={isSearchActive ? "true" : "false"} data-done-sort-mode={doneSortMode ?? ""} data-has-done-sort-handler={onDoneSortModeChange ? "yes" : "no"} data-workflow-id={workflowId ?? ""} data-workflow-options={JSON.stringify((workflowOptions ?? []).map((workflow) => workflow.id))} data-default-workflow-id={defaultWorkflowId ?? ""} data-column-display-name={columnDisplayName ?? ""} data-has-can-drop={canDropTask ? "yes" : "no"} data-has-planning={onPlanningMode ? "yes" : "no"}>
+      <div data-testid={`column-${column}`} data-tasks={JSON.stringify(tasks)} data-workflow-badges={JSON.stringify(Object.fromEntries(taskWorkflowBadges ?? new Map()))} data-collapsed={collapsed ? "true" : "false"} data-has-quick-create={onQuickCreate ? "yes" : "no"} data-has-auto-merge-toggle={onToggleAutoMerge ? "yes" : "no"} data-has-plan-auto-approve-toggle={onTogglePlanAutoApprove ? "yes" : "no"} data-plan-auto-approve-enabled={planAutoApproveEnabled ? "true" : "false"} data-favorite-providers={JSON.stringify(favoriteProviders ?? [])} data-favorite-models={JSON.stringify(favoriteModels ?? [])} data-has-toggle-favorite={onToggleFavorite ? "yes" : "no"} data-has-toggle-model-favorite={onToggleModelFavorite ? "yes" : "no"} data-is-search-active={isSearchActive ? "true" : "false"} data-done-sort-mode={doneSortMode ?? ""} data-has-done-sort-handler={onDoneSortModeChange ? "yes" : "no"} data-workflow-id={workflowId ?? ""} data-workflow-options={JSON.stringify((workflowOptions ?? []).map((workflow) => workflow.id))} data-default-workflow-id={defaultWorkflowId ?? ""} data-column-display-name={columnDisplayName ?? ""} data-has-can-drop={canDropTask ? "yes" : "no"} data-has-planning={onPlanningMode ? "yes" : "no"}>
         {onQuickCreate ? (
           <button type="button" data-testid={`mock-quick-create-${column}`} onClick={() => void (onQuickCreate as (input: { description: string; column?: string; workflowId?: string }) => Promise<unknown>)({ description: `Create from ${column}`, column, workflowId: "wf-custom" })}>
             quick-create-{column}
@@ -119,9 +128,9 @@ vi.mock("../Column", () => ({
             toggle-collapse-{column}
           </button>
         ) : null}
-        {onNewTask ? (
-          <button type="button" data-testid={`mock-new-task-${column}`} onClick={() => (onNewTask as () => void)()}>
-            new-task-{column}
+        {onQuickCreate ? (
+          <button type="button" data-testid={`mock-quick-create-bare-${column}`} onClick={() => void (onQuickCreate as (input: { description: string; column?: string }) => Promise<unknown>)({ description: `Bare create from ${column}`, column })}>
+            quick-create-bare-{column}
           </button>
         ) : null}
         {tasks.length === 0 ? <div className="empty-column">No tasks</div> : null}
@@ -249,7 +258,6 @@ function createBoardProps(overrides = {}) {
     onOpenDetail: noop,
     addToast: noop,
     onQuickCreate: noopAsync,
-    onNewTask: noop,
     autoMerge: true,
     planAutoApproveEnabled: false,
     onTogglePlanAutoApprove: noop,
@@ -1304,10 +1312,17 @@ describe("Board", () => {
 
       await waitFor(() => expect(screen.getByTestId("column-queue")).toBeDefined());
 
-      expect(screen.getByTestId("column-queue").getAttribute("data-has-new-task")).toBe("no");
+      /*
+      FNXC:NewTaskConsolidation 2026-12-10-23:28 (RUFU-907 Group B):
+      The per-column New Task button was consolidated into the Header by `aa0482b422` (FN-367), so the
+      old `data-has-new-task` assertions read a prop Board stopped forwarding. The surviving claim of
+      this case is create-control PLACEMENT: the workflow's intake column carries the quick-create
+      affordance and its resolved workflow context, and the first visible column carries neither.
+      */
       expect(screen.getByTestId("column-queue").getAttribute("data-has-quick-create")).toBe("no");
-      expect(screen.getByTestId("column-idea").getAttribute("data-has-new-task")).toBe("yes");
       expect(screen.getByTestId("column-idea").getAttribute("data-has-quick-create")).toBe("yes");
+      expect(screen.getByTestId("column-idea").getAttribute("data-default-workflow-id")).toBe(workflow.id);
+      expect(screen.getByTestId("column-queue").getAttribute("data-default-workflow-id")).toBe("");
     });
 
     it("passes plan auto-approval toggle only to the legacy Triage column", () => {
@@ -1736,29 +1751,46 @@ describe("Board", () => {
       expect(JSON.parse(intakeColumn.getAttribute("data-workflow-options") || "[]")).toEqual(["builtin:coding", "wf-custom"]);
     });
 
-    it("opens the full task dialog with the selected workflow context", async () => {
-      const onNewTask = vi.fn();
+    /*
+    FNXC:NewTaskConsolidation 2026-12-10-23:28 (RUFU-907 Group B):
+    The per-column full task dialog was consolidated into the Header by `aa0482b422` (FN-367); the
+    mock-new-task arm asserted a prop Board stopped forwarding, so the case failed with a missing
+    element. Rewritten onto the surviving affordance: quick-create on the selected workflow's create
+    column resolves its workflow context through `handleWorkflowQuickCreate`. The bare click names no
+    workflowId, so the asserted id is the resolution result, not an echo of the click payload.
+    */
+    it("opens the selected workflow quick-create with its resolved workflow context", async () => {
+      const onQuickCreate = vi.fn().mockResolvedValue({ id: "FN-new" });
       enableFlag({ "FN-1": CUSTOM_WORKFLOW.id }, [DEFAULT_WORKFLOW, CUSTOM_WORKFLOW]);
-      renderBoard({ tasks: [mkTask({ id: "FN-1", column: "intake" })], onNewTask });
+      renderBoard({ tasks: [mkTask({ id: "FN-1", column: "intake" })], onQuickCreate });
 
       await selectWorkflow(CUSTOM_WORKFLOW.id);
-      fireEvent.click(screen.getByTestId("mock-new-task-intake"));
+      fireEvent.click(screen.getByTestId("mock-quick-create-bare-intake"));
 
-      expect(onNewTask).toHaveBeenCalledWith(CUSTOM_WORKFLOW.id);
+      await waitFor(() => expect(onQuickCreate).toHaveBeenCalledWith(expect.objectContaining({
+        workflowId: CUSTOM_WORKFLOW.id,
+        column: "intake",
+      })));
+      expect(onQuickCreate).not.toHaveBeenCalledWith(expect.objectContaining({ workflowId: "__all_workflows__" }));
     });
 
-    it("keeps intake quick entry while omitting its full task button on mobile", async () => {
+    /*
+    FNXC:NewTaskConsolidation 2026-12-10-23:28 (RUFU-907 Group B):
+    The "omitting its full task button on mobile" half had no subject after `aa0482b422` removed the
+    per-column New Task button everywhere: `data-has-new-task` was always "no" and the mock button
+    never rendered, so the negative passed vacuously. The surviving mobile claim is the quick entry:
+    the intake lane still carries quick-create and its resolved workflow context on the mobile harness.
+    */
+    it("keeps intake quick entry on mobile", async () => {
       const mobile = installMobileBoardStabilizationHarness();
       try {
-        const onNewTask = vi.fn();
         enableFlag({ "FN-1": CUSTOM_WORKFLOW.id }, [DEFAULT_WORKFLOW, CUSTOM_WORKFLOW]);
-        renderBoard({ tasks: [mkTask({ id: "FN-1", column: "intake" })], onNewTask });
+        renderBoard({ tasks: [mkTask({ id: "FN-1", column: "intake" })] });
 
         await selectWorkflow(CUSTOM_WORKFLOW.id);
         const intakeColumn = screen.getByTestId("column-intake");
         expect(intakeColumn).toHaveAttribute("data-has-quick-create", "yes");
-        expect(intakeColumn).toHaveAttribute("data-has-new-task", "no");
-        expect(screen.queryByTestId("mock-new-task-intake")).toBeNull();
+        expect(intakeColumn).toHaveAttribute("data-default-workflow-id", CUSTOM_WORKFLOW.id);
       } finally {
         mobile.restore();
       }
@@ -1783,15 +1815,27 @@ describe("Board", () => {
       expect(onQuickCreate).not.toHaveBeenCalledWith(expect.objectContaining({ workflowId: "__all_workflows__" }));
     });
 
-    it("opens the All workflows task dialog with its resolved real workflow context", async () => {
-      const onNewTask = vi.fn();
+    /*
+    FNXC:NewTaskConsolidation 2026-12-10-23:28 (RUFU-907 Group B):
+    Same FN-367 consolidation as the case above. The aggregate view's surviving "resolved real
+    workflow context" claim is quick-create: a click that names no workflowId falls back to the
+    board's default workflow through `handleAggregateWorkflowQuickCreate`, never to the synthetic
+    All-workflows view id. (The input-named-workflow precedence stays pinned by the neighbouring
+    "Defaults All workflows quick-add..." case.)
+    */
+    it("resolves the All workflows quick-create to the real default workflow context", async () => {
+      const onQuickCreate = vi.fn().mockResolvedValue({ id: "FN-new" });
       enableFlag({}, [DEFAULT_WORKFLOW, CUSTOM_WORKFLOW]);
-      renderBoard({ onNewTask });
+      renderBoard({ onQuickCreate });
 
       await selectWorkflow("__all_workflows__");
-      fireEvent.click(screen.getByTestId("mock-new-task-triage"));
+      fireEvent.click(screen.getByTestId("mock-quick-create-bare-triage"));
 
-      expect(onNewTask).toHaveBeenCalledWith(DEFAULT_WORKFLOW.id);
+      await waitFor(() => expect(onQuickCreate).toHaveBeenCalledWith(expect.objectContaining({
+        workflowId: DEFAULT_WORKFLOW.id,
+        column: "triage",
+      })));
+      expect(onQuickCreate).not.toHaveBeenCalledWith(expect.objectContaining({ workflowId: "__all_workflows__" }));
     });
 
     it("restores all-workflows after remount and then persists a real workflow selection", async () => {
@@ -1979,7 +2023,6 @@ describe("Board", () => {
       const archived = screen.getByTestId("column-archived");
       expect(archived).toBeDefined();
       expect(archived.getAttribute("data-has-quick-create")).toBe("no");
-      expect(archived.getAttribute("data-has-new-task")).toBe("no");
       // The live intake lane keeps the create affordance the archive must not share.
       expect(screen.getByTestId("column-triage").getAttribute("data-has-quick-create")).toBe("yes");
     });

@@ -571,8 +571,15 @@ describe("ListView unmapped-workflow self-heal", () => {
     renderListView({ tasks: [createMockTask({ id: "FN-901", column: "todo", title: "Fresh card" })] });
 
     await waitFor(() => expect(vi.mocked(fetchBoardWorkflows).mock.calls.length).toBeGreaterThan(1));
-    // Forced fresh, so a cached payload cannot satisfy the repair.
-    expect(vi.mocked(fetchBoardWorkflows).mock.calls.some(([, options]) => options?.forceFresh === true)).toBe(true);
+    /*
+    FNXC:WorkflowBoard 2026-12-10-23:19 (RUFU-907 Group A):
+    The repair names the exact suspect ids and takes the partial patch route (`partial=1`, RUFU-479),
+    so a cached whole-board payload can never satisfy it. This assertion used to key on
+    `forceFresh === true`, the pre-RUFU-479 call shape that `ce7b3a7aee` replaced with
+    `{ taskIds, partial: true }`; the partial shape is also the only shape the partial-merge
+    contract test (`board-workflows-partial-merge.test.tsx`) allows on the repair path.
+    */
+    expect(vi.mocked(fetchBoardWorkflows).mock.calls.some(([, options]) => options?.partial === true && options?.taskIds?.includes("FN-901"))).toBe(true);
   });
 
   /*
@@ -591,13 +598,14 @@ describe("ListView unmapped-workflow self-heal", () => {
 
     renderListView({ tasks: [createMockTask({ id: "FN-903", column: "todo", title: "Racing card" })] });
 
-    // Two forced attempts for the same still-suspect signature, then it must stop —
-    // loop protection is kept, just not at one attempt.
+    // Two repair attempts for the same still-suspect signature, then it must stop —
+    // loop protection is kept, just not at one attempt. The attempts are the partial
+    // named-id route (RUFU-907 Group A re-key; see the first case above).
     await waitFor(() => {
-      expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.forceFresh === true).length).toBe(2);
+      expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.partial === true).length).toBe(2);
     });
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.forceFresh === true).length).toBe(2);
+    expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.partial === true).length).toBe(2);
   });
 
   /*
@@ -629,7 +637,7 @@ describe("ListView unmapped-workflow self-heal", () => {
 
     await waitFor(
       () => {
-        expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.forceFresh === true).length).toBe(2);
+        expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.partial === true).length).toBe(2);
       },
       { timeout: 2000 },
     );
@@ -649,8 +657,8 @@ describe("ListView unmapped-workflow self-heal", () => {
     const unmappedPayload = { ...DEFAULT_LANE_PAYLOAD, taskWorkflowIds: {} };
     let releaseFirstForced: (() => void) | undefined;
     let forcedCalls = 0;
-    vi.mocked(fetchBoardWorkflows).mockImplementation((_projectId?: string, options?: { forceFresh?: boolean }) => {
-      if (options?.forceFresh !== true) return Promise.resolve(unmappedPayload);
+    vi.mocked(fetchBoardWorkflows).mockImplementation((_projectId?: string, options?: { partial?: boolean }) => {
+      if (options?.partial !== true) return Promise.resolve(unmappedPayload);
       forcedCalls += 1;
       if (forcedCalls === 1) {
         return new Promise((resolve) => { releaseFirstForced = () => resolve(unmappedPayload); });
@@ -687,8 +695,8 @@ describe("ListView unmapped-workflow self-heal", () => {
     const unmappedPayload = { ...DEFAULT_LANE_PAYLOAD, taskWorkflowIds: {} };
     let releaseFirstForced: (() => void) | undefined;
     const forcedProjects: (string | undefined)[] = [];
-    vi.mocked(fetchBoardWorkflows).mockImplementation((projectId?: string, options?: { forceFresh?: boolean }) => {
-      if (options?.forceFresh !== true) return Promise.resolve(unmappedPayload);
+    vi.mocked(fetchBoardWorkflows).mockImplementation((projectId?: string, options?: { partial?: boolean }) => {
+      if (options?.partial !== true) return Promise.resolve(unmappedPayload);
       forcedProjects.push(projectId);
       if (forcedProjects.length === 1) {
         return new Promise((resolve) => { releaseFirstForced = () => resolve(unmappedPayload); });
@@ -727,8 +735,8 @@ describe("ListView unmapped-workflow self-heal", () => {
     const unmappedPayload = { ...DEFAULT_LANE_PAYLOAD, taskWorkflowIds: {} };
     let releaseFirstForced: (() => void) | undefined;
     let forcedCalls = 0;
-    vi.mocked(fetchBoardWorkflows).mockImplementation((_projectId?: string, options?: { forceFresh?: boolean }) => {
-      if (options?.forceFresh !== true) return Promise.resolve(unmappedPayload);
+    vi.mocked(fetchBoardWorkflows).mockImplementation((_projectId?: string, options?: { partial?: boolean }) => {
+      if (options?.partial !== true) return Promise.resolve(unmappedPayload);
       forcedCalls += 1;
       if (forcedCalls === 1) {
         return new Promise((resolve) => { releaseFirstForced = () => resolve(unmappedPayload); });
@@ -778,7 +786,7 @@ describe("ListView unmapped-workflow self-heal", () => {
     );
 
     await waitFor(() => {
-      expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.forceFresh === true).length).toBeGreaterThan(0);
+      expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, o]) => o?.partial === true).length).toBeGreaterThan(0);
     }, { timeout: 2000 });
   });
 
@@ -800,8 +808,10 @@ describe("ListView unmapped-workflow self-heal", () => {
     vi.mocked(fetchBoardWorkflows).mockClear();
 
     await new Promise((resolve) => setTimeout(resolve, 0));
-    // The signature guard must not turn a healthy board into a refetch loop.
-    expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, options]) => options?.forceFresh === true)).toHaveLength(0);
+    // The signature guard must not turn a healthy board into a refetch loop. The negative
+    // stays on the repair route itself (the partial named-id shape, RUFU-907 Group A):
+    // zero of those calls after settle is the claim, whatever the force path is named.
+    expect(vi.mocked(fetchBoardWorkflows).mock.calls.filter(([, options]) => options?.partial === true)).toHaveLength(0);
   });
 });
 
@@ -3185,6 +3195,15 @@ describe("ListView", () => {
     }
   });
 
+  /*
+  FNXC:CapacityProofOrBound 2026-12-11-00:00 (RUFU-907 Group D):
+  These fixtures asserted a "live" gate as a hardcoded `startedAt` with no `leaseOwner`, which is
+  the claim-left-behind shape RUFU-616 (`2d9087f340`) stopped counting: a `pending` lease is now
+  live only with an owner AND `startedAt` inside `PLAN_REVIEW_LEASE_STALENESS_MS`. The shared
+  factory in taskActivity.test.ts got that fix; these two component fixtures (and the paused
+  negative beside them) were missed. Each now states an owner and a per-call fresh clock, so the
+  cases cannot rot again.
+  */
   it("keeps the desktop border and Reviewing badge active for a status-null running Plan Review", () => {
     const tasks = [
       createMockTask({
@@ -3195,7 +3214,8 @@ describe("ListView", () => {
           workflowStepId: "plan-review",
           workflowStepName: "Plan Review",
           status: "pending",
-          startedAt: "2026-07-11T12:00:00.000Z",
+          leaseOwner: "run-plan-review-fixture",
+          startedAt: new Date(Date.now() - 60_000).toISOString(),
         }],
       } as Partial<Task>),
     ];
@@ -3220,7 +3240,8 @@ describe("ListView", () => {
             workflowStepId: "plan-review",
             workflowStepName: "Plan Review",
             status: "pending",
-            startedAt: "2026-07-11T12:00:00.000Z",
+            leaseOwner: "run-plan-review-fixture",
+            startedAt: new Date(Date.now() - 60_000).toISOString(),
           }],
         } as Partial<Task>),
       ];
@@ -3236,11 +3257,24 @@ describe("ListView", () => {
   });
 
   it("turns off the desktop border and Reviewing pulse when globally paused", () => {
+    /*
+    FNXC:CapacityProofOrBound 2026-12-11-00:00 (RUFU-907 Group D):
+    The old fixture was a dead ownerless lease, so "no agent-active under global pause" passed
+    vacuously - it proved nothing about the pause guard. The live-lease shape above the two
+    positive cases would glow WITHOUT the guard, so giving this negative the same live lease
+    makes `not.toContain("agent-active")` actually pin the pause suppression.
+    */
     const tasks = [createMockTask({
       id: "FN-8055-paused",
       status: null as any,
       enabledWorkflowSteps: ["plan-review"],
-      workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "pending", startedAt: "2026-07-16T00:00:00.000Z" }],
+      workflowStepResults: [{
+        workflowStepId: "plan-review",
+        workflowStepName: "Plan Review",
+        status: "pending",
+        leaseOwner: "run-plan-review-fixture",
+        startedAt: new Date(Date.now() - 60_000).toISOString(),
+      }],
     } as Partial<Task>)];
 
     renderListView({ tasks, globalPaused: true });
