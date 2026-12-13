@@ -1002,7 +1002,7 @@ been reported. A repeated dispatch whose episode is unchanged writes neither.
 
 | key | meaning |
 |---|---|
-| `stallCode` | The gate that is holding the crossing, from the closed vocabulary: `scheduler-seam`, `column-capacity`, `downstream-full`, `move-rejected-or-no-slot`, `no-downstream-capacity-column`, `awaiting-planning`, `awaiting-approval`, `plan-premise-unmet`. Present when this row accompanied an accepted episode write. |
+| `stallCode` | The gate that is holding the crossing, from the closed vocabulary: `scheduler-seam`, `column-capacity`, `capacity-rejection-without-facts`, `downstream-full`, `move-rejected-or-no-slot`, `no-downstream-capacity-column`, `awaiting-planning`, `awaiting-approval`, `plan-premise-unmet`, `reservation-gate-refused`. `reservation-gate-refused` (RUFU-1059) arrives from the sweep as the parameterised held reason `reservation-gate-refused:<gateId>`; the park code stays unparameterised and the gate identity rides the episode, never the code (FNXC:WipRefusalAttribution, `packages/engine/src/execution/wip-admission-park.ts`). Present when this row accompanied an accepted episode write. |
 | `stallCount` | How many *records* this one wait has produced — the refresh-floor count, not wall-clock passes. |
 | `stallFirstAt` | ISO instant of the first refusal in the episode. Age is read here, never from `task.updatedAt` (RUFU-350's trap: naming a card bumps the shared clock). |
 | `stallPoolId` | The capacity pool the refusal was measured against, or `null` when no pool was consulted — the same honest-absence rule as the `capacity*` block above. |
