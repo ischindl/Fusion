@@ -232,6 +232,14 @@ from this barrel is not a type error at the call site — it is a gate slice tha
 */
 export { PLAN_PREMISE_KINDS, PLAN_PREMISES_CONTRACT_REASONS, PLAN_PREMISES_BULLETS_ONLY_RULE, findPlanPremisesContractViolation, parsePlanPremises } from "./planner/plan-premises.js";
 export type { PlanPremise, PlanPremiseKind, PlanPremisesContractReason, PlanPremisesParseResult } from "./planner/plan-premises.js";
+/*
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+Mirrored from index.ts (RUFU-453 precedent: a symbol added to index.ts only binds undefined inside
+the gate slice and nothing ordinary catches it). The engine's dangling checker
+(task-document-references.ts) and premise-shape gate (plan-premise-shape.ts) consume this shared
+marker definition, and under the engine-core gate bundle `@fusion/core` resolves here.
+*/
+export { ARTIFACT_MARKER_TOKEN, ARTIFACT_MARKER_COMPACT, ARTIFACT_MARKER_GRAMMAR, declaresNewArtifactMarker } from "./planner/artifact-marker-grammar.js";
 export { canonicalizePlan, createCurrentPlanEvidence, diffSpecLocks, isSpecLockActive, isUnavailablePlanLockError, PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, SPEC_LOCK_PARSER_VERSION, UnavailablePlanLockError } from "./planner/spec-lock.js";
 export { evaluateSpecDrift, hasPriorLockDivergence, isCurrentSpecDriftReport } from "./planner/drift-report.js";
 export type { CanonicalPlan, CanonicalPlanSection, CurrentPlanEvidence, PlanEvidenceBindings, SpecLock, SpecLockDiff, SpecLockSection, SpecParseReason } from "./planner/spec-lock.js";
@@ -1823,6 +1831,13 @@ export { CODE_REVIEW_GROUP_ID } from "./workflows/builtin-code-review-group.js";
 export { hasRecordedCodeReviewVerdict, carriesAuthoredReviewOutcome, hasCodeReviewWaiverCarrier, latestCodeReviewStepResult, isCodeReviewExcluded, hasNoCommitReviewExclusion } from "./workflows/review-verdict-state.js";
 export type { WorkflowStepResultLike } from "./workflows/review-verdict-state.js";
 export { emitBoundedRunAudit, submitRunAuditToSinkWriter } from "./run-audit/emit-bounded-run-audit.js";
+/*
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:30 (RUFU-1057):
+Pre-existing barrel parity gap found while verifying this card (introduced by RUFU-928/890ee4d896:
+RunAuditSinkHost was added to index.ts only). The parity guard fails on base for exactly this row;
+mirrored here so both barrels agree. One type-only line, no behavior change.
+*/
+export type { RunAuditSinkHost } from "./run-audit/emit-bounded-run-audit.js";
 export type { RunAuditBufferedSubmitResult } from "./run-audit/emit-bounded-run-audit.js";
 /*
 FNXC:RunAuditSink 2026-11-03-05:55 (RUFU-453):

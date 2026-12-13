@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ARTIFACT_MARKER_GRAMMAR } from "@fusion/core";
 import { detectDanglingTaskDocReferences, formatDanglingDiagnostic } from "../spec-validation/task-document-references.js";
 
 describe("detectDanglingTaskDocReferences", () => {
@@ -296,5 +297,129 @@ describe("detectDanglingTaskDocReferences — path tail normalization (RUFU-485)
     const prompt = "## Steps\n### Step 1: Write\n- Read .fusion/tasks/RUFU-9999/notes.md\n\n**Artifacts:**\n- never `git add -f .fusion/tasks/RUFU-9999/notes.md`";
     const refs = await detect(prompt);
     expect(refs.map((r) => r.path)).toContain(".fusion/tasks/RUFU-9999/notes.md");
+  });
+});
+
+/*
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+The state list for the shared marker grammar, in BOTH refusal directions. The over-refuse half is the
+live RUFU-696 park: a card that declared its own artifact exactly the way the board's prompt template
+teaches - or with any qualifier inside the marker - was refused, refused identically a second time, and
+terminalized. The under-refuse half is the old whole-line test: any second task-document path sharing a
+marker-bearing line was exempted too. Every case below is driven by an in-test fixture; none depends on
+a gitignored task artifact existing.
+*/
+describe("detectDanglingTaskDocReferences — artifact marker grammar (RUFU-1057)", () => {
+  const detectFor = (taskId: string) => (prompt: string) =>
+    detectDanglingTaskDocReferences(prompt, { rootDir: "/tmp/project", taskId, existsImpl: async () => false });
+
+  const citeInStep = (taskId: string, file: string) =>
+    `## Steps\n### Step 1: Use it\n- Read .fusion/tasks/${taskId}/${file}\n`;
+  const artifactsLine = (line: string) =>
+    `\n**Artifacts:**\n${line}`;
+
+  it("exempts the witness's qualified marker: (new, gitignored task artifact, never staged) — the exact parked rejection shape", async () => {
+    const prompt = citeInStep("RUFU-696", "transfer-packet.md") + artifactsLine(
+      "- `.fusion/tasks/RUFU-696/transfer-packet.md` (new, gitignored task artifact, never staged)",
+    );
+    expect(await detectFor("RUFU-696")(prompt)).toEqual([]);
+  });
+
+  it("exempts the planner template's own forms: (new | modified) and (new|modified)", async () => {
+    const spaced = citeInStep("RUFU-1057", "a.md") + artifactsLine("- `.fusion/tasks/RUFU-1057/a.md` (new | modified)");
+    const tight = citeInStep("RUFU-1057", "a.md") + artifactsLine("- `.fusion/tasks/RUFU-1057/a.md` (new|modified)");
+    expect(await detectFor("RUFU-1057")(spaced)).toEqual([]);
+    expect(await detectFor("RUFU-1057")(tight)).toEqual([]);
+  });
+
+  it("exempts the gap-less spellings the frozen capture class produces: marker attached to the closing backtick, and a single-quoted path with a qualified marker", async () => {
+    const attached = citeInStep("RUFU-1057", "a.md") + artifactsLine("- `.fusion/tasks/RUFU-1057/a.md`(new)");
+    const quoted = citeInStep("RUFU-1057", "a.md") + artifactsLine("- '.fusion/tasks/RUFU-1057/a.md' (new, gitignored)");
+    expect(await detectFor("RUFU-1057")(attached)).toEqual([]);
+    expect(await detectFor("RUFU-1057")(quoted)).toEqual([]);
+  });
+
+  it("exempts a bare path with a space before the parenthetical", async () => {
+    const prompt = citeInStep("RUFU-1057", "a.md") + artifactsLine("- .fusion/tasks/RUFU-1057/a.md (new)");
+    expect(await detectFor("RUFU-1057")(prompt)).toEqual([]);
+  });
+
+  it("qualifies on a whole case-folded field: (NEW) and (New) exempt", async () => {
+    const upper = citeInStep("RUFU-1057", "a.md") + artifactsLine("- `.fusion/tasks/RUFU-1057/a.md` (NEW)");
+    const mixed = citeInStep("RUFU-1057", "a.md") + artifactsLine("- `.fusion/tasks/RUFU-1057/a.md` (New)");
+    expect(await detectFor("RUFU-1057")(upper)).toEqual([]);
+    expect(await detectFor("RUFU-1057")(mixed)).toEqual([]);
+  });
+
+  /*
+  FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+  The under-refuse half, and the case the old whole-line `includes` test could never pass: a marker
+  anchors to ITS path only. The unmarked sibling on the same line stays flagged even though the line
+  carries `(new)`.
+  */
+  it("does not exempt a second own-task path that shares a marker-bearing line", async () => {
+    const prompt =
+      "## Steps\n### Step 1: Use them\n- Read .fusion/tasks/RUFU-696/a.md\n- Read .fusion/tasks/RUFU-696/b.md\n" +
+      artifactsLine("- `.fusion/tasks/RUFU-696/a.md` (new) and `.fusion/tasks/RUFU-696/b.md`");
+    const refs = await detectFor("RUFU-696")(prompt);
+    expect(refs.map((r) => r.path)).toEqual([".fusion/tasks/RUFU-696/b.md"]);
+  });
+
+  it("refuses the non-qualifying marker set: (modified), (not new), (newish), (see new docs), (NEW FILE)", async () => {
+    for (const marker of ["(modified)", "(not new)", "(newish)", "(see new docs)", "(NEW FILE)"]) {
+      const prompt = citeInStep("RUFU-1057", "a.md") + artifactsLine(`- \`.fusion/tasks/RUFU-1057/a.md\` ${marker}`);
+      const refs = await detectFor("RUFU-1057")(prompt);
+      expect(refs.map((r) => r.path), marker).toContain(".fusion/tasks/RUFU-1057/a.md");
+    }
+  });
+
+  it("exempts the inline trigger-line form with a marker and refuses it without one", async () => {
+    const withMarker = citeInStep("RUFU-1057", "a.md") + "\n**Artifacts:** `.fusion/tasks/RUFU-1057/a.md` (new|modified)\n";
+    const withoutMarker = citeInStep("RUFU-1057", "a.md") + "\n**Artifacts:** `.fusion/tasks/RUFU-1057/a.md`\n";
+    expect(await detectFor("RUFU-1057")(withMarker)).toEqual([]);
+    expect((await detectFor("RUFU-1057")(withoutMarker)).map((r) => r.path)).toContain(".fusion/tasks/RUFU-1057/a.md");
+  });
+
+  it("keeps the block scope: an Artifacts block before the first Step heading is still not harvested", async () => {
+    const prompt =
+      "## Steps\n\n**Artifacts:**\n- `.fusion/tasks/RUFU-1057/a.md` (new)\n\n### Step 1: Use it\n- Read .fusion/tasks/RUFU-1057/a.md\n";
+    const refs = await detectFor("RUFU-1057")(prompt);
+    expect(refs.map((r) => r.path)).toContain(".fusion/tasks/RUFU-1057/a.md");
+  });
+
+  it("tolerates a marker-bearing line with no task path at all", async () => {
+    const prompt = citeInStep("RUFU-1057", "a.md") + artifactsLine("- task document `transfer` on RUFU-696 (new)");
+    const refs = await detectFor("RUFU-1057")(prompt);
+    expect(refs.map((r) => r.path)).toContain(".fusion/tasks/RUFU-1057/a.md");
+  });
+
+  it("keeps the exemption own-task only: a marker on a foreign card's path is still refused", async () => {
+    const prompt = citeInStep("RUFU-1057", "a.md") + artifactsLine("- `.fusion/tasks/RUFU-721/a.md` (new)");
+    const refs = await detectFor("RUFU-1057")(prompt);
+    expect(refs.map((r) => r.path)).toContain(".fusion/tasks/RUFU-721/a.md");
+  });
+
+  /*
+  FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+  Pinned as UNCHANGED, not as exempt: the frozen TASK_PATH_REGEX capture class does not exclude `(`, so
+  a BARE path with the parenthetical attached gap-lessly swallows the marker into the token itself and
+  no predicate can ever see it. The pre-fix whole-line test refused this spelling too; the verdict is
+  identical before and after this card. Reaching it would mean widening the capture class, which changes
+  what every citation token is.
+  */
+  it("pins the bare gap-less marker spelling as still refused, with its captured token unchanged", async () => {
+    const prompt = citeInStep("RUFU-1057", "a.md") + artifactsLine("- .fusion/tasks/RUFU-1057/a.md(new, gitignored)");
+    const refs = await detectFor("RUFU-1057")(prompt);
+    expect(refs.map((r) => r.path)).toContain(".fusion/tasks/RUFU-1057/a.md(new");
+  });
+
+  it("renders the shared grammar sentence in the diagnostic hint", () => {
+    const formatted = formatDanglingDiagnostic([
+      { path: ".fusion/tasks/RUFU-696/transfer-packet.md", sections: ["Step 1", "Step 2"] },
+    ]);
+    expect(formatted).toContain("REVISE — Dangling task-document references");
+    expect(formatted).toContain("(cited in: Step 1, Step 2)");
+    // The hint teaches the SAME definition the checker applies: one source, not a restatement.
+    expect(formatted).toContain(ARTIFACT_MARKER_GRAMMAR);
   });
 });

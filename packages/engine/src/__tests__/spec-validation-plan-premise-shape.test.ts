@@ -116,6 +116,60 @@ describe("detectSelfConsumingPremises", () => {
     });
   });
 
+  /*
+  FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+  The harvest recognises the SHARED marker grammar, not the bare `(new)` literal: a qualified marker or
+  the planner template's `(new | modified)` is a creation promise exactly like `(new)`, and the old
+  end-anchored tail let a file-absent premise over such a path pass the gate silently. The `(modified)`-
+  only line stays OUT of the harvest — a modified declaration is not a promise to create, deliberately.
+  */
+  it("refuses a file-absent premise on a path declared with a qualified or template marker", () => {
+    const build = (marker: string) => [
+      "# Task",
+      "",
+      "## Plan Premises",
+      "",
+      `- ${FILE_ABSENT("src/Generated.ts")}`,
+      "",
+      "## Steps",
+      "",
+      "### Step 1: create it",
+      "",
+      "**Artifacts:**",
+      `- \`src/Generated.ts\` ${marker}`,
+      "",
+    ].join("\n");
+    const qualified = detect(build("(new, gitignored task artifact, never staged)"));
+    const template = detect(build("(new | modified)"));
+    const upper = detect(build("(NEW)"));
+    expect(qualified).toHaveLength(1);
+    expect(qualified[0]).toMatchObject({ kind: "file-absent", declaredAsNewArtifact: true });
+    expect(template).toHaveLength(1);
+    expect(template[0]).toMatchObject({ kind: "file-absent", declaredAsNewArtifact: true });
+    // The gate's case-folding is preserved, not narrowed: the old regex carried /i, the predicate folds.
+    expect(upper).toHaveLength(1);
+    expect(upper[0]).toMatchObject({ kind: "file-absent", declaredAsNewArtifact: true });
+  });
+
+  it("does not harvest a (modified)-only declaration as a creation promise", () => {
+    const prompt = [
+      "# Task",
+      "",
+      "## Plan Premises",
+      "",
+      `- ${FILE_ABSENT("src/Generated.ts")}`,
+      "",
+      "## Steps",
+      "",
+      "### Step 1: edit it",
+      "",
+      "**Artifacts:**",
+      "- `src/Generated.ts` (modified)",
+      "",
+    ].join("\n");
+    expect(detect(prompt)).toEqual([]);
+  });
+
   it("does not refuse a present premise on a path this card rewrites", () => {
     /*
     The legal shape, and the reason the rule is limited to absence kinds: "the file I am about to edit still

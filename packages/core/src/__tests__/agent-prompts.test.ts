@@ -11,6 +11,7 @@ import {
   TRIAGE_HEARTBEAT_PATROL_DISABLED_INSTRUCTION,
   buildPlanningDuplicatePolicyInstruction,
 } from "../agents/agent-prompts.js";
+import { ARTIFACT_MARKER_COMPACT, ARTIFACT_MARKER_GRAMMAR } from "../planner/artifact-marker-grammar.js";
 import { BUILTIN_CODING_WORKFLOW_IR } from "../workflows/builtin-coding-workflow-ir.js";
 import { BUILTIN_SEAM_PROMPTS, builtinSeamPrompt } from "../workflows/builtin-workflow-prompts.js";
 import { renderTriagePolicyPlaceholders } from "../workflows/builtin-workflow-settings.js";
@@ -508,6 +509,19 @@ describe("resolveAgentPrompt", () => {
       expect(prompt, site).not.toContain("another card's sibling");
       // The withdrawn overstatement must not return: File Scope is an exemption list, never scanned.
       expect(prompt, site).not.toContain("Context, Steps, or File Scope");
+      /*
+       * FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057): Fact 5. The marker grammar is stated
+       * by the shared core constant, never restated: the compact rendering must appear at EVERY site
+       * (the full sentence embeds it verbatim, so the two full-grammar sites satisfy this too), and
+       * the bare-`(new)`-only teaching that terminalized RUFU-696 must not return. A site that forks
+       * its own marker wording goes red here instead of in a refused plan.
+       */
+      expect(prompt, site).toContain(ARTIFACT_MARKER_COMPACT);
+      expect(prompt, site).not.toContain("anywhere exempts");
+      if (site !== "fastTriage") {
+        // The planner and Plan Review renderings carry the FULL grammar sentence.
+        expect(prompt, site).toContain(ARTIFACT_MARKER_GRAMMAR);
+      }
     }
   });
 

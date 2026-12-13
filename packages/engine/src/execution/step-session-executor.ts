@@ -307,6 +307,14 @@ export function normalizeAuthoredStepScopes(
  *
  * Looks for lines matching `- \`path/to/file\`` patterns, including those
  * with optional parenthetical suffixes like `(new)`, `(modified)`, etc.
+ *
+ * FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+ * This parser is deliberately suffix-agnostic: it extracts the path and drops whatever parenthetical
+ * follows, because per-step file-scope extraction never decides whether a marker DECLARES the path new.
+ * That decision belongs to the shared grammar in `packages/core/src/planner/artifact-marker-grammar.ts`,
+ * consumed by the dangling-reference checker and the premise-shape gate. Do not narrow the optional
+ * suffix group here to the bare `(new)` literal - that would re-create the marker-grammar defect in a
+ * third reader while the other two learn the full grammar.
  */
 function extractPathsFromSection(section: string): string[] {
   const paths: string[] = [];

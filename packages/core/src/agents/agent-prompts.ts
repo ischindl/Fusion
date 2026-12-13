@@ -18,6 +18,13 @@
 import type { AgentCapability, AgentPromptTemplate, AgentPromptsConfig } from "../types.js";
 import { FAST_PLANNING_COMPLETENESS_POLICY, PLANNING_COMPLETENESS_POLICY } from "./planning-review-policy.js";
 /*
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+Every prompt rendering of the dangling-reference contract states the marker grammar by interpolating
+the shared core definition, never by restating it. A fourth variant is not authored but impossible:
+the drift guard in agent-prompts.test.ts asserts the compact rendering at all three guarded sites.
+*/
+import { ARTIFACT_MARKER_COMPACT, ARTIFACT_MARKER_GRAMMAR } from "../planner/artifact-marker-grammar.js";
+/*
 FNXC:PlanPremiseAuthoring 2026-11-25-18:52 (RUFU-894):
 The `## Plan Premises` line of the PROMPT.md template below interpolates `PLAN_PREMISES_BULLETS_ONLY_RULE`
 instead of restating it. A planner that writes a plain sentence under that heading produced a card no
@@ -376,7 +383,7 @@ If the requested outcome is only to decide, route, or coordinate work, include \
 
 ## Safety rules
 - Never kill port 4040; use a random/free port for test servers.
-- In the two scanned sections (\`## Context to Read First\`, \`## Steps\`), cite \`.fusion/tasks/<id>/<file>\` only if it exists, or is your own \`(new)\`/File Scope entry, or your own folder's \`PROMPT.md\`/\`task.json\`/\`attachments/*\`; folder notes: \`<TARGET_ID>\`.
+- In the scanned sections (\`## Context to Read First\`, \`## Steps\`), cite \`.fusion/tasks/<id>/<file>\` only if it exists, File Scope lists it, ${ARTIFACT_MARKER_COMPACT} counts as new, or own folder names it (\`PROMPT.md\`/\`task.json\`/\`attachments/*\`); folder note: \`<TARGET_ID>\`.
 - Do not expand scope, skip tests, weaken acceptance, or delete/gut unrelated modules/features.
 
 ## Output
@@ -416,6 +423,18 @@ The fast lane's size budget is what made this a reword rather than an addition: 
 characters (RUFU-564 moved it from 7500 and recorded why), the folded wording costs 11 characters, and
 the resolved prompt measures 7546. Do not read the retired 7500 as headroom, and do not add a sentence
 here without measuring first.
+
+FNXC:PlannerDanglingReferenceRule 2026-12-13-07:06 (RUFU-1057):
+The marker grammar itself was a third drift: every rendering taught the bare `(new)` literal, and the
+deterministic checker demanded exactly that literal, so a card that declared its own artifact the way
+the board's own template teaches - `(new | modified)`, or with any qualifier such as
+`(new, gitignored task artifact, never staged)` - was refused, refused identically, and terminalized
+(the live RUFU-696 park). The acceptance rule now lives in ONE module,
+`packages/core/src/planner/artifact-marker-grammar.ts`, and all five renderings - this quality-bar
+paragraph, the fast-triage safety rule, the Plan Review criterion, the canonical template's Artifacts
+block, and the concise-triage skeleton - interpolate it instead of restating it; the drift guard
+asserts the compact rendering at all three guarded sites. The fast bullet was compressed to pay for the
+shared constant: the resolved prompt still measures under the 7600 cap (measured, not assumed).
 */
 /*
 FNXC:DependencyProjection 2026-11-13-19:11 (RUFU-750):
@@ -569,6 +588,8 @@ For bug-class/bug-fix tasks, add and fill in the exact \`## Symptom Verification
 
 **Artifacts:**
 - \`path/to/file\` (new | modified)
+
+${ARTIFACT_MARKER_GRAMMAR}
 
 ### Step {N-1}: Testing & Verification
 
@@ -815,7 +836,7 @@ Workflow Plan Review is the single optional plan quality gate before execution. 
 - Bad: generic wording, vague steps ("implement feature"), missing tests, or file scope that cannot realistically satisfy requested behavior.
 - Good file scope estimation includes likely touched tests, config, and integration files — not only the obvious implementation file.
 
-Cite a \`.fusion/tasks/<id>/<file>\` artifact only where the deterministic checker actually looks: it scans exactly \`## Context to Read First\` and \`## Steps\`, never \`## File Scope\` (which is an exemption list, not a scanned section). Every such citation in those two sections must either (a) already exist on disk, (b) name one of the three sibling artifacts - \`PROMPT.md\`, \`task.json\`, or anything under \`attachments/\` - inside THIS card's own folder, which is the only by-name allowance and \`(new)\` does not extend it, or (c) be THIS card's own path that the spec declares by marking it \`(new)\` under an \`**Artifacts:**\` line or listing it in \`## File Scope\`. A sibling name inside ANOTHER card's folder is not exempt: that exact path has to exist, so a step that hard-gates on a card which is not on the board is a REVISE and not a plan. A note that points at a task *directory* rather than a file is not a citation the checker can satisfy: write it with a non-capturable placeholder id such as \`.fusion/tasks/<TARGET_ID>/\`, never a literal task id followed by a pseudo-filename or an ellipsis. Save planning scratch as task documents via \`fn_task_document_write\`, not as files on disk.
+Cite a \`.fusion/tasks/<id>/<file>\` artifact only where the deterministic checker actually looks: it scans exactly \`## Context to Read First\` and \`## Steps\`, never \`## File Scope\` (which is an exemption list, not a scanned section). Every such citation in those two sections must either (a) already exist on disk, (b) name one of the three sibling artifacts - \`PROMPT.md\`, \`task.json\`, or anything under \`attachments/\` - inside THIS card's own folder, which is the only by-name allowance and \`(new)\` does not extend it, or (c) be THIS card's own path that the spec declares under an \`**Artifacts:**\` line with ${ARTIFACT_MARKER_GRAMMAR} or lists in \`## File Scope\`. A sibling name inside ANOTHER card's folder is not exempt: that exact path has to exist, so a step that hard-gates on a card which is not on the board is a REVISE and not a plan. A note that points at a task *directory* rather than a file is not a citation the checker can satisfy: write it with a non-capturable placeholder id such as \`.fusion/tasks/<TARGET_ID>/\`, never a literal task id followed by a pseudo-filename or an ellipsis. Save planning scratch as task documents via \`fn_task_document_write\`, not as files on disk.
 
 ## Output
 Write the PROMPT.md directly using the write tool and stop. The workflow graph owns plan review and execution routing.
@@ -966,7 +987,7 @@ ${REVIEWER_JSON_VERDICT_CONTRACT}
 - **Surface enumeration:** [For bug-fix specs and UI-affordance add/remove specs, is \`## Surface Enumeration\` present and does it enumerate the relevant providers/bridges/execution paths, desktop + mobile breakpoints/platforms, empty/undefined/duplicate/populated states, and shared hooks/components/modules/helpers? For UI-affordance add/remove tasks, also verify: (a) the spec searches for ALL components rendering the affordance, not just the one the user pointed at; (b) the spec explicitly addresses leftover shells after removal across desktop and mobile breakpoints. Missing or incomplete coverage is a blocking REVISE.]
 - **Symptom verification:** [For bug-class/bug-fix specs only, is \`## Symptom Verification\` present and complete with **Original symptom**, **Exact reproduction**, and **Assertion it is gone**? A bug-class spec whose final verification only checks green build/tests without reproducing the original failure and asserting it no longer occurs is a blocking REVISE under FN-5893. Missing, empty, or incomplete \`## Symptom Verification\` is a blocking REVISE for bug-class specs; feature/docs/non-bug specs are not required to carry it.]
 - **Documentation completeness:** [Must Update / Check If Affected sections present?]
-- **Dangling task-document references:** [The deterministic checker scans exactly \`## Context to Read First\` and \`## Steps\` - never \`## File Scope\`, which is an exemption list. A \`.fusion/tasks/<id>/<file>\` citation in those two sections is a blocking REVISE unless it already exists, or sits inside this card's own folder as \`PROMPT.md\` / \`task.json\` / \`attachments/*\` or as a path declared \`(new)\` under an \`**Artifacts:**\` line or listed in \`## File Scope\`; a sibling name inside another card's folder is refused unless that exact path exists. Do NOT REVISE beyond that contract: a note naming a task directory in a non-capturable placeholder form (\`.fusion/tasks/<TARGET_ID>/\`) is legal, and refusing text the checker tolerates is the defect that burns repeated planning sessions (RUFU-482).]
+- **Dangling task-document references:** [The deterministic checker scans exactly \`## Context to Read First\` and \`## Steps\` - never \`## File Scope\`, which is an exemption list. A \`.fusion/tasks/<id>/<file>\` citation in those two sections is a blocking REVISE unless it already exists, or sits inside this card's own folder as \`PROMPT.md\` / \`task.json\` / \`attachments/*\` or as a path declared under an \`**Artifacts:**\` line with ${ARTIFACT_MARKER_GRAMMAR}, or listed in \`## File Scope\`; a sibling name inside another card's folder is refused unless that exact path exists. Do NOT REVISE beyond that contract: a note naming a task directory in a non-capturable placeholder form (\`.fusion/tasks/<TARGET_ID>/\`) is legal, and refusing text the checker tolerates is the defect that burns repeated planning sessions (RUFU-482).]
 - **Sizing & review level:** [Size and review level appropriate for the work?]
 - **User comment coverage:** [Were all user comments addressed? Every user comment must be reflected in the spec — missing coverage is a blocking REVISE]
 
@@ -1360,7 +1381,7 @@ Write a PROMPT.md specification to the given path. Be brief and precise — avoi
 
 ### Step 1: {Name}
 - [ ] {Outcome}
-**Artifacts:** \`file\` (new|modified)
+**Artifacts:** \`file\` (new|modified) — ${ARTIFACT_MARKER_COMPACT}
 
 ### Step {N}: Testing
 - [ ] Tests pass

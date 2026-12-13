@@ -1,4 +1,4 @@
-import { extractEffectiveWriteScopeFromPrompt, parsePlanPremises, type PlanPremise } from "@fusion/core";
+import { extractEffectiveWriteScopeFromPrompt, parsePlanPremises, declaresNewArtifactMarker, type PlanPremise } from "@fusion/core";
 
 /*
 FNXC:PlanPremiseAuthoring 2026-11-18-06:36 (RUFU-727 Step 5):
@@ -124,8 +124,17 @@ entry is, and `extractEffectiveWriteScopeFromPrompt` does not read artifact line
 to be harvested here or a `file-absent` premise over a path the plan itself says it will create passes the
 gate. Fenced blocks are skipped for the same reason the classifier skips them: a repro snippet is
 documentation, not a declaration.
+
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+The recognition moved from an end-anchored `\(new\)\s*$` tail to the shared core predicate, which is the
+SAME definition the dangling-reference checker applies. The old anchor under-harvested every qualified or
+template marker (`(new, gitignored task artifact, never staged)`, the planner template's `(new | modified)`):
+a `file-absent` premise over a path the plan declared that way silently passed the gate. The line shape is
+unchanged — a bullet, an optional backtick pair around the path, a parenthetical remainder — and the
+predicate's whole-field rule keeps `(modified)`-only lines OUT of the harvest, deliberately: a modified
+declaration is not a promise to create. Case folding now comes from the predicate, so the `/i` flag is gone.
 */
-const NEW_ARTIFACT_LINE = /^\s*[-*]\s*`?([A-Za-z0-9._@/-]+)`?\s*\(new\)\s*$/i;
+const NEW_ARTIFACT_LINE = /^\s*[-*]\s*`?([A-Za-z0-9._@/-]+)`?\s*(\(.*)$/;
 
 function harvestDeclaredNewArtifacts(promptContent: string): string[] {
   const artifacts: string[] = [];
@@ -137,7 +146,7 @@ function harvestDeclaredNewArtifacts(promptContent: string): string[] {
     }
     if (insideFence) continue;
     const match = NEW_ARTIFACT_LINE.exec(line);
-    if (match?.[1]) artifacts.push(match[1]);
+    if (match?.[1] && declaresNewArtifactMarker(match[2] ?? "")) artifacts.push(match[1]);
   }
   return artifacts;
 }

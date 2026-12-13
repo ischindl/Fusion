@@ -125,6 +125,14 @@ pins it, so prose, prompts, and the checker cannot disagree.
 -->
 
 - Do not cite `.fusion/tasks/<id>/<file>` paths in Context/Steps/File Scope unless the file already exists, is explicitly created as a `(new)` Artifact, or is **this card's own** sibling `PROMPT.md`/`task.json`/`attachments/*`. The sibling exemption is own-folder-only: a task folder belonging to another card is existence-checked like any other citation, so a step may not hard-gate on a card that is not on the board.
+<!--
+FNXC:ArtifactMarkerGrammar 2026-12-13-08:20 (RUFU-1057):
+The bullet below states the accepted marker grammar and its single source of truth. Before RUFU-1057
+the checker demanded the exact five characters `(new)` immediately closed, so a card that followed the
+planner template's own `(new | modified)` line - or qualified the marker at all - was refused twice and
+terminal-parked (live card RUFU-696).
+-->
+- The accepted new-artifact marker grammar is ONE definition: `packages/core/src/planner/artifact-marker-grammar.ts`. A path declared under an `**Artifacts:**` line is exempt when a parenthetical sits directly after that path token and one of its comma/pipe-separated fields is the whole token `new` (case-insensitive, never a substring): `(new)`, `(new | modified)`, `(new|modified)`, and qualified forms like `(new, gitignored task artifact, never staged)` all qualify; `(modified)`, `(not new)`, and `(newish)` do not. The dangling-reference checker, the Plan Premise self-consuming-shape gate, the planner/fast-triage/Plan-Review prompt renderings, and the diagnostic hint all read that one constant - do not author a variant spelling in prose, prompts, or a second parser.
 - Dangling task-local file references are a blocking spec REVISE.
 - Save planning scratch and interim notes via `fn_task_document_write` instead of inventing on-disk task-local files.
 - Every generated or hand-authored `PROMPT.md` must place `## What This Delivers` after `## Original Description` and before `## Before → After Transformation`. Use plain product language with no file paths or symbol names so an operator can confirm intent at a glance; Plan Review treats a missing or jargon-only summary as a blocking REVISE.

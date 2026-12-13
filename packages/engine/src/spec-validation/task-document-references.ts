@@ -1,6 +1,6 @@
 import { access } from "node:fs/promises";
 import { join } from "node:path";
-import { matchStepHeadings } from "@fusion/core";
+import { matchStepHeadings, declaresNewArtifactMarker, ARTIFACT_MARKER_GRAMMAR } from "@fusion/core";
 import { extractSection } from "../execution/step-session-executor.js";
 
 export interface DanglingTaskDocReference {
@@ -59,21 +59,47 @@ function collectStepSections(stepsSection: string): Array<{ name: string; body: 
   return sections;
 }
 
+/*
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+The exemption's RECOGNITION moved to the shared core definition; its SCOPE is deliberately untouched.
+Unchanged on purpose, each named: `TASK_PATH_REGEX` and its capture class (widening it to reach a
+bare gap-less marker changes what every citation token is - that spelling stays out of domain, verdict
+unchanged), `TERMINAL_PUNCTUATION_TAIL`, `isSiblingArtifactName`, the two scanned sections, the
+"an Artifacts block is only harvested inside a `### Step` body" block scope, the literal-string File
+Scope set membership, `shouldSkipCandidate`, and the two-identical-verdict terminal bound downstream.
+What changed: the whole-line `line.includes("(new)")` test is gone. It over-refused (the template's
+`(new | modified)` and any qualified marker forfeited the exemption - the live RUFU-696 park) and
+under-refused (every OTHER task-document path sharing the line was added to the produced set even
+though nothing declared it new). Each path occurrence on an Artifacts line is now asked about the text
+following THAT occurrence, so only the path the marker is anchored to is exempted.
+The inline `**Artifacts:**` trigger line is now evaluated too: the board's own fast-template form
+puts the declaration ON the trigger line (`**Artifacts:** \`file\` (new|modified)`), which the old
+`continue` skipped before any marker could be read.
+*/
+function collectMarkerExemptPaths(line: string): string[] {
+  const exempt: string[] = [];
+  for (const match of line.matchAll(TASK_PATH_REGEX)) {
+    const remainder = line.slice(match.index! + match[0].length);
+    if (declaresNewArtifactMarker(remainder)) {
+      exempt.push(normalizePathToken(match[0]));
+    }
+  }
+  return exempt;
+}
+
 function collectProducedArtifacts(stepsSection: string): Set<string> {
   const produced = new Set<string>();
   for (const step of collectStepSections(stepsSection)) {
     let inArtifacts = false;
     for (const line of step.body.split("\n")) {
-      if (line.trim().startsWith("**Artifacts:**")) {
+      const isArtifactsTrigger = line.trim().startsWith("**Artifacts:**");
+      if (isArtifactsTrigger) {
         inArtifacts = true;
-        continue;
-      }
-      if (inArtifacts && /^##|^###/.test(line.trim())) {
+      } else if (inArtifacts && /^##|^###/.test(line.trim())) {
         inArtifacts = false;
       }
-      if (!inArtifacts) continue;
-      if (!line.includes("(new)")) continue;
-      for (const token of collectTaskPaths(line)) {
+      if (!inArtifacts && !isArtifactsTrigger) continue;
+      for (const token of collectMarkerExemptPaths(line)) {
         produced.add(token);
       }
     }
@@ -193,7 +219,12 @@ export function formatDanglingDiagnostic(refs: DanglingTaskDocReference[]): stri
   const lines = ["REVISE — Dangling task-document references in PROMPT.md:"];
   for (const ref of refs) {
     lines.push(`  - ${ref.path} (cited in: ${ref.sections.join(", ")})`);
-    lines.push("    Fix: either remove these references, list the file under File Scope as a (new) artifact, or add a step that creates it before it is read.");
+    /*
+    FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+    The Fix hint renders the shared grammar sentence instead of the bare `(new)` literal, so the
+    remedy the diagnostic teaches is the same definition the checker applies.
+    */
+    lines.push(`    Fix: either remove these references, declare the file as a new artifact under an **Artifacts:** line with ${ARTIFACT_MARKER_GRAMMAR} (or list it under File Scope), or add a step that creates it before it is read.`);
   }
   return lines.join("\n");
 }

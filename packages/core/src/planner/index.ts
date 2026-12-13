@@ -2,6 +2,7 @@
  * FNXC:CodeOrganization 2026-07-22-17:00:
  * Domain barrel for core/planner.
  */
+export * from "./artifact-marker-grammar.js";
 export * from "./overseer-advice.js";
 export * from "./overseer-emission-guard.js";
 export * from "./plan-approval.js";

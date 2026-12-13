@@ -281,6 +281,14 @@ reaches them through the gate slice.
 */
 export { PLAN_PREMISE_KINDS, PLAN_PREMISES_CONTRACT_REASONS, PLAN_PREMISES_BULLETS_ONLY_RULE, findPlanPremisesContractViolation, parsePlanPremises } from "./planner/plan-premises.js";
 export type { PlanPremise, PlanPremiseKind, PlanPremisesContractReason, PlanPremisesParseResult } from "./planner/plan-premises.js";
+/*
+FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+Mirrored in index.gate.ts for the RUFU-453 gate-barrel reason: the engine's dangling checker and
+premise-shape gate import this shared marker definition from `@fusion/core`, and under the gate bundle
+that import resolves through index.gate.ts. A name present only here binds `undefined` inside the gate
+and nothing ordinary catches it.
+*/
+export { ARTIFACT_MARKER_TOKEN, ARTIFACT_MARKER_COMPACT, ARTIFACT_MARKER_GRAMMAR, declaresNewArtifactMarker } from "./planner/artifact-marker-grammar.js";
 export { canonicalizePlan, createCurrentPlanEvidence, diffSpecLocks, isSpecLockActive, isUnavailablePlanLockError, PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, SPEC_LOCK_PARSER_VERSION, UnavailablePlanLockError } from "./planner/spec-lock.js";
 export { evaluateSpecDrift, hasPriorLockDivergence, isCurrentSpecDriftReport } from "./planner/drift-report.js";
 export type { CanonicalPlan, CanonicalPlanSection, CurrentPlanEvidence, PlanEvidenceBindings, SpecLock, SpecLockDiff, SpecLockSection, SpecParseReason } from "./planner/spec-lock.js";

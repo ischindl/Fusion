@@ -185,6 +185,23 @@ describe("parseStepFileScopes", () => {
     expect(result.get(0)).toEqual(["src/foo.ts", "src/bar.ts"]);
   });
 
+  /*
+  FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+  Per-step file-scope extraction stays suffix-agnostic: a qualified marker (the shared grammar in
+  packages/core/src/planner/artifact-marker-grammar.ts) is dropped exactly like the bare one, because
+  this parser never decides whether a marker declares the path new.
+  */
+  it("strips a qualified marker suffix from paths", () => {
+    const prompt = `### Step 0: Do things
+
+**Artifacts:**
+- \`src/foo.ts\` (new, gitignored task artifact, never staged)
+- \`src/baz.ts\` (new|modified)`;
+
+    const result = parseStepFileScopes(prompt);
+    expect(result.get(0)).toEqual(["src/foo.ts", "src/baz.ts"]);
+  });
+
   it("strips trailing slashes from paths", () => {
     const prompt = `### Step 0: Do things
 

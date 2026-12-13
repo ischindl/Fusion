@@ -97,6 +97,31 @@ describe("triage deterministic plan validation for dangling references", () => {
   });
 
   /*
+  FNXC:ArtifactMarkerGrammar 2026-12-13-07:06 (RUFU-1057):
+  The intake seam passes a qualified marker because the dangling checker it delegates to now applies the
+  shared grammar from packages/core/src/planner/artifact-marker-grammar.ts. The bare `(new)` case above
+  is unchanged; this pins that the acceptance rule did not narrow at the intake door.
+  */
+  it("passes when referenced file is declared as new artifact with a qualified marker", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "fusion-triage-dangling-qualified-"));
+    try {
+      const taskId = "FN-5112";
+      const store = createMockStore({
+        getTask: vi.fn().mockResolvedValue({ ...mockTaskDetail, id: taskId }),
+      });
+      const processor = new TriageProcessor(store, rootDir);
+      const failure = await (processor as any).validateGeneratedPrompt(
+        taskId,
+        "## Steps\n### Step 0: Create\n- Read .fusion/tasks/FN-5112/notes.md\n\n**Artifacts:**\n- `.fusion/tasks/FN-5112/notes.md` (new, gitignored task artifact, never staged)\n",
+      );
+
+      expect(failure).toBeNull();
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  /*
   FNXC:StepDependencyValidation 2026-11-11-10:05 (RUFU-545):
   This case used to be the clearest statement of the removed contract: "arbitrary display labels" were
   legal while `(depends: N)` picked the Nth parsed step. Labels are only arbitrary while nothing points
