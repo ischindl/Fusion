@@ -3914,6 +3914,61 @@ export default function kbExtension(pi: ExtensionAPI) {
         if (!applied) throw new Error("Retry was superseded by a newer task lifecycle update");
         return updated;
       };
+
+      /*
+      FNXC:ReviewEvidenceRetry 2026-12-12-18:30 (RUFU-979, measured on RUFU-379 at 2026-11-12T08:33:53Z):
+      The evidence-bearing sibling, asked AFTER the waiver classifier so a card that could answer both keeps
+      the RUFU-599 sentence. Two legs of this tool used to destroy the evidence for the reported shape:
+      - `isExecutionFailureInReview` moves the card out of the review lane (reopen hook wipes
+        `workflowStepResults` whole);
+      - the in-place merge-retry branch below cleared `status` while `buildAutoPauseClearPatch` returned
+        `{}` for a non-liftable park, reporting success on a card that stayed paused — the RUFU-562 shape.
+      The guard covers BOTH: a liftable park clears in place through the fenced seam above (no `moveTask`),
+      and a non-liftable park refuses with the fixed code before any write whose effect must survive a
+      refusal — including the auto-recovery budget reset below.
+      */
+      const reviewEvidenceRetry = fusionCore.classifyReviewEvidenceRetry({ task, ir: retryIr });
+      if (reviewEvidenceRetry.kind === "review-evidence-in-place") {
+        const preservedIds = reviewEvidenceRetry.preservedApprovals.map((approval) => approval.workflowStepId);
+        await applyRetryReset({
+          status: null,
+          error: null,
+          ...autoPauseClearPatch,
+          ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
+        });
+        await store.logEntry(
+          params.id,
+          `Retry requested via Fusion extension (review-evidence preserved: ${preservedIds.join(", ")} gate approval(s) kept; card stayed in ${task.column}; no move, no gate rows discarded, steps and worktree intact)`,
+        );
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Retried ${params.id} in ${task.column}: the ${preservedIds.join(", ")} approving gate row(s) were kept, the failure state and retry counters were cleared, and the card did not move. Its steps, branch and worktree are intact.`,
+          }],
+          details: {
+            taskId: params.id,
+            column: task.column,
+            reviewEvidencePreserved: true,
+            preservedApprovalStepIds: preservedIds,
+          },
+        };
+      }
+      if (reviewEvidenceRetry.kind === "review-evidence-held") {
+        // The ONLY write on refusal is the bounded, deduped narration History line.
+        await fusionCore.recordReviewEvidenceRetryRefusal(store, params.id, reviewEvidenceRetry.refusal, "extension-tool");
+        return {
+          content: [{ type: "text" as const, text: `Task ${params.id}: ${reviewEvidenceRetry.refusal.sentence} [${fusionCore.REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE}]` }],
+          isError: true,
+          details: {
+            taskId: params.id,
+            retryRefusal: fusionCore.REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE,
+            refusalCode: fusionCore.REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE,
+            preservedApprovalStepIds: reviewEvidenceRetry.refusal.preservedApprovals.map((approval) => approval.workflowStepId),
+            remedies: ["fresh-code-review", "fn_task_bypass_review"],
+          },
+        };
+      }
+
       // FNXC:TaskWedgeNotifications 2026-08-10-20:15: an operator retry ends the prior terminal-failure episode and mints a fresh budget.
       await store.resetTerminalFailureAutoRecoveryBudget(params.id);
 

@@ -211,7 +211,22 @@ describe("createTaskRetryTool", () => {
   });
 
   it("refuses a completed status-none review card held for manual merge", async () => {
-    const manualReviewTask = task({ autoMerge: false });
+    /*
+    FNXC:ReviewEvidenceRetry 2026-12-12-18:30 (pre-existing fixture repair, RUFU-402 family): this test was
+    red on the task base before any RUFU-979 edit (measured at c46998a878): the bare zero-row fixture now
+    falls into RUFU-402's stranded-gate zero-row review arm, which legitimately retries the shape, so the
+    status gate never answered it. The test's intent is the STATUS GATE for a manual-review hold, not the
+    zero-row classification — RUFU-402 owns that arm — so the fixture seeds rows for every required
+    pre-merge gate, keeping the card outside the zero-row branch and preserving the intent byte-for-byte.
+    */
+    const manualReviewTask = task({
+      autoMerge: false,
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [
+        { workflowStepId: "plan-review", status: "passed", verdict: "APPROVE", phase: "pre-merge" },
+        { workflowStepId: "code-review", status: "passed", verdict: "APPROVE", phase: "pre-merge" },
+      ],
+    } as Partial<Task>);
     const updateTask = vi.fn();
     const logEntry = vi.fn();
     const moveTask = vi.fn();
@@ -704,7 +719,14 @@ describe("createTaskRetryTool — planning-stranded re-arm", () => {
     expect(approval?.verdict).toBe("APPROVE");
   });
 
-  it("still retries the same card once every gate has reported, because the replay re-earns the approval", async () => {
+  it("keeps the fully-approved card in review and clears its state in place, because a move would destroy the approvals", async () => {
+    /*
+    FNXC:ReviewEvidenceRetry 2026-12-12-18:20 (RUFU-979): this test used to expect `moveTask` here — the
+    pre-RUFU-979 answer for a fully-approved review card was the generic rebound, whose reopen hook wipes
+    `workflowStepResults` whole. The evidence-bearing classification now answers this shape IN PLACE: the
+    approvals are kept, the card stays in the review lane, and the failure state is cleared. The claim
+    below is the pair: no move AND the approval rows survive byte-identical.
+    */
     const card = waiverOnlyCard({
       error: "merge finalization failed",
       workflowStepResults: [
@@ -726,12 +748,105 @@ describe("createTaskRetryTool — planning-stranded re-arm", () => {
         },
       ],
     });
-    const { store, moveTask } = applyingStore(card);
+    const { store, moveTask, read } = applyingStore(card);
 
     const result = await createTaskRetryTool(store, {}).execute("run", { id: card.id }, undefined as never, undefined as never, undefined as never);
 
     expect((result as { isError?: boolean }).isError).not.toBe(true);
-    expect(moveTask).toHaveBeenCalled();
+    expect(moveTask).not.toHaveBeenCalled();
+    const approval = (read().workflowStepResults ?? []).find((row) => row.workflowStepId === "code-review");
+    expect(approval?.verdict).toBe("APPROVE");
+    expect(read().status).toBeNull();
+  });
+
+  /*
+  FNXC:ReviewEvidenceRetry 2026-12-12-18:20 (RUFU-979 Symptom Verification): the exact measured shape.
+  RUFU-379 at 2026-11-12T08:33-08:35Z came back from one `fn_task_retry` with 0 gate rows, 11 `pending`
+  steps, `column = todo`, `branch = NULL`, `worktree = NULL`, no refusal and no History line. The pair
+  below asserts the symptom is gone on the surface the reporter measured, and the held variant performs
+  zero lifecycle writes of any kind.
+  */
+  function rufu379Shape(overrides: Partial<Task> = {}): Task {
+    return task({
+      column: "in-review",
+      status: "failed",
+      error: "merge retries exhausted",
+      paused: true,
+      pausedReason: "in-review-stall-deadlock" as Task["pausedReason"],
+      mergeRetries: 3,
+      steps: Array.from({ length: 11 }, (_, i) => ({ id: `s${i}`, title: `Step ${i}`, status: "done" as const })),
+      branch: "fusion/rufu-379",
+      worktree: ".fusion/worktrees/rufu-379",
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          workflowStepName: "plan-review",
+          status: "passed",
+          verdict: "APPROVE",
+          phase: "pre-merge",
+          completedAt: "2026-11-12T02:53:19.641Z",
+        },
+        {
+          workflowStepId: "code-review",
+          workflowStepName: "code-review",
+          status: "passed",
+          verdict: "APPROVE",
+          phase: "pre-merge",
+          completedAt: "2026-11-12T05:10:07.503Z",
+        },
+      ],
+      ...overrides,
+    } as Task);
+  }
+
+  it("preserves both APPROVE rows in place for the measured RUFU-379 shape", async () => {
+    const card = rufu379Shape();
+    const seededRows = card.workflowStepResults;
+    const { store, updateTask, moveTask, logEntry, read } = applyingStore(card);
+
+    const result = await createTaskRetryTool(store, {}).execute("run", { id: card.id }, undefined as never, undefined as never, undefined as never);
+
+    expect((result as { isError?: boolean }).isError).not.toBe(true);
+    // The move is gone: the card keeps its lane, its branch and its worktree.
+    expect(moveTask).not.toHaveBeenCalled();
+    // The gate rows are deep-equal to the seeded rows: same count, same verdicts.
+    expect(read().workflowStepResults).toEqual(seededRows);
+    // No step was flipped to pending.
+    expect(read().steps.every((step) => step.status === "done")).toBe(true);
+    expect(read().branch).toBe("fusion/rufu-379");
+    expect(read().worktree).toBe(".fusion/worktrees/rufu-379");
+    // The park is gone and the merge-retry counters were reset by the same write.
+    const patch = updateTask.mock.calls[0]?.[1] as Partial<Task>;
+    expect(patch.status).toBeNull();
+    expect(patch.error).toBeNull();
+    expect(patch.paused).toBe(false);
+    expect(patch.pausedReason).toBeNull();
+    expect(patch.mergeRetries).toBe(0);
+    expect(result.details).toMatchObject({ reviewEvidencePreserved: true, preservedApprovalStepIds: ["plan-review", "code-review"] });
+    expect(logEntry).toHaveBeenCalledWith(card.id, expect.stringContaining("review-evidence preserved"));
+  });
+
+  it("refuses the measured shape with an operator hold: zero lifecycle writes, fixed code, both remedies named", async () => {
+    const held = rufu379Shape({ userPaused: true });
+    const seededRows = held.workflowStepResults;
+    const { store, updateTask, moveTask, logEntry, read } = applyingStore(held);
+
+    const result = await createTaskRetryTool(store, {}).execute("run", { id: held.id }, undefined as never, undefined as never, undefined as never);
+
+    expect((result as { isError?: boolean }).isError).toBe(true);
+    // Zero lifecycle writes of any kind: the ONLY write allowed on refusal is the bounded narration line.
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(moveTask).not.toHaveBeenCalled();
+    expect(read().workflowStepResults).toEqual(seededRows);
+    expect(read().steps.every((step) => step.status === "done")).toBe(true);
+    expect(logEntry).toHaveBeenCalledTimes(1);
+    expect(logEntry).toHaveBeenCalledWith(held.id, expect.stringContaining("Retry refused (chat-tool)"));
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("review_gate_bypass");
+    expect(text).toContain("fn_task_bypass_review");
+    expect(text).toContain("fresh code review");
+    expect(result.details).toMatchObject({ refusalCode: "review-evidence-park-held", remedies: ["fresh-code-review", "fn_task_bypass_review"] });
   });
 
   /*

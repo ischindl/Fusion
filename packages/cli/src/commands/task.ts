@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, describeBackendForLog, resolveBackend, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, describeBackendForLog, resolveBackend, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
@@ -3643,6 +3643,44 @@ export async function runTaskRetry(id: string, projectName?: string) {
       */
       await recordApprovalDestroyingRetryRefusal(context.store, id, approvalDestroyingRetry, "cli");
       throw new Error(`Task ${id}: ${approvalDestroyingRetry.sentence}`);
+    }
+
+    /*
+    FNXC:ReviewEvidenceRetry 2026-12-12-18:30 (RUFU-979, measured on RUFU-379 at 2026-11-12T08:33:53Z):
+    The evidence-bearing sibling, asked AFTER the waiver classifier so a card that could answer both keeps
+    the RUFU-599 sentence. This command's destructive legs for a review-lane card are the
+    `isDeadlockAutoPauseRecovery` / `isExecutionFailureInReview` moves to `retryHoldColumn` below (and the
+    generic rebound for every other status the gate admits): the hold-lane crossing's reopen hook wipes
+    `workflowStepResults` whole, so the reported shape (both pre-merge gates APPROVE, `status: "failed"`,
+    deadlock park, no waiver offered because no gate is refusing) came back with 0 gate rows, 11 `pending`
+    steps and `column = todo`. `preserveProgress: true` guards only `resetSteps()`; it does NOT guard the
+    results wipe. Placement is ahead of `resetTerminalFailureAutoRecoveryBudget` and every moving leg, so a
+    refusal writes nothing lifecycle-shaped.
+    */
+    const reviewEvidenceRetry = classifyReviewEvidenceRetry({ task, ir: retryIr });
+    if (reviewEvidenceRetry.kind === "review-evidence-in-place") {
+      const preservedIds = reviewEvidenceRetry.preservedApprovals.map((approval) => approval.workflowStepId);
+      // In-place clear through this command's existing fenced seam: no `moveTask`, no branch/worktree touch.
+      await retryBoardCall(context, id, "update task", () => applyRetryReset({
+        status: null,
+        error: null,
+        ...autoPauseClearPatch,
+        ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
+      }));
+      await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
+        id,
+        `Retry requested from CLI (review-evidence preserved: ${preservedIds.join(", ")} gate approval(s) kept; card stayed in ${task.column}; no move, no gate rows discarded, steps and worktree intact)`,
+      ));
+
+      console.log();
+      console.log(`  ✓ Retried ${id} in ${task.column} (${preservedIds.join(", ")} approving gate row(s) kept; failure state cleared; card did not move; steps, branch and worktree intact)`);
+      console.log();
+      return;
+    }
+    if (reviewEvidenceRetry.kind === "review-evidence-held") {
+      // The ONLY write on refusal is the bounded, deduped narration History line.
+      await recordReviewEvidenceRetryRefusal(context.store, id, reviewEvidenceRetry.refusal, "cli");
+      throw new Error(`Task ${id}: ${reviewEvidenceRetry.refusal.sentence} [${REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE}]`);
     }
 
     /*

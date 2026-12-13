@@ -22,7 +22,7 @@ Contract:
   because a lost History line must not turn a refusal into a success or an unhandled rejection.
 */
 
-import type { ApprovalDestroyingRetry } from "./approval-destroying-retry.js";
+import type { ApprovalDestroyingRetry, ReviewEvidenceRetryHeld } from "./approval-destroying-retry.js";
 
 /** Where the refused Retry was attempted from, so one card can tell a CLI loop from a dashboard click. */
 export type ApprovalDestroyingRetryRefusalSource =
@@ -67,6 +67,58 @@ export async function recordApprovalDestroyingRetryRefusal(
   if (!store) return;
   const action = formatApprovalDestroyingRetryRefusalLine(refusal, source);
   const dedupeKey = `approval-destroying-retry:${taskId}:${refusal.waiver.workflowStepId}:${refusal.destroyedApproval.workflowStepId}`;
+  try {
+    const attempt = typeof store.logEntryOnce === "function"
+      ? store.logEntryOnce(taskId, { action, dedupeKey, windowMs: RETRY_REFUSAL_REFRESH_FLOOR_MS })
+      : typeof store.logEntry === "function"
+        ? store.logEntry(taskId, action)
+        : undefined;
+    if (attempt && typeof (attempt as PromiseLike<unknown>).then === "function") {
+      await Promise.race([
+        Promise.resolve(attempt as PromiseLike<unknown>),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, RETRY_REFUSAL_WRITE_BOUND_MS);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]);
+    }
+  } catch {
+    // A missing or hostile log sink is a lost decoration, never a changed refusal.
+  }
+}
+
+/*
+FNXC:ReviewEvidenceRetry 2026-12-12-18:20 (RUFU-979, sibling of RUFU-599's narrator):
+A refusal the operator reaches only by clicking is a decision the card has to remember. This writer mirrors
+`recordApprovalDestroyingRetryRefusal`'s contract EXACTLY — one deduped History line per
+(card, fixed code, preserved-approval gates) inside the 15-minute refresh window, `logEntryOnce`-or-
+`logEntry` fallback, a 2 s write bound, swallow-everything — for the evidence-bearing refusal class the
+RUFU-379 measurement filed (a review-lane card whose APPROVE rows the retry must not destroy).
+The refusal's only write is this line: zero lifecycle mutation rides with it.
+*/
+
+/** The operator-facing History sentence. Same shape as the waiver refusal: refusal, source, classifier's own sentence. */
+export function formatReviewEvidenceRetryRefusalLine(
+  refusal: ReviewEvidenceRetryHeld,
+  source: ApprovalDestroyingRetryRefusalSource,
+): string {
+  return `Retry refused (${source}): ${refusal.sentence}`;
+}
+
+/**
+ * Narrate a review-evidence refusal onto the card. Fire-and-forget safe: resolves when the write settled
+ * or was refused, and NEVER rejects. A lost line never changes the refusal.
+ */
+export async function recordReviewEvidenceRetryRefusal(
+  store: RetryRefusalLogStore | undefined,
+  taskId: string,
+  refusal: ReviewEvidenceRetryHeld,
+  source: ApprovalDestroyingRetryRefusalSource,
+): Promise<void> {
+  if (!store) return;
+  const action = formatReviewEvidenceRetryRefusalLine(refusal, source);
+  const preservedIds = refusal.preservedApprovals.map((approval) => approval.workflowStepId).join(",");
+  const dedupeKey = `review-evidence-retry:${taskId}:${refusal.code}:${preservedIds}`;
   try {
     const attempt = typeof store.logEntryOnce === "function"
       ? store.logEntryOnce(taskId, { action, dedupeKey, windowMs: RETRY_REFUSAL_REFRESH_FLOOR_MS })

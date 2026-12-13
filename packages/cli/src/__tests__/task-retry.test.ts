@@ -722,4 +722,136 @@ pgTest("runTaskRetry", () => {
     expect(updated.status ?? null).toBeNull();
     expect(updated.steps?.map((step) => step.status)).toEqual(["done", "pending"]);
   });
+
+  /*
+  FNXC:ReviewEvidenceRetry 2026-12-12-18:35 (RUFU-979 Symptom Verification, CLI surface):
+  The measured RUFU-379 shape driven through the real command path against a real PostgreSQL row: before
+  this card the command's `isDeadlockAutoPauseRecovery` leg moved exactly this card to the hold lane, whose
+  reopen hook wiped both APPROVE rows, flipped the steps back to pending, and cleared branch/worktree.
+  The invariant asserted here is the PAIR: the approvals survive byte-identical AND the card never moves.
+  */
+  it("preserves both APPROVE rows in place for the measured RUFU-379 shape", async () => {
+    const store = h.store();
+    const task = await store.createTask({
+      title: "review-evidence preserved",
+      description: "test",
+      column: "todo",
+    });
+    await store.moveTask(task.id, "in-progress");
+    await store.moveTask(task.id, "in-review");
+    await store.updateTask(task.id, {
+      status: "failed",
+      error: "merge retries exhausted",
+      paused: true,
+      pausedReason: "in-review-stall-deadlock",
+      mergeRetries: 3,
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          workflowStepName: "plan-review",
+          status: "passed",
+          verdict: "APPROVE",
+          phase: "pre-merge",
+          completedAt: "2026-11-12T02:53:19.641Z",
+        },
+        {
+          workflowStepId: "code-review",
+          workflowStepName: "code-review",
+          status: "passed",
+          verdict: "APPROVE",
+          phase: "pre-merge",
+          completedAt: "2026-11-12T05:10:07.503Z",
+        },
+      ],
+      steps: [{ name: "implemented", status: "done" }],
+      branch: `fusion/${task.id}`,
+      branchWriteOrigin: "engine" as const,
+    });
+    store.taskCache.delete(task.id);
+
+    const seeded = await store.getTask(task.id);
+    expect(seeded.column).toBe("in-review");
+    expect(seeded.status).toBe("failed");
+    const seededRows = seeded.workflowStepResults;
+    const moveTaskSpy = vi.spyOn(store, "moveTask");
+
+    await runTaskRetry(task.id);
+
+    const after = await store.getTask(task.id);
+    // The move is gone: the card keeps its lane, its rows, its steps.
+    expect(moveTaskSpy).not.toHaveBeenCalled();
+    expect(after.column).toBe("in-review");
+    expect(after.workflowStepResults).toEqual(seededRows);
+    expect(after.steps?.map((step) => step.status)).toEqual(["done"]);
+    // The park is gone and the merge-retry counters were reset by the same write.
+    expect(after.status ?? null).toBeNull();
+    expect(after.error ?? null).toBeNull();
+    expect(after.paused).toBeFalsy();
+    expect(after.pausedReason).toBeFalsy();
+    expect(after.mergeRetries).toBe(0);
+    const log = (after.log ?? []) as Array<{ action?: string }>;
+    expect(log.some((entry) => entry.action?.includes("review-evidence preserved"))).toBe(true);
+  });
+
+  it("refuses an approving card held by a non-liftable pause with the fixed code and zero lifecycle writes", async () => {
+    const store = h.store();
+    const task = await store.createTask({
+      title: "approving card under a non-liftable pause",
+      description: "test",
+      column: "todo",
+    });
+    await store.moveTask(task.id, "in-progress");
+    await store.moveTask(task.id, "in-review");
+    await store.updateTask(task.id, {
+      status: "failed",
+      error: "merge retries exhausted",
+      paused: true,
+      // A pause reason OUTSIDE the buildAutoPauseClearPatch allow-list: the engine may not lift it, so
+      // the park is non-liftable. (An explicit `userPaused` review-lane hold never reaches this surface's
+      // guard at all: `pauseTask` stamps `status: "paused"` on review-lane cards and the status gate above
+      // refuses the shape first - measured 2026-12-12 while authoring this case.)
+      pausedReason: "merge-publish-hold",
+      mergeRetries: 3,
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [
+        {
+          workflowStepId: "plan-review",
+          workflowStepName: "plan-review",
+          status: "passed",
+          verdict: "APPROVE",
+          phase: "pre-merge",
+          completedAt: "2026-11-12T02:53:19.641Z",
+        },
+        {
+          workflowStepId: "code-review",
+          workflowStepName: "code-review",
+          status: "passed",
+          verdict: "APPROVE",
+          phase: "pre-merge",
+          completedAt: "2026-11-12T05:10:07.503Z",
+        },
+      ],
+      steps: [{ name: "implemented", status: "done" }],
+    });
+    store.taskCache.delete(task.id);
+
+    const seeded = await store.getTask(task.id);
+    const seededRows = seeded.workflowStepResults;
+    const moveTaskSpy = vi.spyOn(store, "moveTask");
+    const updateTaskSpy = vi.spyOn(store, "updateTask");
+
+    await expect(runTaskRetry(task.id)).rejects.toThrow(/review-evidence-park-held/);
+
+    // Zero lifecycle writes: no move, no task update. The only write is the bounded narration History line.
+    expect(moveTaskSpy).not.toHaveBeenCalled();
+    expect(updateTaskSpy).not.toHaveBeenCalled();
+    const after = await store.getTask(task.id);
+    expect(after.column).toBe("in-review");
+    expect(after.workflowStepResults).toEqual(seededRows);
+    expect(after.status).toBe("failed");
+    expect(after.paused).toBeTruthy();
+    expect(after.pausedReason).toBe("merge-publish-hold");
+    expect(after.mergeRetries).toBe(3);
+  });
 });

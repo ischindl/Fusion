@@ -5854,6 +5854,69 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
           };
         }
         /*
+        FNXC:ReviewEvidenceRetry 2026-12-12-18:20 (RUFU-979, measured on RUFU-379 at 2026-11-12T08:33:53Z):
+        THE REQUIRED FALLBACK CLASSIFICATION. The `not-approval-destroying` answer used to fall straight
+        through to the generic tail below - a review-to-hold crossing whose reopen hook wipes
+        `workflowStepResults` whole. Measured: the reported shape (both pre-merge gates APPROVE,
+        `status: "failed"`, `pausedReason: "in-review-stall-deadlock"`, no waiver offered because no gate is
+        refusing) came back with 0 gate rows, 11 `pending` steps and `column = todo`, with no refusal and no
+        History line. This surface HAS an `isInReviewMergeRetryStall` branch, but its admission requires a
+        status-NULL review card, which is exactly why the reported `status: "failed"` shape skipped it - so
+        the guard sits HERE, after the status gate and after the waiver classifier, before the moving tail.
+        Placement is the contract: the waiver classifier is asked FIRST, so a card that could answer both
+        keeps the RUFU-599 sentence.
+        */
+        const reviewEvidenceRetry = fusionCore.classifyReviewEvidenceRetry({ task, ir: retryIr });
+        if (reviewEvidenceRetry.kind === "review-evidence-in-place") {
+          const preservedIds = reviewEvidenceRetry.preservedApprovals.map((approval) => approval.workflowStepId);
+          /*
+          Same non-destructive plain-`store.updateTask` seam this tool's stranded-gate branch uses: clear the
+          failure state IN PLACE (no `moveTask`, no `resolveReboundTargetForTask`), lift the engine-authored
+          park through `buildAutoPauseClearPatch` ({} for an operator hold - and a card whose park is not
+          liftable never reaches this arm), and reset the retry counters so the next merge pass buys a fresh
+          budget. `workflowStepResults`, steps, `branch` and `worktree` are not in the patch, so they cannot
+          be touched.
+          */
+          await store.updateTask(params.id, {
+            status: null,
+            error: null,
+            ...fusionCore.buildAutoPauseClearPatch(task),
+            ...fusionCore.buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
+          });
+          await store.logEntry(
+            params.id,
+            `Retry requested via chat tool (review-evidence preserved: ${preservedIds.join(", ")} gate approval(s) kept; card stayed in ${task.column}; no move, no gate rows discarded, steps and worktree intact)`,
+          );
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Retried ${params.id} in ${task.column}: the ${preservedIds.join(", ")} approving gate row(s) were kept, the failure state and retry counters were cleared, and the card did not move. Its steps, branch and worktree are intact.`,
+            }],
+            details: {
+              taskId: params.id,
+              column: task.column,
+              reviewEvidencePreserved: true,
+              preservedApprovalStepIds: preservedIds,
+            },
+          };
+        }
+        if (reviewEvidenceRetry.kind === "review-evidence-held") {
+          // FNXC:ReviewEvidenceRetry 2026-12-12-18:20: the ONLY write on refusal is the bounded, deduped
+          // narration History line; zero lifecycle mutation rides with it.
+          await fusionCore.recordReviewEvidenceRetryRefusal(store, params.id, reviewEvidenceRetry.refusal, "chat-tool");
+          return {
+            content: [{ type: "text" as const, text: `Task ${params.id}: ${reviewEvidenceRetry.refusal.sentence}` }],
+            details: {
+              taskId: params.id,
+              retryRefusal: fusionCore.REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE,
+              refusalCode: fusionCore.REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE,
+              preservedApprovalStepIds: reviewEvidenceRetry.refusal.preservedApprovals.map((approval) => approval.workflowStepId),
+              remedies: ["fresh-code-review", "fn_task_bypass_review"],
+            },
+            isError: true,
+          };
+        }
+        /*
         FNXC:RetryPauseLiftParity 2026-12-02-16:39 (RUFU-562 + RUFU-395 + RUFU-261, agent surface):
         Measured live 2026-12-02 on `RUFU-1195`: this generic branch wrote only `{status:null,error:null}`
         and moved the card, and the row afterwards still read `paused=1`,

@@ -1735,6 +1735,18 @@ export {
   type ApprovalDestroyingRetryClassification,
 } from "./tasks/approval-destroying-retry.js";
 /*
+FNXC:ReviewEvidenceRetry 2026-12-12-18:20 (RUFU-979): MIRRORED here for the same reason the block above
+is — the engine-core lane reaches retry vocabulary transitively, and a classifier that exists only in the
+main barrel resolves to `undefined` on the gate surface.
+*/
+export {
+  classifyReviewEvidenceRetry,
+  REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE,
+  type ReviewEvidenceRetryClassification,
+  type ReviewEvidenceRetryHeld,
+  type ReviewEvidenceRetryPreservedApproval,
+} from "./tasks/approval-destroying-retry.js";
+/*
 FNXC:ApprovalDestroyingRetry 2026-11-14-02:10 (RUFU-599 Step 7):
 The narration half of a refused Retry, exported beside the classifier that decides it, so every surface that
 refuses can also record in the card's own History what it refused and from where it was asked.
@@ -1742,6 +1754,8 @@ refuses can also record in the card's own History what it refused and from where
 export {
   recordApprovalDestroyingRetryRefusal,
   formatApprovalDestroyingRetryRefusalLine,
+  recordReviewEvidenceRetryRefusal,
+  formatReviewEvidenceRetryRefusalLine,
   type ApprovalDestroyingRetryRefusalSource,
   type RetryRefusalLogStore,
 } from "./tasks/retry-refusal-log.js";

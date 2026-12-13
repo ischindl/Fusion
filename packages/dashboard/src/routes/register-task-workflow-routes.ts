@@ -87,6 +87,10 @@ import {
   readTaskPlanningContinuations,
   classifyPlanningStrandedRetry,
   classifyStrandedGateRetry,
+  findApprovalDestroyingRetry,
+  classifyReviewEvidenceRetry,
+  recordReviewEvidenceRetryRefusal,
+  REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE,
   reconcileDeterministicDuplicate,
   extractIntentSignature,
   findNearDuplicates,
@@ -4662,6 +4666,51 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       }
       if (landedRedrive.kind === "refused") {
         throw conflict(landedRedrive.message);
+      }
+
+      /*
+      FNXC:ReviewEvidenceRetry 2026-12-12-19:00 (RUFU-979, measured on RUFU-379 at 2026-11-12T08:33:53Z):
+      The evidence-bearing sibling, asked AFTER the waiver classifier and BEFORE `restartTaskStage` - the
+      board's destructive leg: the locked stage planner's `shouldDiscard` (task-column-restart.ts) drops
+      the column's gate rows, so an approving review-lane card that reached it lost its approvals to a
+      stage restart even though the row-preserving answer existed. Ordering contract: a card that could
+      answer BOTH classifiers keeps the RUFU-599 waiver sentence (restartTaskStage refuses it with its
+      own narration), so this guard only classifies when the waiver classifier stayed silent. It also
+      fires only on cards this route would otherwise admit (`isInReviewRetry`) and not on the
+      missing-worktree signature, whose arm owns clearing phantom session metadata. Placement is ahead
+      of `resetTerminalFailureAutoRecoveryBudget` so a refusal writes nothing lifecycle-shaped; the in-
+      place arm mirrors this route's merge-retry arm (clear status/error, reset merge counters, STAY in
+      the review column) through the same fenced CAS seam `applyRetryReset` uses below.
+      */
+      const approvalDestroyingOnset = findApprovalDestroyingRetry({ task, ir: workflowIr });
+      const reviewEvidenceRetry = !approvalDestroyingOnset && isInReviewRetry && !isMissingWorktreeSessionRetry
+        ? classifyReviewEvidenceRetry({ task, ir: workflowIr })
+        : undefined;
+      if (reviewEvidenceRetry && reviewEvidenceRetry.kind === "review-evidence-in-place") {
+        const preservedIds = reviewEvidenceRetry.preservedApprovals.map((approval) => approval.workflowStepId);
+        let applied = false;
+        const updated = await scopedStore.updateTaskAtomic(req.params.id, (live) => {
+          const guardedPatch = buildManualRetryResetPatchIfCurrent(live, task, {
+            status: null,
+            error: null,
+            ...buildAutoPauseClearPatch(task),
+            ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
+          });
+          if (guardedPatch) applied = true;
+          return guardedPatch;
+        });
+        if (!applied) throw new Error("Retry was superseded by a newer task lifecycle update");
+        await scopedStore.logEntry(
+          req.params.id,
+          `Retry requested from dashboard (review-evidence preserved: ${preservedIds.join(", ")} gate approval(s) kept; card stayed in ${task.column}; no move, no gate rows discarded, steps and worktree intact)`,
+        );
+        res.json(updated ?? await scopedStore.getTask(req.params.id));
+        return;
+      }
+      if (reviewEvidenceRetry && reviewEvidenceRetry.kind === "review-evidence-held") {
+        // The ONLY write on refusal is the bounded, deduped narration History line.
+        await recordReviewEvidenceRetryRefusal(scopedStore, req.params.id, reviewEvidenceRetry.refusal, "dashboard-restart");
+        throw conflict(`${reviewEvidenceRetry.refusal.sentence} [${REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE}]`);
       }
 
       /*

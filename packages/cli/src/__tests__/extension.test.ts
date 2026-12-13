@@ -3897,6 +3897,19 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
   });
 
   describe("fn_task_retry", () => {
+    /*
+    FNXC:ReviewEvidenceRetry 2026-12-13-11:34 (RUFU-1447, finding F1):
+    The PG harness shares one store instance across the whole describe, and @vitest/spy's spyOn
+    returns the already-installed spy instead of a fresh one, so a spy that is never restored
+    leaks its recorded call history into sibling tests: the "refuses a non-liftable approving card"
+    invariant assertion failed deterministically in whole-file order (the seeding moveTask calls
+    counted as retry writes). Restoring every spy after each test keeps each test's assertions
+    measuring only that test's own retry calls; assertions stay byte-identical in strength.
+    */
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
     const nonZeroRetryCounters = Object.fromEntries(
       MANUAL_RETRY_RESET_COUNTER_KEYS.map((key, index) => [key, index + 1]),
     );
@@ -4269,7 +4282,22 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
       });
       await store.moveTask(task.id, "in-progress");
       await store.moveTask(task.id, "in-review");
-      await store.updateTask(task.id, { status: null, error: "stalled without failed status", mergeRetries: 5 });
+      /*
+      FNXC:ReviewEvidenceRetry 2026-12-12-18:50 (pre-existing fixture repair, RUFU-402 family): this case
+      was red on the task base before any RUFU-979 edit (measured at c46998a878): a bare zero-row status-
+      none review card now falls into RUFU-402's stranded-gate zero-row arm, which retries the shape IN
+      PLACE and returns no `newColumn`. The intent of this case is the branch under test, not the zero-row
+      classification (which extension-stranded-gate-retry.test.ts owns), so the fixture seeds one
+      non-approving gate row for the only required gate, keeping the card on its intended branch. A
+      skipped row is deliberately neither approving evidence nor a failed no-verdict row.
+      */
+      await store.updateTask(task.id, {
+        status: null,
+        error: "stalled without failed status",
+        mergeRetries: 5,
+        enabledWorkflowSteps: ["code-review"],
+        workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code Review", phase: "pre-merge", status: "skipped" }],
+      });
 
       const retryTool = api.tools.get("fn_task_retry")!;
       const result = await retryTool.execute("retry-status-none-exec", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
@@ -4299,7 +4327,15 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
       await store.updateTask(task.id, { steps: [] });
       await store.moveTask(task.id, "in-progress");
       await store.moveTask(task.id, "in-review");
-      await store.updateTask(task.id, { status: null, error: "stalled before planning steps", mergeRetries: 0, steps: [] });
+      /* FNXC:ReviewEvidenceRetry 2026-12-12-18:50: pre-existing fixture repair, RUFU-402 zero-row family - see the comment on the case above; the skipped row keeps this card on its intended branch. */
+      await store.updateTask(task.id, {
+        status: null,
+        error: "stalled before planning steps",
+        mergeRetries: 0,
+        steps: [],
+        enabledWorkflowSteps: ["code-review"],
+        workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code Review", phase: "pre-merge", status: "skipped" }],
+      });
 
       const retryTool = api.tools.get("fn_task_retry")!;
       const result = await retryTool.execute("retry-status-none-zero-step-exec", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
@@ -4333,7 +4369,14 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
       });
       await store.moveTask(task.id, "in-progress");
       await store.moveTask(task.id, "in-review");
-      await store.updateTask(task.id, { status: null, error: "merge retry exhausted without failed status", mergeRetries: 2 });
+      /* FNXC:ReviewEvidenceRetry 2026-12-12-18:50: pre-existing fixture repair, RUFU-402 zero-row family - see the comment on the case above; the skipped row keeps this card on its intended branch. */
+      await store.updateTask(task.id, {
+        status: null,
+        error: "merge retry exhausted without failed status",
+        mergeRetries: 2,
+        enabledWorkflowSteps: ["code-review"],
+        workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code Review", phase: "pre-merge", status: "skipped" }],
+      });
 
       const retryTool = api.tools.get("fn_task_retry")!;
       const result = await retryTool.execute("retry-status-none-merge", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
@@ -4346,6 +4389,108 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
       expect(updated?.status).toBeFalsy();
       expect(updated?.error).toBeFalsy();
       expect(updated?.mergeRetries).toBe(0);
+    });
+
+    /*
+    FNXC:ReviewEvidenceRetry 2026-12-12-18:55 (RUFU-979, extension surface):
+    The extension's in-place merge-retry branch used to report success while `buildAutoPauseClearPatch`
+    returned `{}` for a non-liftable park - the card stayed paused and the retry claimed a clear that never
+    happened (the RUFU-562 shape). The guard converts that branch into a refusal for the non-liftable park,
+    and clears the liftable one in place without `moveTask`. Both cases below run the real tool against the
+    harness store; the approving rows must survive byte-identical in both.
+    */
+    it("preserves approving gate rows in place for a liftable review-lane park", async () => {
+      const store = createStore();
+
+      const task = await store.createTask({
+        title: "approving card under a liftable park",
+        description: "test",
+        column: "todo",
+      });
+      await store.updateTask(task.id, {
+        steps: [{ name: "Step 0", status: "done" }],
+        enabledWorkflowSteps: ["plan-review", "code-review"],
+        workflowStepResults: [
+          { workflowStepId: "plan-review", workflowStepName: "plan-review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-11-12T02:53:19.641Z" },
+          { workflowStepId: "code-review", workflowStepName: "code-review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-11-12T05:10:07.503Z" },
+        ],
+      });
+      await store.moveTask(task.id, "in-progress");
+      await store.moveTask(task.id, "in-review");
+      await store.updateTask(task.id, {
+        status: "failed",
+        error: "merge retries exhausted",
+        paused: true,
+        pausedReason: "in-review-stall-deadlock",
+        mergeRetries: 3,
+      });
+      const seeded = await store.getTask(task.id);
+      const seededRows = seeded?.workflowStepResults;
+      const moveTaskSpy = vi.spyOn(store, "moveTask");
+
+      const retryTool = api.tools.get("fn_task_retry")!;
+      const result = await retryTool.execute("retry-review-evidence-in-place", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
+
+      expect(result.isError).toBeFalsy();
+      expect(moveTaskSpy).not.toHaveBeenCalled();
+      const after = await store.getTask(task.id);
+      expect(after?.column).toBe("in-review");
+      expect(after?.workflowStepResults).toEqual(seededRows);
+      expect(after?.status ?? null).toBeNull();
+      expect(after?.paused).toBeFalsy();
+      expect(after?.mergeRetries).toBe(0);
+      expect(result.details).toMatchObject({ reviewEvidencePreserved: true, preservedApprovalStepIds: ["plan-review", "code-review"] });
+    });
+
+    it("refuses a non-liftable approving card with the fixed code, zero lifecycle writes, and both remedies", async () => {
+      const store = createStore();
+
+      const task = await store.createTask({
+        title: "approving card under a non-liftable park",
+        description: "test",
+        column: "todo",
+      });
+      await store.updateTask(task.id, {
+        steps: [{ name: "Step 0", status: "done" }],
+        enabledWorkflowSteps: ["plan-review", "code-review"],
+        workflowStepResults: [
+          { workflowStepId: "plan-review", workflowStepName: "plan-review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-11-12T02:53:19.641Z" },
+          { workflowStepId: "code-review", workflowStepName: "code-review", status: "passed", verdict: "APPROVE", phase: "pre-merge", completedAt: "2026-11-12T05:10:07.503Z" },
+        ],
+      });
+      await store.moveTask(task.id, "in-progress");
+      await store.moveTask(task.id, "in-review");
+      await store.updateTask(task.id, {
+        status: "failed",
+        error: "merge retries exhausted",
+        paused: true,
+        // A pause reason OUTSIDE the buildAutoPauseClearPatch allow-list: the engine may not lift it.
+        pausedReason: "merge-publish-hold",
+        mergeRetries: 3,
+      });
+      const seeded = await store.getTask(task.id);
+      const seededRows = seeded?.workflowStepResults;
+      const moveTaskSpy = vi.spyOn(store, "moveTask");
+      const updateTaskSpy = vi.spyOn(store, "updateTask");
+
+      const retryTool = api.tools.get("fn_task_retry")!;
+      const result = await retryTool.execute("retry-review-evidence-held", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
+
+      expect(result.isError).toBe(true);
+      // Zero lifecycle writes: no move, no task update. The only write is the bounded narration line.
+      expect(moveTaskSpy).not.toHaveBeenCalled();
+      expect(updateTaskSpy).not.toHaveBeenCalled();
+      const after = await store.getTask(task.id);
+      expect(after?.column).toBe("in-review");
+      expect(after?.workflowStepResults).toEqual(seededRows);
+      expect(after?.status).toBe("failed");
+      expect(after?.paused).toBeTruthy();
+      expect(after?.mergeRetries).toBe(3);
+      const text = (result.content[0] as { text: string }).text;
+      expect(text).toContain("review-evidence-park-held");
+      expect(text).toContain("fn_task_bypass_review");
+      expect(text).toContain("fresh code review");
+      expect(result.details).toMatchObject({ refusalCode: "review-evidence-park-held", remedies: ["fresh-code-review", "fn_task_bypass_review"] });
     });
 
     it("does not let extension retry reseed a failed no-verdict gate while merge ownership is unknowable", async () => {
@@ -4458,7 +4603,13 @@ pgTest("fn pi extension (runnable structured-output regression slice)", () => {
       });
       await store.moveTask(task.id, "in-progress");
       await store.moveTask(task.id, "in-review");
-      await store.updateTask(task.id, { status: null, mergeRetries: 0 });
+      /* FNXC:ReviewEvidenceRetry 2026-12-12-18:50: pre-existing fixture repair, RUFU-402 zero-row family - see the comment on the case above; the skipped row keeps this card on its intended branch. */
+      await store.updateTask(task.id, {
+        status: null,
+        mergeRetries: 0,
+        enabledWorkflowSteps: ["code-review"],
+        workflowStepResults: [{ workflowStepId: "code-review", workflowStepName: "Code Review", phase: "pre-merge", status: "skipped" }],
+      });
 
       const retryTool = api.tools.get("fn_task_retry")!;
       const result = await retryTool.execute("retry-status-none-no-merge", { id: task.id }, undefined, undefined, makeCtx(tmpDir));
