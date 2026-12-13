@@ -2,9 +2,10 @@
 
 import http from "node:http";
 import type { Socket } from "node:net";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import express from "express";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1158,5 +1159,61 @@ describe("GET /system/info sourceUpdateSupported", () => {
     const { app } = createApp();
     const res = await getJson(app, "/api/system/info");
     expect(res.body.sourceUpdateSupported).toBe(false);
+  });
+});
+
+/*
+FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+The in-repo guarantee that the /api/health engine flag can never become an engine restart decision.
+The measured 2026-11-23 defect burned three engine restarts in 40 minutes because an automation
+trusted a stale `engine.available:false`; the flag is now re-derived continuously, but the durable
+guarantee is that NO restart path consumes it: POST /system/engine/restart guards on engineManager
+presence only, and /api/system/info's engineAvailable means "this process can restart its engines"
+(manager + centralCore capability), never "the engine is alive". A future edit wiring the health flag
+into either decision fails these assertions.
+*/
+describe("restart paths stay independent of the /api/health engine flag (RUFU-1185)", () => {
+  it("POST /system/engine/restart consults no engine-presence or health-availability source", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("../register-system-routes.ts", import.meta.url)),
+      "utf-8",
+    );
+    const start = source.indexOf('router.post("/system/engine/restart"');
+    expect(start).toBeGreaterThan(-1);
+    const nextRoute = source.indexOf("router.", start + 1);
+    const body = source.slice(start, nextRoute === -1 ? source.length : nextRoute);
+    for (const forbidden of [
+      "resolveDashboardEngineAvailability",
+      "enginePresence",
+      "engine-heartbeat",
+      "readEngineHeartbeatFile",
+      "probeEngineSingletonPresence",
+    ]) {
+      expect(body).not.toContain(forbidden);
+    }
+    // The guard is the manager-presence capability check, nothing else.
+    expect(body).toContain("engineManager");
+  });
+
+  it("system info engineAvailable means manager capability, not engine liveness", async () => {
+    // A host with the manager capability answers true even when nothing in its own evidence proves
+    // any engine is live — the value is "can I restart my engines", not "is an engine alive".
+    const { app } = createApp({
+      options: {
+        engineManager: { getAllEngines: () => new Map() },
+        centralCore: { listProjects: vi.fn(async () => []) },
+      },
+    });
+    const res = await getJson(app, "/api/system/info");
+    expect(res.body.engineAvailable).toBe(true);
+
+    // The manager-free host answers false: the System panel's restart affordance follows THIS
+    // process's capability, whatever the machine-scoped health flag says about other processes.
+    const managerFree = createApp();
+    const infoRes = await getJson(managerFree.app, "/api/system/info");
+    expect(infoRes.body.engineAvailable).toBe(false);
+    // ...and the restart door still refuses there, on the manager guard alone.
+    const restartRes = await postJson(managerFree.app, "/api/system/engine/restart");
+    expect(restartRes.status).toBe(409);
   });
 });

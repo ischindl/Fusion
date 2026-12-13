@@ -36,10 +36,11 @@ import type { AuthStorageLike, ModelRegistryLike } from "./routes.js";
 import type { EngineStartStage } from "@fusion/engine";
 import { createHealthSnapshot } from "./health-snapshot.js";
 import {
-  anyEngineSingletonLive,
   createPresenceCandidateReader,
   isEngineSingletonLive,
+  resolveEnginePresenceEvidence,
   type EnginePresenceProbe,
+  type PresenceCandidate,
 } from "./engine-presence.js";
 import { createApiRoutes } from "./routes.js";
 import { createSSE, disconnectSSEClient, markSSEClientAlive } from "./sse.js";
@@ -192,7 +193,14 @@ export function buildHealthPayload(args: {
   taskIdIntegrityReport: DashboardTaskIdIntegrityHealth;
   migration?: import("./dashboard-postgres-health.js").DashboardMigrationHealth;
   cliPackageVersion: string;
-  engineAvailable: boolean;
+  /*
+  FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+  The engine fact is now published as a CLOSED enumerated shape: `available` plus the evidence
+  `reason` from a fixed vocabulary. `/api/health` is in auth-middleware's EXEMPT_PATHS and polled by
+  unauthenticated monitors, so the shape carries no filesystem path, no pid, no socket string, and no
+  tmpdir value anywhere — the route-level key-set lock in health-payload-contract.test.ts enforces it.
+  */
+  enginePresence: DashboardEnginePresence;
   /** Defaults to this process's one memoized ceiling snapshot; injectable so tests can pin a source. */
   heapCeiling?: HeapCeiling;
   /**
@@ -204,7 +212,7 @@ export function buildHealthPayload(args: {
    */
   crashes?: DashboardCrashHistorySnapshot;
 }) {
-  const { database, cliPackageVersion, engineAvailable, migration } = args;
+  const { database, cliPackageVersion, enginePresence, migration } = args;
   const taskIdIntegrity = buildTaskIdIntegrityHealth(args.taskIdIntegrityReport);
   /*
    * FNXC:TaskIdIntegrityCanary 2026-09-26-01:52 (RUFU-301):
@@ -278,7 +286,8 @@ export function buildHealthPayload(args: {
      * The dashboard must distinguish "engine not started" from "engine paused" so UI-only launches can show remediation instructions instead of leaving users to infer why automation cannot run.
      */
     engine: {
-      available: engineAvailable,
+      available: enginePresence.available,
+      reason: enginePresence.reason,
     },
     taskIdIntegrity,
     /*
@@ -780,8 +789,9 @@ export interface SystemLogEntry {
  * `/api/projects/<id>/health` with `inFlightAgentCount: 1`, so the shell drew "AI engine is not
  * running" over a board whose agents were running.
  *
- * A host with no manager therefore asks the lock directly ({@link anyEngineSingletonLive}) instead
- * of answering from its own ownership table. Two bounds hold this in place:
+ * A host with no manager therefore asks the lock and the published heartbeat directly
+ * ({@link resolveEnginePresenceEvidence}) instead of answering from its own ownership table. Two
+ * bounds hold this in place:
  * - It reads presence only. No engine is started to answer a health probe — that is the failure the
  *   card exists to prevent, and the split deployment breaks the moment a UI-only host spawns a
  *   second engine for the project.
@@ -790,8 +800,18 @@ export interface SystemLogEntry {
  *   probes), and the running-agent count is a full board scan; the socket probe is not.
  *
  * Exported so the availability rule is testable at its own seam, like `buildEngineStatusPayload`.
+ *
+ * FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+ * The manager-free arm now reads evidence BOTH processes reach: candidates carry the project working
+ * directory (the launch store's and each registered store's `getRootDir()` — facts this process
+ * already holds, no database read), and the evaluation runs the socket probe plus the engine's
+ * published heartbeat/address arms. The boolean contract is unchanged here; the evidence reason is
+ * published beside it by the health payload.
  */
-export async function resolveDashboardEngineAvailability(options?: ServerOptions): Promise<boolean> {
+export async function resolveDashboardEngineAvailability(
+  options?: ServerOptions,
+  launchWorkingDir?: string,
+): Promise<boolean> {
   if (options?.engine) return true;
   const manager = options?.engineManager;
   if (manager) {
@@ -802,11 +822,66 @@ export async function resolveDashboardEngineAvailability(options?: ServerOptions
     return Boolean(engines && engines.size > 0);
   }
 
+  const evidence = await resolveDashboardEnginePresence(options, launchWorkingDir);
+  return evidence.available;
+}
+
+/**
+ * The closed wire vocabulary for `/api/health`'s `engine.reason`. ADDITIVE beside `available` and
+ * never fed into `status`: a consumer reading only `available` sees exactly what it saw before.
+ * The route is auth-exempt, so every value is a fixed enum member — no path, pid, socket string, or
+ * tmpdir value can ride it (the served-body key-set lock in health-payload-contract.test.ts is the
+ * enforcement, and `EngineUnavailableBanner` keeps rendering off `available` alone).
+ */
+export type EnginePresenceReason =
+  | "in-process"
+  | "manager"
+  | "socket"
+  | "published-address"
+  | "heartbeat"
+  | "no-evidence"
+  | "no-candidates";
+
+/** The machine-scoped engine fact published on `/api/health`, together with its evidence arm. */
+export interface DashboardEnginePresence {
+  available: boolean;
+  reason: EnginePresenceReason;
+}
+
+/**
+ * The machine-scoped answer WITH the evidence arm that proved it, for the health payload's closed
+ * `engine` shape. The in-process and manager arms are byte-identical to the boolean ladder above;
+ * only the manager-free arm gains the heartbeat/published-address evidence.
+ */
+export async function resolveDashboardEnginePresence(
+  options?: ServerOptions,
+  launchWorkingDir?: string,
+): Promise<DashboardEnginePresence> {
+  if (options?.engine) return { available: true, reason: "in-process" };
+  const manager = options?.engineManager;
+  if (manager) {
+    if (typeof manager.hasRunningEngine === "function") {
+      return { available: true, reason: "manager" };
+    }
+    const engines = manager.getAllEngines?.();
+    return engines && engines.size > 0
+      ? { available: true, reason: "manager" }
+      : { available: false, reason: "no-evidence" };
+  }
+
   const readCandidates = createPresenceCandidateReader({
-    listRegisteredProjectIds: () => listRegisteredProjectStores().map((entry) => entry.projectId),
+    listRegisteredCandidates: () =>
+      listRegisteredProjectStores().map((entry): PresenceCandidate => ({
+        projectId: entry.projectId,
+        // A store double without the accessor narrows the candidate; it is never a liveness claim.
+        ...(typeof entry.store?.getRootDir === "function" ? { workingDir: entry.store.getRootDir() } : {}),
+      })),
     resolveDefaultProjectId: async () => await options?.centralCore?.getDefaultProjectId?.(),
+    resolveLaunchWorkingDir: () => launchWorkingDir,
   });
-  return await anyEngineSingletonLive(await readCandidates(), options?.enginePresenceProbe);
+  return await resolveEnginePresenceEvidence(await readCandidates(), {
+    probe: options?.enginePresenceProbe,
+  });
 }
 
 /*
@@ -2791,7 +2866,7 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
       taskIdIntegrityReport: health.taskIdIntegrity,
       migration: health.migration,
       cliPackageVersion,
-      engineAvailable: await resolveDashboardEngineAvailability(options),
+      enginePresence: await resolveDashboardEnginePresence(options, store.getRootDir()),
       crashes: crashHistory.snapshot(),
     });
   };
@@ -3126,7 +3201,7 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
       taskIdIntegrityReport: health.taskIdIntegrity,
       migration: health.migration,
       cliPackageVersion,
-      engineAvailable: await resolveDashboardEngineAvailability(options),
+      enginePresence: await resolveDashboardEnginePresence(options, store.getRootDir()),
     }));
   });
 

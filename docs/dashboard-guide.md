@@ -2802,6 +2802,24 @@ The banner disappears as soon as the status endpoint reports the project connect
 
 A `--no-engine` dashboard has no engine handle to hold, so it answers from the two signals that do not need one: the engine singleton's loopback address (another process on this machine holds this project's engine) and the running-agent count of stores it already has open. That is why a split deployment no longer draws **AI engine is not running** over a board whose agents are running, and why the health field `engine.available` is true there too. The read is strictly observational — it never acquires the lock, never binds the address, and never starts an engine — and it reports *not proven* when it can see nothing: a UI-only host on a different machine from its engine, with no agents in flight, still shows the banner rather than claiming a live engine it cannot measure. To answer a status poll the server never opens a project store, starts a watcher, or starts an engine — so when no store is open, the count of running agents is deliberately **omitted** rather than reported as zero, and "unknown" is never shown as "idle".
 
+<!-- FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185): the health flag was a permanent false after an engine restart (measured 2026-11-23, >45 min through an engine AND a dashboard restart) because its only evidence — the socket address recomputed from an env-derived tmpdir — was unreachable from the board process. The flag is now re-derived from jointly reachable evidence and names the arm that proved it. -->
+
+#### What `engine.reason` means on `/api/health`
+
+The health payload publishes `engine` as a closed pair: `available` plus `reason`, naming which evidence proved the answer. The route is unauthenticated, so every value is a fixed enum member — no host path, pid, socket string, or temp-directory value ever rides it.
+
+| `engine.reason` | What it means | What an operator should do |
+|---|---|---|
+| `in-process` | This board process owns the engine (embedded `fn desktop` / `fn serve` shapes). | Nothing. |
+| `manager` | This process's engine manager reports running engines. | Nothing. |
+| `socket` | Another process on this machine holds the project's engine singleton (computed-address probe). | Nothing. |
+| `published-address` | The engine published the loopback address it actually bound in its heartbeat, and that address accepts connections — the board and engine can disagree about the temp directory and the answer is still right. | Nothing. |
+| `heartbeat` | The engine's heartbeat file in the project's `.fusion/` directory is fresh, even though no socket address was reachable from this process. | Nothing — this is the split-deployment evidence that survives a restart. |
+| `no-evidence` | The board asked every candidate it knows and nothing proved an engine live. | Check the engine's own health endpoint before acting; a genuinely remote engine host has no jointly reachable filesystem evidence and lands here by design. |
+| `no-candidates` | The board knows no projects to ask (no registered stores, no default project). | Usually a boot-window shape; re-poll. |
+
+The **AI engine is not running** banner renders off `available` alone and **clears on its own within one health refresh cycle** (20 s) once evidence returns — after an engine restart, the flag rises without any process restart and without human action, and it falls again within one cycle plus the heartbeat stale bound (30 s) if the engine stops publishing. An automation must never treat a single `available:false` reading as a restart trigger: the field is one host's observation at one instant, and the engine's own health endpoint is the authority on whether the engine is alive.
+
 The same truth backs the start action: `POST /api/engine/start` answers the same status the banner renders and refuses a project that is already live, already starting, or owned by another process with a `409` and the reason, instead of launching a duplicate startup attempt. The deliberately contradictory state the old payload could produce — *not connected, currently starting, and free to start again* — cannot be represented at all now.
 
 If the dashboard is running without engine management, the banner stays informational and offers no start action. Start the full server with `fn serve` to enable one-click engine startup and live task execution.

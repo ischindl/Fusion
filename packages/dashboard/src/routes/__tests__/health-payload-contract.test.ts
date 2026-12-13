@@ -1,6 +1,9 @@
 // @vitest-environment node
 
 import { EventEmitter } from "node:events";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import type { AsyncDataLayer, Settings, TaskStore } from "@fusion/core";
 
@@ -18,6 +21,23 @@ const healthMocks = vi.hoisted(() => ({
   detectTaskIdIntegrityAnomaliesAsync: vi.fn(),
   getSqliteMigrationState: vi.fn(),
 }));
+
+/*
+Registry double for the RUFU-1185 engine-presence contract: the manager-free evaluation reads
+`listRegisteredProjectStores()` to build liveness candidates, so the live-heartbeat case registers a
+store whose getRootDir() names a real temp directory holding a fresh heartbeat record.
+*/
+const registryMocks = vi.hoisted(() => ({
+  entries: [] as Array<{ projectId: string; store: unknown }>,
+}));
+
+vi.mock("../../project-store-resolver.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../project-store-resolver.js")>();
+  return {
+    ...actual,
+    listRegisteredProjectStores: vi.fn(() => registryMocks.entries),
+  };
+});
 
 // Spread @fusion/core (it also exports `isRunning`) and override only the three
 // functions the health evaluator awaits, so connectivity vs. healthy states are
@@ -46,6 +66,22 @@ const PUBLISHED_DATABASE_KEYS = [
   "healthy",
   "lastCheckedAt",
   "probeMiss",
+];
+
+/**
+ * The exact published `engine` key set RUFU-1185 locks, over BOTH publishers. The shape is a closed
+ * enumerated pair: `available` plus the evidence `reason` from a fixed vocabulary, and nothing else —
+ * `/api/health` is auth-exempt, so no filesystem path, pid, socket string, or tmpdir value may ride it.
+ */
+const PUBLISHED_ENGINE_KEYS = ["available", "reason"];
+const PUBLISHED_ENGINE_REASONS = [
+  "in-process",
+  "manager",
+  "socket",
+  "published-address",
+  "heartbeat",
+  "no-evidence",
+  "no-candidates",
 ];
 
 /** A healthy measurement: connectivity probe clean, integrity clean, no migration marker. */
@@ -129,6 +165,7 @@ function createApp(store: MockStore) {
 describe("published health payload database contract (RUFU-302)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    registryMocks.entries = [];
   });
 
   for (const [label, route] of [
@@ -191,6 +228,66 @@ describe("published health payload database contract (RUFU-302)", () => {
           budgetMs: 4750,
         });
         expect(body.taskIdIntegrity).toMatchObject({ status: "error", failure: "incomplete" });
+      });
+
+      /*
+      FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+      The `engine` object is a CLOSED key set over both publishers (mirroring the RUFU-302 lock):
+      `available` plus the enumerated `reason`, and no host fact (path, pid, socket string, tmpdir)
+      on the wire of an auth-exempt route.
+      */
+      it("publishes exactly the closed engine key set with an enumerated reason", async () => {
+        mockHealthy();
+        const res = await request(createApp(new MockStore()), route.method, route.path);
+
+        expect(res.status).toBe(200);
+        const body = res.body as { engine: Record<string, unknown> };
+        expect(Object.keys(body.engine).sort()).toEqual(PUBLISHED_ENGINE_KEYS);
+        expect(PUBLISHED_ENGINE_REASONS).toContain(body.engine.reason);
+        expect(typeof body.engine.available).toBe("boolean");
+      });
+
+      /*
+      FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+      The positive wire assertion for the measured 2026-11-23 defect: a manager-free board whose
+      project directory holds a fresh engine heartbeat answers available:true with the heartbeat
+      reason — and the served body carries no host fact from the evidence (no path, no pid).
+      */
+      it("answers available:true from a live published heartbeat without leaking host facts", async () => {
+        mockHealthy();
+        const projectDir = mkdtempSync(join(tmpdir(), "fusion-heartbeat-contract-"));
+        try {
+          mkdirSync(join(projectDir, ".fusion"), { recursive: true });
+          writeFileSync(
+            join(projectDir, ".fusion", "engine-heartbeat.json"),
+            `${JSON.stringify({
+              projectId: "proj_contract",
+              pid: 31337,
+              socketPath: join(projectDir, "fusion-engine-contract.sock"),
+              tmpdir: projectDir,
+              at: new Date().toISOString(),
+            })}\n`,
+          );
+          registryMocks.entries = [
+            {
+              projectId: "proj_contract",
+              store: Object.assign(new EventEmitter(), { getRootDir: () => projectDir }),
+            },
+          ];
+
+          const res = await request(createApp(new MockStore()), route.method, route.path);
+          expect(res.status).toBe(200);
+          const body = res.body as { engine: Record<string, unknown> };
+          expect(body.engine.available).toBe(true);
+          expect(body.engine.reason).toBe("heartbeat");
+          // The closed key set already excludes host facts; this is the served-body proof.
+          expect(Object.keys(body.engine).sort()).toEqual(PUBLISHED_ENGINE_KEYS);
+          const serialized = JSON.stringify(body);
+          expect(serialized).not.toContain("31337");
+          expect(serialized).not.toContain(projectDir);
+        } finally {
+          rmSync(projectDir, { recursive: true, force: true });
+        }
       });
     });
   }

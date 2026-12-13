@@ -1404,11 +1404,18 @@ export {
 } from "./project/database-engine-claim.js";
 export {
   acquireEngineSingleton,
+  computeEngineHeartbeatPath,
   computeEngineLockFilePath,
   computeEngineSocketPath,
+  ENGINE_HEARTBEAT_FILENAME,
   EngineAlreadyRunningError,
   probeEngineSingletonPresence,
+  probeEngineSocketAddress,
+  readEngineHeartbeatFile,
+  type EngineHeartbeatRecord,
+  type EngineHeartbeatWriter,
   type EngineSingletonLock,
+  type EngineSingletonAcquireOptions,
 } from "./project/engine-singleton-lock.js";
 export { NodeHealthMonitor } from "./project/node-health-monitor.js";
 export {

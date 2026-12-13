@@ -539,6 +539,18 @@ curl -s --max-time 10 http://localhost:4040/api/health               # status ok
 - `/api/health` vie odpovedať ~5,5 s (spúšťa `taskIdIntegrity` inline). `--max-time` pod 10 s vyrobí
   falošný verdikt "daemon je mŕtvy". Smrť sa neoveruje jedným prázdnym telom, ale trojicou (pid držiaci
   port, jeho `etime`, `uptime` z health).
+
+<!-- FNXC:EngineHeartbeat 2026-12-13-16:55 (RUFU-1185): the health loop contract for the out-of-repo watchdog. -->
+
+- **Health loop nesmie spotrebúvať `engine.available` ako triggers reštartu enginu.** Skript
+  `~/bin/fusion-prod-redeploy-on-landing.sh` a handoff tick žijú mimo tohto repozitára, teda ich
+  správanie odtiaľto nie je overiteľné — táto veta je dokumentovaný kontrakt, nie meranie. Pole
+  `engine.available` na `:4040` je jedna pozorovacia hodnota jedného hosta v jednom instante (od
+  RUFU-1185 sa odvodzuje kontinuálne z dôkazov, ale stále je to pohľad dosky, nie enginu). Reštart
+  enginu sa má rankiť výhradne na (a) `:4041/api/health` — health endpoincie samotného enginu — a
+  (b) dôkaze o landingu (merge record / commit ancestry). Mäkký `engine.available:false` na `:4040`,
+  kým `:4041/api/health` vráti 200, nie je dôvod na reštart: meraný 2026-11-23 tvar (flag false >45 min
+  pri živom engine) spálil tri reštarty enginu za 40 min na zdravom procese.
 - Ak po deploye volanie vráti `database has schema migration NNNN applied, but this binary only knows
   up to MMMM`, nie je to smrť daemona. Je to migration skew medzi `main` a nasadením a je to podklad na
   nový záznam, nie na retry.

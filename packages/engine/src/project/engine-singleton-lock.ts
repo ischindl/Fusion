@@ -23,7 +23,7 @@
  * ever trying to own it (see RUFU-938: a `--no-engine` dashboard reporting a live project as down).
  */
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { access, unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { platform, tmpdir } from "node:os";
@@ -93,6 +93,138 @@ export function computeEngineSocketPath(projectId: string): string {
 
 export function computeEngineLockFilePath(workingDir: string): string {
   return join(workingDir, ".fusion", "engine.lock");
+}
+
+/*
+FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+The singleton address above is env-derived (`os.tmpdir()` reads TMPDIR/TMP/TEMP, and a systemd unit may
+also see a private /tmp), so a board process and an engine process can resolve - or see - DIFFERENT
+addresses for the same project (measured 2026-11-23: `:4040` answered engine.available:false for
+>45 min while the engine answered 200 on :4041 and kept working). The project working directory is
+the one path both processes provably agree on (`.fusion/engine.lock` already lives there), so the
+holder publishes a heartbeat THERE, re-written on its own interval, naming the address it actually
+bound. Readers judge freshness against `ENGINE_HEARTBEAT_STALE_MS` on the consuming side.
+*/
+export const ENGINE_HEARTBEAT_FILENAME = "engine-heartbeat.json";
+
+/** What the engine singleton holder publishes under `<workingDir>/.fusion/` while it lives. */
+export interface EngineHeartbeatRecord {
+  /** The project whose engine singleton this process holds. */
+  projectId: string;
+  /** PID of the publishing process. */
+  pid: number;
+  /** The loopback address this process ACTUALLY bound (may differ from a reader's computed one). */
+  socketPath: string;
+  /** The `os.tmpdir()` value the owner resolved when it derived the address. */
+  tmpdir: string;
+  /** ISO instant of the latest publish; refreshed on every heartbeat interval. */
+  at: string;
+  /** Which clock proved `at`: the record's own instant, or the file mtime fallback. */
+  atSource?: "record" | "file-mtime";
+}
+
+export function computeEngineHeartbeatPath(workingDir: string): string {
+  return join(workingDir, ".fusion", ENGINE_HEARTBEAT_FILENAME);
+}
+
+/**
+ * Read the published heartbeat. Fail-closed: missing, unreadable, unparseable, or project-less
+ * records resolve `null` ("not proven"), never a throw. When the record's own `at` is unusable the
+ * file mtime proves the recency instead (`atSource: "file-mtime"`), because a rewritten file moves
+ * its mtime even when the record body cannot be trusted.
+ */
+export function readEngineHeartbeatFile(workingDir: string): EngineHeartbeatRecord | null {
+  try {
+    const path = computeEngineHeartbeatPath(workingDir);
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf-8"));
+    if (parsed === null || typeof parsed !== "object") return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.projectId !== "string" || record.projectId.trim().length === 0) return null;
+    let at: string;
+    let atSource: "record" | "file-mtime" = "record";
+    if (typeof record.at === "string" && Number.isFinite(Date.parse(record.at))) {
+      at = record.at;
+    } else {
+      const mtimeMs = statSync(path).mtimeMs;
+      if (!Number.isFinite(mtimeMs)) return null;
+      at = new Date(mtimeMs).toISOString();
+      atSource = "file-mtime";
+    }
+    return {
+      projectId: record.projectId,
+      pid: typeof record.pid === "number" && Number.isFinite(record.pid) ? record.pid : 0,
+      socketPath: typeof record.socketPath === "string" ? record.socketPath : "",
+      tmpdir: typeof record.tmpdir === "string" ? record.tmpdir : "",
+      at,
+      atSource,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/*
+FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+A heartbeat publish failure (ENOSPC, EACCES, read-only project dir, vanished directory) must NEVER
+abort an acquisition, throw out of release(), or surface as EngineAlreadyRunningError /
+EngineStartupEnvironmentError: RUFU-397's classification invariant depends on those classes being
+honest about the SINGLETON guards, and the heartbeat is a downstream visibility artifact. "Unpublished
+heartbeat" is the honest failure; it is logged once per process so a broken publish is not silent.
+*/
+let heartbeatWriteFailureLogged = false;
+
+/** Test seam for the hostile-filesystem case; defaults to the synchronous file write. */
+export type EngineHeartbeatWriter = (path: string, data: string) => void;
+
+function heartbeatRecord(projectId: string, socketPath: string): EngineHeartbeatRecord {
+  return {
+    projectId,
+    pid: process.pid,
+    socketPath,
+    tmpdir: tmpdir(),
+    at: new Date().toISOString(),
+  };
+}
+
+function writeEngineHeartbeat(
+  workingDir: string,
+  projectId: string,
+  socketPath: string,
+  writer: EngineHeartbeatWriter = writeFileSync,
+): void {
+  try {
+    mkdirSync(join(workingDir, ".fusion"), { recursive: true });
+    writer(computeEngineHeartbeatPath(workingDir), `${JSON.stringify(heartbeatRecord(projectId, socketPath))}\n`);
+  } catch {
+    if (!heartbeatWriteFailureLogged) {
+      heartbeatWriteFailureLogged = true;
+      console.warn(
+        `[engine-singleton] engine heartbeat publish failed for ${workingDir}; the singleton is still held, but board processes cannot see this engine's heartbeat`,
+      );
+    }
+  }
+}
+
+function removeEngineHeartbeatFile(workingDir: string): void {
+  try {
+    unlinkSync(computeEngineHeartbeatPath(workingDir));
+  } catch {
+    // Missing or unremovable: nothing to do. A stale heartbeat past the stale bound proves nothing.
+  }
+}
+
+/**
+ * Probe an arbitrary loopback address (UDS path or named pipe) with the acquire path's own timeout
+ * bound. Read-only: connects and disconnects, never binds or unlinks. This is the published-address
+ * arm's engine-side primitive - the address comes from a heartbeat record, not from a recomputation,
+ * which is exactly what repairs the tmpdir-namespace divergence.
+ */
+export async function probeEngineSocketAddress(
+  address: string,
+  opts: { timeoutMs?: number } = {},
+): Promise<boolean> {
+  if (!address) return false;
+  return await isAddressLive(address, opts.timeoutMs ?? PROBE_TIMEOUT_MS);
 }
 
 /*
@@ -295,10 +427,21 @@ function closeServer(server: net.Server): Promise<void> {
  * @param workingDir Project root — must exist; `.fusion/` is created if missing.
  * @param onCompromised Called if the lockfile is lost mid-flight. Defaults to a no-op.
  */
+export interface EngineSingletonAcquireOptions {
+  /*
+  FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+  Test seam for the hostile-filesystem case: replaces the heartbeat file writer. A writer that throws
+  must still leave the acquisition successful and the singleton held - asserted in
+  `engine-singleton-heartbeat.test.ts`. Production never passes this.
+  */
+  heartbeatWriter?: EngineHeartbeatWriter;
+}
+
 export async function acquireEngineSingleton(
   projectId: string,
   workingDir: string,
   onCompromised: (err: Error) => void = () => {},
+  opts: EngineSingletonAcquireOptions = {},
 ): Promise<EngineSingletonLock> {
   let lock: { release: () => Promise<void>; path: string } | undefined;
   let server: net.Server | undefined;
@@ -332,6 +475,19 @@ export async function acquireEngineSingleton(
   */
   writeEngineBuildInfoFile(workingDir, projectId);
 
+  /*
+  FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+  Publish and REFRESH the heartbeat after both guards are held, on an interval no wider than the
+  lockfile's own update cadence, so a reader that judges freshness by `at` is measuring a live holder.
+  The timer is unref'd (never holds the process open) and is stopped by `release()` together with the
+  file, which is what lets the flag fall on its own when the engine dies.
+  */
+  writeEngineHeartbeat(workingDir, projectId, socketPath, opts.heartbeatWriter);
+  const heartbeatTimer = setInterval(() => {
+    writeEngineHeartbeat(workingDir, projectId, socketPath, opts.heartbeatWriter);
+  }, UPDATE_MS);
+  heartbeatTimer.unref?.();
+
   let released = false;
   const lockPath = lock.path;
   const release = lock.release;
@@ -342,7 +498,9 @@ export async function acquireEngineSingleton(
     async release() {
       if (released) return;
       released = true;
+      clearInterval(heartbeatTimer);
       removeEngineBuildInfoFile(workingDir);
+      removeEngineHeartbeatFile(workingDir);
       await closeServer(boundServer).catch(() => {});
       await release().catch(() => {});
     },

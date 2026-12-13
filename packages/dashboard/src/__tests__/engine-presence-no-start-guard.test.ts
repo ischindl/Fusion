@@ -39,6 +39,18 @@ const FORBIDDEN = [
   "ensureEngine",
   "resumeProject",
   ".listen(",
+  /*
+  FNXC:EngineHeartbeat 2026-12-13-15:32 (RUFU-1185):
+  The heartbeat arms READ the published record; they may never write, unlink, or mkdir it. A reader
+  that could rewrite the heartbeat would be its own proof — and one that could unlink would race the
+  holder's own release. Named explicitly so a new start- or write-shaped API has to be added here.
+  */
+  "writeFileSync",
+  "writeFile(",
+  "unlinkSync",
+  "unlink(",
+  "mkdirSync",
+  "createServer",
 ] as const;
 
 describe("engine-presence.ts is observation-only", () => {

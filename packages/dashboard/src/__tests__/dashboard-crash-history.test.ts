@@ -162,7 +162,7 @@ describe("additive /api/health crashes field", () => {
       database,
       taskIdIntegrityReport: integrity,
       cliPackageVersion: "0.0.0-test",
-      engineAvailable: true,
+      enginePresence: { available: true, reason: "in-process" },
       ...(crashes ? { crashes } : {}),
     });
   }
