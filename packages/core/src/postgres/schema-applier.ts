@@ -2706,12 +2706,21 @@ export async function applySchemaBaseline(
     FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446):
     The probe covers the column AND its CHECK constraint, because a marker written over a
     half-applied shape would silence the re-apply and leave the column without the positive-value
-    bound the register/update seams validate in TypeScript. Relation-absent branch matches the
-    0100/0101 neighbours: a database with no `central.nodes` answers "nothing to drift" rather than
-    handing `ALTER TABLE` a 42P01 inside the baseline apply. Re-applying over an existing column is a
+    bound the register/update seams validate in TypeScript. Re-applying over an existing column is a
     no-op: both statements are guarded (`IF NOT EXISTS` / the constraint-name probe).
+
+    FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+    the relation-absent guard this comment always CLAIMED is now implemented. The probe's
+    `IS NULL OR ...` arm made "no central.nodes" read as present=true, but the apply condition
+    `!alreadyApplied || !exists` still fired on any database that had not recorded the marker —
+    measured 2026-12-13 on main: the `upgrades 0000 rows` schema-applier test (a project-only
+    fixture with no central schema) failed with a 42P01 inside this very migration. The probe now
+    reports relation presence separately, and the apply arms are: apply when the relation is
+    present and the marker or the shape is missing; SKIP when the relation is absent and unrecorded
+    (the documented "nothing to drift"), while a recorded marker over a missing/incomplete shape
+    still re-applies when the relation exists.
     */
-    const nodePlanningCapacityExists = ((await tx.execute(sql`
+    const nodePlanningCapacityProbe = ((await tx.execute(sql`
       SELECT (
         to_regclass('central.nodes') IS NULL
         OR (
@@ -2723,9 +2732,13 @@ export async function applySchemaBaseline(
             SELECT 1 FROM pg_constraint WHERE conname = 'nodes_max_planning_concurrency_check'
           )
         )
-      ) AS present
-    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
-    if (!nodePlanningCapacityAlreadyApplied || !nodePlanningCapacityExists) {
+      ) AS present,
+      to_regclass('central.nodes') IS NOT NULL AS relation_present
+    `)) as unknown as Array<{ present: boolean; relation_present: boolean }>)[0];
+    const nodePlanningCapacityExists = nodePlanningCapacityProbe?.present === true;
+    const nodePlanningCapacityRelationPresent = nodePlanningCapacityProbe?.relation_present === true;
+    if ((!nodePlanningCapacityAlreadyApplied && nodePlanningCapacityRelationPresent)
+      || (nodePlanningCapacityAlreadyApplied && !nodePlanningCapacityExists)) {
       const migrationSql = await readFile(NODE_PLANNING_CAPACITY_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${NODE_PLANNING_CAPACITY_VERSION}) ON CONFLICT (version) DO NOTHING`);
@@ -2734,12 +2747,12 @@ export async function applySchemaBaseline(
 
     /*
     FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
-    the two execution-attribution columns re-apply until BOTH exist; the relation-absent branch
-    matches the 0100/0101/0102 neighbours (a database with no `project.tasks` answers "nothing to
-    drift" rather than handing `ALTER TABLE` a 42P01). Re-applying over existing columns is a
-    no-op: both statements are guarded (`IF NOT EXISTS`).
+    the two execution-attribution columns re-apply until BOTH exist; the relation-absent guard is
+    the implemented shape the 0102 block above now carries (see its FNXC note): a database with no
+    `project.tasks` answers "nothing to drift" rather than handing `ALTER TABLE` a 42P01, while a
+    recorded marker over a missing shape still re-applies when the relation exists.
     */
-    const nodeExecutionAttributionExists = ((await tx.execute(sql`
+    const nodeExecutionAttributionProbe = ((await tx.execute(sql`
       SELECT (
         to_regclass('project.tasks') IS NULL
         OR (
@@ -2752,9 +2765,13 @@ export async function applySchemaBaseline(
              WHERE table_schema = 'project' AND table_name = 'tasks' AND column_name = 'planned_node_id'
           )
         )
-      ) AS present
-    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
-    if (!nodeExecutionAttributionAlreadyApplied || !nodeExecutionAttributionExists) {
+      ) AS present,
+      to_regclass('project.tasks') IS NOT NULL AS relation_present
+    `)) as unknown as Array<{ present: boolean; relation_present: boolean }>)[0];
+    const nodeExecutionAttributionExists = nodeExecutionAttributionProbe?.present === true;
+    const nodeExecutionAttributionRelationPresent = nodeExecutionAttributionProbe?.relation_present === true;
+    if ((!nodeExecutionAttributionAlreadyApplied && nodeExecutionAttributionRelationPresent)
+      || (nodeExecutionAttributionAlreadyApplied && !nodeExecutionAttributionExists)) {
       const migrationSql = await readFile(NODE_EXECUTION_ATTRIBUTION_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${NODE_EXECUTION_ATTRIBUTION_VERSION}) ON CONFLICT (version) DO NOTHING`);

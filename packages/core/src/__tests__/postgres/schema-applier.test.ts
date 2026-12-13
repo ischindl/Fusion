@@ -154,6 +154,15 @@ import {
   PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
   REVIEWER_RUN_ATTRIBUTION_VERSION,
   AGENT_BUILTIN_OWNERSHIP_VERSION,
+  /*
+  FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): 0102 (RUFU-1446, the per-node
+  planning-cap parameter) was never appended to these ledger fixtures when it landed — measured
+  2026-12-13: all three upgrade tests were already red on main with this same array diff. Both
+  slots are appended here in the same commit that ships 0103, so every list states the count of a
+  schema this binary actually installs.
+  */
+  NODE_PLANNING_CAPACITY_VERSION,
+  NODE_EXECUTION_ATTRIBUTION_VERSION,
 } from "../../postgres/schema-applier.js";
 import { ProjectPartitionRekeyError, rekeyFallbackProjectPartition } from "../../postgres/migration-stamping.js";
 import type { PluginSchemaInitHook } from "../../postgres/plugin-schema-hook.js";
@@ -2592,6 +2601,14 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          each of them states the count of a schema this binary actually installs. */
       AGENT_BUILTIN_OWNERSHIP_VERSION,
       /*
+      FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): 0103 joins this ledger tail, but
+      0102 deliberately does NOT: this fixture has no `central.nodes` relation, and the implemented
+      relation-absent guard (see the 0102 apply block) skips the migration and records nothing —
+      asserting 0102 here would assert the 42P01 crash this fix removed. The other two upgrade
+      fixtures DO carry central.nodes and list both slots.
+      */
+      NODE_EXECUTION_ATTRIBUTION_VERSION,
+      /*
       FNXC:MigrationProbeAbsentRelation 2026-11-25-11:05 (RUFU-1015): RUFU-551's branch expected 0097 to be
       deliberately ABSENT from this ledger, because on its base `seedVersion0000Automation` hand-built a
       pre-0000_initial table set with no `project.artifacts`, so the newly gated step answered "nothing to
@@ -3063,6 +3080,9 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
       REVIEWER_RUN_ATTRIBUTION_VERSION,
       AGENT_BUILTIN_OWNERSHIP_VERSION,
+      /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): 0102 + 0103 join the ledger tail. */
+      NODE_PLANNING_CAPACITY_VERSION,
+      NODE_EXECUTION_ATTRIBUTION_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);
@@ -3225,6 +3245,9 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       PLAN_REVIEW_REPLAN_COUNT_DROP_VERSION,
       REVIEWER_RUN_ATTRIBUTION_VERSION,
       AGENT_BUILTIN_OWNERSHIP_VERSION,
+      /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): 0102 + 0103 join the ledger tail. */
+      NODE_PLANNING_CAPACITY_VERSION,
+      NODE_EXECUTION_ATTRIBUTION_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);
