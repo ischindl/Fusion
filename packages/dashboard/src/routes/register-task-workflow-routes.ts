@@ -326,13 +326,21 @@ export type PremiseAdmissionRejection =
   | "plan-premise-stale"
   | "plan-premise-invalid"
   | "plan-premise-unavailable"
-  | "plan-premise-exhausted";
+  | "plan-premise-exhausted"
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  A premise consumed by ANOTHER card's proven delivery. Premise-class by subject (the plan's stated
+  facts), so it belongs in this slice and must never borrow the planning sentence; the closed table
+  below is what makes a future premise code a compile error here rather than a silent mislabel.
+  */
+  | "plan-premise-foreign-delivery";
 
 export const RELEASE_ADMISSION_MESSAGE_KEYS = {
   "plan-premise-stale": "board.rejection.planPremiseStale",
   "plan-premise-invalid": "board.rejection.planPremiseInvalid",
   "plan-premise-unavailable": "board.rejection.planPremiseUnavailable",
   "plan-premise-exhausted": "board.rejection.planPremiseExhausted",
+  "plan-premise-foreign-delivery": "board.rejection.planPremiseForeignDelivery",
   "capacity-exhausted-or-no-slot": "board.rejection.capacityExhausted",
   "source-changed": "board.rejection.sourceChanged",
 } as const satisfies Record<Exclude<WipAdmissionRejection, "unplanned-for-execution">, string>;
@@ -370,6 +378,7 @@ export function isPremiseAdmissionRejection(rejection: string | undefined): reje
     || rejection === "plan-premise-invalid"
     || rejection === "plan-premise-unavailable"
     || rejection === "plan-premise-exhausted"
+    || rejection === "plan-premise-foreign-delivery"
   );
 }
 
@@ -386,9 +395,16 @@ export function releaseAdmissionWire(
     case "source-changed":
       // Genuinely re-derivable: git did not answer, or the card moved under the check.
       return { code: rejection, messageKey: RELEASE_ADMISSION_MESSAGE_KEYS[rejection], retryable: true };
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975): `plan-premise-foreign-delivery` is
+    non-retryable like the rest of the deterministic premise class below: retrying the MOVE re-derives
+    the same consumed fact. The remedy is amending the plan's premises or re-scoping the card, which is
+    a plan change, not a retry.
+    */
     case "plan-premise-stale":
     case "plan-premise-invalid":
     case "plan-premise-exhausted":
+    case "plan-premise-foreign-delivery":
     case "capacity-exhausted-or-no-slot":
       return { code: rejection, messageKey: RELEASE_ADMISSION_MESSAGE_KEYS[rejection], retryable: false };
     case undefined:

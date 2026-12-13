@@ -382,4 +382,35 @@ describe("STAS-301 a plan-premise probe that failed is never a verified absence"
     expect(gate.task.column).toBe("todo");
     expect(sawFailed("rev-parse")).toBe(true);
   });
+
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  The new arm's failure mode. A foreign card's commit demonstrably destroyed the assumed fact, so the
+  control answers the foreign outcome. With the falsifier's own `log` probe broken the flip is NO LONGER
+  PROVEN, and the module's contract forbids an unanswered probe from producing a verdict: the result
+  must fall back to the drift route, never to the foreign arm. This is what keeps the foreign class from
+  becoming the permanent promise the module's contract forbids.
+  */
+  it("an unanswered falsifier probe never yields the foreign outcome - the verdict stays the drift route", 30_000, async () => {
+    const PRESENT_FLAG = '{"kind":"text-present","path":"present.ts","literal":"FLAG_ON"}';
+    const root = makeRepo();
+    writeFileSync(join(root, "present.ts"), "export const FLAG_ON = true;\n");
+    commitTree(root, "chore: base");
+    // A foreign card's commit destroys the assumed fact on main.
+    writeFileSync(join(root, "present.ts"), "export const footer = true;\n");
+    git(root, ["commit", "-qam", "chore: retire the flag", "-m", "Fusion-Task-Id: FN-999"]);
+
+    // Control on the identical fixture without the shim: the proven foreign flip.
+    const control = await checkPremises(root, [PRESENT_FLAG]);
+    expect(control.outcome).toBe("premise-invalidated-by-foreign-delivery");
+    expect(control.detail).toContain("FN-999");
+
+    failOneProbe(root, "log", "present.ts");
+    const check = await checkPremises(root, [PRESENT_FLAG]);
+    // The flip is no longer provable, so the conservative direction holds: drift, naming the failed probe.
+    expect(check.outcome).toBe("stale");
+    expect(check.detail).toContain(FAILED_PROBE);
+    expect(check.detail).toContain(LOCK_MESSAGE);
+    expect(sawFailed("log")).toBe(true);
+  });
 });

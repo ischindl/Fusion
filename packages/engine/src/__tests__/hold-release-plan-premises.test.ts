@@ -10,6 +10,7 @@ import { admitTaskToWip, disposePremisePublication, disposePremiseRecheck } from
 import { checkPlanPremises, type PlanPremiseCheckResult } from "../execution/plan-premise-check.js";
 import { detectUnparseablePlanPremises } from "../spec-validation/plan-premise-grammar.js";
 import { buildPlanPremiseExhaustedError, TRIAGE_PLAN_PREMISE_INVALIDATED_BY_DELIVERY_LOG_ACTION, TRIAGE_PLAN_PREMISE_REJECTED_REPLAN_LOG_ACTION } from "../execution/plan-premise-ladder.js";
+import { TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION } from "../execution/hold-release.js";
 
 const roots: string[] = [];
 const ir: WorkflowIr = {
@@ -781,7 +782,75 @@ describe("stateless plan premise release gate", () => {
     const delivery = disposePremiseRecheck(verdict("premise-invalidated-by-delivery"), race);
     expect(delivery).toMatchObject({ action: "release-with-evidence" });
     expect("rejection" in delivery).toBe(false);
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    The foreign arm is a REFUSAL with its own code, never release-with-evidence: the evidence record
+    belongs to the card's own delivery arm (STAS-282), which stays byte-identical.
+    */
+    const foreign = disposePremiseRecheck(verdict("premise-invalidated-by-foreign-delivery"), race);
+    expect(foreign).toMatchObject({ action: "refuse", rejection: "plan-premise-foreign-delivery" });
+    expect("evidence" in foreign).toBe(false);
   });
+
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  The door end-to-end for the RUFU-975 class: a premise destroyed by ANOTHER card's proven delivery
+  refuses with the new code, charges the plan ladder nothing (no episode, no status, no error), and
+  announces itself once in the card's History. A replay refuses identically without a second sentence.
+  */
+  it("refuses a card whose premise was consumed by a foreign delivery and charges the ladder nothing", async () => {
+    const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    const git = (args: string[]) => execFileSync("git", args, { cwd: f.root, stdio: "ignore" });
+    writeFileSync(join(f.root, "App.tsx"), "export const footer = true;\n");
+    git(["commit", "-qam", "chore: retire the assumed flag", "-m", "Fusion-Task-Id: FN-999"]);
+
+    const deps = { now: Date.now, reserveSlot: f.reserve, allocateWorktree: (_task: Task, names: Set<string>) => f.allocate(names) };
+    const first = await admitTaskToWip(f.store, deps, f.task, "doing", ir);
+    expect(first).toMatchObject({ released: false, rejection: "plan-premise-foreign-delivery" });
+    // Zero own commits, the shape of RUFU-882: this rule neither releases nor completes the card.
+    expect(f.task.column).toBe("todo");
+    expect(f.task.status).toBeNull();
+    expect(f.task.error ?? null).toBeNull();
+    expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    expect(f.reserve).not.toHaveBeenCalled();
+    expect(f.allocate).not.toHaveBeenCalled();
+    const foreignLines = f.task.log.filter((entry: { action?: string }) =>
+      entry.action === TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION);
+    expect(foreignLines).toHaveLength(1);
+    expect(String((foreignLines[0] as { outcome?: string }).outcome)).toContain("FN-999");
+
+    // A replay on the next sweep tick refuses identically and the announcement stays deduped.
+    const second = await admitTaskToWip(f.store, deps, f.task, "doing", ir);
+    expect(second).toMatchObject({ released: false, rejection: "plan-premise-foreign-delivery" });
+    expect(f.task.log.filter((entry: { action?: string }) =>
+      entry.action === TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION)).toHaveLength(1);
+    expect(f.task.status).toBeNull();
+    expect(f.task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+  }, 30_000);
+
+  it("still charges the ladder for a card whose premise was destroyed by an unattributed commit", async () => {
+    // The control: the SAME destroyed fact, but no commit proves who destroyed it. That is drift, the
+    // loud route, and the ladder still runs — the foreign exemption must not widen onto unattributed flips.
+    const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    writeFileSync(join(f.root, "App.tsx"), "export const footer = true;\n");
+    commitTreeChange(f.root, "chore: upstream retires the assumed flag");
+
+    const deps = { now: Date.now, reserveSlot: f.reserve, allocateWorktree: (_task: Task, names: Set<string>) => f.allocate(names) };
+    const result = await admitTaskToWip(f.store, deps, f.task, "doing", ir);
+    expect(result).toMatchObject({ released: false, rejection: "plan-premise-stale" });
+    expect(f.task.sourceMetadata?.planPremiseRejection).toMatchObject({ refusalCount: 1 });
+    expect(f.task.log.filter((entry: { action?: string }) =>
+      entry.action === TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION)).toHaveLength(0);
+  }, 30_000);
+
+  it("releases a card whose premises still hold after the foreign class landed", async () => {
+    // The new arm must not block the unrelated: a card whose facts are intact releases as before.
+    const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');
+    const deps = { now: Date.now, reserveSlot: f.reserve, allocateWorktree: (_task: Task, names: Set<string>) => f.allocate(names) };
+    const result = await admitTaskToWip(f.store, deps, f.task, "doing", ir);
+    expect(result).toMatchObject({ released: true });
+    expect(f.task.column).toBe("doing");
+  }, 30_000);
 
   it("releases a card whose own branch consumed the plan's fact and never reports it as the source-changed race", async () => {
     const f = await fixture('{"kind":"text-present","path":"App.tsx","literal":"alphaUpdatesEnabled"}');

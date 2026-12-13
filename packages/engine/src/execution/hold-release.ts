@@ -666,6 +666,15 @@ export type WipAdmissionRejection =
   the refusal episode. Non-retryable by policy (the dashboard classifies it so).
   */
   | "plan-premise-exhausted"
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  A premise consumed by ANOTHER card's delivery. This refusal never charges the plan ladder: no
+  episode, no `needs-replan`, no `PLAN PREMISE CONTRACT EXHAUSTED` park, no status or error write.
+  The card did not break the fact it assumed, so the ladder — which exists to make a card re-derive
+  facts its own plan got wrong — has nothing to charge it for. It is deterministic and non-retryable:
+  the operator's remedy is re-scoping the card or amending its Plan Premises, a human act.
+  */
+  | "plan-premise-foreign-delivery"
   | "capacity-exhausted-or-no-slot"
   | "source-changed";
 
@@ -727,6 +736,17 @@ export function disposePremiseRecheck(recheck: PlanPremiseCheckResult, raceDetai
       return { action: "refuse", rejection: "plan-premise-unavailable", detail: recheck.detail };
     case "premise-invalidated-by-delivery":
       return { action: "release-with-evidence", evidence: recheck };
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    A premise consumed by ANOTHER card's delivery is a refusal, never a release and never
+    release-with-evidence: the evidence record (`premise-invalidated` document, deferral sentence)
+    belongs to the card's OWN delivery arm, which stays exactly as STAS-282 shipped it. It is also
+    never a ladder charge — the card did not break the fact — so this arm joins neither
+    `livePremiseFailure` nor `publishPremiseReplan`'s accepted outcomes, both of which are narrowed
+    unions whose job is keeping a chargeable verdict apart from a non-chargeable one.
+    */
+    case "premise-invalidated-by-foreign-delivery":
+      return { action: "refuse", rejection: "plan-premise-foreign-delivery", detail: recheck.detail };
     default: {
       const exhaustive: never = recheck;
       return exhaustive;
@@ -4212,6 +4232,37 @@ export function deliveryInvalidatedDeferralDetail(check: Extract<PlanPremiseChec
 }
 
 /*
+FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+The one History sentence a foreign-delivery refusal announces: it names the card(s) whose delivery
+consumed the assumed fact and says plainly that this card's plan is not at fault and will not be
+re-planned for it. This replaces the old "the refusal is the announcement" shape — RUFU-718 measured
+that a refusal carrying no reason reaches the operator as nothing actionable. Written through the
+durable once-seam (`logEntryOnce`, `logEntry` fallback) so a held card replayed by every sweep tick
+announces once per refusal episode, never one line per poll. This is the ONLY History writer for this
+sentence: no task document and no audit row of its own — the premise is explained in one place.
+*/
+export const TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION = "Plan premise consumed by another card's delivery";
+
+async function announceForeignPremiseDelivery(
+  store: TaskStore,
+  taskId: string,
+  check: Extract<PlanPremiseCheckResult, { outcome: "premise-invalidated-by-foreign-delivery" }>,
+): Promise<void> {
+  const dedupeKey = `plan-premise-foreign-delivery:${createHash("sha256").update(`${check.promptFingerprint}|${check.detail}`).digest("hex")}`;
+  const logOnce = (store as Partial<TaskStore>).logEntryOnce;
+  if (typeof logOnce === "function") {
+    await logOnce.call(store, taskId, {
+      action: TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION,
+      outcome: check.detail,
+      dedupeKey,
+      windowMs: PLAN_PREMISE_REFUSAL_LOG_WINDOW_MS,
+    }).catch(() => undefined);
+  } else {
+    await store.logEntry(taskId, `${TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION}: ${check.detail}`).catch(() => undefined);
+  }
+}
+
+/*
 FNXC:PlanPremises 2026-09-27-03:30:
 The card's `premise-invalidated` document is the readable half of the same evidence: the operator who
 has to amend the plan needs the premise JSON, the commit that consumed it, and the instruction that the
@@ -4339,6 +4390,17 @@ async function issueRelease(
     evaluateExecutionReadiness): fast cards remain exempt there and are never made plan-required.
     */
     const premiseCheck = await checkPlanPremises(store, task);
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    Dispatched BEFORE the exhaustive release and ahead of the `unavailable` and delivery arms: a premise
+    consumed by ANOTHER card's delivery refuses with its own code and is never charged to the ladder
+    (`publishPremiseReplan` is not called, no episode is written, no status or error changes). The
+    announcement is the one History sentence naming the foreign card(s).
+    */
+    if (premiseCheck.outcome === "premise-invalidated-by-foreign-delivery") {
+      await announceForeignPremiseDelivery(store, task.id, premiseCheck);
+      return { released: false, rejection: "plan-premise-foreign-delivery", detail: premiseCheck.detail };
+    }
     if (premiseCheck.outcome === "stale" || premiseCheck.outcome === "invalid-contract") {
       const recorded = await publishPremiseReplan(store, task.id, options.expectedColumn ?? task.column, premiseCheck.outcome, { planReviewNodeId });
       /*
@@ -4459,6 +4521,13 @@ async function issueRelease(
     let liveUnplannedReason: UnplannedAdmissionReason | undefined;
     let livePremiseFailure: { check: Extract<PlanPremiseCheckResult, { outcome: "stale" | "invalid-contract" | "unavailable" }>; row: Task } | undefined;
     let livePremiseDeliveryInvalidated: Extract<PlanPremiseCheckResult, { outcome: "premise-invalidated-by-delivery" }> | undefined;
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    Its own remembered-verdict path beside `livePremiseDeliveryInvalidated`, and deliberately NOT a
+    widening of `livePremiseFailure`: that union's job is keeping a chargeable verdict apart from a
+    non-chargeable one, and a foreign-delivery verdict is non-chargeable.
+    */
+    let livePremiseForeignDelivery: Extract<PlanPremiseCheckResult, { outcome: "premise-invalidated-by-foreign-delivery" }> | undefined;
     // RUFU-246: set when the locked live row already carries a terminal premise park (see predicate).
     let livePremiseExhausted = false;
     /*
@@ -4513,6 +4582,15 @@ async function issueRelease(
         // premises are repository facts, not planning-requiredness rules.
         if (targetIsProcessing) {
           const checked = await checkPlanPremises(store, live);
+          /*
+          FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+          Dispatched before the delivery arm and the chargeable-failure arm: remembered here, announced
+          and refused only after the move lock releases, exactly like the delivery arm's evidence write.
+          */
+          if (checked.outcome === "premise-invalidated-by-foreign-delivery") {
+            livePremiseForeignDelivery = checked;
+            return false;
+          }
           if (checked.outcome === "premise-invalidated-by-delivery") {
             // STAS-282: releases on the same terms as a satisfied verdict. The verdict is only
             // remembered here — the History entry is written once the move lock is released, so a
@@ -4570,6 +4648,16 @@ async function issueRelease(
       }
       if (livePremiseExhausted) {
         return { released: false, rejection: "plan-premise-exhausted", detail: "Plan premise contract exhausted; operator Retry/Reset required to clear the refusal episode" };
+      }
+      /*
+      FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+      The under-lock foreign-delivery verdict, reported after the lock releases like every other
+      verdict read from the locked row: one deduped History sentence, the existing refusal shape, and
+      NO ladder charge — no status write, no error write, no re-plan signal, no episode.
+      */
+      if (livePremiseForeignDelivery) {
+        await announceForeignPremiseDelivery(store, task.id, livePremiseForeignDelivery);
+        return { released: false, rejection: "plan-premise-foreign-delivery", detail: livePremiseForeignDelivery.detail };
       }
       if (livePremiseFailure) {
         const failure = livePremiseFailure.check;

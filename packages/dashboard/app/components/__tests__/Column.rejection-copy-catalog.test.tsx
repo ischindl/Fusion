@@ -25,8 +25,8 @@ const LOCALES_ROOT = resolve(__dirname, "../../../../", "i18n", "locales");
 
 /*
 FNXC:BoardRejectionCopy 2026-11-27-16:48 (RUFU-1083):
-This table is the closed census of every refusal copy the board can be handed — 21 keys, not the 14 rows
-RUFU-726 shipped. The seven release-admission rows are added because `translateRejectionKey` and the
+This table is the closed census of every refusal copy the board can be handed — 22 keys, not the 14 rows
+RUFU-726 shipped. The eight release-admission rows are added because `translateRejectionKey` and the
 `rejectionCopy` extractor anchor had already drifted from `translateRejection` in a way no existing guard
 could see: the pre-check resolver was missing `gateEvidenceMissing` and fell into
 `default: return t(messageKey, messageKey)`, which is FN-8471's defect shape, and the catalog-backed `t()`
@@ -53,6 +53,9 @@ const REJECTION_CASES: { code: string; key: string }[] = [
   { code: "plan-premise-invalid", key: "board.rejection.planPremiseInvalid" },
   { code: "plan-premise-unavailable", key: "board.rejection.planPremiseUnavailable" },
   { code: "plan-premise-exhausted", key: "board.rejection.planPremiseExhausted" },
+  // FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975): the foreign-delivery refusal joins
+  // the census; its catalog gap is declared in NOT_YET_IN_CATALOG below, like its premise siblings.
+  { code: "plan-premise-foreign-delivery", key: "board.rejection.planPremiseForeignDelivery" },
   { code: "source-changed", key: "board.rejection.sourceChanged" },
   // `release-deferred` is the code; `releaseRefused` is what the door carries when it declines an
   // attempt without naming a refusal, so the key is reachable and belongs in the census.
@@ -63,11 +66,11 @@ const REJECTION_CASES: { code: string; key: string }[] = [
 /*
 FNXC:BoardRejectionCopy 2026-11-27-16:48 (RUFU-1083):
 Measured catalog debt, declared so it is countable and can only shrink: `Column.tsx`'s `rejectionCopy`
-extractor anchor carries no entry for these seven keys, so the static extractor cannot harvest them and
+extractor anchor carries no entry for these eight keys, so the static extractor cannot harvest them and
 NO locale catalog or `resources.d.ts` contains them (measured: `grep -rn "planPremiseStale|releaseRefused"
 packages/i18n/` returns zero hits). Their copy therefore resolves off the code default in every locale.
 That gap belongs to RUFU-727's release-copy family — closing it means an anchor entry, an extraction run,
-and seven locale edits — and is deliberately NOT this card's work. The `if and only if` guard below is
+and eight locale edits — and is deliberately NOT this card's work. The `if and only if` guard below is
 what stops this set from silently absorbing anything else: a key may sit in here only while `en/app.json`
 provably lacks it.
 */
@@ -76,6 +79,7 @@ const NOT_YET_IN_CATALOG: string[] = [
   "board.rejection.planPremiseInvalid",
   "board.rejection.planPremiseUnavailable",
   "board.rejection.planPremiseExhausted",
+  "board.rejection.planPremiseForeignDelivery",
   "board.rejection.sourceChanged",
   "board.rejection.releaseDeferred",
   "board.rejection.releaseRefused",
@@ -185,7 +189,7 @@ describe("board rejection copy is read from the catalog, not from the code defau
     the catalog-equality loop above silently loses rows; grow it and a key can hide its missing catalog
     entry behind an exclusion list nobody has to justify.
     */
-    expect(NOT_YET_IN_CATALOG).toHaveLength(7);
+    expect(NOT_YET_IN_CATALOG).toHaveLength(8);
     const censusKeys = new Set(REJECTION_CASES.map((entry) => entry.key));
     for (const key of NOT_YET_IN_CATALOG) {
       expect(censusKeys.has(key), `${key} must be a census row to be excludable`).toBe(true);

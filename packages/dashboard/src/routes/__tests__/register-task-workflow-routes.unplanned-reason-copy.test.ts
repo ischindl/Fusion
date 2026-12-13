@@ -278,6 +278,8 @@ const REJECTIONS = [
   "plan-premise-invalid",
   "plan-premise-unavailable",
   "plan-premise-exhausted",
+  // FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975): the foreign-delivery refusal.
+  "plan-premise-foreign-delivery",
   "capacity-exhausted-or-no-slot",
   "source-changed",
 ] as const satisfies readonly string[];
@@ -297,7 +299,7 @@ describe("release admission wire — one closed table for the whole 409 vocabula
   });
 
   it("never resolves the planning sentence for a refusal whose subject is a plan premise or a lost race", () => {
-    const premiseClass = ["plan-premise-stale", "plan-premise-invalid", "plan-premise-unavailable", "plan-premise-exhausted", "source-changed"] as const;
+    const premiseClass = ["plan-premise-stale", "plan-premise-invalid", "plan-premise-unavailable", "plan-premise-exhausted", "plan-premise-foreign-delivery", "source-changed"] as const;
     const unplannedKeys = new Set<string>([UNPLANNED_FOR_EXECUTION_MESSAGE_KEY, ...Object.values(UNPLANNED_ADMISSION_MESSAGE_KEYS)]);
     for (const rejection of premiseClass) {
       const { messageKey } = releaseAdmissionWire(rejection);
@@ -314,6 +316,10 @@ describe("release admission wire — one closed table for the whole 409 vocabula
     expect(releaseAdmissionWire("plan-premise-stale").retryable).toBe(false);
     expect(releaseAdmissionWire("plan-premise-invalid").retryable).toBe(false);
     expect(releaseAdmissionWire("plan-premise-exhausted").retryable).toBe(false);
+    // RUFU-975: a fact consumed by another card's delivery is deterministic like the rest of the class -
+    // retrying the MOVE re-derives the same consumed fact; the remedy is amending the plan.
+    expect(releaseAdmissionWire("plan-premise-foreign-delivery").retryable).toBe(false);
+    expect(releaseAdmissionWire("plan-premise-foreign-delivery").messageKey).toBe("board.rejection.planPremiseForeignDelivery");
     expect(releaseAdmissionWire("capacity-exhausted-or-no-slot").retryable).toBe(false);
     // Unplanned keeps its pre-existing classification: re-trying a move cannot make a pending gate report.
     expect(releaseAdmissionWire("unplanned-for-execution", "plan-review-pending").retryable).toBe(false);

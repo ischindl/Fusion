@@ -156,6 +156,18 @@ function releaseRejectionCopy(t: TFn, messageKey: string): string {
         "board.rejection.planPremiseExhausted",
         "This plan was refused three times for the same premise violation and is parked. Fix the plan, then run Retry on the card to clear the refusal.",
       );
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    Deliberately distinct from the stale and exhausted sentences above: the fact was consumed by
+    ANOTHER card's delivery, so the card is not being re-planned and is not parked. The sentence names
+    the consuming delivery and the one action that changes the outcome - amending the premises or
+    re-scoping the card - because that is the only remedy the class has.
+    */
+    case "board.rejection.planPremiseForeignDelivery":
+      return t(
+        "board.rejection.planPremiseForeignDelivery",
+        "Another card's delivery changed a fact this plan states as given, so the card stayed put - its plan is not at fault and will not be re-planned for it. Amend the Plan Premises (or re-scope the card) to match the delivered fact, then move it.",
+      );
     case "board.rejection.sourceChanged":
       return t(
         "board.rejection.sourceChanged",
@@ -227,11 +239,16 @@ export function translateRejection(t: TFn, rejection: TransitionRejectionDetail)
     rejection value, and the code `release-deferred` is the door declining an attempt without asserting a
     refusal. Every one of these keys resolves through `releaseRejectionCopy`; a code added at the door
     without a case here is FN-8471 again, which `Column.rejection-copy.test.tsx` now fails.
+
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975): the foreign-delivery refusal joins
+    this premise-shaped group: it is the engine's own rejection value and resolves through
+    `releaseRejectionCopy` like every other code here.
     */
     case "plan-premise-stale":
     case "plan-premise-invalid":
     case "plan-premise-unavailable":
     case "plan-premise-exhausted":
+    case "plan-premise-foreign-delivery":
     case "capacity-exhausted-or-no-slot":
     case "source-changed":
     case "release-deferred":
@@ -307,6 +324,7 @@ export function translateRejectionKey(t: TFn, messageKey: string): string {
     case "board.rejection.planPremiseInvalid":
     case "board.rejection.planPremiseUnavailable":
     case "board.rejection.planPremiseExhausted":
+    case "board.rejection.planPremiseForeignDelivery":
     case "board.rejection.sourceChanged":
     case "board.rejection.releaseDeferred":
     case "board.rejection.releaseRefused":

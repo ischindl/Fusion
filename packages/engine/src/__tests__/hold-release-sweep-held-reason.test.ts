@@ -302,6 +302,7 @@ describe("every refusal the sweep can be given resolves to a gate", () => {
     "plan-premise-invalid": true,
     "plan-premise-unavailable": true,
     "plan-premise-exhausted": true,
+    "plan-premise-foreign-delivery": true,
     "capacity-exhausted-or-no-slot": true,
     "source-changed": true,
   };
@@ -316,7 +317,7 @@ describe("every refusal the sweep can be given resolves to a gate", () => {
   );
 
   it("resolves the plan-premise family onto its own gate and not onto the capacity label", () => {
-    for (const rejection of ["plan-premise-stale", "plan-premise-invalid", "plan-premise-unavailable", "plan-premise-exhausted", "source-changed"] as const) {
+    for (const rejection of ["plan-premise-stale", "plan-premise-invalid", "plan-premise-unavailable", "plan-premise-exhausted", "plan-premise-foreign-delivery", "source-changed"] as const) {
       expect(wipAdmissionParkCodeForHeldReason(rejection)).toBe("plan-premise-unmet");
     }
     // The two mappings that are decisions rather than translations, pinned so a future edit cannot undo them.

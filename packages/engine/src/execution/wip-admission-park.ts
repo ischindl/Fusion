@@ -891,6 +891,15 @@ const RELEASE_REFUSAL_TO_PARK_CODE: Readonly<Record<WipAdmissionRejection, TaskW
   "plan-premise-invalid": "plan-premise-unmet",
   "plan-premise-unavailable": "plan-premise-unmet",
   "plan-premise-exhausted": "plan-premise-unmet",
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  A premise consumed by ANOTHER card's delivery. The gate is the premise family's: the card's stated
+  facts are what refuse it, and the family gate is the one whose in-lane-remedy answer (none) keeps the
+  sweep deferring against a bounded marker instead of burning a door pass every tick. Deliberately NOT
+  collapsed onto `awaiting-planning` for the same reasons the family itself is not: the rank would be
+  discarded by the sharpen-only ladder, and the sentence would report a consumed fact as a missing plan.
+  */
+  "plan-premise-foreign-delivery": "plan-premise-unmet",
   // The premise door's own race verdict: the premise the door refused for is now true. Still that gate.
   "source-changed": "plan-premise-unmet",
   // Capacity-shaped, and never returned by `issueRelease` - see the note above on why it still needs an arm.

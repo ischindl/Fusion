@@ -30,6 +30,27 @@ delivery changed — so this verdict must not enter the refusal ladder at all.
 export type PlanPremiseCheckResult =
   | { outcome: "satisfied"; promptFingerprint: string; premiseViolations: [] }
   | { outcome: "premise-invalidated-by-delivery"; detail: string; promptFingerprint: string; premiseViolations: PlanPremiseViolation[] }
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  A violated premise whose falsifying commit is PROVEN to belong to a different card is a third
+classification, not drift. Drift means "the plan was written against a repository that has moved on"
+and the plan ladder (hold, replan, park) exists to make the card re-derive its facts; a fact consumed
+by ANOTHER card's delivery cannot be re-derived by this card at all, so charging this card's ladder
+for it punishes the card for a fact it did not cause, can neither repair nor argue, and ends in a
+permanent `PLAN PREMISE CONTRACT EXHAUSTED` park over correct work. The arm carries the same
+`promptFingerprint` and `premiseViolations` fields the other arms carry so any consumer can report it
+without a second query, and the violated premises stay LISTED - the fact is explained, not hidden.
+  It is the case the own-delivery gate provably cannot reach: that gate requires EVERY violation to
+  carry this card's delivery, so a single foreign flip fell through to `stale` and burned a ladder
+  unit. Conservative directions are unchanged: an unavailable or unanswered probe stays `unavailable`,
+  an unattributable flip stays the drift verdict, a violation with no provable flip stays drift, and a
+  mixed set containing any genuine drift (unattributable or unprovable) stays `stale` - this arm only
+  answers when every violated premise is explained by SOME card's delivery and at least one flip is
+  proven foreign. Where own and foreign flips mix, the foreign arm wins as a STATED disposition (not
+  evaluation order): the card can restore neither kind of fact, and foreign is the arm that must never
+  charge the ladder.
+  */
+  | { outcome: "premise-invalidated-by-foreign-delivery"; detail: string; promptFingerprint: string; premiseViolations: PlanPremiseViolation[] }
   | { outcome: "stale"; detail: string; promptFingerprint: string; premiseViolations: PlanPremiseViolation[] }
   | { outcome: "invalid-contract"; detail: string; promptFingerprint: string; premiseViolations: [] }
   | { outcome: "unavailable"; detail: string; promptFingerprint: string; premiseViolations: [] };
@@ -231,12 +252,21 @@ export async function checkPlanPremises(store: TaskStore, task: Task): Promise<P
   genuinely outdated plan deserves its replan even if other facts drifted on its own watch.
   */
   const withRange = await attachCardCommitRange(store, task, identity.identity);
+  const cardTaskId = identity.identity.taskId.toUpperCase();
   const attributed = [];
   for (const [index, violation] of violations.entries()) {
     const premise = evaluatedPremises[index] ?? violation.premise;
     const path = premise.path;
     let delivery = await invalidatedByCardDelivery(withRange, path);
     let upstream: string | null = null;
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    The PROVEN owner of the flipping commit when the falsifier names a different card. Set ONLY from a
+    proven falsifier attribution - never from the recency probe or the last-commit fallback, because
+    "last touched this file" is not authorship and the conservative direction for an unprovable flip is
+    the drift verdict this card leaves untouched.
+    */
+    let foreignOwner: string | null = null;
     if (!delivery) {
       /*
       FNXC:PlanPremiseFalsifier 2026-10-19-08:59 (RUFU-727):
@@ -250,7 +280,14 @@ export async function checkPlanPremises(store: TaskStore, task: Task): Promise<P
       const falsifier = await falsifyingCommitForPremise(withRange, premise);
       if (falsifier.ok && falsifier.value) {
         if (falsifier.value.cardOwned) delivery = falsifier.value.commit;
-        else upstream = falsifier.value.commit;
+        else {
+          upstream = falsifier.value.commit;
+          // RUFU-975: a flip PROVEN to belong to another card is the foreign class, distinct from an
+          // unattributed flip which stays drift.
+          if (falsifier.value.ownerTaskId !== null && falsifier.value.ownerTaskId !== cardTaskId) {
+            foreignOwner = falsifier.value.ownerTaskId;
+          }
+        }
       }
       if (!delivery && upstream === null) {
         const commit = await lastCommitTouching(withRange, path);
@@ -264,7 +301,7 @@ export async function checkPlanPremises(store: TaskStore, task: Task): Promise<P
           : `${path}'s last commit could not be read (${commit.detail})`;
       }
     }
-    attributed.push({ ...violation, delivery, upstream });
+    attributed.push({ ...violation, delivery, upstream, foreignOwner });
   }
   const evaluatedAt = `Evaluated at ${describeCardGitIdentity(withRange)}.`;
 
@@ -273,6 +310,34 @@ export async function checkPlanPremises(store: TaskStore, task: Task): Promise<P
     return {
       outcome: "premise-invalidated-by-delivery",
       detail: bounded(`Plan premises falsified by this card's own delivery — ${enumerate(attributed)}. Falsified by ${culprits}. ${evaluatedAt} Replanning cannot restore these facts.`),
+      promptFingerprint,
+      premiseViolations: violations,
+    };
+  }
+
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  The third classification. Reached only when the own-delivery gate above did NOT take every violation
+  (at least one flip is not this card's), no violation is unexplained (no genuine drift: every
+  remaining flip is either proven foreign or this card's own), and at least one flip is PROVEN foreign.
+  Any unattributable or unprovable flip keeps the whole verdict `stale` below — the conservative
+  direction this card leaves untouched — so a mixed set of foreign delivery plus real drift still
+  refuses loudly and still walks the ladder it earned.
+
+  Where own and foreign flips mix, the foreign arm wins as a STATED disposition: the card can restore
+  neither kind of fact, and the foreign arm is the one that must never charge the ladder. The own
+  delivery is still named in the sentence so the explanation stays complete.
+  */
+  const foreignViolations = attributed.filter((violation) => violation.delivery === null && violation.foreignOwner !== null);
+  const driftViolations = attributed.filter((violation) => violation.delivery === null && violation.foreignOwner === null);
+  if (foreignViolations.length > 0 && driftViolations.length === 0) {
+    const foreignCards = [...new Set(foreignViolations.map((violation) => violation.foreignOwner as string))].join(", ");
+    const foreignCommits = [...new Set(foreignViolations.flatMap((violation) => (violation.upstream ? [violation.upstream] : [])))].join(", ");
+    const ownCulprits = [...new Set(attributed.flatMap((violation) => (violation.delivery ? [violation.delivery] : [])))].join("; ");
+    const ownClause = ownCulprits.length > 0 ? ` Part of it is this card's own delivery: ${ownCulprits}.` : "";
+    return {
+      outcome: "premise-invalidated-by-foreign-delivery",
+      detail: bounded(`Plan premises falsified by another card's delivery — ${enumerate(attributed)}. Consumed by ${foreignCards}${foreignCommits.length > 0 ? ` in ${foreignCommits}` : ""}. ${evaluatedAt} This card's plan is not at fault and will not be re-planned for it: amend this card's Plan Premises or re-scope the card.${ownClause}`),
       promptFingerprint,
       premiseViolations: violations,
     };

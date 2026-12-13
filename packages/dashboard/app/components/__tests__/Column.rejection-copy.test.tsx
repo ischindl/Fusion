@@ -191,6 +191,8 @@ const RELEASE_ADMISSION_KEYS: Record<string, string> = {
   "plan-premise-invalid": "board.rejection.planPremiseInvalid",
   "plan-premise-unavailable": "board.rejection.planPremiseUnavailable",
   "plan-premise-exhausted": "board.rejection.planPremiseExhausted",
+  // FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975): the foreign-delivery refusal.
+  "plan-premise-foreign-delivery": "board.rejection.planPremiseForeignDelivery",
   "source-changed": "board.rejection.sourceChanged",
   "release-deferred": "board.rejection.releaseDeferred",
 };
@@ -222,6 +224,12 @@ describe("translateRejection — release-admission refusal copy", () => {
     expect(seen.get("plan-premise-invalid")).toMatch(/plan premises/i);
     expect(seen.get("plan-premise-unavailable")).toMatch(/git|repository/i);
     expect(seen.get("plan-premise-exhausted")).toMatch(/retry/i);
+    // RUFU-975: the foreign-delivery sentence names the consuming delivery and the plan amendment,
+    // and must not read as the stale re-plan sentence or the exhausted park sentence.
+    expect(seen.get("plan-premise-foreign-delivery")).toMatch(/another card/i);
+    expect(seen.get("plan-premise-foreign-delivery")).toMatch(/plan premises/i);
+    expect(seen.get("plan-premise-foreign-delivery")).not.toBe(seen.get("plan-premise-stale"));
+    expect(seen.get("plan-premise-foreign-delivery")).not.toBe(seen.get("plan-premise-exhausted"));
     expect(seen.get("source-changed")).toMatch(/again/i);
     expect(seen.get("release-deferred")).toMatch(/retr/i);
   });

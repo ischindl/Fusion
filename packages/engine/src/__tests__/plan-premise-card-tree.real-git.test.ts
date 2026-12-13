@@ -4,9 +4,9 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
-import { admitTaskToWip } from "../execution/hold-release.js";
-import { resolveCardGitIdentity } from "../execution/plan-premise-tree.js";
+import type { PlanPremise, Task, TaskStore, WorkflowIr } from "@fusion/core";
+import { admitTaskToWip, TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION } from "../execution/hold-release.js";
+import { falsifyingCommitForPremise, resolveCardGitIdentity } from "../execution/plan-premise-tree.js";
 import { checkPlanPremises } from "../execution/plan-premise-check.js";
 import {
   TRIAGE_PLAN_PREMISE_INVALIDATED_BY_DELIVERY_LOG_ACTION,
@@ -488,7 +488,7 @@ describe("a premise the card invalidated stays delivery-invalidated after the de
     expect(await git("show main:.env.example", root)).toContain("ALERT_SLACK_TEAM_ID");
   }, 30_000);
 
-  it("keeps a landed card loud when the commit that falsified the premise belongs to a different card", async () => {
+  it("names the foreign card that consumed the fact instead of charging this card's ladder", async () => {
     const root = await createRepo({ "src/App.tsx": FLAG_ON });
     await git("checkout -qb fusion/other-card", root);
     await write(root, "src/App.tsx", FLAG_OFF);
@@ -496,17 +496,29 @@ describe("a premise the card invalidated stays delivery-invalidated after the de
     await git("checkout -q main", root);
     await git("merge -q fusion/other-card --no-edit -m 'Merge fusion/other-card'", root);
 
-    // Same landed position, different owner: this card never delivered that change, so its plan really
-    // is false and the ladder must still run. Attribution by task id is what tells the two apart.
+    /*
+    FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    Same landed position, different owner: this card never delivered that change. It used to fall into
+    the drift arm and burn the plan ladder over a fact it did not cause; the proven foreign attribution
+    now routes it to the foreign class, which refuses WITHOUT a ladder charge and names the consuming
+    card. The own-delivery disposition is untouched - this is the case that gate provably cannot reach.
+    */
     const task = premiseTask([ALPHA_PRESENT], { id: "FN-282", baseBranch: "main" });
     const door = releaseDoor(task, root);
     const verdict = await checkPlanPremises(door.store, task);
-    expect(verdict.outcome).toBe("stale");
+    expect(verdict.outcome).toBe("premise-invalidated-by-foreign-delivery");
     expect(verdict.detail).toContain(foreign);
+    expect(verdict.detail).toContain("FN-999");
+    expect(verdict.premiseViolations).toHaveLength(1);
 
     const result = await admitTaskToWip(door.store, door.deps, task, "doing", ir);
-    expect(result).toMatchObject({ released: false, rejection: "plan-premise-stale" });
-    expect(task.sourceMetadata?.planPremiseRejection).toMatchObject({ refusalCount: 1, escalation: "hold" });
+    expect(result).toMatchObject({ released: false, rejection: "plan-premise-foreign-delivery" });
+    // The refusal charges nothing: no episode, no status, no error, one announcing History sentence.
+    expect(task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    expect(task.status).toBeNull();
+    expect(task.error ?? null).toBeNull();
+    expect(door.logActions(TRIAGE_PLAN_PREMISE_FOREIGN_DELIVERY_LOG_ACTION)).toBe(1);
+    expect(door.logActions(TRIAGE_PLAN_PREMISE_REJECTED_REPLAN_LOG_ACTION)).toBe(0);
   }, 30_000);
 
   it("names both classes when one premise set contains a delivered and an upstream falsification, and stays on the loud route", async () => {
@@ -890,9 +902,15 @@ describe("falsification is attributed to the commit that turned the premise fals
     expect(verdict.detail).not.toContain(mask);
   }, 30_000);
 
-  it("keeps a file a foreign commit created loudly plan-stale, naming the commit that added it", async () => {
+  it("names the foreign card that created a file this plan assumed absent, without charging this card's ladder", async () => {
     // The control: the same violated shape, falsified by a stranger. The file premise must be attributed
     // to the ADD, not to the later unrelated edit, and must never arrive as delivery evidence.
+    //
+    // FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+    // The classification this card used to receive (loud plan-stale, ladder charged) is exactly the
+    // defect RUFU-975 removes: a premise falsified by a commit PROVEN to belong to another card is the
+    // foreign class. It refuses at the door with its own code, charges nothing, and still never arrives
+    // as delivery evidence - the attribution and the evidence-free refusal are both unchanged.
     const root = await createRepo({ "src/App.tsx": FLAG_ON });
     await write(root, "src/Generated.ts", "export const generated = 1;\n");
     const creator = await commitFor(root, "feat: upstream adds the adapter", "FN-700");
@@ -902,11 +920,14 @@ describe("falsification is attributed to the commit that turned the premise fals
     const task = premiseTask(['{"kind":"file-absent","path":"src/Generated.ts"}'], { id: "FN-282", baseBranch: "main" });
     const door = releaseDoor(task, root);
     const verdict = await checkPlanPremises(door.store, task);
-    expect(verdict.outcome).toBe("stale");
+    expect(verdict.outcome).toBe("premise-invalidated-by-foreign-delivery");
     expect(verdict.detail).toContain(creator);
+    expect(verdict.detail).toContain("FN-700");
     expect(verdict.detail).not.toContain(lastEditor);
     const result = await admitTaskToWip(door.store, door.deps, task, "doing", ir);
-    expect(result).toMatchObject({ released: false, rejection: "plan-premise-stale" });
+    expect(result).toMatchObject({ released: false, rejection: "plan-premise-foreign-delivery" });
+    expect(task.sourceMetadata?.planPremiseRejection).toBeUndefined();
+    expect(task.status).toBeNull();
   }, 30_000);
 
   it("attributes a violated premise by its OWN path when an earlier premise in the set is satisfied", async () => {
@@ -943,5 +964,160 @@ describe("falsification is attributed to the commit that turned the premise fals
     expect(verdict.detail).toContain(lastTouch);
     const result = await admitTaskToWip(door.store, door.deps, task, "doing", ir);
     expect(result).toMatchObject({ released: false, rejection: "plan-premise-stale" });
+  }, 30_000);
+});
+
+// FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+// Step 1's contract at the probe itself. The falsifier now NAMES the proven owner of the flipping
+// commit: another card's trailer/subject-anchored commit is foreign WITH that card's id, the card's own
+// removal is card-owned, and a commit naming no card is neither — so an unattributed flip can never
+// become the foreign outcome.
+describe("the falsifier names the proven owner of the flipping commit", () => {
+  const identityOf = async (root: string, fields: Partial<Task> = {}) => {
+    const result = await resolveCardGitIdentity(
+      { getRootDir: () => root, getSettings: async () => ({}) } as unknown as TaskStore,
+      premiseTask([ALPHA_PRESENT], fields),
+    );
+    if (!result.ok) throw new Error(result.detail);
+    return result.identity;
+  };
+
+  it("reports a flip by another card's commit as foreign with that card's id", async () => {
+    const root = await createRepo({ "src/App.tsx": FLAG_ON });
+    await write(root, "src/App.tsx", FLAG_OFF);
+    await commitFor(root, "chore: retire the alpha flag", "FN-999");
+
+    const identity = await identityOf(root, { baseBranch: "main" });
+    const falsifier = await falsifyingCommitForPremise(identity, JSON.parse(ALPHA_PRESENT) as PlanPremise);
+    expect(falsifier.ok).toBe(true);
+    if (!falsifier.ok) return;
+    expect(falsifier.value?.cardOwned).toBe(false);
+    expect(falsifier.value?.ownerTaskId).toBe("FN-999");
+  }, 30_000);
+
+  it("reports the card's own removal as card-owned", async () => {
+    const root = await createRepo({ "src/App.tsx": FLAG_ON });
+    await git("checkout -qb fusion/fn-282", root);
+    await write(root, "src/App.tsx", FLAG_OFF);
+    await commitFor(root, "feat: retire the alpha flag", "FN-282-T");
+
+    const identity = await identityOf(root, { branch: "fusion/fn-282" });
+    const falsifier = await falsifyingCommitForPremise(identity, JSON.parse(ALPHA_PRESENT) as PlanPremise);
+    expect(falsifier.ok).toBe(true);
+    if (!falsifier.ok) return;
+    expect(falsifier.value?.cardOwned).toBe(true);
+    expect(falsifier.value?.ownerTaskId).toBe("FN-282-T");
+  }, 30_000);
+
+  it("reports a flip by an unattributed commit as neither, so it can never become the foreign outcome", async () => {
+    const root = await createRepo({ "src/App.tsx": FLAG_ON });
+    await write(root, "src/App.tsx", FLAG_OFF);
+    await commit(root, "chore: retire the alpha flag");
+
+    const identity = await identityOf(root, { baseBranch: "main" });
+    const falsifier = await falsifyingCommitForPremise(identity, JSON.parse(ALPHA_PRESENT) as PlanPremise);
+    expect(falsifier.ok).toBe(true);
+    if (!falsifier.ok) return;
+    expect(falsifier.value?.cardOwned).toBe(false);
+    expect(falsifier.value?.ownerTaskId).toBeNull();
+  }, 30_000);
+
+  it("reports a subject-only foreign claim only when the shipped ownership rules confirm it", async () => {
+    // No trailer: the conventional-subject scope names the foreign card. The probe accepts it only
+    // because getCommitTaskOwnership confirms the commit against that claimed id.
+    const root = await createRepo({ "src/App.tsx": FLAG_ON });
+    await write(root, "src/App.tsx", FLAG_OFF);
+    await commit(root, "fix(RUFU-999): retire the alpha flag");
+
+    const identity = await identityOf(root, { baseBranch: "main" });
+    const falsifier = await falsifyingCommitForPremise(identity, JSON.parse(ALPHA_PRESENT) as PlanPremise);
+    expect(falsifier.ok).toBe(true);
+    if (!falsifier.ok) return;
+    expect(falsifier.value?.cardOwned).toBe(false);
+    expect(falsifier.value?.ownerTaskId).toBe("RUFU-999");
+  }, 30_000);
+});
+
+// FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+// Step 2's contract at the checker. Both sides of the boundary in one place: an own flip and a foreign
+// flip, each premise explained under the right arm; a mixed set that also carries genuine drift stays on
+// the loud stale route; and the foreign arm's detail names the consuming card and says the plan is not at
+// fault. The conservative directions are pinned here too — a violation with no provable flip stays drift.
+describe("a premise consumed by another card's delivery is the foreign class, not drift", () => {
+  it("reports the foreign outcome when a foreign commit proved the flip and nothing else is unexplained", async () => {
+    const root = await createRepo({ "src/App.tsx": FLAG_ON });
+    await write(root, "src/App.tsx", FLAG_OFF);
+    const foreign = await commitFor(root, "chore: retire the alpha flag", "FN-999");
+
+    const task = premiseTask([ALPHA_PRESENT], { id: "FN-282", baseBranch: "main" });
+    const door = releaseDoor(task, root);
+    const verdict = await checkPlanPremises(door.store, task);
+    expect(verdict.outcome).toBe("premise-invalidated-by-foreign-delivery");
+    expect(verdict.detail).toContain("FN-999");
+    expect(verdict.detail).toContain(foreign);
+    expect(verdict.detail).toContain("not at fault");
+    // The violated premise stays LISTED - the fact is explained, not hidden.
+    expect(verdict.premiseViolations).toHaveLength(1);
+    expect(verdict.promptFingerprint).toMatch(/^[0-9a-f]{64}$/);
+  }, 30_000);
+
+  it("resolves a mixed own-and-foreign set to the foreign disposition, naming both classes", async () => {
+    const root = await createRepo({ "src/App.tsx": FLAG_ON, "src/Beta.tsx": BETA_ON });
+    await git("checkout -qb fusion/fn-282", root);
+    await write(root, "src/App.tsx", FLAG_OFF);
+    const ownDelivery = await commitFor(root, "feat: retire the alpha flag", "FN-282");
+    await git("checkout -q main", root);
+    await write(root, "src/Beta.tsx", BETA_OFF);
+    const foreign = await commitFor(root, "chore: retire the beta flag", "FN-999");
+    await git("checkout -q fusion/fn-282", root);
+    await git("merge -q main --no-edit -m 'Merge main'", root);
+
+    const task = premiseTask([ALPHA_PRESENT, BETA_PRESENT], { id: "FN-282", branch: "fusion/fn-282" });
+    const door = releaseDoor(task, root);
+    const verdict = await checkPlanPremises(door.store, task);
+    // One STATED disposition, not evaluation order: the foreign arm wins because the card can restore
+    // neither kind of fact, and foreign is the arm that must never charge the ladder. The own delivery
+    // is still named so the explanation stays complete.
+    expect(verdict.outcome).toBe("premise-invalidated-by-foreign-delivery");
+    expect(verdict.premiseViolations).toHaveLength(2);
+    expect(verdict.detail).toContain("FN-999");
+    expect(verdict.detail).toContain(foreign);
+    expect(verdict.detail).toContain(ownDelivery);
+    expect(verdict.detail).toContain("this card's own delivery");
+  }, 30_000);
+
+  it("keeps foreign delivery plus genuine drift on the stale route that still charges the ladder", async () => {
+    const root = await createRepo({ "src/App.tsx": FLAG_ON, "src/Beta.tsx": BETA_ON });
+    await write(root, "src/App.tsx", FLAG_OFF);
+    await commitFor(root, "chore: retire the alpha flag", "FN-999");
+    await write(root, "src/Beta.tsx", BETA_OFF);
+    await commit(root, "chore: upstream retires the beta flag");
+
+    const task = premiseTask([ALPHA_PRESENT, BETA_PRESENT], { id: "FN-282", baseBranch: "main" });
+    const door = releaseDoor(task, root);
+    const verdict = await checkPlanPremises(door.store, task);
+    // Symptom Verification's opposite case: a mixed set (foreign delivery AND real drift) still refuses
+    // loudly and the drift half still earns its ladder charge. No release, no foreign exemption.
+    expect(verdict.outcome).toBe("stale");
+    expect(verdict.premiseViolations).toHaveLength(2);
+
+    const result = await admitTaskToWip(door.store, door.deps, task, "doing", ir);
+    expect(result).toMatchObject({ released: false, rejection: "plan-premise-stale" });
+    expect(task.sourceMetadata?.planPremiseRejection).toMatchObject({ refusalCount: 1 });
+  }, 30_000);
+
+  it("keeps an unprovable flip on the stale route even when a foreign commit edited the file", async () => {
+    // The plan states a literal this file never held: no commit can be proven to have falsified it, so
+    // the foreign arm must not reach in — the conservative direction stays drift.
+    const neverStated = '{"kind":"text-present","path":"src/App.tsx","literal":"alphaWasNeverImplemented"}';
+    const root = await createRepo({ "src/App.tsx": FLAG_ON });
+    await write(root, "src/App.tsx", `${FLAG_ON}// touched by another card\n`);
+    await commitFor(root, "fix: touch the file", "FN-999");
+
+    const task = premiseTask([neverStated], { id: "FN-282", baseBranch: "main" });
+    const door = releaseDoor(task, root);
+    const verdict = await checkPlanPremises(door.store, task);
+    expect(verdict.outcome).toBe("stale");
+    expect(verdict.detail).toContain("fix: touch the file"); // the historical naming still carries the last toucher
   }, 30_000);
 });

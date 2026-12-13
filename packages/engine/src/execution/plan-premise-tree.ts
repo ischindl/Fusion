@@ -4,6 +4,14 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import type { PlanPremise, Task, TaskStore } from "@fusion/core";
 import { extractAttributedTaskId } from "./branch-conflicts.js";
+/*
+FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+The shipped ownership resolution is imported, not reimplemented: `getCommitTaskOwnership` answers
+self / foreign-task / unattributed on the same trailer-and-subject-anchor rules the engine stamps and
+reads everywhere else, and a commit merely mentioning an id in prose is not that id's commit. The
+import is cycle-safe (already-merged-detector reaches only worktree-names and commit-trailer-evidence).
+*/
+import { getCommitTaskOwnership } from "../merge/already-merged-detector.js";
 import { resolveIntegrationBranch } from "../merge/integration-branch.js";
 import { isReclaimableWorktreeCandidate } from "../worktree/worktree-paths.js";
 
@@ -436,6 +444,49 @@ export interface PremiseFalsifier {
   commit: string;
   /** Whether the falsifier names THIS card through the engine's attribution convention. */
   cardOwned: boolean;
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  The PROVEN owner of the flipping commit, resolved through `getCommitTaskOwnership`: the card the
+  trailer or subject anchor names, or null when the commit names no card provably. `null` is the
+  conservative direction — an unattributed flip may never be read as foreign, and a commit whose
+  trailer names ANOTHER card is the only shape that can carry this field non-null alongside
+  `cardOwned: false`. Consumers that need to know WHO consumed an assumed fact read this, not a second
+  attribution pass of their own.
+  */
+  ownerTaskId: string | null;
+}
+
+/*
+FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+Owner resolution for one flipping commit. `cardOwned` stays exactly as RUFU-727 computed it (the shared
+`extractAttributedTaskId` grammar matching this card) so the own-delivery verdict cannot drift; the new
+field adds only the PROVEN owner: the shipped `getCommitTaskOwnership` answers `foreign-task` with the
+trailer's card id when a trailer names another card, and a subject-only claim is accepted only when the
+same shipped function confirms it against that claimed id. Everything else — no trailer, no matching
+subject anchor, a rejection (foreign project, anachronistic) — resolves to null, which keeps the verdict
+on the drift route rather than guessing a foreign owner.
+*/
+function resolveFalsifierOwner(cardTaskId: string, subject: string, body: string): { cardOwned: boolean; ownerTaskId: string | null } {
+  const claimed = extractAttributedTaskId(subject, body);
+  if (cardTaskId.length === 0) return { cardOwned: false, ownerTaskId: null };
+  /*
+  FNXC:PlanPremiseForeignFalsifier 2026-12-12-07:20 (RUFU-975):
+  The card-owned case is the SHIPPED ownership decision, not a re-derivation: a trailer matching the
+  card (or a confirmed subject anchor) is `owned: true` here, and STAS-282's delivery arm keys on
+  exactly that predicate. Re-deriving it from the claimed id alone would misread a trailer-only own
+  commit (no conventional scope) as unowned.
+  */
+  const ownership = getCommitTaskOwnership(cardTaskId, undefined, subject, body);
+  if (ownership.owned) return { cardOwned: true, ownerTaskId: cardTaskId };
+  if (ownership.rejectionReason === "foreign-task" && ownership.ownerTaskId) {
+    return { cardOwned: false, ownerTaskId: ownership.ownerTaskId.toUpperCase() };
+  }
+  // No matching trailer: accept the shared grammar's claimed id only when the shipped ownership rules
+  // confirm the commit against THAT id (trailer or subject anchor), never on a prose mention.
+  if (claimed.length > 0 && claimed !== cardTaskId && getCommitTaskOwnership(claimed, undefined, subject, body).owned) {
+    return { cardOwned: false, ownerTaskId: claimed };
+  }
+  return { cardOwned: false, ownerTaskId: null };
 }
 
 /** Bounds on the WORST case of a hot file, not thresholds of correctness: a flip older than the scan,
@@ -503,11 +554,13 @@ export async function falsifyingCommitForPremise(identity: CardGitIdentity, prem
     }
     // Reached only when this commit's tree is violated and its parent's tree was satisfied (or there is
     // no parent, so this tree is the first state the fact ever had). That is the flip, not a guess.
+    const attribution = resolveFalsifierOwner(cardTaskId, record.subject, record.body);
     return {
       ok: true,
       value: {
         commit: record.header,
-        cardOwned: cardTaskId.length > 0 && extractAttributedTaskId(record.subject, record.body) === cardTaskId,
+        cardOwned: attribution.cardOwned,
+        ownerTaskId: attribution.ownerTaskId,
       },
     };
   }
