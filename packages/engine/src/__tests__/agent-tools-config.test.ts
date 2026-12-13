@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AgentStore } from "@fusion/core";
+import { agentConfigActorForAgentTool } from "@fusion/core";
 import { createAgentCreateTool, createAgentDeleteTool, createGetAgentConfigTool, createUpdateAgentConfigTool } from "../agent-tools.js";
 
 function createAgent(overrides: Partial<Agent> = {}): Agent {
@@ -127,7 +128,7 @@ describe("createUpdateAgentConfigTool", () => {
     const tool = createUpdateAgentConfigTool(agentStore, "manager-1");
     await tool.execute("session", { agent_id: "report-1", soul: "New soul" }, undefined as never, undefined as never, undefined as never);
 
-    expect(agentStore.updateAgent).toHaveBeenCalledWith("report-1", { soul: "New soul" });
+    expect(agentStore.updateAgent).toHaveBeenCalledWith("report-1", { soul: "New soul" }, agentConfigActorForAgentTool("manager-1"));
   });
 
   it("successfully updates instructionsText on a direct report", async () => {
@@ -139,7 +140,7 @@ describe("createUpdateAgentConfigTool", () => {
     const tool = createUpdateAgentConfigTool(agentStore, "manager-1");
     await tool.execute("session", { agent_id: "report-1", instructions_text: "Do X" }, undefined as never, undefined as never, undefined as never);
 
-    expect(agentStore.updateAgent).toHaveBeenCalledWith("report-1", { instructionsText: "Do X" });
+    expect(agentStore.updateAgent).toHaveBeenCalledWith("report-1", { instructionsText: "Do X" }, agentConfigActorForAgentTool("manager-1"));
   });
 
   it("successfully updates heartbeat interval by merging runtimeConfig", async () => {
@@ -153,7 +154,7 @@ describe("createUpdateAgentConfigTool", () => {
 
     expect(agentStore.updateAgent).toHaveBeenCalledWith("report-1", {
       runtimeConfig: { custom: true, heartbeatIntervalMs: 2000 },
-    });
+    }, agentConfigActorForAgentTool("manager-1"));
   });
 
   it("successfully updates multiple fields at once", async () => {
@@ -178,7 +179,7 @@ describe("createUpdateAgentConfigTool", () => {
         heartbeatTimeoutMs: 9000,
         messageResponseMode: "on-heartbeat",
       },
-    });
+    }, agentConfigActorForAgentTool("manager-1"));
   });
 
   it("preserves existing runtimeConfig keys when updating heartbeat fields", async () => {
@@ -192,7 +193,7 @@ describe("createUpdateAgentConfigTool", () => {
 
     expect(agentStore.updateAgent).toHaveBeenCalledWith("report-1", {
       runtimeConfig: { budget: { cap: 1 }, existing: "keep", maxConcurrentRuns: 3 },
-    });
+    }, agentConfigActorForAgentTool("manager-1"));
   });
 
   it("returns error when target agent not found", async () => {

@@ -10,7 +10,7 @@
  * - Planning: raw ideas just landing
  */
 import { TaskStore } from "../packages/core/src/index.js";
-import { AgentStore, ChatStore, MessageStore } from "../packages/core/src/index.js";
+import { AGENT_CONFIG_ACTOR_SEED, AgentStore, ChatStore, MessageStore } from "../packages/core/src/index.js";
 import type { WorkflowIr } from "../packages/core/src/workflow-ir-types.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -417,7 +417,7 @@ async function seedAgentsChatAndMail(store: TaskStore) {
   for (const def of roleDefs) {
     if (def.reportsTo && agentIds[def.name] && agentIds[def.reportsTo]) {
       try {
-        await agentStore.updateAgent(agentIds[def.name], { reportsTo: agentIds[def.reportsTo] });
+        await agentStore.updateAgent(agentIds[def.name], { reportsTo: agentIds[def.reportsTo] }, AGENT_CONFIG_ACTOR_SEED);
       } catch {
         // best effort
       }

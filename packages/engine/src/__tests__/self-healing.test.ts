@@ -202,7 +202,7 @@ import { SelfHealingManager, isBranchAheadOfBase, MAX_AUTO_MERGE_RETRIES, MAX_TA
 import { resolveAiMergeRootPath } from "../worktree/worktree-paths.js";
 import { cleanupLandedTaskWorktree } from "../merge/post-landing-worktree-cleanup.js";
 import { HeartbeatMonitor, HEARTBEAT_ERROR_RECOVERY_METADATA_KEY, HEARTBEAT_ERROR_RETRY_EXHAUSTED_PAUSE_REASON, HEARTBEAT_ERROR_UNRECOVERABLE_PAUSE_REASON, readHeartbeatErrorRetryCount } from "../agent-heartbeat.js";
-import { AWAITING_REVIEW_REVISION_STALL_REASON, PlanningLifecycleLockTransportError, TaskDeletedError, TaskNotFoundError, TransitionRejectionError, type TaskStore, type Settings, type Task, type AgentStore, type Agent, type AgentHeartbeatRun, type NotificationProvider } from "@fusion/core";
+import { AWAITING_REVIEW_REVISION_STALL_REASON, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY, PlanningLifecycleLockTransportError, TaskDeletedError, TaskNotFoundError, TransitionRejectionError, type TaskStore, type Settings, type Task, type AgentStore, type Agent, type AgentHeartbeatRun, type NotificationProvider } from "@fusion/core";
 import { EventEmitter } from "node:events";
 import { execSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -1004,6 +1004,7 @@ describe("SelfHealingManager", () => {
             durableErrorRecovery: expect.objectContaining({ attempts: 0, lastReason: "non-recoverable-error" }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       expect(store.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
         mutationType: "agent:error-parked-unrecoverable",
@@ -1214,6 +1215,7 @@ describe("SelfHealingManager", () => {
             }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       expect(store.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
         mutationType: "agent:auto-recover-error-state",
@@ -1276,6 +1278,7 @@ describe("SelfHealingManager", () => {
       expect(agentStore.updateAgent).toHaveBeenCalledWith(
         "agent-perm",
         expect.objectContaining({ pauseReason: HEARTBEAT_ERROR_UNRECOVERABLE_PAUSE_REASON }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       managerWithAgents.stop();
     });
@@ -1312,6 +1315,7 @@ describe("SelfHealingManager", () => {
             }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       expect(getSelfHealingLogger().warn).toHaveBeenCalledWith(
         expect.stringContaining("Suppressed durable-agent auto-restart for agent-stale-path: stale module-resolution"),
@@ -1355,6 +1359,7 @@ describe("SelfHealingManager", () => {
             }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       expect(getSelfHealingLogger().warn).toHaveBeenCalledWith(
         expect.stringContaining("FN-4013 tracks systemic prevention"),
@@ -1397,6 +1402,7 @@ describe("SelfHealingManager", () => {
             }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       managerWithAgents.stop();
     });
@@ -1496,6 +1502,7 @@ describe("SelfHealingManager", () => {
             }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       expect(agentStore.updateAgent).toHaveBeenCalledWith("agent-exhausted", { pauseReason: HEARTBEAT_ERROR_RETRY_EXHAUSTED_PAUSE_REASON });
       expect(store.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
@@ -1538,6 +1545,7 @@ describe("SelfHealingManager", () => {
             durableErrorRecovery: expect.objectContaining({ attempts: 5, exhausted: true }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
       );
       expect(store.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
         mutationType: "agent:error-retry-exhausted",

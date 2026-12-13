@@ -6,6 +6,7 @@ import {
 } from "../agent-heartbeat.js";
 import type { TriggerCallback } from "../agent-heartbeat.js";
 import type { AgentStore, TaskStore, Agent } from "@fusion/core";
+import { AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT } from "@fusion/core";
 import { createBudgetStatus } from "./heartbeat-test-helpers.js";
 vi.mock("../logger.js", async () => {
   const { createMockLogger, formatMockError } = await import("./heartbeat-test-helpers.js");
@@ -209,6 +210,14 @@ describe("HeartbeatTriggerScheduler", () => {
     });
 
     it("keeps unrelated updates stable, re-arms interval changes, and clears paused timers", async () => {
+      /*
+      FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+      Non-regression for the only in-engine AgentConfigRevision consumer: didHeartbeatScheduleChange
+      reads revision.before/after snapshots and NEVER revision.diffs, so the key-level diff shape
+      ("runtimeConfig.heartbeatIntervalMs" entries) cannot break timer re-arming. The positive case
+      below emits a revision whose diffs are already key-level while before/after carry the schedule
+      move, and the timer still re-arms at the new interval.
+      */
       const agent = baseAgent("agent-lifecycle", { runtimeConfig: { enabled: true, heartbeatIntervalMs: 1_000 } });
       const eventStore = createLifecycleStore([agent]);
       scheduler = new HeartbeatTriggerScheduler(eventStore as unknown as AgentStore, callback);
@@ -269,6 +278,38 @@ describe("HeartbeatTriggerScheduler", () => {
       expect(callback).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(callback).toHaveBeenCalledTimes(1);
+    });
+
+    it("RUFU-1116: re-arms from key-level-diffed revisions because the consumer reads snapshots, not diffs", async () => {
+      // The only in-engine AgentConfigRevision consumer reads before/after and never diffs, so a
+      // revision whose diffs are key-level (the post-RUFU-1116 shape) must still re-arm the timer.
+      const agent = baseAgent("agent-keylevel", { runtimeConfig: { enabled: true, heartbeatIntervalMs: 1_000 } });
+      const eventStore = createLifecycleStore([agent]);
+      scheduler = new HeartbeatTriggerScheduler(eventStore as unknown as AgentStore, callback);
+      scheduler.start();
+      eventStore.emit("agent:created", agent);
+
+      const after = { ...agent, runtimeConfig: { enabled: true, heartbeatIntervalMs: 3_000 } } as Agent;
+      // The re-arm path re-reads the agent from the store; persist the move first, exactly as the
+      // real updateAgent does before emitting the revision.
+      eventStore.agents.set(agent.id, after);
+      eventStore.emit("agent:configRevision", agent.id, {
+        id: "revision-keylevel",
+        agentId: agent.id,
+        createdAt: new Date().toISOString(),
+        before: agent,
+        after,
+        diffs: [{ field: "runtimeConfig.heartbeatIntervalMs", oldValue: 1_000, newValue: 3_000 }],
+        summary: "Updated runtimeConfig.heartbeatIntervalMs",
+        source: "user",
+        actor: { surface: "dashboard" },
+      });
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(callback).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(callback).toHaveBeenCalledWith(agent.id, "timer", expect.objectContaining({ intervalMs: 3_000 }));
     });
 
     it("unregisters deleted agents and removes lifecycle listeners on stop", async () => {
@@ -544,6 +585,7 @@ describe("HeartbeatTriggerScheduler", () => {
             heartbeatTimerRepair: expect.objectContaining({ staleAtRepair: true }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT,
       );
       expect(heartbeatLog.warn).toHaveBeenCalledWith(expect.stringContaining("Timer re-armed stale agent agent-001"));
     });
@@ -576,6 +618,7 @@ describe("HeartbeatTriggerScheduler", () => {
             heartbeatTimerRepair: expect.objectContaining({ staleAtRepair: false }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT,
       );
       expect(heartbeatLog.warn).not.toHaveBeenCalledWith(expect.stringContaining("Timer re-armed stale agent"));
     });
@@ -613,6 +656,7 @@ describe("HeartbeatTriggerScheduler", () => {
             heartbeatTimerRepair: expect.objectContaining({ staleAtRepair: true }),
           }),
         }),
+        AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT,
       );
     });
 

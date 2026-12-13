@@ -1,5 +1,5 @@
 import { resumeMissingPostMergeGate } from "./merge/post-merge-gate-reseed.js";
-import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, agentLogRowCreditsTaskLane } from "@fusion/core";
+import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY, agentLogRowCreditsTaskLane } from "@fusion/core";
 import { createAgentLogLaneActivityReader } from "./agents/agent-log-lane-activity-reader.js";
 import type { CheckoutEmptinessProver } from "./worktree/checkout-emptiness.js";
 /*
@@ -33436,7 +33436,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             lastError: undefined,
             pauseReason: undefined,
             metadata: resetMetadata,
-          });
+          }, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY);
           await this.emitDurableAgentErrorRecoveryAudit({
             agentId: agent.id,
             type: "agent:reset-error-state-on-startup",
@@ -33647,7 +33647,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
                     lastObservedAt: new Date().toISOString(),
                   },
                 },
-              });
+              }, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY);
               await this.emitDurableAgentErrorRecoveryAudit({
                 agentId: agent.id,
                 type: "agent:error-parked-unrecoverable",
@@ -33678,7 +33678,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
                     lastObservedAt: new Date().toISOString(),
                   },
                 },
-              });
+              }, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY);
               log.warn(`Suppressed durable-agent auto-restart for ${agent.id}: stale module-resolution failure indicates stale host process/worktree path`);
               if (missingModulePath && repeatedPath >= 3) {
                 log.warn(
@@ -33715,7 +33715,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
                   consecutiveMissingModulePathCount: 0,
                 },
               },
-            });
+            }, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY);
             if (exhausted) {
               await this.emitDurableAgentErrorRecoveryAudit({
                 agentId: agent.id,

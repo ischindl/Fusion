@@ -19,6 +19,7 @@ import { expectAppendAgentLog } from "./agent-log-assertions.js";
 import {
   TRIAGE_HEARTBEAT_PATROL_DISABLED_INSTRUCTION,
   REVIEW_CAPABILITY_DECLINE_CODE,
+  AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT,
   type AgentStore,
   type AgentHeartbeatRun,
   type TaskStore,
@@ -1372,10 +1373,10 @@ describe("executeHeartbeat", () => {
       // FNXC:HeartbeatTests 2026-07-12-16:10: FN-7878 changed generic heartbeat failures such as "Prompt failed" from immediate `error-unrecoverable` parking to bare `error` so the bounded retry budget can run. The subsequent successful run still clears the stale lastError and returns to active.
       expect(store.updateAgentState).toHaveBeenCalledWith("agent-001", "error");
       expect(store.updateAgentState).not.toHaveBeenCalledWith("agent-001", "paused");
-      expect(store.updateAgent).toHaveBeenCalledWith("agent-001", expect.objectContaining({ lastError: "Prompt failed" }));
+      expect(store.updateAgent).toHaveBeenCalledWith("agent-001", expect.objectContaining({ lastError: "Prompt failed" }), AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
       expect(store.updateAgentState).toHaveBeenCalledWith("agent-001", "active");
       // FNXC:HeartbeatTests 2026-07-12-10:10: FN-7835's success path also resets error-recovery metadata alongside lastError, so use objectContaining to tolerate the extra metadata key.
-      expect(store.updateAgent).toHaveBeenCalledWith("agent-001", expect.objectContaining({ lastError: undefined }));
+      expect(store.updateAgent).toHaveBeenCalledWith("agent-001", expect.objectContaining({ lastError: undefined }), AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
     });
 
     it("completes as failed when agent not found in store", async () => {

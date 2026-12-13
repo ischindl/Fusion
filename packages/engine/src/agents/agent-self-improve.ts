@@ -1,4 +1,4 @@
-import type { AgentHeartbeatConfig, AgentStore, ReflectionStore } from "@fusion/core";
+import { AGENT_CONFIG_ACTOR_ENGINE_RECOVERY, type AgentHeartbeatConfig, type AgentStore, type ReflectionStore } from "@fusion/core";
 import { createLogger } from "../logger.js";
 
 const selfImproveLog = createLogger("agent-self-improve");
@@ -91,7 +91,7 @@ Follow this process:
         ...existingRuntime,
         lastSelfImproveAt: new Date().toISOString(),
       },
-    });
+    }, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY);
 
     // FNXC:EngineDiagnostics 2026-07-26-10:15: per-agent self-improve timestamp bookkeeping is not operator-actionable — debug (FUSION_DEBUG=self-improve or matching createLogger prefix).
     selfImproveLog.debug(`Recorded self-improve checkpoint for ${agentId}`);

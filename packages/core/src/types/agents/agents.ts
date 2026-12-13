@@ -1209,6 +1209,80 @@ export interface ConfigurationRevision {
   rollbackToRevisionId?: string;
 }
 
+/*
+FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+An agent config revision must answer "who moved which knob". Before this contract every
+writer stamped the literal source "user", so an engine idle touch, a manager agent tool
+write and a human dashboard save were byte-identical rows. The actor is server-derived
+from the receiving seam (never from a request body or a tool argument) and carries only
+identifiers and the closed surface enum - no names, prose, or credential material
+(AGENTS.md run-audit rule: ids, counts and fixed outcomes only).
+*/
+
+/** The closed set of mutation surfaces that can author an agent config revision. */
+export type AgentConfigMutationSurface =
+  | "dashboard"
+  | "agent-tool"
+  | "engine-heartbeat"
+  | "engine-recovery"
+  | "cli"
+  | "seed"
+  | "core-internal"
+  | "unknown";
+
+/**
+ * Who caused an agent config mutation. `surface` names the calling seam the server
+ * derived; `agentId` is the acting agent where one exists (which may differ from the
+ * revision's subject agent, e.g. a manager editing a report); `sessionId` is a run
+ * session id where one is already in scope. Identifiers only - never prose.
+ */
+export interface AgentConfigActor {
+  surface: AgentConfigMutationSurface;
+  agentId?: string;
+  sessionId?: string;
+}
+
+/** Parameterless actor constants for the seams whose actor identity is the seam itself. */
+export const AGENT_CONFIG_ACTOR_DASHBOARD: AgentConfigActor = { surface: "dashboard" };
+export const AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT: AgentConfigActor = { surface: "engine-heartbeat" };
+export const AGENT_CONFIG_ACTOR_ENGINE_RECOVERY: AgentConfigActor = { surface: "engine-recovery" };
+export const AGENT_CONFIG_ACTOR_CORE_INTERNAL: AgentConfigActor = { surface: "core-internal" };
+export const AGENT_CONFIG_ACTOR_SEED: AgentConfigActor = { surface: "seed" };
+/** Fail-closed default: a writer that names no actor can never impersonate a human. */
+export const AGENT_CONFIG_ACTOR_UNKNOWN: AgentConfigActor = { surface: "unknown" };
+
+/** Build the actor for an agent-tool mutation performed by a known acting agent. */
+export function agentConfigActorForAgentTool(agentId: string, sessionId?: string): AgentConfigActor {
+  return {
+    surface: "agent-tool",
+    agentId,
+    ...(sessionId !== undefined ? { sessionId } : {}),
+  };
+}
+
+/**
+ * Map a mutation surface to the persisted `source` value. The table is the single
+ * derivation: no revision reaches "user" unless the surface is `dashboard` or an
+ * agent-less `cli` call, so an engine touch can never be labelled human.
+ */
+export function deriveAgentConfigSource(actor: AgentConfigActor): Exclude<AgentConfigRevision["source"], "rollback"> {
+  switch (actor.surface) {
+    case "dashboard":
+      return "user";
+    case "agent-tool":
+      return "agent";
+    case "cli":
+      return actor.agentId ? "agent" : "user";
+    case "engine-heartbeat":
+    case "engine-recovery":
+      return "engine";
+    case "seed":
+    case "core-internal":
+    case "unknown":
+      return "system";
+  }
+}
+
 /** A revision entry recording a configuration change to an agent */
 export interface AgentConfigRevision {
   /** Unique revision identifier */
@@ -1221,12 +1295,21 @@ export interface AgentConfigRevision {
   before: AgentConfigSnapshot;
   /** Snapshot of config AFTER the change */
   after: AgentConfigSnapshot;
-  /** Field-level diffs between before and after */
+  /** Field-level diffs between before and after; object-valued fields are key-level (e.g. "runtimeConfig.heartbeatIntervalMs") */
   diffs: RevisionFieldDiff[];
-  /** Description of what changed (e.g., "Updated runtimeConfig, name") */
+  /** Description of what changed (e.g., "Updated runtimeConfig.heartbeatIntervalMs, name") */
   summary: string;
-  /** Who or what triggered the change */
-  source: "user" | "system" | "rollback";
+  /**
+   * Derived from the actor's mutation surface. Rows written before the
+   * attribution contract (RUFU-1116) carry the legacy "user" stamp; readers
+   * must tolerate both shapes and never rewrite history.
+   */
+  source: "user" | "agent" | "engine" | "system" | "rollback";
+  /**
+   * Server-derived author of the mutation. Absent on rows written before the
+   * attribution contract; readers must treat absence as unknown, not human.
+   */
+  actor?: AgentConfigActor;
   /** If this was a rollback, the revision ID that was restored */
   rollbackToRevisionId?: string;
 }
@@ -1345,7 +1428,54 @@ export function agentToConfigSnapshot(agent: Agent): AgentConfigSnapshot {
   };
 }
 
-/** Compare two config snapshots and return field-level diffs */
+/**
+ * Plain-object test used by the key-level differ. Arrays, null and every other
+ * non-plain-object value are leaves: the differ never descends into an array.
+ */
+function isPlainObjectForDiff(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/*
+FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+A single-knob change inside a nested object (runtimeConfig.heartbeatIntervalMs) used to
+be recorded as one whole-object swap, hiding which knob moved and making a clobbered
+sibling indistinguishable from an untouched one. The differ therefore emits one entry
+per changed key ("<field>.<key>", recursing up to 3 path segments), sorted, and keeps
+the whole-field entry only when a side is not a plain object. Per-key JSON.stringify
+equality preserves the old semantics, and because objects are compared key by key a
+same-key-set-different-insertion-order change yields ZERO diffs (the old whole-blob
+compare reported an order change as a false diff).
+*/
+
+/** Maximum dotted path segments a key-level diff entry may carry (e.g. permissionPolicy.rules.exec). */
+const DIFF_MAX_PATH_SEGMENTS = 3;
+
+function diffConfigValuePath(
+  path: string[],
+  oldValue: unknown,
+  newValue: unknown,
+  diffs: RevisionFieldDiff[],
+): void {
+  const field = path.join(".");
+  if (
+    path.length < DIFF_MAX_PATH_SEGMENTS
+    && isPlainObjectForDiff(oldValue)
+    && isPlainObjectForDiff(newValue)
+  ) {
+    const keys = [...new Set([...Object.keys(oldValue), ...Object.keys(newValue)])].sort();
+    for (const key of keys) {
+      diffConfigValuePath([...path, key], oldValue[key], newValue[key], diffs);
+    }
+    return;
+  }
+
+  if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
+    diffs.push({ field, oldValue, newValue });
+  }
+}
+
+/** Compare two config snapshots and return field-level diffs (key-level inside object-valued fields) */
 export function diffConfigSnapshots(
   before: AgentConfigSnapshot,
   after: AgentConfigSnapshot,
@@ -1372,12 +1502,7 @@ export function diffConfigSnapshots(
   const diffs: RevisionFieldDiff[] = [];
 
   for (const field of trackedFields) {
-    const oldVal = before[field];
-    const newVal = after[field];
-
-    if (JSON.stringify(oldVal) !== JSON.stringify(newVal)) {
-      diffs.push({ field, oldValue: oldVal, newValue: newVal });
-    }
+    diffConfigValuePath([field], before[field], after[field], diffs);
   }
 
   return diffs;

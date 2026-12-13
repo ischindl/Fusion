@@ -7646,7 +7646,14 @@ export default function kbExtension(pi: ExtensionAPI) {
         return invalid("reportsTo", "An agent cannot report to itself", { agentId: target.id });
       }
 
-      const updated = await agentStore.updateAgent(target.id, updateInput);
+      /*
+      FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+      The CLI revision actor reuses the caller identity the existing policy gate already
+      resolves: an agent call persists source "agent" with the acting id, an operator CLI
+      call with no caller id persists source "user". Never trust a body-supplied author.
+      The actor is inlined at the call so the census scan can see the surface token at the site.
+      */
+      const updated = await agentStore.updateAgent(target.id, updateInput, callerAgentId ? { surface: "cli", agentId: callerAgentId } : { surface: "cli" });
       return {
         content: [{
           type: "text" as const,
@@ -7743,7 +7750,7 @@ export default function kbExtension(pi: ExtensionAPI) {
       const updated = await agentStore.updateAgent(target.id, {
         ...(hasInstructionsText ? { instructionsText: params.instructions_text } : {}),
         ...(hasInstructionsPath ? { instructionsPath: params.instructions_path } : {}),
-      });
+      }, callerAgentId ? { surface: "cli", agentId: callerAgentId } : { surface: "cli" });
 
       return {
         content: [{

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { AgentStore, ReflectionStore, TaskStore, Agent, AgentRatingSummary, AgentRating } from "@fusion/core";
+import { agentConfigActorForAgentTool, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY } from "@fusion/core";
 import { createReadEvaluationsTool, createUpdateIdentityTool } from "../agent-tools.js";
 import { MAX_INSTRUCTIONS_TEXT_LENGTH, MAX_MEMORY_LENGTH, MAX_SOUL_LENGTH } from "../agents/agent-instructions.js";
 import { AgentSelfImproveService } from "../agents/agent-self-improve.js";
@@ -115,7 +116,7 @@ describe("createUpdateIdentityTool", () => {
       soul: "new soul",
       instructionsText: "new instructions",
       memory: "new memory",
-    });
+    }, agentConfigActorForAgentTool("agent-1"));
     expect((result.content[0] as any).text).toContain("Updated identity fields");
     expect((result.content[0] as any).text).toContain("soul");
   });
@@ -186,7 +187,7 @@ describe("AgentSelfImproveService", () => {
     await service.recordSelfImprove("agent-1");
     expect((agentStore.updateAgent as any)).toHaveBeenCalledWith("agent-1", expect.objectContaining({
       runtimeConfig: expect.objectContaining({ lastSelfImproveAt: expect.any(String) }),
-    }));
+    }), AGENT_CONFIG_ACTOR_ENGINE_RECOVERY);
   });
 });
 

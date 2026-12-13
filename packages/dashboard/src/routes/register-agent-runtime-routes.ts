@@ -1,7 +1,7 @@
 import { ApiError, badRequest, notFound } from "../api-error.js";
 import type { ApiRoutesContext } from "./types.js";
 import { requireAsyncLayer } from "../require-async-layer.js";
-import { resolveTaskLifecycleColumns, agentLogRowCreditsTaskLane } from "@fusion/core";
+import { AGENT_CONFIG_ACTOR_DASHBOARD, resolveTaskLifecycleColumns, agentLogRowCreditsTaskLane } from "@fusion/core";
 
 /**
  * Split a windowed agent-log read into the three statements a run's log volume can make.
@@ -189,7 +189,7 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
 
       const agent = await agentStore.updateAgent(req.params.id, {
         permissions: permissions as Record<string, boolean>,
-      });
+      }, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.json(agent);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -223,7 +223,7 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
       const agent = await agentStore.updateAgent(req.params.id, {
         instructionsPath: instructionsPath ?? undefined,
         instructionsText: instructionsText ?? undefined,
-      });
+      }, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.json(agent);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -282,7 +282,7 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
       const agentStore = new AgentStore({ rootDir: scopedStore.getFusionDir(), asyncLayer: scopedStore.getAsyncLayer() ?? undefined });
       await agentStore.init();
 
-      const agent = await agentStore.updateAgent(req.params.id, { soul });
+      const agent = await agentStore.updateAgent(req.params.id, { soul }, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.json(agent);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -340,7 +340,7 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
       const agentStore = new AgentStore({ rootDir: scopedStore.getFusionDir(), asyncLayer: scopedStore.getAsyncLayer() ?? undefined });
       await agentStore.init();
 
-      const agent = await agentStore.updateAgent(req.params.id, { memory });
+      const agent = await agentStore.updateAgent(req.params.id, { memory }, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.json(agent);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -669,7 +669,7 @@ export function registerAgentRuntimeRoutes(ctx: ApiRoutesContext, deps: AgentRun
         throw notFound("Agent not found");
       }
 
-      const result = await agentStore.rollbackConfig(req.params.id, req.params.revisionId);
+      const result = await agentStore.rollbackConfig(req.params.id, req.params.revisionId, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.json(result);
     } catch (err: unknown) {
       if (err instanceof ApiError) {

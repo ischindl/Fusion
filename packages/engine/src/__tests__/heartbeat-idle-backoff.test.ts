@@ -23,7 +23,7 @@ import {
   createWakeSnapshot,
   IDLE_LADDER_BASE_INTERVAL_MS,
 } from "./heartbeat-test-helpers.js";
-import type { Agent, AgentHeartbeatRun, AgentStore, TaskStore } from "@fusion/core";
+import type { Agent, AgentConfigActor, AgentHeartbeatRun, AgentStore, TaskStore } from "@fusion/core";
 
 vi.mock("../logger.js", async () => {
   const { formatMockError } = await import("./heartbeat-test-helpers.js");
@@ -53,6 +53,8 @@ interface GateHarness {
   monitor: HeartbeatMonitor;
   agent: Agent;
   updates: Record<string, unknown>[];
+  /** RUFU-1116: the actor argument each updateAgent call carried, index-aligned with updates. */
+  actors: (AgentConfigActor | undefined)[];
   audit: { mutationType: string; metadata?: Record<string, unknown> }[];
 }
 
@@ -73,6 +75,7 @@ function gateHarness(options: {
 } = {}): GateHarness {
   const agent = options.agent ?? createIdleLadderAgent();
   const updates: Record<string, unknown>[] = [];
+  const actors: (AgentConfigActor | undefined)[] = [];
   const audit: { mutationType: string; metadata?: Record<string, unknown> }[] = [];
 
   mockedCollectWakeSignals.mockResolvedValue(createWakeSnapshot({
@@ -84,8 +87,9 @@ function gateHarness(options: {
 
   const store = {
     getAgent: vi.fn().mockResolvedValue(agent),
-    updateAgent: vi.fn(async (_id: string, patch: Record<string, unknown>) => {
+    updateAgent: vi.fn(async (_id: string, patch: Record<string, unknown>, actor?: AgentConfigActor) => {
       updates.push(patch);
+      actors.push(actor);
       return agent;
     }),
     getBudgetStatus: vi.fn().mockResolvedValue(null),
@@ -112,7 +116,7 @@ function gateHarness(options: {
     snapshotManager: { getSnapshot: vi.fn().mockResolvedValue({ tasks: [] }) } as never,
   } as never);
 
-  return { monitor, agent, updates, audit };
+  return { monitor, agent, updates, actors, audit };
 }
 
 describe("the idle ladder gate — new work is still caught", () => {
@@ -336,6 +340,24 @@ describe("recordAcknowledgedCompletion — the one writer", () => {
     expect(Date.parse(String(runtimeConfig.heartbeatLastNoWorkAt))).toBeGreaterThan(Date.parse(priorAt));
     expect(h.audit.map((event) => event.mutationType)).toEqual(["agent:heartbeat-idle-ladder"]);
     expect(h.audit[0].metadata).toMatchObject({ outcome: "advanced", priorStreak: 2, streak: 3, stepMs: 20 * 60_000 });
+  });
+
+  it("AC4: the idle-ladder write names the engine-heartbeat surface with the run id as its session (RUFU-1116)", async () => {
+    const priorAt = new Date(Date.now() - 90_000).toISOString();
+    const h = gateHarness({ agent: createIdleLadderAgent({ heartbeatIdleStreak: 2, heartbeatLastNoWorkAt: priorAt }) });
+
+    await ackWriter(h.monitor).recordAcknowledgedCompletion({
+      agent: h.agent,
+      runId: "run-ac4",
+      foundWork: false,
+      consumedMessageIds: [],
+      roomEntryIds: [],
+    });
+
+    expect(h.actors).toHaveLength(1);
+    // The engine touch must never be labelled with the human source value; the persisted row
+    // names the surface and the run that wrote it.
+    expect(h.actors[0]).toEqual({ surface: "engine-heartbeat", sessionId: "run-ac4" });
   });
 
   it("clears both ladder keys when the acknowledged run found work", async () => {

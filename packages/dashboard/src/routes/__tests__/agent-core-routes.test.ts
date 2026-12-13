@@ -3,6 +3,7 @@
 import express from "express";
 import { describe, expect, it, vi } from "vitest";
 import type { TaskStore } from "@fusion/core";
+import { AGENT_CONFIG_ACTOR_DASHBOARD } from "@fusion/core";
 import { createApiRoutes } from "../../routes.js";
 import { request } from "../../test-request.js";
 
@@ -65,7 +66,9 @@ describe("agent core PATCH route", () => {
     const response = await request(app, "PATCH", "/api/agents/agent-roles", JSON.stringify({ roles: ["reviewer", "executor", "reviewer"] }), { "Content-Type": "application/json" });
 
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(updateAgent).toHaveBeenCalledWith("agent-roles", { roles: ["executor", "reviewer"] });
+    // RUFU-1116: the dashboard surface is derived from the receiving route, passed as the
+    // store's third actor argument - never from the request body.
+    expect(updateAgent).toHaveBeenCalledWith("agent-roles", { roles: ["executor", "reviewer"] }, AGENT_CONFIG_ACTOR_DASHBOARD);
   });
 
   it("passes a complete heartbeat runtime config to the project-scoped agent store without lifecycle transitions", async () => {
@@ -88,8 +91,27 @@ describe("agent core PATCH route", () => {
     const response = await request(app, "PATCH", "/api/agents/agent-1", JSON.stringify({ runtimeConfig }), { "Content-Type": "application/json" });
 
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(updateAgent).toHaveBeenCalledWith("agent-1", { runtimeConfig });
+    expect(updateAgent).toHaveBeenCalledWith("agent-1", { runtimeConfig }, AGENT_CONFIG_ACTOR_DASHBOARD);
     expect(store.getFusionDir).toHaveBeenCalled();
+  });
+
+  it("ignores a client-supplied actor or surface key in the PATCH body (RUFU-1116)", async () => {
+    updateAgent.mockResolvedValue({ id: "agent-actor" });
+    const app = express();
+    app.use(express.json());
+    app.use("/api", createApiRoutes(createStore()));
+
+    const body = {
+      runtimeConfig: { enabled: true },
+      actor: { surface: "engine-heartbeat" },
+      surface: "engine-heartbeat",
+      source: "system",
+    };
+    const response = await request(app, "PATCH", "/api/agents/agent-actor", JSON.stringify(body), { "Content-Type": "application/json" });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    // The route derives its own dashboard actor; a body-carried author is not a store argument.
+    expect(updateAgent).toHaveBeenCalledWith("agent-actor", { runtimeConfig: { enabled: true } }, AGENT_CONFIG_ACTOR_DASHBOARD);
   });
 });
 

@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
 /*
@@ -8527,7 +8527,9 @@ export function createUpdateIdentityTool(agentStore: AgentStore, agentId: string
         };
       }
 
-      await agentStore.updateAgent(agentId, updates);
+      // FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+      // Identity self-edits are agent-tool mutations; the acting agent is the bound agent itself.
+      await agentStore.updateAgent(agentId, updates, agentConfigActorForAgentTool(agentId));
 
       const confirmations = Object.entries(updates).map(([key, value]) => `- ${key}: ${buildPreview(String(value))}`);
       return {
@@ -8837,7 +8839,10 @@ export function createUpdateAgentConfigTool(agentStore: AgentStore, callingAgent
         };
       }
 
-      const updated = await agentStore.updateAgent(params.agent_id, updateInput);
+      // FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+      // The acting id is the calling manager, which may differ from the subject agent_id (a
+      // manager editing a report must not read as the report editing itself).
+      const updated = await agentStore.updateAgent(params.agent_id, updateInput, agentConfigActorForAgentTool(callingAgentId));
       const updatedRuntimeConfig = (updated.runtimeConfig ?? {}) as Record<string, unknown>;
       return {
         content: [{
@@ -8974,7 +8979,7 @@ export function createAgentCreateTool(
         await agentStore.updateAgentState(created.id, "paused");
         await agentStore.updateAgent(created.id, {
           metadata: { ...(created.metadata ?? {}), pendingApproval: true },
-        });
+        }, agentConfigActorForAgentTool(callingAgentId));
       }
 
       await options?.runAuditor?.database({ type: "agent:create:approved", target: created.id, metadata: { policy, autoApproved: true } });

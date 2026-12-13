@@ -48,8 +48,11 @@ import type {
   AgentLogEntry,
 } from "../types.js";
 import {
+  AGENT_CONFIG_ACTOR_CORE_INTERNAL,
+  AGENT_CONFIG_ACTOR_UNKNOWN,
   AGENT_VALID_TRANSITIONS,
   agentToConfigSnapshot,
+  deriveAgentConfigSource,
   diffConfigSnapshots,
   isEphemeralAgent,
   CheckoutConflictError,
@@ -60,6 +63,7 @@ import {
   getLegacyAgentInstructionsBundleDirName,
   getSafeAgentAssetIdSegment,
 } from "../types.js";
+import type { AgentConfigActor } from "../types.js";
 import type { CentralClaimStore, CheckoutClaimContext, RunMutationContext } from "../types.js";
 import type { TaskStore } from "../store.js";
 import {columnsWithFlag, resolveTaskLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js";
@@ -1546,7 +1550,7 @@ export class AgentStore extends EventEmitter {
       ...(config.externalPath !== undefined ? { externalPath: config.externalPath } : {}),
     };
 
-    const updated = await this.updateAgent(agentId, { bundleConfig: normalizedConfig });
+    const updated = await this.updateAgent(agentId, { bundleConfig: normalizedConfig }, AGENT_CONFIG_ACTOR_CORE_INTERNAL);
 
     if (normalizedConfig.mode === "managed") {
       await mkdir(await this.resolveCompatibleBundleDir(agentId, true), { recursive: true });
@@ -1575,7 +1579,7 @@ export class AgentStore extends EventEmitter {
     if (!hasInstructionsText && !hasInstructionsPath) {
       return this.updateAgent(agentId, {
         bundleConfig: { mode: "managed", entryFile, files: [] },
-      });
+      }, AGENT_CONFIG_ACTOR_CORE_INTERNAL);
     }
 
     await mkdir(await this.resolveCompatibleBundleDir(agentId, true), { recursive: true });
@@ -1611,17 +1615,20 @@ export class AgentStore extends EventEmitter {
         entryFile,
         files,
       },
-    });
+    }, AGENT_CONFIG_ACTOR_CORE_INTERNAL);
   }
 
   /**
    * Update an agent with partial updates.
    * @param agentId - The agent ID
    * @param updates - Fields to update
+   * @param actor - Server-derived author of this mutation. Defaults to the fail-closed
+   *   `unknown` surface, which derives `source: "system"` - a writer that names no actor can
+   *   never impersonate a human (RUFU-1116).
    * @returns The updated agent
    * @throws Error if agent not found
    */
-  async updateAgent(agentId: string, updates: AgentUpdateInput): Promise<Agent> {
+  async updateAgent(agentId: string, updates: AgentUpdateInput, actor?: AgentConfigActor): Promise<Agent> {
     return this.withLock(agentId, async () => {
       const agent = await this.getAgent(agentId);
       if (!agent) {
@@ -1704,7 +1711,7 @@ export class AgentStore extends EventEmitter {
           before: beforeSnapshot,
           after: afterSnapshot,
           diffs,
-          source: "user",
+          actor,
           createdAt: updatedAt,
         });
         await this.appendConfigRevision(revision);
@@ -1742,8 +1749,10 @@ export class AgentStore extends EventEmitter {
 
   /**
    * Roll back agent to a previous configuration revision.
+   * @param actor - Server-derived author of the rollback; recorded on the rollback row
+   *   alongside its `source: "rollback"` stamp (RUFU-1116).
    */
-  async rollbackConfig(agentId: string, revisionId: string): Promise<{ agent: Agent; revision: AgentConfigRevision }> {
+  async rollbackConfig(agentId: string, revisionId: string, actor?: AgentConfigActor): Promise<{ agent: Agent; revision: AgentConfigRevision }> {
     return this.withLock(agentId, async () => {
       const agent = await this.getAgent(agentId);
       if (!agent) {
@@ -1779,6 +1788,7 @@ export class AgentStore extends EventEmitter {
         before: beforeSnapshot,
         after: agentToConfigSnapshot(restoredAgent),
         source: "rollback",
+        actor,
         rollbackToRevisionId: revisionId,
         createdAt: updatedAt,
       });
@@ -4092,16 +4102,25 @@ export class AgentStore extends EventEmitter {
     agentId: string;
     before: AgentConfigSnapshot;
     after: AgentConfigSnapshot;
-    source: AgentConfigRevision["source"];
+    /**
+     * Server-derived author. A missing actor defaults to the fail-closed `unknown` surface,
+     * which derives `source: "system"` (RUFU-1116): no revision may reach `source: "user"`
+     * unless the actor surface is `dashboard` or an agent-less `cli` call.
+     */
+    actor?: AgentConfigActor;
+    /** Explicit source override; only rollback rows pass one. */
+    source?: AgentConfigRevision["source"];
     createdAt?: string;
     rollbackToRevisionId?: string;
     diffs?: AgentConfigRevision["diffs"];
   }): AgentConfigRevision {
     const diffs = params.diffs ?? diffConfigSnapshots(params.before, params.after);
+    const actor = params.actor ?? AGENT_CONFIG_ACTOR_UNKNOWN;
+    const source = params.source ?? deriveAgentConfigSource(actor);
 
     const changedFields = diffs.map((diff) => diff.field).join(", ");
     const summary =
-      params.source === "rollback"
+      source === "rollback"
         ? diffs.length > 0
           ? `Rolled back config fields: ${changedFields}`
           : `Rolled back to revision ${params.rollbackToRevisionId ?? "unknown"}`
@@ -4117,7 +4136,8 @@ export class AgentStore extends EventEmitter {
       after: params.after,
       diffs,
       summary,
-      source: params.source,
+      source,
+      actor,
       ...(params.rollbackToRevisionId ? { rollbackToRevisionId: params.rollbackToRevisionId } : {}),
     };
   }

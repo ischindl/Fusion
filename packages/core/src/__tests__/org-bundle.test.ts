@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { assembleOrgBundle, materializeOrgBundle, scrubOrgBundleSecrets, type OrgBundle } from "../agents/org-bundle.js";
+import { AGENT_CONFIG_ACTOR_SEED } from "../types.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
@@ -12,7 +13,7 @@ function stores(root: string) {
   const routines: any[] = [];
   return {
     projectRoot: root,
-    agentStore: { listAgents: vi.fn(async () => [{ id: "source-agent", name: "Source", role: "engineer", metadata: {}, instructionsText: "token=inline-value" }]), createAgent: vi.fn(async (input) => { const agent = { id: `destination-${createdAgents.length}`, ...input }; createdAgents.push(agent); return agent; }), updateAgent: vi.fn() },
+    agentStore: { listAgents: vi.fn(async () => [{ id: "source-agent", name: "Source", role: "engineer", metadata: {}, instructionsText: "token=inline-value" }]), createAgent: vi.fn(async (input) => { const agent = { id: `destination-${createdAgents.length}`, ...input }; createdAgents.push(agent); return agent; }), updateAgent: vi.fn(async () => undefined) },
     routineStore: { listRoutines: vi.fn(async () => routines), createRoutine: vi.fn(async (input) => { routines.push({ id: "routine", ...input }); return routines.at(-1); }) },
     automationStore: { listSchedules: vi.fn(async () => []), createSchedule: vi.fn() },
     settingsStore: { getGlobalSettingsStore: () => ({ getSettings: async () => settings.global }), getSettingsByScope: async () => ({ project: settings.project }), listWorkflowSettingValuesForProject: async () => ({}), getWorkflowSettingsProjectId: () => "project", updateWorkflowSettingValues: vi.fn(), updateGlobalSettings: vi.fn(), updateSettings: vi.fn() },
@@ -61,6 +62,26 @@ describe("org bundles", () => {
     const suffixed = await materializeOrgBundle(fixture as any, bundle, { collisionMode: "suffix" });
     expect(suffixed.created.skills).toEqual(["skills/custom-2/SKILL.md"]);
     expect(await readFile(join(root, "skills/custom-2/SKILL.md"), "utf8")).toBe("# imported");
+  });
+  /*
+   FNXC:AgentConfigActorAttribution 2026-12-13-20:15 (RUFU-1116):
+   The bulk import path names its actor: the manager-link write carries the seed surface, so an
+   imported org tree can never persist a revision stamped as a human or agent decision.
+   */
+  it("materialize passes the seed actor on manager-link writes (RUFU-1116 AC4)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "org-bundle-")); roots.push(root);
+    const fixture = stores(root);
+    fixture.agentStore.listAgents.mockResolvedValue([]);
+    const bundle: OrgBundle = { version: 1, assembledAt: new Date().toISOString(), agents: [
+      { key: "boss", manifest: { name: "Boss", role: "manager", schema: "agentcompanies/v1" } },
+      { key: "report", manifest: { name: "Report", role: "engineer", schema: "agentcompanies/v1", reportsTo: "boss" } },
+    ], skills: [], routines: [], automations: [], settings: { version: 2, exportedAt: new Date().toISOString(), project: {} } };
+    const result = await materializeOrgBundle(fixture as any, bundle);
+    expect(fixture.agentStore.updateAgent).toHaveBeenCalledWith(
+      result.agentIdMap.report,
+      { reportsTo: result.agentIdMap.boss },
+      AGENT_CONFIG_ACTOR_SEED,
+    );
   });
   it("keeps secret references but removes secret values", () => {
     const bundle = { version: 1, assembledAt: "", agents: [], skills: [], routines: [], automations: [], settings: { version: 2, exportedAt: "", global: { daemonToken: "no", mcp: { secretRef: "name" } } } } as OrgBundle;

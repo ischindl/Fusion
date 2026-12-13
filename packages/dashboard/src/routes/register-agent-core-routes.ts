@@ -6,6 +6,7 @@ import type { Agent, AgentCapability, AgentUpdateInput, TaskStore, AgentPermissi
 import {
   ApprovalRequestStore,
   AmbiguousAgentNameError,
+  AGENT_CONFIG_ACTOR_DASHBOARD,
   AGENT_PERMISSION_POLICY_ACTION_CATEGORIES,
   AGENT_PERMISSIONS,
   aggregateTaskTokenTotalsByAgentLinkAsync,
@@ -600,7 +601,9 @@ export function registerAgentCoreRoutes(ctx: ApiRoutesContext, deps: AgentCoreRo
       await Promise.all(entries.filter((entry) => entry.startsWith("avatar.")).map((entry) => rm(path.join(agentDir, entry), { force: true })));
       await writeFile(path.join(agentDir, `avatar.${ext}`), req.file.buffer);
 
-      const updated = await agentStore.updateAgent(agent.id, { imageUrl: `/api/agents/${agent.id}/avatar` });
+      // FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116): the surface is derived
+      // from the receiving route, never from req.body or a query parameter.
+      const updated = await agentStore.updateAgent(agent.id, { imageUrl: `/api/agents/${agent.id}/avatar` }, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.setHeader("Cache-Control", "no-store");
       res.json(updated);
     } catch (err: unknown) {
@@ -682,7 +685,7 @@ export function registerAgentCoreRoutes(ctx: ApiRoutesContext, deps: AgentCoreRo
       const entries = await readdir(agentDir).catch(() => [] as string[]);
       await Promise.all(entries.filter((entry) => entry.startsWith("avatar.")).map((entry) => rm(path.join(agentDir, entry), { force: true })));
 
-      const updated = await agentStore.updateAgent(agent.id, { imageUrl: undefined });
+      const updated = await agentStore.updateAgent(agent.id, { imageUrl: undefined }, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.setHeader("Cache-Control", "no-store");
       res.json(updated);
     } catch (err: unknown) {
@@ -874,7 +877,7 @@ export function registerAgentCoreRoutes(ctx: ApiRoutesContext, deps: AgentCoreRo
       const { store: scopedStore } = await getProjectContext(req);
       const agentStore = await getSharedAgentStore({ rootDir: scopedStore.getFusionDir(), asyncLayer: scopedStore.getAsyncLayer() ?? undefined });
 
-      const agent = await agentStore.updateAgent(req.params.id, updates);
+      const agent = await agentStore.updateAgent(req.params.id, updates, AGENT_CONFIG_ACTOR_DASHBOARD);
       res.json(agent);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -919,7 +922,7 @@ export function registerAgentCoreRoutes(ctx: ApiRoutesContext, deps: AgentCoreRo
 
       const updated = await agentStore.updateAgent(req.params.id, {
         heartbeatProcedurePath: targetPath,
-      });
+      }, AGENT_CONFIG_ACTOR_DASHBOARD);
 
       res.json({
         agent: updated,

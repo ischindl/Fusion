@@ -167,6 +167,17 @@ The legacy `fn_agent_set_instructions` extension tool remains available for back
 
 At least one instruction field must be provided. The legacy tool uses the same direct/indirect-report authorization model for agent callers and persists changes through `AgentStore.updateAgent`, so instruction edits are captured as normal agent config revisions.
 
+### Agent config revision attribution (RUFU-1116)
+
+Every `AgentStore.updateAgent` mutation records **who** changed the agent and **which knob** moved, in the immutable revision row (`project.agent_config_revisions`, jsonb `data`):
+
+- `actor.surface` — a closed enum naming the calling seam the server derived: `dashboard`, `agent-tool`, `engine-heartbeat`, `engine-recovery`, `cli`, `seed`, `core-internal`, or `unknown` (the fail-closed default for a writer that names no actor). The surface is always derived from the receiving seam and never trusted from a request body, query parameter, or tool argument.
+- `actor.agentId` — the acting agent id where one exists (a manager editing a report records the manager, not the subject).
+- `actor.sessionId` — a run session id where one is already in scope (engine heartbeat touches carry their run id).
+- `source` — derived from the surface, never hardcoded: `dashboard` maps to `user`; `agent-tool` to `agent`; `cli` to `agent` when an acting agent id is present and `user` for an agent-less operator call; `engine-heartbeat`/`engine-recovery` to `engine`; `seed`, `core-internal`, and `unknown` to `system`. A revision can only read `user` when a dashboard save or an agent-less CLI call authored it — an engine idle touch can never be labelled human. Rollback rows keep `source: "rollback"` and still record their actor.
+
+`diffs` is recorded at the granularity of the key that actually changed inside object-valued columns: a heartbeat-interval edit is one entry naming `runtimeConfig.heartbeatIntervalMs` with two scalars, untouched sibling keys are absent, and a stale write that clobbers a sibling key shows that sibling as its own named entry. Rows written before this contract keep `source: "user"` and a whole-object `runtimeConfig` diff entry forever; readers must tolerate both shapes and never rewrite history. Actor material is identifiers only — never names, prompt text, or credentials.
+
 ### Manager evaluation tools
 
 `fn_agent_read_evaluations` lets a manager read a named direct or indirect report's rating summary, commented ratings, reflection history, latest reflection, and performance summary. `fn_agent_evaluation_followup` records a 1–5 coaching rating for that same scoped report; the report reads the rating through its existing self-improvement loop. Agent callers may not target themselves, peers, ancestors, or unrelated agents. CLI/user calls without `ctx.agentId` are privileged operator calls and may read or record a follow-up for any durable agent. The follow-up remains subject to the normal agent action policy gate.

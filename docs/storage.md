@@ -1337,6 +1337,16 @@ Configuration changes are immutable `project.configuration_revisions` snapshots.
 
 User-global `~/.fusion/settings.json` history uses the reserved `__fusion_global_configuration__` owner identity rather than the project that initiated the write. Filesystem writes are serialized and stage a durable revision-intent file before replacing settings; a later mutation reconciles an interrupted intent by completing its journal append or restoring the old snapshot. When its revision append fails, the store restores the pre-write raw settings file before rejecting. `TaskStore.rollbackConfiguration()` exactly restores project/global/workflow snapshots; `RoutineStore` and `AutomationStore` expose the same rollback action for their stable-ID resources. Each rollback includes deletion/recreation semantics and appends exactly one forward revision marked `source: "rollback"`, rather than modifying history.
 
+### Agent configuration revisions (RUFU-1116)
+
+Agent configuration changes append immutable rows to `project.agent_config_revisions` under the composite key `(project_id, id)`; the whole revision is persisted as the `data` jsonb payload. Since RUFU-1116 the payload also carries:
+
+- an additive `actor` key — a server-derived author with a closed `surface` enum (`dashboard`, `agent-tool`, `engine-heartbeat`, `engine-recovery`, `cli`, `seed`, `core-internal`, `unknown`), the acting `agentId` where one exists, and the `sessionId` where one is in scope. Identifiers only: never prose, names, or credential material.
+- a `source` value derived from that surface (`user`/`agent`/`engine`/`system`/`rollback`), so an engine bookkeeping touch no longer persists the human `user` stamp.
+- key-level `diffs` inside object-valued columns — a `runtimeConfig` edit yields one entry per changed key (`runtimeConfig.heartbeatIntervalMs`) with scalar values; untouched siblings are absent and a clobbered sibling appears as its own named entry.
+
+No schema migration ships with the actor: both halves are additive jsonb keys inside the existing payload. Rows written before this contract carry `source: "user"` and a whole-object diff entry, and history is never rewritten or backfilled — readers (the `GET /api/agents/:id/config-revisions` routes, `getConfigRevision`, and `rollbackConfig`, which restores the whole `before` snapshot rather than replaying `diffs`) must handle both shapes permanently. Treat a missing `actor` as unknown, never as human.
+
 ### Dashboard project-selection restore state (FN-9526)
 
 `dashboardCurrentProjectIdByNode` is persisted in global settings so a dashboard can restore the last project selected for its node. It is browser UI state, not operator configuration: it is excluded from immutable global-settings revision snapshots and diffs and from `settings:updated` Activity Log rows. Operator-configurable global settings retain their normal revision and Activity Log history; a mixed update records only the operator-visible setting change.

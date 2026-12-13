@@ -1706,6 +1706,12 @@ export type {
 // FNXC:CodeOrganization 2026-07-18-14:00: Peels live in types/agents.ts; keep stable re-exports here.
 
 import {
+  AGENT_CONFIG_ACTOR_CORE_INTERNAL,
+  AGENT_CONFIG_ACTOR_DASHBOARD,
+  AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT,
+  AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
+  AGENT_CONFIG_ACTOR_SEED,
+  AGENT_CONFIG_ACTOR_UNKNOWN,
   AGENT_PERMISSIONS,
   AGENT_PERMISSION_POLICY_ACTION_CATEGORIES,
   AGENT_PERMISSION_POLICY_CATEGORY_TOOL_EXAMPLES,
@@ -1736,8 +1742,16 @@ import {
   isValidApprovalRequestTransition,
   normalizeApprovalRequestActionCategory,
   normalizeAgentRoles,
+  agentConfigActorForAgentTool,
+  deriveAgentConfigSource,
 } from "./types/agents/agents.js";
 export {
+  AGENT_CONFIG_ACTOR_CORE_INTERNAL,
+  AGENT_CONFIG_ACTOR_DASHBOARD,
+  AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT,
+  AGENT_CONFIG_ACTOR_ENGINE_RECOVERY,
+  AGENT_CONFIG_ACTOR_SEED,
+  AGENT_CONFIG_ACTOR_UNKNOWN,
   AGENT_PERMISSIONS,
   AGENT_PERMISSION_POLICY_ACTION_CATEGORIES,
   AGENT_PERMISSION_POLICY_CATEGORY_TOOL_EXAMPLES,
@@ -1767,6 +1781,8 @@ export {
   isValidApprovalRequestTransition,
   normalizeApprovalRequestActionCategory,
   normalizeAgentRoles,
+  agentConfigActorForAgentTool,
+  deriveAgentConfigSource,
 };
 import type {
   Agent,
@@ -1775,6 +1791,8 @@ import type {
   AgentApiKeyCreateResult,
   AgentBudgetConfig,
   AgentBudgetStatus,
+  AgentConfigActor,
+  AgentConfigMutationSurface,
   AgentConfigRevision,
   AgentConfigSnapshot,
   AgentCreateInput,
@@ -1834,6 +1852,8 @@ export type {
   AgentApiKeyCreateResult,
   AgentBudgetConfig,
   AgentBudgetStatus,
+  AgentConfigActor,
+  AgentConfigMutationSurface,
   AgentConfigRevision,
   AgentConfigSnapshot,
   AgentCreateInput,

@@ -3,6 +3,7 @@ import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import type { AgentStore } from "./agent-store.js";
+import { AGENT_CONFIG_ACTOR_SEED } from "../types.js";
 import type { AgentManifest } from "./agent-companies-types.js";
 import { agentToCompaniesManifest, slugify } from "./agent-companies-exporter.js";
 import { prepareAgentCompaniesImport } from "./agent-companies-parser.js";
@@ -139,7 +140,7 @@ export async function materializeOrgBundle(stores: OrgBundleStores, input: OrgBu
     catch (error) { result.errors.push({ section: "agents", name, error: error instanceof Error ? error.message : String(error) }); }
   }
   // Assign manager links after all destination IDs exist.
-  if (!options.dryRun) for (const item of bundle.agents) { const destination = result.agentIdMap[item.key], manager = item.manifest.reportsTo; if (destination && manager && result.agentIdMap[manager] && !destination.startsWith("planned:")) await stores.agentStore.updateAgent(destination, { reportsTo: result.agentIdMap[manager] }).catch((error) => result.errors.push({ section: "agents", name: item.key, error: String(error) })); }
+  if (!options.dryRun) for (const item of bundle.agents) { const destination = result.agentIdMap[item.key], manager = item.manifest.reportsTo; if (destination && manager && result.agentIdMap[manager] && !destination.startsWith("planned:")) await stores.agentStore.updateAgent(destination, { reportsTo: result.agentIdMap[manager] }, AGENT_CONFIG_ACTOR_SEED).catch((error) => result.errors.push({ section: "agents", name: item.key, error: String(error) })); }
   for (const skill of bundle.skills) {
     const projectRoot = resolve(stores.projectRoot);
     let target = resolve(projectRoot, skill.sourceRelativePath);

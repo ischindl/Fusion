@@ -17,7 +17,7 @@
  * - onTerminated: Called when a heartbeat run is terminated
  */
 
-import { DEFAULT_PROVIDER_INSTANCE_ID, deriveTaskLabelFromDescription, resolveAdvertisedCommentIds, HEARTBEAT_IDLE_BACKOFF_DEFAULT_CAP_MS, resolveHeartbeatIdleDeferralMs, resolveHeartbeatIdleDelayMs, resolveHeartbeatSilenceBudgetMs, type AgentStore, type AgentHeartbeatRun, type HeartbeatInvocationSource, type AgentHeartbeatConfig, type AgentBudgetStatus, type Message, type MessageStore, type TaskStore, type TaskDetail, type AgentRole, type Agent, type InboxTask, type RunMutationContext, type Settings, type AgentConfigRevision, type ReflectionStore, type ChatStore, type ChatRoom, type ChatRoomMessage, type AgentMemoryInclusionMode } from "@fusion/core";
+import { DEFAULT_PROVIDER_INSTANCE_ID, deriveTaskLabelFromDescription, resolveAdvertisedCommentIds, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT, HEARTBEAT_IDLE_BACKOFF_DEFAULT_CAP_MS, resolveHeartbeatIdleDeferralMs, resolveHeartbeatIdleDelayMs, resolveHeartbeatSilenceBudgetMs, type AgentStore, type AgentHeartbeatRun, type HeartbeatInvocationSource, type AgentHeartbeatConfig, type AgentBudgetStatus, type Message, type MessageStore, type TaskStore, type TaskDetail, type AgentRole, type Agent, type InboxTask, type RunMutationContext, type Settings, type AgentConfigRevision, type AgentConfigActor, type ReflectionStore, type ChatStore, type ChatRoom, type ChatRoomMessage, type AgentMemoryInclusionMode } from "@fusion/core";
 import { AutoClaimSnapshotManager, resolveFreshAutoClaimCandidates, type AutoClaimCandidate } from "./scheduling/auto-claim-snapshot.js";
 import {
   ASSIGNMENT_WAKE_SUPPRESSION_WINDOW_MS,
@@ -1840,7 +1840,13 @@ export class HeartbeatMonitor {
         // deadline and the ladder would stop biting exactly when the backoff should be strongest.
         runtimeConfig.heartbeatLastNoWorkAt = new Date().toISOString();
       }
-      await this.store.updateAgent(agent.id, { runtimeConfig });
+      /*
+      FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+      The idle-ladder write is the measured revision-f7554fcf shape (heartbeatIdleStreak +
+      heartbeatLastNoWorkAt). It must read source "engine", never the legacy human stamp, and
+      carry the run id as its session so the persisted row names what moved and who touched it.
+      */
+      await this.store.updateAgent(agent.id, { runtimeConfig }, { ...AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT, sessionId: runId });
 
       const baseIntervalMs = typeof prior.heartbeatIntervalMs === "number" && Number.isFinite(prior.heartbeatIntervalMs) && prior.heartbeatIntervalMs > 0
         ? prior.heartbeatIntervalMs
@@ -3786,7 +3792,7 @@ export class HeartbeatMonitor {
             await this.store.updateAgent(agentId, {
               lastError: undefined,
               ...(latestAgent ? { metadata: resetHeartbeatErrorRecoveryMetadata(latestAgent) } : {}),
-            });
+            }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
             heartbeatLog.log(`Agent ${agentId} heartbeat move skipped because task ${raceDetails?.taskId ?? "unknown"} was soft-deleted concurrently`);
 
             if (this.taskStore) {
@@ -3848,7 +3854,7 @@ export class HeartbeatMonitor {
               lastError: failedError,
               pauseReason: HEARTBEAT_ERROR_RETRY_EXHAUSTED_PAUSE_REASON,
               ...(latestAgent ? { metadata: buildHeartbeatThrottleExhaustionMetadata(latestAgent, retryCount) } : {}),
-            });
+            }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
             heartbeatLog.warn(`Agent ${agentId} error recovery exhausted after ${retryCount}/${errorRecoveryLimit} attempts — pausing`);
             if (this.taskStore) {
               try {
@@ -3949,7 +3955,7 @@ export class HeartbeatMonitor {
                 : staleThrottleEpisode
                   ? { metadata: buildHeartbeatErrorRecoveryMetadata(latestAgent, readHeartbeatErrorRetryCount(latestAgent)) }
                   : {}),
-            });
+            }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
             if (throttleArm && this.taskStore) {
               // IDs/counts/outcomes only: the provider envelope stays on `agent.lastError`, never in run-audit.
               await emitBoundedRunAudit(this.taskStore, {
@@ -3979,7 +3985,7 @@ export class HeartbeatMonitor {
           await this.store.updateAgent(agentId, {
             lastError: undefined,
             ...(latestAgent ? { metadata: resetHeartbeatErrorRecoveryMetadata(latestAgent) } : {}),
-          });
+          }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
         }
       } catch (stateTransErr) {
         heartbeatLog.warn(`Agent ${agentId} state transition failed: ${stateTransErr instanceof Error ? stateTransErr.message : String(stateTransErr)} — continuing`);
@@ -5309,7 +5315,7 @@ export class HeartbeatMonitor {
                 lastError: undefined,
                 pauseReason: undefined,
                 metadata,
-              });
+              }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
               heartbeatLog.log(`Agent ${agentId} auto-recovered from ${agent.state === "error" ? "error state" : "heartbeat-model-unavailable park"} for heartbeat retry attempt ${attempt}/${errorRecoveryLimit}`);
               await audit.database({
                 type: "agent:auto-recover-error-state",
@@ -6590,7 +6596,7 @@ export class HeartbeatMonitor {
                 ...(agent.runtimeConfig ?? {}),
                 lastAgentMemoryInclusionMode: resolvedMemoryMode.mode,
               },
-            });
+            }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
           } catch (modePersistError) {
             heartbeatLog.warn(`Failed to persist memory-mode transition for ${agentId}: ${modePersistError instanceof Error ? modePersistError.message : String(modePersistError)}`);
           }
@@ -10891,7 +10897,7 @@ export class HeartbeatTriggerScheduler {
     staleRepairReason?: string,
     options?: { consecutiveNonAdvancingRearms?: number; nonAdvancingEscalated?: boolean },
   ): Promise<void> {
-    const updater = (this.store as { updateAgent?: (agentId: string, updates: { metadata: Record<string, unknown> }) => Promise<unknown> }).updateAgent;
+    const updater = (this.store as { updateAgent?: (agentId: string, updates: { metadata: Record<string, unknown> }, actor?: AgentConfigActor) => Promise<unknown> }).updateAgent;
     if (typeof updater !== "function") {
       return;
     }
@@ -10918,7 +10924,7 @@ export class HeartbeatTriggerScheduler {
 
     const metadata = { ...(agent.metadata ?? {}) } as Record<string, unknown>;
     metadata.heartbeatTimerRepair = nextRepair;
-    await updater.call(this.store, agent.id, { metadata });
+    await updater.call(this.store, agent.id, { metadata }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
   }
 
   /*
@@ -10977,7 +10983,7 @@ export class HeartbeatTriggerScheduler {
     /** The physical fire instant captured at the top of `onTimerTick`, never a fresh `Date.now()`. */
     firedAtMs: number,
   ): Promise<void> {
-    const updater = (this.store as { updateAgent?: (agentId: string, updates: { metadata: Record<string, unknown> }) => Promise<unknown> }).updateAgent;
+    const updater = (this.store as { updateAgent?: (agentId: string, updates: { metadata: Record<string, unknown> }, actor?: AgentConfigActor) => Promise<unknown> }).updateAgent;
     if (typeof updater !== "function") {
       return;
     }
@@ -11001,7 +11007,7 @@ export class HeartbeatTriggerScheduler {
     };
     this.schedulerOwnedMetadataWrite.add(agent.id);
     try {
-      await updater.call(this.store, agent.id, { metadata });
+      await updater.call(this.store, agent.id, { metadata }, AGENT_CONFIG_ACTOR_ENGINE_HEARTBEAT);
     } catch (err) {
       // Observability only: a failed liveness write must not change what this tick does.
       heartbeatLog.debug(`Timer liveness record skipped for ${agent.id}: ${err instanceof Error ? err.message : String(err)}`);

@@ -150,6 +150,46 @@ pgDescribe("fn_agent_update", () => {
     });
   });
 
+  it("AC4: persists the CLI caller identity as the revision actor (RUFU-1116)", async () => {
+    /*
+    FNXC:AgentConfigActorAttribution 2026-12-13-19:57 (RUFU-1116):
+    The CLI surface reuses the caller identity the existing policy gate resolves: an agent
+    call persists source "agent" with the acting id, an operator CLI call with no caller id
+    persists source "user". The engine touch must never read "user" and the operator stamp
+    must never arrive without a real dashboard/agent-less-CLI author.
+    */
+    await withOrg(async ({ cwd, tool, agentStore, ids }) => {
+      // Agent call: the acting manager id is carried on the revision.
+      await tool.execute(
+        "call-ac4-agent",
+        { agent_id: ids.middle, soul: "cli actor check" },
+        undefined,
+        undefined,
+        { cwd, agentId: ids.manager },
+      );
+      // Operator call: no caller id in scope.
+      await tool.execute(
+        "call-ac4-operator",
+        { agent_id: ids.middle, soul: "cli operator check" },
+        undefined,
+        undefined,
+        { cwd },
+      );
+
+      const revisions = await agentStore.getConfigRevisions(ids.middle);
+      const agentRow = revisions.find((revision) => revision.actor?.surface === "cli" && revision.actor?.agentId === ids.manager)!;
+      expect(agentRow).toBeDefined();
+      expect(agentRow.source).toBe("agent");
+
+      const operatorRow = revisions.find((revision) => revision.actor?.surface === "cli" && revision.actor?.agentId === undefined)!;
+      expect(operatorRow).toBeDefined();
+      expect(operatorRow.source).toBe("user");
+
+      // The key-level diff names the moved knob, never the whole object.
+      expect(agentRow.diffs.some((diff) => diff.field === "soul")).toBe(true);
+    });
+  });
+
   it("allows managers to edit direct and indirect reports", async () => {
     await withOrg(async ({ cwd, tool, agentStore, ids }) => {
       const direct = await tool.execute(
