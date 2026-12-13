@@ -1430,6 +1430,17 @@ export interface SchedulerOptions {
   /** Local node identifier used to distinguish self-owned leases from foreign-owned leases. Default: "local". */
   localNodeId?: string;
   /*
+  FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+  this engine's own central.nodes registry id, stamped onto `executedNodeId` in the dispatch
+  commit patch — the execution-side record the node-scoped work view reads (RUFU-1446 showed only
+  PINNED tasks, and pinning is routing, not execution). Getter, not a value: the id is resolved in
+  InProcessRuntime.start() after the async registry read (same reason as `isSlaveMode`).
+  Absent/undefined = no attribution — a dispatch without a resolved identity keeps no execution
+  record rather than a guessed one. The hold→WIP sweep is the only mover across that seam, so
+  this one stamp covers every execution dispatch.
+  */
+  getOwnNodeId?: () => string | undefined;
+  /*
   FNXC:SlaveScopedDispatch 2026-12-09-14:58:
   Master/slave topology on a shared database (RUFU-1412 scope B/C). When true this engine is a
   scoped WORKER: it dispatches only tasks routed to itself and defers every unrouted task to the
@@ -5176,6 +5187,7 @@ export class Scheduler {
         */
         schedulerLog.log(`Starting ${taskId}: ${prep.task.title || taskId} (deps satisfied)`);
         const latest = await this.store.getTask(taskId).catch(() => null);
+        const ownExecNodeId = this.options.getOwnNodeId?.();
         const dispatchUpdate: TaskUpdatePatch = {
           status: null,
           blockedBy: null,
@@ -5185,6 +5197,12 @@ export class Scheduler {
           mergeRetries: 0,
           dispatchStormCount: prep.dispatchStormCount,
           lastDispatchAt: prep.dispatchTimestamp,
+          /*
+          FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+          record WHICH node committed this dispatch. Overwrite-on-re-dispatch is correct: the field
+          names the most recent executor, and the node view reads the latest truth, not a history.
+          */
+          ...(ownExecNodeId ? { executedNodeId: ownExecNodeId } : {}),
         };
         const observedOverlapBlockedBy = prep.observedOverlapBlockedBy;
         const mayClearObservedOverlap = typeof observedOverlapBlockedBy === "string"

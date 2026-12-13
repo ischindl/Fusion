@@ -2398,6 +2398,8 @@ export class InProcessRuntime
         /* FNXC:SlaveScopedDispatch 2026-12-09-14:58: getter, not a value - slave mode is resolved
         in start() after the async registry read (same reason as the executor's getLocalNodeId). */
         isSlaveMode: () => this.slaveMode,
+        /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): getter, same reason as isSlaveMode - the registry id resolves in start(). */
+        getOwnNodeId: () => this.localNodeId,
         validateNodeDispatch: async (nodeId) => {
           const mappedPath = await this.centralCore.getProjectNodePath(this.config.projectId, nodeId);
           const mappingVerdict = validateProjectNodeMapping({ nodeId, mappedPath });
@@ -2933,6 +2935,8 @@ export class InProcessRuntime
           pluginRunner: this.pluginRunner,
           /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the poll gate reads this engine's node cap. */
           resolveNodePlanningCap: () => this.resolveOwnNodePlanningCap(),
+          /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): getter, same reason as the scheduler wiring - the registry id resolves in start(). */
+          getOwnNodeId: () => this.localNodeId,
           onSpecifyStart: (t) => {
             this.recordActivity();
             /*

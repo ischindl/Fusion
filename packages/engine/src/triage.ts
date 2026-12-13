@@ -702,6 +702,14 @@ export interface TriageProcessorOptions {
   "no node answer".
   */
   resolveNodePlanningCap?: () => Promise<import("@fusion/core").NodePlanningCapResolution | undefined>;
+  /*
+  FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+  this engine's own central.nodes registry id, stamped onto `plannedNodeId` when this processor
+  publishes a `status:"planning"` claim. Getter, not a value: the id is resolved in
+  InProcessRuntime.start() after the async registry read. Absent/undefined = no attribution —
+  a card claimed without an identity keeps no planning record rather than a guessed one.
+  */
+  getOwnNodeId?: () => string | undefined;
 }
 
 
@@ -6854,7 +6862,16 @@ export class TriageProcessor {
   private async claimPlanningStateUnlessDispatchClaimed(task: Task): Promise<boolean> {
     const inspectAndClaim = async (): Promise<boolean> => {
       if (await this.hasPlanningContinuationDispatchClaim(task.id)) return false;
-      return await this.updatePlanningStateIfStillCurrent(task, { status: "planning" });
+      /*
+      FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+      the planning claim records WHICH node claimed it — the only durable planning-side record a
+      shared-database deployment has, and the half of the node view's answer that planning owns.
+      */
+      const ownPlanningNode = this.options.getOwnNodeId?.();
+      return await this.updatePlanningStateIfStillCurrent(task, {
+        status: "planning",
+        ...(ownPlanningNode ? { plannedNodeId: ownPlanningNode } : {}),
+      });
     };
     const lifecycleLock = (this.store as Partial<TaskStore>).withPlanningLifecycleLock;
     return typeof lifecycleLock === "function"
