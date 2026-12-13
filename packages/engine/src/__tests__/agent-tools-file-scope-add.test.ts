@@ -189,3 +189,96 @@ describe("fn_task_file_scope_add with inline annotations in the declared scope (
     expect(getText(result)).toMatch(/Rejected/);
   });
 });
+
+/*
+FNXC:FileScopeWriterReader 2026-12-13-10:44:
+RUFU-1186 Symptom Case D: pin (not fix) that the RUFU-846 migration of `fn_task_file_scope_add` to
+the shared region-aware locator holds on the placement shapes the remediation appender just lost.
+Every write here goes through the gated mock store, whose `updateTask` applies the real
+prompt-write validation refusal, so "accepted" means the production gate accepted the bytes.
+*/
+describe("fn_task_file_scope_add section placement pins (RUFU-1186 Case D)", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("writes the new bullet inside the section when only a one-hash heading follows", async () => {
+    const prompt = [
+      "## File Scope",
+      "",
+      "- `packages/engine/src/declared.ts`",
+      "",
+      "# Appendix",
+      "",
+      "## Steps",
+      "1. Go.",
+      "",
+    ].join("\n");
+    const { store, updateTask } = createGatedMockStore(prompt);
+    const tool = createTaskFileScopeAddTool(store, TASK_ID);
+
+    const result = await runTool(tool, { files: ["packages/engine/src/new.ts"] });
+
+    expect(getText(result)).not.toMatch(/ERROR/);
+    expect(updateTask).toHaveBeenCalledTimes(1);
+    const newPrompt = (updateTask.mock.calls[0]![1] as { prompt: string }).prompt;
+    // The bullet sits inside the section: after the declared bullet, before the one-hash heading.
+    const bulletIdx = newPrompt.indexOf("- `packages/engine/src/new.ts`");
+    expect(bulletIdx).toBeGreaterThan(newPrompt.indexOf("- `packages/engine/src/declared.ts`"));
+    expect(bulletIdx).toBeLessThan(newPrompt.indexOf("# Appendix"));
+    // The oracle agrees: both paths are declared.
+    const tokens = fusionCore.extractFileScopeTokens(newPrompt);
+    expect(tokens).toContain("packages/engine/src/declared.ts");
+    expect(tokens).toContain("packages/engine/src/new.ts");
+  });
+
+  it("writes the new bullet inside the section when a fenced block sits inside it", async () => {
+    const prompt = [
+      "## File Scope",
+      "",
+      "- `packages/engine/src/declared.ts`",
+      "",
+      "```text",
+      "## File Scope",
+      "- `packages/engine/src/fenced.ts`",
+      "```",
+      "",
+      "## Steps",
+      "1. Go.",
+      "",
+    ].join("\n");
+    const { store, updateTask } = createGatedMockStore(prompt);
+    const tool = createTaskFileScopeAddTool(store, TASK_ID);
+
+    const result = await runTool(tool, { files: ["packages/engine/src/new.ts"] });
+
+    expect(getText(result)).not.toMatch(/ERROR/);
+    const newPrompt = (updateTask.mock.calls[0]![1] as { prompt: string }).prompt;
+    // The bullet lands after the fence and before the real successor heading.
+    const bulletIdx = newPrompt.indexOf("- `packages/engine/src/new.ts`");
+    expect(bulletIdx).toBeGreaterThan(newPrompt.lastIndexOf("```"));
+    expect(bulletIdx).toBeLessThan(newPrompt.indexOf("## Steps"));
+    // The fenced sample declares nothing.
+    expect(fusionCore.extractFileScopeTokens(newPrompt)).not.toContain("packages/engine/src/fenced.ts");
+  });
+
+  it("refuses with the no-section error when the only File Scope heading is fenced", async () => {
+    const prompt = [
+      "## Mission",
+      "",
+      "```markdown",
+      "## File Scope",
+      "- `packages/engine/src/quoted.ts`",
+      "```",
+      "",
+      "## Steps",
+      "1. Go.",
+      "",
+    ].join("\n");
+    const { store, updateTask } = createGatedMockStore(prompt);
+    const tool = createTaskFileScopeAddTool(store, TASK_ID);
+
+    const result = await runTool(tool, { files: ["packages/engine/src/new.ts"] });
+
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(getText(result)).toMatch(/no "## File Scope" section/);
+  });
+});

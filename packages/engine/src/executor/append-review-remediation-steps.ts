@@ -2,8 +2,10 @@ import {
   ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
   buildStepLedgerReopenLog,
   DEFAULT_MAX_POST_REVIEW_FIXES,
+  extractFileScopeTokens,
   formatRemediationStepName,
   hasOpenEquivalentRemediationStep,
+  locateFileScopeSection,
   remediationDeclaredFiles,
   remediationWaveCount,
   planRemediationPlacement,
@@ -468,21 +470,37 @@ async function release<T extends AppendReviewRemediationOutcome>(
   return outcome;
 }
 
-function widenPromptFileScopeContent(prompt: string | undefined, files: readonly string[]): string | undefined {
+/*
+FNXC:FileScopeWriterReader 2026-12-13-10:44:
+RUFU-1186 removed this writer's two PRIVATE interpretations of the `## File Scope` declaration and
+delegated both to the one shared reader the rest of the product uses, mirroring
+`widenPromptFileScope` in `workflows/human-merge-approval-boundary.ts`:
+1. Section boundaries: the private two-hash-only `rest.search(/^##\s/m)` end ran to end-of-document
+   whenever only a one-hash heading followed, so the new bullet landed at the file's tail where no
+   reader of the declaration looks. `locateFileScopeSection` closes the section on a one- or
+   two-hash heading and skips fenced blocks.
+2. The "already declared" set: the whole-section backtick scan treated every backticked token as
+   declared, so an ANNOTATION token (`- \`src/a.ts\` -- see \`src/b.ts\``) made a genuinely missing
+   path look declared and the remediation step for it later fell out as upstream work. Core's
+   `extractFileScopeTokens` declares only a line's LEADING backtick candidate.
+The insertion shape (leading single-path ``- \`path\`` bullets, same trailing trim, same splice) is
+deliberately unchanged so a machine-written declaration stays a valid leading candidate for every
+reader. `isValidFileScopeEntry` filtering is deliberately NOT adopted here, unlike the precedent:
+the store's prompt-write gate refuses invalid entries loudly (`InvalidFileScopeError`), and a
+silent drop of a reviewer-named file would be a different failure-mode decision this card does not
+own (deferred finding, RUFU-1186 Step 4).
+*/
+export function widenPromptFileScopeContent(prompt: string | undefined, files: readonly string[]): string | undefined {
   const additions = [...new Set(files.map((file) => file.trim()).filter(Boolean))];
   if (additions.length === 0 || !prompt) return prompt;
-  const heading = /^##\s+File Scope\s*$/m.exec(prompt);
-  if (!heading || heading.index === undefined) return prompt;
-  const sectionStart = heading.index + heading[0].length;
-  const rest = prompt.slice(sectionStart);
-  const nextHeading = rest.search(/^##\s/m);
-  const sectionEnd = nextHeading === -1 ? prompt.length : sectionStart + nextHeading;
-  const section = prompt.slice(sectionStart, sectionEnd);
-  const existing = new Set((section.match(/`([^`]+)`/g) ?? []).map((entry) => entry.slice(1, -1)));
+  const located = locateFileScopeSection(prompt);
+  if (!located) return prompt;
+  const existing = new Set(extractFileScopeTokens(prompt));
   const missing = additions.filter((file) => !existing.has(file));
   if (missing.length === 0) return prompt;
+  const section = prompt.slice(located.sectionStart, located.sectionEnd);
   const trimmed = section.replace(/\s+$/, "");
   const insertion = missing.map((file) => `- \`${file}\``).join("\n");
   const replacement = trimmed.length === 0 ? `\n\n${insertion}\n` : `${trimmed}\n${insertion}\n`;
-  return prompt.slice(0, sectionStart) + replacement + prompt.slice(sectionEnd);
+  return prompt.slice(0, located.sectionStart) + replacement + prompt.slice(located.sectionEnd);
 }
