@@ -2,6 +2,8 @@ import { describe, it, expect } from "vitest";
 import {
   getAvailableNodeMappingsForNode,
   getNodeMappingsForProject,
+  getOwnedProjectCountForNode,
+  getOwnedProjectsForNode,
   getProjectCountForNode,
   getProjectsForNode,
   getUnassignedProjectCount,
@@ -95,5 +97,41 @@ describe("nodeProjectAssignment", () => {
       makeProject({ id: "proj-a", nodeMappings: [] }),
       makeProject({ id: "proj-b", nodeMappings: [{ nodeId: "node-1", path: "/b", available: true }] }),
     ])).toBe(1);
+  });
+});
+
+/*
+FNXC:NodeOwnershipMetric 2026-12-13-20:21:
+Ownership vs availability is the split the node cards got wrong: a shared-DB mirror node re-reports
+the whole registry and every folded leg used to count as that node's project (local-2 read 26 while
+owning one). These pin the two projections apart on purpose — the same fixture answers 1 owned and
+3 available.
+*/
+describe("nodeProjectAssignment ownership projection", () => {
+  const node = makeNode({ id: "node-1" });
+
+  it("counts only rows whose own nodeId names the node, never folded availability", () => {
+    const owned = makeProject({
+      id: "proj-owned",
+      nodeId: "node-1",
+      nodeMappings: [{ nodeId: "node-1", path: "/workspace/project-one", available: true }],
+    });
+    const mirrorFold = makeProject({
+      id: "proj-folded",
+      nodeMappings: [{ nodeId: "node-1", path: "/mirror/only", available: true }],
+    });
+    const otherOwner = makeProject({ id: "proj-other", nodeId: "node-2" });
+
+    expect(getOwnedProjectCountForNode([owned, mirrorFold, otherOwner], node)).toBe(1);
+    expect(getOwnedProjectsForNode([owned, mirrorFold, otherOwner], node).map((p) => p.id)).toEqual(["proj-owned"]);
+    // availability keeps its wider answer: the chips and All-Nodes filter still match the folded leg
+    expect(getProjectCountForNode([owned, mirrorFold, otherOwner], node)).toBe(2);
+  });
+
+  it("treats a node with no owned rows as zero, independent of mappings pointing at it", () => {
+    const foldedOnly = makeProject({
+      nodeMappings: [{ nodeId: "node-1", path: "/mnt/one", available: true }],
+    });
+    expect(getOwnedProjectCountForNode([foldedOnly], node)).toBe(0);
   });
 });

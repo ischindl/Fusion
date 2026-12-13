@@ -2,7 +2,7 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Activity, Box, Play, RotateCw, Server, Settings, Shield, Square, Trash2 } from "lucide-react";
 import type { ManagedDockerNodeInfo, NodeInfo, ProjectInfo } from "../api";
-import { getProjectCountForNode } from "../utils/nodeProjectAssignment";
+import { getOwnedProjectCountForNode } from "../utils/nodeProjectAssignment";
 import type { ComputedNodeSyncStatus } from "../hooks/useNodeSettingsSync";
 import { formatRelativeTime, getSyncStateColor } from "../hooks/useNodeSettingsSync";
 
@@ -118,9 +118,9 @@ function areNodeCardPropsEqual(previous: NodeCardProps, next: NodeCardProps): bo
     if (prevKeys.some((k) => prevProviders[k] !== nextProviders[k])) return false;
   }
 
-  // Compare project counts using the canonical counting function
-  const previousCount = getProjectCountForNode(previous.projects, prevNode);
-  const nextCount = getProjectCountForNode(next.projects, nextNode);
+  // Compare project counts using the canonical counting function (ownership, not availability — see getOwnedProjectCountForNode)
+  const previousCount = getOwnedProjectCountForNode(previous.projects, prevNode);
+  const nextCount = getOwnedProjectCountForNode(next.projects, nextNode);
   return previousCount === nextCount;
 }
 
@@ -145,8 +145,14 @@ function NodeCardInner({
     ? t("nodes.dockerHost.remote", "Remote: {{host}}", { host: managedDockerNode.hostConfig.host ?? "unknown" })
     : t("nodes.dockerHost.local", "Local Docker");
 
+  /*
+  FNXC:NodeOwnershipMetric 2026-12-13-20:21:
+  The card metric counts OWNED project rows (projects.node_id === node.id), never folded
+  availability: a shared-DB mirror node re-reports the whole registry and every folded leg used to
+  count here, so local-2 read 26 projects while owning exactly one (RunFusion).
+  */
   const assignedProjectCount = useMemo(() => {
-    return getProjectCountForNode(projects, node);
+    return getOwnedProjectCountForNode(projects, node);
   }, [projects, node]);
 
   const handleOpenDetails = useCallback(() => {

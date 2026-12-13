@@ -298,9 +298,15 @@ other (allSettled); (3) a local node renders no section and fetches nothing (the
 wildcard proxy refuses local nodes); (4) the refresh button re-fetches on demand.
 */
 describe("NodeDetailModal node runtime section", () => {
+  /*
+  FNXC:NodeOwnershipMetric 2026-12-13-20:21:
+  runtimeProjectId now derives from OWNED rows (projects.node_id), so the fixture must carry the
+  owner nodeId on the row itself — a folded nodeMappings entry alone no longer assigns the project.
+  */
   const runtimeProject = {
     id: "proj-1",
     name: "Fusion",
+    nodeId: "node-1",
     nodeMappings: [{ nodeId: "node-1", path: "/workspace", available: true }],
   } as unknown as ProjectInfo;
 

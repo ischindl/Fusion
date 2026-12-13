@@ -21,7 +21,7 @@ import type { Agent, ContainerStatusInfo, DockerNodeConfigInfo, ManagedDockerNod
 /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): the node-scoped work view reader. */
 import { fetchNodeWork } from "../api";
 import type { ToastType } from "../hooks/useToast";
-import { getProjectsForNode } from "../utils/nodeProjectAssignment";
+import { getOwnedProjectsForNode } from "../utils/nodeProjectAssignment";
 import { formatBytes } from "../utils/formatBytes";
 import { fetchRemoteNodeAgents, fetchRemoteNodeMetrics, type RemoteNodeMetrics } from "../api-node";
 import type { ComputedNodeSyncStatus } from "../hooks/useNodeSettingsSync";
@@ -249,9 +249,15 @@ export function NodeDetailModal({
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [isOpen, onClose]);
 
+  /*
+  FNXC:NodeOwnershipMetric 2026-12-13-20:21:
+  The Projects section lists the node's OWNED rows (projects.node_id === node.id), same projection
+  as the card metric. Folded availability (a shared-DB mirror reporting the whole registry) must not
+  inflate this list; owned ∪ mapped responsibility stays in the "Node Work" section above.
+  */
   const assignedProjects = useMemo(() => {
     if (!node) return [];
-    return getProjectsForNode(projects, node);
+    return getOwnedProjectsForNode(projects, node);
   }, [node, projects]);
 
   const runtimeProjectId = assignedProjects[0]?.id;
