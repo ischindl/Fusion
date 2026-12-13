@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import { isSkillSyncCheckCached } from "./sync-fusion-skill-tools.mjs";
 import { computeContentHash, createRepoContentSnapshot } from "./lib/content-hash.mjs";
 import { deriveBudgetMs, runWithWatchdog } from "./lib/run-vitest-watchdog.mjs";
+import { REQUIRED_BUILD_PACKAGES } from "./ensure-test-artifacts.mjs";
 
 /** Generous local full-suite budget (60min): far above a real full run, far below an infinite hang. */
 const FULL_SUITE_BUDGET_MS = 60 * 60 * 1000;
@@ -22,6 +23,63 @@ fail-closed budget and emits its name before work begins, so a stalled isolation
 snapshot cannot masquerade as a merge-gate stall or weaken the live-data guard.
 */
 export const PRE_GATE_STAGE_BUDGET_MS = 30_000;
+
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+The pre-gate stages are TWO cost classes and must not share one bound (RUFU-991).
+Validation-shaped work (skill-doc drift checks, the isolation before/after
+snapshots, isolated-HOME creation) is what PRE_GATE_STAGE_BUDGET_MS = 30_000
+exists to fail closed on. The `test-artifact-preparation` stage is build-shaped:
+it spawns scripts/ensure-test-artifacts.mjs which may rebuild every package in
+REQUIRED_BUILD_PACKAGES (16 entries at the time of writing, several of them
+`vite build && tsc`). Measured cold on 2026-12-13 in a worktree with all 16
+registered dist outputs moved aside: 282,949 ms (~4.7 min, mean 17.7 s/package,
+dashboard `vite build` alone 26.95 s); warm re-run: 321 ms. The shared 30 s bound
+cannot hold a cold build, so that stage gets its own package-count-proportional
+budget clamped between the fast bound (floor: never tighter than today) and
+ARTIFACT_PREPARATION_BUDGET_CEILING_MS (ceiling: always under the engine's
+VERIFICATION_TIMEOUT_WORKSPACE_MS = 900_000 workspace kill so a healthy cold
+build reports its own diagnostics instead of being SIGKILLed and restarted).
+Do NOT raise PRE_GATE_STAGE_BUDGET_MS to fit the build stage - that is the
+widened-timeout appeasement pattern and it would blind the fast stages.
+*/
+export const ARTIFACT_PREPARATION_BUDGET_PER_PACKAGE_MS = 20_000;
+export const ARTIFACT_PREPARATION_BUDGET_CEILING_MS = 480_000;
+
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+Pure, total budget derivation for the build-shaped preparation stage. Monotonic
+clamp: floor at PRE_GATE_STAGE_BUDGET_MS (packageCount 0 never narrows below the
+fast bound), ceiling at ARTIFACT_PREPARATION_BUDGET_CEILING_MS (a future growth
+in REQUIRED_BUILD_PACKAGES never pushes past the outer verification clock).
+Non-finite, negative, or non-numeric packageCount falls back to the full
+registered count - a garbage input must never silently shrink the bound to the
+floor via NaN comparisons, and never widen it.
+*/
+export function deriveArtifactPreparationBudgetMs({ packageCount = REQUIRED_BUILD_PACKAGES.length } = {}) {
+  const count = typeof packageCount === "number" && Number.isFinite(packageCount) && packageCount >= 0
+    ? packageCount
+    : REQUIRED_BUILD_PACKAGES.length;
+  return Math.max(
+    PRE_GATE_STAGE_BUDGET_MS,
+    Math.min(count * ARTIFACT_PREPARATION_BUDGET_PER_PACKAGE_MS, ARTIFACT_PREPARATION_BUDGET_CEILING_MS),
+  );
+}
+
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+TEST-ONLY narrowing knob FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS: honored only
+as an integer that SHRINKS the derived value (Math.min); absent, unparseable,
+non-integer, non-positive, or oversized input is ignored and the derived budget
+stands. It can never enlarge a bound, so production behavior is unaffected.
+*/
+export function resolveArtifactPreparationBudgetMs(env = process.env, derived = deriveArtifactPreparationBudgetMs()) {
+  const raw = env?.FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS;
+  if (raw === undefined) return derived;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) return derived;
+  return Math.min(parsed, derived);
+}
 
 /*
 FNXC:TestInfrastructure 2026-06-25-18:58:
@@ -410,14 +468,25 @@ async function runWatchedTest(command, commandArgs, { env, budgetMs, label } = {
   }
 }
 
-function stageTimeoutError(stage, budgetMs) {
-  const error = new Error(`[test-changed] stage=${stage} exceeded budget ${budgetMs}ms`);
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+A stage timeout error keeps its exact historical prefix so existing parsers and
+tests that match `[test-changed] stage=<name> exceeded budget <n>ms` stay green,
+and now records `error.stage` so the fatal-exit path can classify it. The
+optional trailing `detail` appends cost-class context (used by the
+artifact-preparation stage to name the bootstrap class) after the prefix.
+*/
+function stageTimeoutError(stage, budgetMs, detail) {
+  const message = `[test-changed] stage=${stage} exceeded budget ${budgetMs}ms${detail ? ` ${detail}` : ""}`;
+  const error = new Error(message);
   error.exitCode = 124;
+  error.stage = stage;
   return error;
 }
 
 export async function runObservedStage(stage, action, {
   budgetMs = null,
+  timeoutDetail,
   log = console.log,
   now = () => Date.now(),
 } = {}) {
@@ -431,8 +500,18 @@ export async function runObservedStage(stage, action, {
       : await Promise.race([
         work,
         new Promise((_, reject) => {
-          timeout = setTimeout(() => reject(stageTimeoutError(stage, budgetMs)), budgetMs);
-          timeout.unref?.();
+          timeout = setTimeout(() => reject(stageTimeoutError(stage, budgetMs, timeoutDetail)), budgetMs);
+          /*
+          FNXC:TestInfrastructure 2026-12-13-06:10 (RUFU-991):
+          The backstop timer must stay REFERENCED. An unref'd timer does not keep
+          the event loop alive, so when a stage action hangs with no other live
+          handle (a hung action with no spawned child, or this file under
+          `node --test`), the loop drains, the rejection never fires, and the
+          process exits WITHOUT ever naming the timed-out stage - precisely the
+          silent-exit mode FN-9568's bounded, observed stages exist to prevent.
+          The timer is cleared in the finally block, so it never outlives its
+          stage, and in production a pending stage is bounded by budgetMs here.
+          */
         }),
       ]);
     log(`[test-changed] stage=${stage} status=finish elapsedMs=${now() - startedAt}`);
@@ -1356,7 +1435,13 @@ HOME creation in its own event loop. Run both operations in bounded children so
 a blocked filesystem or git operation reports its named setup stage and cannot
 silently delay the merge-gate launch.
 */
-async function prepareTestArtifactsUnderWatchdog({ budgetMs = PRE_GATE_STAGE_BUDGET_MS } = {}) {
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+The production default for the build-shaped preparation stage is the derived
+build-shaped budget (package-count-proportional, clamped), narrowed further only
+by the test-only knob - never the shared 30 s fast-stage bound (RUFU-991).
+*/
+async function prepareTestArtifactsUnderWatchdog({ budgetMs = resolveArtifactPreparationBudgetMs() } = {}) {
   await runWatchedTest(process.execPath, [ensureTestArtifactsScript], {
     env: process.env,
     budgetMs,
@@ -1382,11 +1467,58 @@ async function createIsolatedHomeEnvUnderWatchdog(env = process.env, { budgetMs 
   }
 }
 
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+Bootstrap-failure classification for the artifact-preparation stage (RUFU-991).
+When the stage exhausts its budget the operator must see, on stderr before the
+process exits, that the workspace dist artifacts still needed building and which
+commands build them - instead of only pnpm's bare `ELIFECYCLE` (the fatal-exit
+path used to `process.exit(error.exitCode)` before printing anything). ASCII-only.
+The marker substring lets the exit path skip re-appending when the sentence is
+already in the message (the outer race clock appends it via stageTimeoutError's
+detail; the inner watchdog clock relies on the flag + marker check here).
+*/
+export const ARTIFACT_PREPARATION_BOOTSTRAP_MARKER = "bootstrap failure: workspace dist artifacts";
+export const ARTIFACT_PREPARATION_BOOTSTRAP_DETAIL =
+  "bootstrap failure: workspace dist artifacts were still missing or stale; the workspace needed building. " +
+  "Run `pnpm build` or `node scripts/ensure-test-artifacts.mjs` to build the workspace, then re-run `pnpm test`.";
+
+function isArtifactPreparationFailure(error) {
+  return Boolean(error) && typeof error === "object" && (
+    error.artifactPreparationFailure === true || error.stage === "test-artifact-preparation"
+  );
+}
+
+/*
+FNXC:TestInfrastructure 2026-12-13-04:10:
+Fatal-exit path, extracted so it is testable (RUFU-991 Step 2). Old behavior:
+`if (error?.exitCode) process.exit(error.exitCode)` skipped console.error
+entirely, so a stage timeout (exit code 124) reached the operator only as pnpm's
+`ELIFECYCLE Command failed with exit code 124` with no diagnosis. New contract:
+the message (plus the bootstrap sentence for an artifact-preparation failure
+whose message does not already carry it) is ALWAYS written to the injected
+logError (console.error in production) BEFORE exiting, the error's own positive
+integer exit code is preserved, and anything else exits 1. Exit codes unchanged.
+*/
+export function exitOnFatalError(error, { logError = console.error, exitProcess = process.exit } = {}) {
+  let message = error?.message ?? error;
+  if (isArtifactPreparationFailure(error)) {
+    const text = typeof message === "string" ? message : String(message);
+    if (!text.includes(ARTIFACT_PREPARATION_BOOTSTRAP_MARKER)) {
+      message = `${text} ${ARTIFACT_PREPARATION_BOOTSTRAP_DETAIL}`;
+    }
+  }
+  logError(message);
+  const exitCode = Number.isInteger(error?.exitCode) && error.exitCode > 0 ? error.exitCode : 1;
+  exitProcess(exitCode);
+}
+
 export async function preparePreGateEnvironment({
   forceFullSuite,
   env = process.env,
   root = rootDir,
   stageBudgetMs = PRE_GATE_STAGE_BUDGET_MS,
+  artifactBudgetMs = resolveArtifactPreparationBudgetMs(env),
   stageLog = console.log,
   isSkillSyncCheckCachedFn = isSkillSyncCheckCached,
   runSkillSyncFn = ({ budgetMs }) => run("pnpm", ["sync:fusion-skill:check"], { budgetMs }),
@@ -1402,8 +1534,30 @@ export async function preparePreGateEnvironment({
     stageLog("[test-changed] skill-sync check skipped (inputs unchanged since last pass).");
   }
 
-  await runObservedStage("test-artifact-preparation", () => prepareArtifactsFn({ budgetMs: stageBudgetMs }), {
-    budgetMs: stageBudgetMs,
+  /*
+  FNXC:TestInfrastructure 2026-12-13-04:10:
+  The preparation stage consumes artifactBudgetMs, NOT stageBudgetMs (RUFU-991):
+  the fast bound stays with skill-sync-validation and isolated-home-create.
+  Two clocks bound this stage and BOTH must classify as bootstrap failures:
+  the runObservedStage race (timeoutDetail appends the bootstrap sentence and
+  stageTimeoutError records error.stage) and the inner watchdog child (its
+  `... failed (watchdog timeout)` error carries exitCode 124 but no stage), so
+  the action wrapper flags any error escaping prepareArtifactsFn with the stage
+  name and the artifactPreparationFailure marker regardless of which clock fired.
+  */
+  await runObservedStage("test-artifact-preparation", async () => {
+    try {
+      return await prepareArtifactsFn({ budgetMs: artifactBudgetMs });
+    } catch (error) {
+      if (error && typeof error === "object") {
+        if (!error.stage) error.stage = "test-artifact-preparation";
+        error.artifactPreparationFailure = true;
+      }
+      throw error;
+    }
+  }, {
+    budgetMs: artifactBudgetMs,
+    timeoutDetail: ARTIFACT_PREPARATION_BOOTSTRAP_DETAIL,
     log: stageLog,
   });
 
@@ -2109,11 +2263,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === currentFilePath) {
     }
   } else {
     main().catch((error) => {
-      if (error?.exitCode) {
-        process.exit(error.exitCode);
-      }
-      console.error(error);
-      process.exit(1);
+      /*
+      FNXC:TestInfrastructure 2026-12-13-04:10 (RUFU-991):
+      Diagnosis reaches stderr BEFORE the exit code does. The old shape exited on
+      error.exitCode without printing, so an artifact-preparation timeout reached
+      the operator only as pnpm's ELIFECYCLE with no named stage.
+      */
+      exitOnFatalError(error);
     });
   }
 }

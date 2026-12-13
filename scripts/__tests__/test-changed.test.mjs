@@ -57,12 +57,18 @@ import {
   deriveScopedAffectedBudgetMs,
   SCOPED_AFFECTED_BUDGET_CEILING_MS,
   PRE_GATE_STAGE_BUDGET_MS,
+  ARTIFACT_PREPARATION_BUDGET_PER_PACKAGE_MS,
+  ARTIFACT_PREPARATION_BUDGET_CEILING_MS,
+  deriveArtifactPreparationBudgetMs,
+  resolveArtifactPreparationBudgetMs,
+  exitOnFatalError,
   runObservedStage,
   runMaybeIsolated,
   preparePreGateEnvironment,
 } from "../test-changed.mjs";
 
 import { deriveBudgetMs } from "../lib/run-vitest-watchdog.mjs";
+import { REQUIRED_BUILD_PACKAGES } from "../ensure-test-artifacts.mjs";
 
 import { chmodSync, mkdirSync, readFileSync, writeFileSync, mkdtempSync, rmSync, existsSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1270,11 +1276,20 @@ test("preparePreGateEnvironment: bounded skill sync names the blocked production
 });
 
 test("preparePreGateEnvironment: bounded artifact setup names the blocked production boundary", async () => {
+  /*
+  FNXC:TestInfrastructure 2026-12-13-05:30 (RUFU-991):
+  The preparation stage stopped reading stageBudgetMs, so this test must pass
+  its bound through artifactBudgetMs explicitly. Keeping the 5 ms value intact
+  preserves the original contract (the stage is observed, bounded, and named);
+  leaving stageBudgetMs as the only knob would now hang the stub until the
+  node-test default timeout instead of tripping the stage bound.
+  */
   const lines = [];
   await assert.rejects(
     preparePreGateEnvironment({
       forceFullSuite: false,
       stageBudgetMs: 5,
+      artifactBudgetMs: 5,
       stageLog: (line) => lines.push(line),
       isSkillSyncCheckCachedFn: () => true,
       prepareArtifactsFn: () => new Promise(() => {}),
@@ -1287,6 +1302,86 @@ test("preparePreGateEnvironment: bounded artifact setup names the blocked produc
   assert.equal(lines[0], "[test-changed] skill-sync check skipped (inputs unchanged since last pass).");
   assert.equal(lines[1], "[test-changed] stage=test-artifact-preparation status=start");
   assert.match(lines[2], /stage=test-artifact-preparation status=failure elapsedMs=/);
+});
+
+/*
+FNXC:TestInfrastructure 2026-12-13-05:30 (RUFU-991):
+Anti-appeasement ratchet for the two cost classes. PRE_GATE_STAGE_BUDGET_MS must
+stay exactly 30_000 (widening it to fit a cold build is the banned pattern),
+the derived build-shaped budget must be strictly greater for the registered
+package count, the clamp must be monotonic and total (floor at the fast bound,
+ceiling below the engine's 900 s workspace verification kill, garbage input
+never NaN and never the floor), and the test-only knob must only ever shrink.
+*/
+test("RUFU-991: preparation budget is a separate, clamped cost class - the fast 30s bound stays", () => {
+  assert.equal(PRE_GATE_STAGE_BUDGET_MS, 30_000);
+  assert.ok(PRE_GATE_STAGE_BUDGET_MS < deriveBudgetMs({ klass: "changed" }));
+
+  const registered = REQUIRED_BUILD_PACKAGES.length;
+  const derived = deriveArtifactPreparationBudgetMs();
+  assert.ok(registered >= 1);
+  assert.ok(derived > PRE_GATE_STAGE_BUDGET_MS, "the build-shaped class must not share the fast 30s bound");
+  assert.equal(derived, Math.min(registered * ARTIFACT_PREPARATION_BUDGET_PER_PACKAGE_MS, ARTIFACT_PREPARATION_BUDGET_CEILING_MS));
+
+  // Floor: packageCount 0 never narrows below the fast bound.
+  assert.equal(deriveArtifactPreparationBudgetMs({ packageCount: 0 }), PRE_GATE_STAGE_BUDGET_MS);
+  // Ceiling: growth in REQUIRED_BUILD_PACKAGES can never push past the ceiling.
+  assert.equal(deriveArtifactPreparationBudgetMs({ packageCount: 10_000 }), ARTIFACT_PREPARATION_BUDGET_CEILING_MS);
+  // The ceiling must stay under the engine's workspace verification kill.
+  assert.ok(ARTIFACT_PREPARATION_BUDGET_CEILING_MS < 900_000);
+
+  // Garbage input: the registered-count answer, never NaN and never a silent floor.
+  for (const garbage of [NaN, -5, Infinity, -Infinity, "12", null, {}]) {
+    assert.equal(deriveArtifactPreparationBudgetMs({ packageCount: garbage }), derived);
+  }
+  assert.equal(deriveArtifactPreparationBudgetMs({ packageCount: undefined }), derived);
+  assert.equal(deriveArtifactPreparationBudgetMs(), derived);
+});
+
+test("RUFU-991: the test-only knob can only shrink the derived preparation budget", () => {
+  const derived = 320_000; // stand-in for deriveArtifactPreparationBudgetMs()'s registered-count answer
+  assert.equal(resolveArtifactPreparationBudgetMs({}, derived), derived);
+  assert.equal(resolveArtifactPreparationBudgetMs({ FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS: "5000" }, derived), 5000);
+  // Shrink-only: an oversized value never enlarges the bound.
+  assert.equal(resolveArtifactPreparationBudgetMs({ FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS: "999999999" }, derived), derived);
+  // Unparseable / non-positive / non-integer input is ignored.
+  for (const bad of ["abc", "0", "-1", "1.5", "", " ", "true"]) {
+    assert.equal(resolveArtifactPreparationBudgetMs({ FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS: bad }, derived), derived);
+  }
+  // Default env path: unset knob leaves the derived budget untouched.
+  const saved = process.env.FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS;
+  delete process.env.FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS;
+  try {
+    assert.equal(resolveArtifactPreparationBudgetMs(), deriveArtifactPreparationBudgetMs());
+  } finally {
+    if (saved !== undefined) process.env.FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS = saved;
+  }
+});
+
+test("RUFU-991: production-shaped preparePreGateEnvironment wiring feeds the derived budget only to the artifact stage", async () => {
+  const captured = {};
+  await preparePreGateEnvironment({
+    forceFullSuite: false,
+    stageLog: () => {},
+    isSkillSyncCheckCachedFn: () => false,
+    runSkillSyncFn: ({ budgetMs }) => {
+      captured.skillSync = budgetMs;
+    },
+    prepareArtifactsFn: ({ budgetMs }) => {
+      captured.artifacts = budgetMs;
+    },
+    createIsolatedHomeEnvFn: async (_env, { budgetMs }) => {
+      captured.isolatedHome = budgetMs;
+    },
+  });
+  // The two validation-shaped stages keep the shared fast bound unchanged.
+  assert.equal(captured.skillSync, PRE_GATE_STAGE_BUDGET_MS);
+  assert.equal(captured.isolatedHome, PRE_GATE_STAGE_BUDGET_MS);
+  // The build-shaped preparation stage receives the derived budget - observably
+  // different from the fast bound. With the old shared-bound code this
+  // assertion failed because captured.artifacts was 30_000.
+  assert.equal(captured.artifacts, resolveArtifactPreparationBudgetMs());
+  assert.ok(captured.artifacts > PRE_GATE_STAGE_BUDGET_MS);
 });
 
 test("preparePreGateEnvironment: bounded isolated HOME creation fails before a gate can launch", async () => {
@@ -1309,6 +1404,52 @@ test("preparePreGateEnvironment: bounded isolated HOME creation fails before a g
 test("pre-gate setup budget remains narrow and independent of test-lane watchdog budgets", () => {
   assert.equal(PRE_GATE_STAGE_BUDGET_MS, 30_000);
   assert.ok(PRE_GATE_STAGE_BUDGET_MS < deriveBudgetMs({ klass: "changed" }));
+});
+
+// ---------------------------------------------------------------------------
+// RUFU-991: bootstrap-failure exit classification
+// ---------------------------------------------------------------------------
+
+test("exitOnFatalError: writes the diagnosis to stderr and preserves the exit code", () => {
+  const logged = [];
+  const codes = [];
+  const error = new Error("[test-changed] stage=test-artifact-preparation exceeded budget 1000ms");
+  error.exitCode = 124;
+  error.stage = "test-artifact-preparation";
+  exitOnFatalError(error, {
+    logError: (message) => logged.push(message),
+    exitProcess: (code) => codes.push(code),
+  });
+  assert.equal(logged.length, 1);
+  assert.match(logged[0], /stage=test-artifact-preparation exceeded budget 1000ms/);
+  assert.match(logged[0], /bootstrap failure: workspace dist artifacts/);
+  assert.match(logged[0], /pnpm build/);
+  assert.deepEqual(codes, [124]);
+});
+
+test("exitOnFatalError: non-artifact errors print their message and fall back to exit code 1", () => {
+  const logged = [];
+  const codes = [];
+  exitOnFatalError(new Error("boom"), {
+    logError: (message) => logged.push(message),
+    exitProcess: (code) => codes.push(code),
+  });
+  assert.deepEqual(logged, ["boom"]);
+  assert.deepEqual(codes, [1]);
+
+  // An inner-watchdog-style failure (exitCode 124, flagged by the stage action
+  // wrapper rather than by error.stage) still prints the bootstrap sentence.
+  const watchdogError = new Error("pnpm exec failed (watchdog timeout)");
+  watchdogError.exitCode = 124;
+  watchdogError.artifactPreparationFailure = true;
+  const watchdogLogged = [];
+  const watchdogCodes = [];
+  exitOnFatalError(watchdogError, {
+    logError: (message) => watchdogLogged.push(message),
+    exitProcess: (code) => watchdogCodes.push(code),
+  });
+  assert.match(watchdogLogged[0], /bootstrap failure: workspace dist artifacts/);
+  assert.deepEqual(watchdogCodes, [124]);
 });
 
 // ---------------------------------------------------------------------------
@@ -1795,7 +1936,63 @@ test("integration: real no-change normal entry path reaches the requested gate a
       assert.ok(offset > priorOffset, `expected ${stage} after the previous production stage:\n${result.stdout}`);
       priorOffset = offset;
     }
+    /*
+    FNXC:TestInfrastructure 2026-12-13-05:40 (RUFU-991 regression note):
+    This fixture's `pnpm --filter <name> build` matches nothing (the fake pnpm
+    exits 0 without producing dist), so the preparation stage here is a
+    fake-build no-op that proves stage ORDERING only. It can never catch the
+    RUFU-991 shared-bound defect - a cold build of up to 16 real packages is
+    covered by the bounded spawn leg below and the budget ratchet tests,
+    deliberately NOT by turning this fixture into a real build.
+    */
     assert.match(readFileSync(gateLog, "utf8"), /^test:gate$/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/*
+FNXC:TestInfrastructure 2026-12-13-05:40 (RUFU-991 Symptom Verification):
+Bounded automated leg for the original symptom: a preparation stage that cannot
+finish inside its bound must surface as a named bootstrap failure on stderr with
+the exit code preserved - not pnpm's bare ELIFECYCLE. The test-only knob
+FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS narrows the derived budget so the
+leg needs no real build: the fake pnpm blocks on `build`, the outer stage race
+fires first, and the fake pnpm marker file proves the child really was invoked
+and interrupted. With the old code nothing was printed at all and the operator
+only saw the lifecycle error.
+*/
+test("RUFU-991: an exhausted preparation budget exits 124 after naming the bootstrap class on stderr", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "tc-bootstrap-park-"));
+  try {
+    makeChainRepo(dir);
+    const fakeBin = path.join(dir, "fake-bin");
+    const blockMarker = path.join(dir, "build-attempted.marker");
+    mkdirSync(fakeBin, { recursive: true });
+    const fakePnpm = path.join(fakeBin, "pnpm");
+    // `build` invocations (the artifact-preparation stage) block; every other
+    // invocation (skill-sync check) succeeds so the leg reaches the stage under test.
+    writeFileSync(fakePnpm, "#!/bin/sh\ncase \"$*\" in\n  *build*)\n    touch \"$FUSION_TEST_BLOCK_MARKER\"\n    exec sleep 15\n    ;;\n  *)\n    exit 0\n    ;;\nesac\n");
+    chmodSync(fakePnpm, 0o755);
+
+    const result = spawnSync(process.execPath, [scriptModulePath], {
+      cwd: dir,
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        FUSION_PROJECT_DIR: dir,
+        FUSION_TEST_BLOCK_MARKER: blockMarker,
+        FUSION_TEST_ARTIFACT_PREPARATION_BUDGET_MS: "3000",
+        PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ""}`,
+      },
+    });
+    assert.equal(result.status, 124, `expected exit code 124 preserved:\n${result.stdout}\n${result.stderr}`);
+    assert.match(result.stderr, /stage=test-artifact-preparation exceeded budget/);
+    assert.match(result.stderr, /bootstrap failure: workspace dist artifacts/);
+    assert.match(result.stderr, /needed building/);
+    // The blocked child was really invoked and interrupted by the stage bound.
+    assert.ok(existsSync(blockMarker), "fake pnpm build was never invoked - the leg did not reach the preparation stage");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
