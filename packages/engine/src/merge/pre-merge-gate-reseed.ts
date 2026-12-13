@@ -73,11 +73,21 @@ import {
   ACTIVE_WORKFLOW_WORK_ITEM_STATES,
   clampReviewGateEntry,
   computeWorkflowIrPin,
+  STALE_CONTENT_APPROVAL_BLOCKER,
+  PRE_MERGE_STEPS_FAILED_BLOCKER,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
   PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC,
   describeMergeContentShape,
   evaluatePreMergeApprovals,
   findUnrunRequiredPreMergeStepIds,
+  /*
+  FNXC:MissingGateStallParkRecovery 2026-12-12-23:16 (RUFU-656):
+  The single-ownership conjunct of the new stall-deadlock admission arm: a required gate whose latest
+  row is verdict-less-failed belongs to RUFU-391/217 (`classifyVerdictlessGatePark`), so the new arm
+  refuses the card whenever this finder names one. Same canonical finder, same options object — no
+  second opinion about which row is live.
+  */
+  findVerdictLessFailedRequiredGates,
   /*
   FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
   The seed lane's evidence discriminator. A wiped gate is ALREADY seedable (its `missing` approval
@@ -2017,8 +2027,19 @@ card, and a pause that is NOT the engine's own stall park are refused here rathe
 an inadmissible card never spends a starvation attempt. `autoMerge:false` / PR-based holds are refused by
 the caller's merge admission.
 */
-/** Which terminal-park producer embedded the not-run refusal. */
-export type UnrunGateParkShape = "retry-rejected" | "raw-blocker";
+/**
+ * Which terminal-park producer embedded the not-run refusal — or, since RUFU-656, which parked the
+ * card with the engine's own bare stall sentence while a required gate has zero rows.
+ *
+ * FNXC:MissingGateStallParkRecovery 2026-12-12-23:16 (RUFU-656):
+ * `"stall-deadlock"` is the third producer value. The stall watchdog overwrites `error` with its
+ * deadlock sentence, which embeds NO not-run refusal, so the error-content arm below never saw the
+ * exact card class the watchdog itself created (RUFU-386's recorded shape). The new shape flows
+ * through `routeUnrunGateParkBackToReview`'s CAS re-derivation unchanged: the release compares
+ * `classifyUnrunGatePark(live, ...)?.shape` against the classified park, so a shape that moves
+ * between classify and CAS keeps the park.
+ */
+export type UnrunGateParkShape = "retry-rejected" | "raw-blocker" | "stall-deadlock";
 
 export function classifyUnrunGatePark(
   task: Task,
@@ -2042,21 +2063,58 @@ export function classifyUnrunGatePark(
   if (task.paused === true && !isEngineAuthoredInReviewStallPark(task)) return undefined;
   if (isWorkspaceTask(task)) return undefined;
   const error = typeof task.error === "string" && task.error.length > 0 ? task.error : undefined;
-  if (error === undefined || !isPreMergeStepsNotRunRefusal(error)) return undefined;
+  if (error === undefined) return undefined;
   const missingGateIds = findUnrunRequiredPreMergeStepIds(task, { requiredPreMergeStepIds });
   if (missingGateIds.length === 0) return undefined;
-  return {
-    shape: error.startsWith(AUTO_MERGE_RETRY_REJECTED_PREFIX) ? "retry-rejected" : "raw-blocker",
-    missingGateIds,
-    /*
-    FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
-    The park classifier names the evidence class of the gates it found missing, so the paired
-    `task:merge-unrun-gate-park-repaired` / `-no-action` rows and the withheld notice can quote the
-    class without a second read. Same finder, same fixed enum, no admission change: the shape and the
-    missing gate list are decided above, byte-for-byte as before.
-    */
-    evidenceState: findGateEvidenceWipedRequiredStepIds(task, { requiredPreMergeStepIds }).length > 0
-      ? "evidence-wiped" as const
-      : "never-ran" as const,
-  };
+  /*
+  FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
+  The park classifier names the evidence class of the gates it found missing, so the paired
+  `task:merge-unrun-gate-park-repaired` / `-no-action` rows and the withheld notice can quote the
+  class without a second read. Same finder, same fixed enum, no admission change: the shape and the
+  missing gate list are decided above, byte-for-byte as before.
+  */
+  const evidenceState = findGateEvidenceWipedRequiredStepIds(task, { requiredPreMergeStepIds }).length > 0
+    ? "evidence-wiped" as const
+    : "never-ran" as const;
+  if (isPreMergeStepsNotRunRefusal(error)) {
+    return {
+      shape: error.startsWith(AUTO_MERGE_RETRY_REJECTED_PREFIX) ? "retry-rejected" : "raw-blocker",
+      missingGateIds,
+      evidenceState,
+    };
+  }
+  /*
+  FNXC:MissingGateStallParkRecovery 2026-12-12-23:16 (RUFU-656):
+  The third admission arm, for the shape the watchdog itself created and no owner could reach: the
+  stall disposition overwrote `error` with its bare deadlock sentence (which embeds only the stall
+  code and `signal.reason`, never the not-run refusal), while a required pre-merge gate has ZERO
+  result rows. RUFU-386's recorded shape sat `failed` in `in-review` forever this way: the
+  verdict-less classifier keeps zero rows operator-owned, this classifier's error-content arm
+  required the not-run sentence, and `isRecoverableUnrunGatePark` matched only the retry-rejected
+  wrap or the workflow-drift park.
+
+  The conjunction is heavier than every existing arm and every prior refusal keeps its exact
+  behavior: `status === "failed"`, not `userPaused`, not deleted, the engine-authored stall-park
+  pause conjunct above, not a workspace card, the error starts with the stall prefix, at least one
+  zero-row missing required gate — AND no verdict-less failed required gate, because a card carrying
+  one belongs to RUFU-391/217 and must never be double-owned or orphaned. A deadlock sentence that
+  DOES embed a not-run refusal (the RUFU-641 fixture shape) keeps its existing `raw-blocker`
+  admission byte-identically: this arm sits strictly behind that one.
+
+  Single-ownership bound on the TAIL: the arm admits only the class the watchdog created for itself —
+  a sentence whose tail embeds no OTHER hall's keyed refusal family. A tail carrying the stale-content
+  blocker names the stale-content hall (RUFU-343: it re-proves the live blocker before seeding), and a
+  tail carrying the failed-steps blocker names the failed-step remediation/revival lanes (row-driven
+  owners); claiming either would put a second owner on a card one hall already owns, which is the
+  double-ownership this card's invariant forbids (measured as the RUFU-877SC fixture double-refusing
+  across two arms). A gate-named approval tail cannot reach here at all: the merge door answers the
+  bare not-run sentence whenever ANY required gate is missing, so a gate-named tail implies no zero-row
+  gate and the missing-gate conjunct above already declines.
+  */
+  if (error.startsWith(IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX)) {
+    if (error.includes(STALE_CONTENT_APPROVAL_BLOCKER) || error.includes(PRE_MERGE_STEPS_FAILED_BLOCKER)) return undefined;
+    if (findVerdictLessFailedRequiredGates(task, { requiredPreMergeStepIds }).length > 0) return undefined;
+    return { shape: "stall-deadlock", missingGateIds, evidenceState };
+  }
+  return undefined;
 }

@@ -489,12 +489,14 @@ describe("SelfHealingManager.reconcileLandedReviewTask", () => {
       gateId: "code-review", gateState: "not-approved", gateStatus: "failed",
     }],
     /*
-    A gate with no row at all is refused through the unrun-gate sentence, which names no gate id, so the
-    refusal keeps the exact shape it had before RUFU-1097. An absent `approvalDetail` means "this refusal
-    names no gate" and is deliberately not spelled as a null — a null would claim the gate was consulted and
+    A gate with no row at all is refused through the unrun-gate sentence, which names no gate id. Since
+    RUFU-656 the carrier recovers that gate through the same canonical finder the merge door uses, so the
+    refusal names it with the canonical `missing` state; `gateStatus`/`gateVerdict` stay absent because a
+    zero-row gate has no carrier to report. An absent `approvalDetail` still means "this refusal names no
+    gate" and is deliberately not spelled as a null — a null would claim the gate was consulted and
     answered nothing.
     */
-    ["missing", [], undefined],
+    ["missing", [], { gateId: "code-review", gateState: "missing" }],
   ])("refuses externally landed work without a current required review approval: %s", async (_state, workflowStepResults, approvalDetail) => {
     const guardedTask = baseTask({
       enabledWorkflowSteps: ["code-review"],

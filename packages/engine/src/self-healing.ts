@@ -113,7 +113,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   isStaleContentApprovalBlocker, isPreMergeStepsNotRunBlocker, isPreMergeGateFailedBlocker,
   /* FNXC:ReviewRevisionWait 2026-09-29-14:12 (RUFU-280): the stall ladder and the bounded park repair
      both consume the authored-REVISE-with-pending-remediation predicate from its single core seam. */
-  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
+  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, findUnrunRequiredPreMergeStepIds, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
   resolveNearDuplicateCanonicalFlags,
   LEGACY_COLUMN_IDS_BY_ROLE,
   TERMINAL_ROLES,
@@ -2798,8 +2798,18 @@ export interface PreMergeGateApprovalDetail {
 /**
  * Derive the refused gate and its carrier for a merge-door blocker, or `undefined` when the blocker names no
  * gate. Returning `undefined` — rather than a detail with nulls — is the contract: a non-gate-named blocker
- * (`missing` → the unrun-gate sentence, `stale-content`, `unprovable-content`, incomplete steps, a pause)
- * keeps its refusal shape byte-identical, so only the arm that genuinely knows a gate grows keys.
+ * (`stale-content`, `unprovable-content`, incomplete steps, a pause) keeps its refusal shape byte-identical,
+ * so only the arm that genuinely knows a gate grows keys.
+ *
+ * FNXC:ApprovalRefusalCarrier 2026-12-12-23:16 (RUFU-656):
+ * ONE named exception since RUFU-656: the BARE never-ran blocker (`PRE_MERGE_STEPS_NOT_RUN_BLOCKER`),
+ * which the merge door answers whenever ANY required gate has zero result rows and which names no gate id.
+ * That shape used to fall through with no `approvalDetail`, so the History line and the CLI sentence named
+ * no gate for the exact class the operator has to act on (a landed card whose review gate never ran). The
+ * fallback recovers the gate from the SAME canonical finder the merge door and the recovery halls use
+ * (`findUnrunRequiredPreMergeStepIds`) and reports the canonical `missing` state — never a second opinion:
+ * if the finder names nothing (the row appeared between the door's read and this call), the carrier stays
+ * `undefined` exactly as before. Every other non-gate-named blocker keeps its byte-identical shape.
  */
 export function resolvePreMergeGateApprovalDetail(
   task: Pick<Task, "workflowStepResults" | "repositoryScope">,
@@ -2807,7 +2817,12 @@ export function resolvePreMergeGateApprovalDetail(
   blocker: string | undefined,
 ): PreMergeGateApprovalDetail | undefined {
   const gateId = parsePreMergeGateApprovalBlocker(blocker);
-  if (!gateId) return undefined;
+  if (!gateId) {
+    if (blocker !== PRE_MERGE_STEPS_NOT_RUN_BLOCKER) return undefined;
+    const missingGateId = findUnrunRequiredPreMergeStepIds(task, { requiredPreMergeStepIds })[0];
+    if (!missingGateId) return undefined;
+    return { gateId: missingGateId, gateState: "missing" };
+  }
   const gate = evaluatePreMergeAdmissionDecision(task, { requiredPreMergeStepIds })
     .gates
     .find((candidate) => candidate.workflowStepId === gateId);

@@ -300,9 +300,15 @@ describe("RUFU-365 replay: an approved zero-commit card can finally be closed", 
     expect(JSON.stringify(row?.metadata)).not.toContain("no provable approval");
   });
 
-  it("keeps the -unproven row's metadata exactly as it was for a refusal that names no gate", async () => {
+  it("names the never-ran gate on the -unproven row for a refusal the door answers with the bare never-ran sentence", async () => {
     cleanZeroAheadEvidence();
-    // A gate with no row at all is refused through the unrun-gate sentence, which carries no gate id.
+    /*
+    FNXC:MissingGateStallParkRecovery 2026-12-12-23:52 (RUFU-656):
+    A gate with no row at all is refused through the bare unrun-gate sentence. The carrier now recovers the
+    gate through the same canonical finder the merge door uses, so the row names it — the operator-facing
+    point of RUFU-656. The row grows `gateId`/`gateState` only: a zero-row gate has no carrier, so
+    `gateStatus`/`gateVerdict` stay absent rather than being invented as nulls.
+    */
     const store = storeFor(wedgedCard({
       id: "RUFU-1098",
       branch: "fusion/rufu-1098",
@@ -316,7 +322,8 @@ describe("RUFU-365 replay: an approved zero-commit card can finally be closed", 
       .map((call) => call[0] as { mutationType?: string; metadata?: Record<string, unknown> })
       .find((call) => call.mutationType === "task:reconcile-absent-branch-unproven");
     expect(row?.metadata).toBeDefined();
-    for (const key of ["gateId", "gateState", "gateStatus", "gateVerdict"]) {
+    expect(row?.metadata).toMatchObject({ gateId: "code-review", gateState: "missing" });
+    for (const key of ["gateStatus", "gateVerdict"]) {
       expect(row?.metadata).not.toHaveProperty(key);
     }
   });

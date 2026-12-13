@@ -218,6 +218,30 @@ describe("runTaskReconcile", () => {
   });
 
   /*
+  FNXC:MissingGateStallParkRecovery 2026-12-12-23:56 (RUFU-656):
+  The bare never-ran sentence used to fall through to the generic token tail, so the operator saw
+  `workflow-approval-blocked` and nothing else for the exact class they have to act on. Since RUFU-656 the
+  engine's carrier recovers the never-ran gate through the canonical finder, and this arm prints the
+  formatted sentence: the gate id, the canonical `missing` state, and "it has no result row at all" — never
+  a fabricated status or verdict.
+  */
+  it("names the never-ran gate when the door refused with the bare never-ran sentence", async () => {
+    reconcile.mockResolvedValue({
+      outcome: "ineligible",
+      reason: "workflow-approval-blocked",
+      approvalDetail: { gateId: "code-review", gateState: "missing" },
+    });
+
+    await expect(runTaskReconcile("RUFU-656", "project")).rejects.toThrow("exit:1");
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("required pre-merge gate 'code-review' is missing"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("it has no result row at all"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("run 'code-review'"));
+    expect(error).not.toHaveBeenCalledWith(expect.stringContaining("workflow-approval-blocked"));
+    expect(close).toHaveBeenCalled();
+  });
+
+  /*
   FNXC:LandedReviewReconcile 2026-12-04-06:55 (RUFU-653):
   `fn task reconcile <id>` on an id no board read resolves used to fall to the generic ineligible tail and
   print the word `not-in-review` — a sentence about a lane, for a row that exists nowhere, and often the

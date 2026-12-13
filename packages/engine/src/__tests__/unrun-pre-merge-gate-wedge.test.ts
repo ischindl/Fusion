@@ -37,6 +37,14 @@ vi.mock("../workflows/workflow-graph-task-runner.js", () => ({
 }));
 
 import { executeWorkflowGraph } from "../executor/execute-workflow-graph.js";
+/*
+FNXC:MissingGateStallParkRecovery 2026-12-13-01:35 (RUFU-656):
+The fell-back close assertion consumes the SAME exported literal the producer writes, per the
+RefusalOwnership rule. RUFU-1294 re-labelled the fell-back close from the ambiguous
+`workflow-continuation-failed` to the cause-accurate `workflow-continuation-graph-unresolved`; this
+assertion encoded the old literal and was failing on the base before this card's change.
+*/
+import { CONTINUATION_CLOSE_LAST_ERROR } from "../executor/continuation-close-cause.js";
 
 const task = {
   id: "FN-9243",
@@ -651,7 +659,7 @@ it.each([false, true])("recovers a failed unrun gate after engine stall pause=%s
 
     expect(run).toHaveBeenCalledTimes(1);
     expect(transitions).toHaveBeenCalledWith("continuation-1", "failed", {
-      leaseOwner: null, leaseExpiresAt: null, lastError: "workflow-continuation-failed",
+      leaseOwner: null, leaseExpiresAt: null, lastError: CONTINUATION_CLOSE_LAST_ERROR.GRAPH_UNRESOLVED,
     });
     expect(handleGraphFailure).toHaveBeenCalledWith(task, expect.objectContaining({ disposition: "failed", reason: "interpreter-error: Cannot move" }));
   });

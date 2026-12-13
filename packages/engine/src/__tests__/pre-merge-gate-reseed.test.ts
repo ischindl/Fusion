@@ -30,7 +30,7 @@ import {
   verdictlessGateRerunLogMarker,
 } from "../merge/pre-merge-gate-reseed.js";
 // Real core class (the module mock spreads importOriginal), so the throw below is the production error.
-import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, TaskNotFoundError, WORKFLOW_DRIFT_PARK_MESSAGE, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS, buildManualRetryResetPatch, type Task } from "@fusion/core";
+import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, STALE_CONTENT_APPROVAL_BLOCKER, PRE_MERGE_STEPS_FAILED_BLOCKER, TaskNotFoundError, WORKFLOW_DRIFT_PARK_MESSAGE, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_PRE_MERGE_GATE_RESEED_ATTEMPTS, buildManualRetryResetPatch, type Task } from "@fusion/core";
 
 const singular = { kind: "singular", diff: { state: "fingerprint", fingerprint: "current" } } as any;
 const subject = (overrides: Record<string, unknown> = {}) => ({
@@ -817,10 +817,30 @@ describe("unrun-gate stall-park admission agreement (RUFU-641)", () => {
     ["a soft-deleted card", { deletedAt: "2026-09-01T00:00:00.000Z" }],
     ["an unrelated automation pause", { pausedReason: "capacity-oversubscribed" }],
     ["a pause with no reason at all", { pausedReason: undefined }],
-    ["a stall park over a different blocker", { error: stallError("task has incomplete steps") }],
     ["a park whose error a later failure replaced", { error: retryWrap("RUFU-641", "task is marked 'needs-replan'") }],
   ])("refuses %s in the sentence-reading classifier", (_name, hold) => {
     expect(classifyUnrunGatePark(parked(hold), gates)).toBeUndefined();
+  });
+
+  it("admits a stall park over a non-gate blocker when a required gate has zero rows (RUFU-656)", () => {
+    /*
+    FNXC:MissingGateStallParkRecovery 2026-12-12-23:16 (RUFU-656):
+    The new truth for the shape this block's refusal list used to carry. A deadlock sentence whose tail
+    names a NON-gate blocker ("task has incomplete steps") never embedded the not-run refusal, so the
+    error-content arm refused it - while the zero-row `code-review` gate had no owner at all. The
+    never-ran gate is a separate fact from whatever blocker the door last recorded: the arm admits it
+    under the new `stall-deadlock` shape. The sweep's own steps guard (a card with unfinished steps is
+    skipped before classification ever matters) and the seed lane's content guards keep the admission
+    safe; the single-ownership bound on the TAIL (stale-content / failed-steps tails stay refused) is
+    asserted beside this row.
+    */
+    expect(classifyUnrunGatePark(parked({ error: stallError("task has incomplete steps") }), gates))
+      .toEqual({ shape: "stall-deadlock", missingGateIds: ["code-review"], evidenceState: "never-ran" });
+    // The single-ownership tail bound: a stale-content tail names the stale-content hall (RUFU-343),
+    // so the never-ran arm must not claim it.
+    expect(classifyUnrunGatePark(parked({ error: stallError(STALE_CONTENT_APPROVAL_BLOCKER) }), gates)).toBeUndefined();
+    // ... and so must a failed-steps tail, which names the row-driven remediation/revival lanes.
+    expect(classifyUnrunGatePark(parked({ error: stallError(PRE_MERGE_STEPS_FAILED_BLOCKER) }), gates)).toBeUndefined();
   });
 
   it("seeds the engine's stall park when the caller declares that intent", async () => {
