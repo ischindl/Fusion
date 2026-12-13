@@ -354,7 +354,8 @@ compose `image:` line at the old reference and `docker compose up -d` again.
 
 **A node that shares the deployment's central database does NOT.** Measured 2026-12-12 on the
 `runfusion-workhorse` container: its `DATABASE_URL` targets `192.168.12.5:54321/fusion`, which is the same
-PostgreSQL server the local engine and the `local-2` bridge use — so it owns no database of its own, it
+PostgreSQL server the local engine and the `local-2` bridge use (the node was renamed `rufu` on
+2026-12-13; the measurement below predates the rename) — so it owns no database of its own, it
 operates on the tasks of the shared registry. For such a node the first boot applies its pending migrations
 to the schema **every other node also reads**, and re-pointing the compose `image:` line at the old
 reference restores the old code against a schema the old code may not understand. **The image rollback is
