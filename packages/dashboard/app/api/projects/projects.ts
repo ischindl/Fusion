@@ -220,6 +220,13 @@ export interface NodeWorkProject {
   status: string;
   role: "owner" | "mapped";
   tasks: NodeWorkTask[];
+  /*
+  FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+  per-column counts over the WHOLE responsible set (pinned ∪ executed ∪ planned), computed before
+  the list cap — the counts are the truth even when `tasks` truncates. Optional so a pre-RUFU-1458
+  backend still parses.
+  */
+  columnCounts?: Record<string, number>;
   tasksTruncated: boolean;
   tasksError: boolean;
 }

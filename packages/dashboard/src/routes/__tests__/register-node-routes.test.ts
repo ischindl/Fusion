@@ -157,6 +157,15 @@ vi.mock("../../project-store-resolver.js", () => ({
         ? [
             { id: "T-1", title: "Pinned here", column: "in-progress", status: null, nodeId: "node_a" },
             { id: "T-2", title: "Pinned elsewhere", column: "todo", status: null, nodeId: "node_z" },
+            /*
+            FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+            T-3/T-4 carry NO pin — they are the node's real work via execution/planning attribution
+            (the done-column shape the operator asked for). T-5 is a done card attributed to another
+            node and must never enter this node's view.
+            */
+            { id: "T-3", title: "Executed here", column: "done", status: null, executedNodeId: "node_a" },
+            { id: "T-4", title: "Planned here", column: "done", status: null, plannedNodeId: "node_a" },
+            { id: "T-5", title: "Executed elsewhere", column: "done", status: null, executedNodeId: "node_z" },
           ]
         : [],
     ),
@@ -267,7 +276,7 @@ describe("registerNodeRoutes planning capacity parameter (RUFU-1446)", () => {
     expect(centralCore.updateNode).not.toHaveBeenCalled();
   });
 
-  it("serves the node work view as owned + mapped projects with node-pinned tasks", async () => {
+  it("serves the node work view as owned + mapped projects with pinned, executed and planned tasks", async () => {
     const { app, centralCore } = createCapacityFixture();
 
     const response = await request(app, "GET", "/api/nodes/node_a/work");
@@ -286,10 +295,19 @@ describe("registerNodeRoutes planning capacity parameter (RUFU-1446)", () => {
       ["proj-owned", "owner"],
       ["proj-mapped", "mapped"],
     ]);
-    // Only the task pinned to node_a is listed; T-2 belongs to node_z.
+    /*
+    FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+    the list is pinned ∪ executed ∪ planned — T-3/T-4 join without a pin, T-2 (pinned to node_z)
+    and T-5 (executed on node_z) stay out. The counts run over the whole responsible set, so the
+    DONE count is exact even if the list truncates.
+    */
     expect(response.body.projects[0].tasks).toEqual([
       { id: "T-1", title: "Pinned here", column: "in-progress", status: null },
+      { id: "T-3", title: "Executed here", column: "done", status: null },
+      { id: "T-4", title: "Planned here", column: "done", status: null },
     ]);
+    expect(response.body.projects[0].columnCounts).toEqual({ "in-progress": 1, done: 2 });
+    expect(response.body.projects[0].tasksTruncated).toBe(false);
     expect(centralCore.listProjectNodePathMappingsForNode).toHaveBeenCalledWith("node_a");
   });
 

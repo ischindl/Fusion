@@ -405,7 +405,7 @@ describe("NodeDetailModal planning cap and node work (RUFU-1446)", () => {
     expect(onUpdate).not.toHaveBeenCalled();
   });
 
-  it("renders the node work view with role legs and node-pinned tasks", async () => {
+  it("renders the node work view with role legs, per-column counts and attributed done tasks", async () => {
     mockFetchNodeWork.mockResolvedValue({
       node: { id: "node-1", name: "Node 1", type: "remote", status: "online", maxConcurrent: 2, maxPlanningConcurrency: null },
       projects: [
@@ -415,7 +415,16 @@ describe("NodeDetailModal planning cap and node work (RUFU-1446)", () => {
           path: "/srv/runfusion",
           status: "active",
           role: "mapped",
-          tasks: [{ id: "RUFU-1392", title: "Pinned work", column: "in-progress", status: null }],
+          /*
+          FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+          RUFU-1458-D carries NO pin — it is in the list via execution attribution, and its column
+          feeds the done count the operator asked for.
+          */
+          tasks: [
+            { id: "RUFU-1392", title: "Pinned work", column: "in-progress", status: null },
+            { id: "RUFU-1458-D", title: "Executed done work", column: "done", status: null },
+          ],
+          columnCounts: { "in-progress": 1, done: 1 },
           tasksTruncated: false,
           tasksError: false,
         },
@@ -426,6 +435,7 @@ describe("NodeDetailModal planning cap and node work (RUFU-1446)", () => {
           status: "active",
           role: "owner",
           tasks: [],
+          columnCounts: {},
           tasksTruncated: false,
           tasksError: false,
         },
@@ -437,7 +447,13 @@ describe("NodeDetailModal planning cap and node work (RUFU-1446)", () => {
     expect(screen.getByText("mapped")).toBeInTheDocument();
     expect(screen.getByText("owner")).toBeInTheDocument();
     expect(screen.getByText("Pinned work")).toBeInTheDocument();
-    expect(screen.getByText("No tasks pinned to this node.")).toBeInTheDocument();
+    // The attributed done card renders beside the pinned one.
+    expect(screen.getByText("Executed done work")).toBeInTheDocument();
+    // Per-column counts render, done chip included.
+    expect(screen.getByText("in-progress: 1")).toBeInTheDocument();
+    expect(screen.getByText("done: 1")).toBeInTheDocument();
+    // The empty project still renders its empty line with the post-RUFU-1458 wording.
+    expect(screen.getByText("No tasks for this node.")).toBeInTheDocument();
     expect(mockFetchNodeWork).toHaveBeenCalledWith("node-1");
   });
 

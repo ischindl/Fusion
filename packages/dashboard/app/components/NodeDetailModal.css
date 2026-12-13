@@ -472,3 +472,27 @@ hardcoded hex.
   font-size: calc(var(--space-sm) + var(--space-xs));
   overflow-wrap: anywhere;
 }
+
+/*
+FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+per-column count chips in the Node Work section — the done count is the one the operator asked
+for. Tokens only; the column attribute lets a future status-color mapping attach without markup.
+*/
+.node-detail-modal__work-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.node-detail-modal__work-count {
+  font-size: calc(var(--space-sm) + var(--space-xs));
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 var(--space-xs);
+}
+
+.node-detail-modal__work-count[data-column="done"] {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}

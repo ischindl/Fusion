@@ -299,11 +299,18 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
   declared meaning, and removing a stray is a data decision for the operator, surfaced here by the
   `role` field ("owner" vs "mapped") rather than hidden by the route.
 
-  Tasks are the rows PINNED to this node (`tasks.node_id` or the derived `effective_node_id`) inside
-  each responsible project, capped at 200 per project with an explicit `tasksTruncated` flag — a
-  view that silently truncates is how a board reads as empty. A project whose store cannot be
-  opened reports `tasksError: true` and never fails the whole view: the node's parameters and its
-  other projects are still answerable.
+  Tasks are the rows the node is RESPONSIBLE for: the rows PINNED to it (`tasks.node_id` or the
+  derived `effective_node_id`) UNION the rows this node actually EXECUTED or PLANNED
+  (`tasks.executed_node_id` / `tasks.planned_node_id`, stamped by the engine at its admission seams
+  — RUFU-1458). Pinning alone was the measured defect: 3 of ~1120 RunFusion cards carried a pin and
+  the done column of a node view was structurally empty, because pin is a routing input, not an
+  execution record. The response carries `columnCounts` computed over the WHOLE responsible set
+  (the counts are the truth even when the list truncates) and the list itself capped at
+  NODE_WORK_TASKS_PER_PROJECT_CAP per project with an explicit `tasksTruncated` flag — a view that
+  silently truncates is how a board reads as empty. Attribution is live-only: no backfill exists,
+  so cards delivered before RUFU-1458 carry no attribution and appear only when pinned.
+  A project whose store cannot be opened reports `tasksError: true` and never fails the whole view:
+  the node's parameters and its other projects are still answerable.
   */
   const NODE_WORK_TASKS_PER_PROJECT_CAP = 200;
 
@@ -341,19 +348,34 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
         status: string;
         role: "owner" | "mapped";
         tasks: Array<{ id: string; title: string; column: string; status: string | null }>;
+        columnCounts: Record<string, number>;
         tasksTruncated: boolean;
         tasksError: boolean;
       }> = [];
       for (const project of responsible) {
         let tasks: Array<{ id: string; title: string; column: string; status: string | null }> = [];
+        let columnCounts: Record<string, number> = {};
         let tasksTruncated = false;
         let tasksError = false;
         try {
           const store = await getOrCreateProjectStore(project.id);
           const rows = await store.listTasks({ slim: true, includeArchived: false, derive: false, excludeLog: true });
-          const pinned = rows.filter((task) => task.nodeId === nodeId || task.effectiveNodeId === nodeId);
-          tasksTruncated = pinned.length > NODE_WORK_TASKS_PER_PROJECT_CAP;
-          tasks = pinned.slice(0, NODE_WORK_TASKS_PER_PROJECT_CAP).map((task) => ({
+          /*
+          FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+          responsible = pinned ∪ executed ∪ planned. The counts run over the FULL responsible set
+          before the list cap, so the done number the operator asked for is exact even when the
+          done LIST truncates (done >> 200 on a busy node is the normal shape, not the exception).
+          */
+          const responsibleTasks = rows.filter((task) =>
+            task.nodeId === nodeId
+            || task.effectiveNodeId === nodeId
+            || task.executedNodeId === nodeId
+            || task.plannedNodeId === nodeId);
+          for (const task of responsibleTasks) {
+            columnCounts[task.column] = (columnCounts[task.column] ?? 0) + 1;
+          }
+          tasksTruncated = responsibleTasks.length > NODE_WORK_TASKS_PER_PROJECT_CAP;
+          tasks = responsibleTasks.slice(0, NODE_WORK_TASKS_PER_PROJECT_CAP).map((task) => ({
             id: task.id,
             /* The slim view types `title` as optional; the id is the honest fallback. */
             title: task.title ?? task.id,
@@ -364,7 +386,7 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
           // A project whose store cannot be opened here reports the error flag; the view survives.
           tasksError = true;
         }
-        results.push({ ...project, tasks, tasksTruncated, tasksError });
+        results.push({ ...project, tasks, columnCounts, tasksTruncated, tasksError });
       }
 
       res.json({

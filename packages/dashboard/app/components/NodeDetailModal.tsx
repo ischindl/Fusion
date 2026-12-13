@@ -801,21 +801,39 @@ export function NodeDetailModal({
                   <p className="node-detail-modal__empty">
                     {t("nodes.tasksFailed", "Tasks unavailable for this project.")}
                   </p>
-                ) : project.tasks.length === 0 ? (
-                  <p className="node-detail-modal__empty">
-                    {t("nodes.noPinnedTasks", "No tasks pinned to this node.")}
-                  </p>
                 ) : (
-                  <ul className="node-detail-modal__project-list">
-                    {project.tasks.map((task) => (
-                      <li key={task.id} className="node-detail-modal__project-item">
-                        <span>{task.title}</span>
-                        <code>
-                          {task.id} · {task.column}{task.status ? ` · ${task.status}` : ""}
-                        </code>
-                      </li>
-                    ))}
-                  </ul>
+                  <>
+                    {/*
+                    FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+                    per-column counts over pinned ∪ executed ∪ planned — the DONE count is the one
+                    the operator asked for and it renders even when the truncated list shows none.
+                    */}
+                    {project.columnCounts && Object.keys(project.columnCounts).length > 0 && (
+                      <div className="node-detail-modal__work-counts">
+                        {Object.entries(project.columnCounts).map(([columnName, count]) => (
+                          <span key={columnName} className="node-detail-modal__work-count" data-column={columnName}>
+                            {columnName}: {count}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {project.tasks.length === 0 ? (
+                      <p className="node-detail-modal__empty">
+                        {t("nodes.noPinnedTasks", "No tasks for this node.")}
+                      </p>
+                    ) : (
+                      <ul className="node-detail-modal__project-list">
+                        {project.tasks.map((task) => (
+                          <li key={task.id} className="node-detail-modal__project-item">
+                            <span>{task.title}</span>
+                            <code>
+                              {task.id} · {task.column}{task.status ? ` · ${task.status}` : ""}
+                            </code>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </>
                 )}
                 {project.tasksTruncated && (
                   <p className="node-detail-modal__empty">
