@@ -55,6 +55,52 @@ Dashboard server code uses the core logger only: `import { createLogger } from "
 
 `packages/engine/src/__tests__/log-severity-manifest.ts` and package contract tests pin individual demotions and the no-bare-console rule. This makes an accidental severity reversion a CI failure instead of an operator-visible log flood.
 
+## Bounded shutdown and the shutdown journal
+
+<!--
+FNXC:BoundedShutdown 2026-11-23-07:05 (RUFU-928):
+Documented immediately after the debug-gated section on purpose: the pending-step census used to live
+behind FUSION_DEBUG_SHUTDOWN, which is unreachable for its own subject.
+-->
+
+Unlike everything above, the shutdown census is **not** debug-gated, and that is the point. Three production shutdowns on 2026-11-10 (22 min, >150 s, >90 s) each needed `SIGKILL`, and none could name the step still running, because the only diagnostic that could answer that required `FUSION_DEBUG_SHUTDOWN` — a flag you must set before the hang you are trying to diagnose. A flag gated on the condition that makes the flag necessary is not a diagnostic, so the pending list moved to a durable journal and the flag's remaining use was narrowed to step tracing.
+
+Graceful shutdown runs through one orchestrator (`packages/core/src/process/bounded-shutdown.ts`) in all four launch shapes (`dashboard`, `dashboard-ui-only`, `serve`, `daemon`) under a single global ceiling. When it is reached, the process records what was still pending and exits at the code the caller supplied, rather than waiting for a step that will not finish. Full background: [A hung shutdown must name its own pending step](solutions/reliability/hung-shutdown-must-name-its-pending-step-rufu-928.md).
+
+| Knob | Default | Purpose |
+| --- | --- | --- |
+| `FUSION_SHUTDOWN_BUDGET_MS` | `10000` | The global graceful ceiling. The **one** knob an operator sets. |
+| `FUSION_SHUTDOWN_KILL_GRACE_MS` | `15000` | How long a supervisor waits past that ceiling before `SIGKILL`. |
+
+The per-step bound (`2000 ms`, matching `RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS`) is **derived** from the ceiling, not a third knob: it is `min(2000, budgetMs)` and each step is further clamped to what the ceiling has left, so step and ceiling bounds can never add up past the ceiling. Two numbers that both claim to bound a step are two numbers that can disagree. Values are accepted only as integers between `25` and `600000` ms; `0`, negatives, fractions, non-numeric text, and out-of-range values fall back to the default rather than being clamped, because a clamped typo grants the operator the unbounded shutdown this exists to remove.
+
+`killGraceMs` is derived as `max(configured, budgetMs + 2000)`, so escalation inside the child's own budget is **unrepresentable** rather than merely discouraged — a ceiling that never completes cannot be distinguished from one that was killed before it could record.
+
+### The operator record
+
+```
+<rootDir>/.fusion/logs/shutdown-journal.jsonl
+```
+
+Append-only JSONL, written synchronously **before** the process leaves, so `SIGKILL` can destroy the process but not the record. Phases: `requested`, `step`, `ceiling`, `escalated`. It is byte- and line-capped **from the bytes actually on disk**, not from an assumed initial length, so a restart loop cannot grow it; an unwritable target is counted as a write failure and the teardown continues regardless.
+
+A `ceiling` row separates two questions an operator asks differently:
+
+- **`pendingSteps`** — started, never seen to finish. These are still *running* somewhere.
+- **`abandonedSteps`** — never started, because the ceiling was already spent. Nothing is running for them.
+
+Alongside them: `inFlightStep`, `completedSteps`, the step that tripped the ceiling with its `stepOutcome` (`settled` | `timed-out` | `threw` | `not-started`) and `elapsedMs`, the **handle census** (`handleCount`, `sessions`, `auditSinkQueueDepth`), and `heapUsedBytes`/`heapLimitBytes` — the pair that distinguishes a hang from an OOM stall, which is the first question a post-mortem asks. A step that throws records its error **class** (`errorName`) and never its message, because the message is the thing that can carry a connection string.
+
+Census probes must be **synchronous counters**. `CentralCore.getLiveRunningAgentCounts()` is `async` and DB-backed, so it is unreachable on this path by construction; a probe that throws or returns a non-number becomes `null`, never a propagated error and never a `NaN` field.
+
+### The run-audit companion row
+
+`runtime:shutdown-ceiling-engaged` mirrors the ceiling as best-effort telemetry, deliberately **outside** the curated delivery-pipeline catalogue. It carries counts only — never step labels, heap figures, or paths — because free-text metadata has no cap while the journal is byte-capped. The journal stays authoritative: run-audit is buffered below its seam (RUFU-453), so an accepted row may never reach disk in a process that is exiting.
+
+### Supervisor escalation
+
+Both supervisors escalate `SIGTERM` to `SIGKILL` on the resolved grace and record their decision in the same journal with the **pid they killed** and the **cause**, not with the child's exit status — a process reaped after `SIGKILL` has no status that says why. The `fn dashboard` in-process supervisor records its escalation even when the child never wrote a `ceiling` row, because that absence is the interesting case. `scripts/docker-entrypoint.sh` reads the child's journal tail before escalating and names it in its own line, so the evidence survives the kill. See [Docker deployment](docker.md).
+
 ## Severity markers on stderr (`FUSION_LOG_SEVERITY_MARKERS`)
 
 <!--

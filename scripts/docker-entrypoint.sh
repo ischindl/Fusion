@@ -135,10 +135,45 @@ export FUSION_RESTART_SUPERVISED FUSION_SUPERVISOR_PID
 child_pid=""
 shutting_down=0
 
+# FNXC:BoundedShutdown 2026-12-13-03:25 (RUFU-928):
+# The container is the second authoritative ceiling. `docker stop` used to rely on the container
+# timeout because the inner wait loop re-waited forever: a dashboard whose teardown never settles
+# (measured 22 min, >150 s, >90 s on 2026-11-10) stayed alive until Docker SIGKILLed the container
+# at its timeout, with no record of what held it. Now every forwarded stop signal arms one background
+# watcher that escalates the child to SIGKILL after the kill grace, printing the last step the child
+# recorded in its shutdown journal. The grace is FUSION_SHUTDOWN_KILL_GRACE_MS (default 15 s), the
+# same knob the JS supervisors read, and it is strictly greater than the child's own budget by the
+# budget module's construction.
+journal_path="$PWD/.fusion/logs/shutdown-journal.jsonl"
+escalation_armed_pid=""
+
+escalate_child() {
+  # One watcher per child: a second signal during the grace forwards again but never re-arms.
+  [ "$escalation_armed_pid" = "$1" ] && return 0
+  escalation_armed_pid="$1"
+  grace_ms="${FUSION_SHUTDOWN_KILL_GRACE_MS:-15000}"
+  # A non-numeric or empty knob falls back to the default; the child budget module applies the same
+  # rule to the same variable, so both authorities agree on what a typo means.
+  case "$grace_ms" in
+    ''|*[!0-9]*) grace_ms=15000 ;;
+  esac
+  grace_s=$(( (grace_ms + 999) / 1000 ))
+  (
+    sleep "$grace_s" 2>/dev/null || true
+    if kill -0 "$1" 2>/dev/null; then
+      echo "fusion: child $1 did not exit within ${grace_ms}ms of the stop signal; escalating to SIGKILL" >&2
+      last_row="$(tail -n 1 "$journal_path" 2>/dev/null || true)"
+      [ -n "$last_row" ] && echo "fusion: last recorded shutdown step: $last_row (journal: $journal_path)" >&2
+      kill -9 "$1" 2>/dev/null || true
+    fi
+  ) &
+}
+
 forward_signal() {
   shutting_down=1
   if [ -n "$child_pid" ]; then
     kill -"$1" "$child_pid" 2>/dev/null || true
+    escalate_child "$child_pid"
   fi
 }
 

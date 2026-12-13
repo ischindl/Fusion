@@ -41,6 +41,13 @@ import {
   stopCloudLinkPresence,
 } from "@fusion/engine";
 import { setHostTaskStore, clearHostTaskStores } from "../extension.js";
+import {
+  wireShutdownCeiling,
+  shutdownCensusProbes,
+  describeActiveHandleCensus,
+  type ShutdownCeilingWiring,
+} from "../lib/shutdown-ceiling.js";
+import type { ShutdownCeilingReason } from "@fusion/core";
 import { resolveServeDaemonToken } from "./serve-daemon-token.js";
 import {
   DefaultPackageManager,
@@ -1478,24 +1485,65 @@ export async function runServe(
   */
   const SIGNAL_EXIT_CODES: Record<string, number> = { SIGINT: 130, SIGTERM: 143 };
 
+  /*
+   * FNXC:BoundedShutdown 2026-11-23-11:05 (RUFU-928):
+   * Serve is the launch shape whose own comment admitted it had no bound at all - the RUFU-322 note below
+   * moved the wait off a hang by pushing it inside `HybridExecutor.shutdown()`, which bounded ONE step and
+   * left the sequence behind it unbounded: `engineManager.stopAll()`, the mesh writes, `centralCore.close()`,
+   * `server.close()`, and the backend release were each a bare await with no ceiling over the sum. This is
+   * the shape that makes "a SIGTERM to a loaded `fn serve` ends within the configured budget" a claim with
+   * no owner, and serve shares the embedded cluster with `fn dashboard`, so a wedged serve postmaster stop
+   * is every other board's problem too.
+   *
+   * One orchestrator now owns this process's teardown. What is preserved verbatim: the signal exit-code
+   * contract (128+signal, so a memory-pressure SIGTERM still reads as a failure to `Restart=on-failure`),
+   * the once-only backend release (`shutdownCentralBackendOnce` keeps the shared promise, so neither a
+   * repeated signal nor the ceiling can double-signal the postmaster), and the order - engines and executor
+   * before the shared backend, backend last. The console output a human watching Ctrl+C expects is kept at
+   * the same points, including the handle census, now via the shared helper.
+   */
+  let serveCeiling: ShutdownCeilingWiring | undefined;
+
   const shutdown = async (signal?: NodeJS.Signals) => {
+    const reason: ShutdownCeilingReason = signal === "SIGINT" ? "sigint" : signal ? "sigterm" : "programmatic";
+    const exitCodeForSignal = () => (signal ? (SIGNAL_EXIT_CODES[signal] ?? 128) : 0);
+    serveCeiling = wireShutdownCeiling({
+      launchShape: "serve",
+      rootDir: cwd,
+      // console.error, not the log sink: serve is a headless foreground/server process and its operator
+      // reads stdout/stderr, and by ceiling time nothing else is guaranteed to still be flushed.
+      writeOperatorLine: (line) => { console.error(line); },
+      auditHost: centralBootResult.taskStore,
+      // Which backend this process stands on: the field that distinguishes a ceiling reached while
+      // waiting on the shared embedded cluster from one reached on an external database.
+      backendMode: centralBootResult.backend.mode,
+      // Synchronous in-memory counts only: the ceiling path must never await its own diagnosis, and
+      // `getAllEngines()` is a `Map` read while the DB-backed agent-count call is not.
+      probes: shutdownCensusProbes({ sessions: () => engineManager.getAllEngines().size }),
+      exitCode: exitCodeForSignal,
+      plan: [
+        "engine-claim-release",
+        "hybridExecutor.shutdown",
+        "engineManager.stopAll",
+        "peerExchangeService.stop",
+        "mesh.setNodeOffline",
+        "mesh.stopDiscovery",
+        "closeCentralCore",
+        "stopCloudLinkPresence",
+        "server.close",
+        "stopDiagnosticInterval",
+        "clearHostTaskStores",
+        "backend.shutdown",
+      ],
+      reason,
+      stepTrace: (line) => { console.log(`[serve] ${line}`); },
+    });
+    const step = (label: string, fn: () => Promise<void> | void): Promise<unknown> =>
+      serveCeiling!.orchestrator.runStep(label, fn);
+
     // Log active handles at shutdown for diagnostics
-    const handleTypes: Record<string, number> = {};
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const handles = (process as any)._getActiveHandles?.() ?? [];
-      for (const handle of handles) {
-        const type = handle.constructor?.name ?? "unknown";
-        handleTypes[type] = (handleTypes[type] ?? 0) + 1;
-      }
-      const handleSummary = Object.entries(handleTypes)
-        .sort((a, b) => b[1] - a[1])
-        .map(([type, count]) => `${type}:${count}`)
-        .join(", ");
-      console.log(`[serve] active handles at shutdown: ${handleSummary}`);
-    } catch {
-      // Ignore errors getting handle types
-    }
+    const handleCensus = describeActiveHandleCensus();
+    if (handleCensus) console.log(`[serve] active handles at shutdown: ${handleCensus}`);
 
     /*
     FNXC:DatabaseEngineClaim 2026-11-26-17:02 (RUFU-1220):
@@ -1513,10 +1561,20 @@ export async function runServe(
 
     Ordering is the assertion, not the call: a failed release stays a warning (best-effort, idempotent) so it
     can never abort the rest of shutdown, and the lease TTL stays the backstop it already is.
+
+    FNXC:BoundedShutdown 2026-12-13-02:33 (RUFU-928):
+    The release runs INSIDE the orchestrator's first step, not as a bare await in front of it. The ceiling
+    is only evaluated inside `runStep`/`finish`, so a bare await ahead of the first step is itself an
+    unbounded await - the exact defect class this card removes - and a hung lease write would hang the
+    process before any budget could be spent. Inside the step it keeps its position (first) and gains its
+    own budget, and a release that never settles is named in the ceiling's pending list instead of
+    silencing the whole teardown.
     */
-    await engineClaimGuard?.release().catch((error: unknown) => {
-      console.warn(`[serve] database engine claim release failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    await step("engine-claim-release", () =>
+      engineClaimGuard?.release().catch((error: unknown) => {
+        console.warn(`[serve] database engine claim release failed: ${error instanceof Error ? error.message : String(error)}`);
+      }),
+    );
 
     /*
     FNXC:HybridExecutorBoot 2026-09-26-02:26:
@@ -1524,78 +1582,105 @@ export async function runServe(
     bound on waiting for an in-flight project boot lives inside `HybridExecutor.shutdown()`
     (`shutdownInitWaitTimeoutMs`, default 5s). It rejects rather than report a clean stop when a boot
     is still running; that is a warning here, never a hang.
+
+    FNXC:BoundedShutdown 2026-11-23-11:05 (RUFU-928): that note is now half-history - serve DOES have a
+    step wrapper, so the executor's internal bound is the inner of two bounds rather than the only one. The
+    sentence is kept because it documents why `HybridExecutor.shutdown()` rejects instead of hanging, which
+    is still the behavior this step sees.
     */
-    if (hybridExecutor) await hybridExecutor.shutdown().catch((error) => {
-      console.warn(`[serve] Hybrid executor shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    if (hybridExecutor) await step("hybridExecutor.shutdown", () =>
+      hybridExecutor!.shutdown().catch((error) => {
+        console.warn(`[serve] Hybrid executor shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+      }),
+    );
 
     // Stop all project engines uniformly
-    await engineManager.stopAll().catch((error) => {
-      console.warn(`[serve] Engine shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
+    await step("engineManager.stopAll", () =>
+      engineManager.stopAll().catch((error) => {
+        console.warn(`[serve] Engine shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+      }),
+    );
 
     // Stop peer exchange service
     if (peerExchangeService) {
-      try {
-        await peerExchangeService.stop();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn(`[serve] Failed to stop peer exchange service: ${message}`);
-      }
+      await step("peerExchangeService.stop", async () => {
+        try {
+          await peerExchangeService!.stop();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[serve] Failed to stop peer exchange service: ${message}`);
+        }
+      });
     }
 
     if (centralCore && localNodeId) {
-      try {
-        await centralCore.updateNode(localNodeId, { status: "offline" });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn(`[serve] Failed to set local node offline: ${message}`);
-      }
+      await step("mesh.setNodeOffline", async () => {
+        try {
+          await centralCore!.updateNode(localNodeId, { status: "offline" });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[serve] Failed to set local node offline: ${message}`);
+        }
+      });
     }
 
     if (centralCore) {
-      // Stop mDNS discovery
-      try {
-        centralCore.stopDiscovery();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn(`[serve] Failed to stop mDNS discovery: ${message}`);
-      }
-
-      await centralCore.close().catch(() => {
-        // best-effort
+      await step("mesh.stopDiscovery", () => {
+        // Stop mDNS discovery
+        try {
+          centralCore!.stopDiscovery();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[serve] Failed to stop mDNS discovery: ${message}`);
+        }
       });
-      centralCore = null;
+
+      await step("closeCentralCore", async () => {
+        await centralCore!.close().catch(() => {
+          // best-effort
+        });
+        centralCore = null;
+      });
     }
 
-    try {
-      await stopCloudLinkPresence();
-    } catch {
-      // best-effort
-    }
+    await step("stopCloudLinkPresence", async () => {
+      try {
+        await stopCloudLinkPresence();
+      } catch {
+        // best-effort
+      }
+    });
 
-    try {
-      server.close();
-    } catch {
-      // best-effort
-    }
+    await step("server.close", () => {
+      try {
+        server.close();
+      } catch {
+        // best-effort
+      }
+    });
 
-    try {
-      stopDiagnosticInterval();
-    } catch (error) {
-      console.warn(`[serve] Diagnostic teardown failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    await step("stopDiagnosticInterval", () => {
+      try {
+        stopDiagnosticInterval();
+      } catch (error) {
+        console.warn(`[serve] Diagnostic teardown failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
     /*
      * FNXC:PostgresServeLifecycle 2026-07-14-18:08:
      * The serve bootstrap owns the TaskStore pool and any embedded PostgreSQL
      * process because its runtime receives that store externally. Release the
      * complete boot result after every engine and CentralCore user has stopped.
      */
-    clearHostTaskStores();
-    await shutdownCentralBackendOnce().catch((error) => {
-      console.warn(`[serve] PostgreSQL shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
-    });
-    process.exit(signal ? (SIGNAL_EXIT_CODES[signal] ?? 128) : 0);
+    await step("clearHostTaskStores", () => { clearHostTaskStores(); });
+    await step("backend.shutdown", () =>
+      shutdownCentralBackendOnce().catch((error) => {
+        console.warn(`[serve] PostgreSQL shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
+      }),
+    );
+    // The ceiling's exit replaces the bare one: same code, reached through the same lazily-read
+    // `exitCodeForSignal`, and on a clean teardown `finish` just exits exactly as this did.
+    await serveCeiling.orchestrator.finish(reason);
   };
 
   /* FNXC:PostgresServeLifecycle 2026-07-14-19:10: Every shutdown request observes the same promise so repeated signals cannot duplicate pool/postmaster teardown and asynchronous failures are never left as unhandled rejections. */

@@ -2005,53 +2005,179 @@ describe("embedded-lifecycle: platform-aware max_connections default (issue #241
   });
 });
 
-describe("embedded-lifecycle: signal re-raise (P1 #23)", () => {
-  it("boundShutdown re-raises real signals via process.kill (unit, no process)", async () => {
-    // Verify the signal re-raise logic without a real cluster: construct a
-    // lifecycle, install the hook, then invoke the handler path directly with
-    // a stubbed stop. We assert that process.kill is called with the signal.
-    // This is the core of the P1 #23 fix: without re-raising, the process
-    // hangs after stop().
-    const lifecycle = new EmbeddedPostgresLifecycle({
+/*
+FNXC:BoundedShutdown 2026-12-13-03:10 (RUFU-928):
+The signal re-raise tests, extended for the bounded wait. The P1 #23 shape is necessary but was not
+sufficient: re-raising only ran AFTER `await this.stop()` resolved, so an unresolvable stop (the
+measured production hang: 22 minutes to reach stop(), two controlled SIGTERMs at 150 s and 90 s that
+both needed SIGKILL) kept the process alive forever with the listener suppressing default signal death.
+The bound re-raises regardless of how the wait ended. Small real budgets (50-100 ms), real timers, no
+appeasement: a budget that cannot be met is a real failure.
+*/
+describe("embedded-lifecycle: signal re-raise (P1 #23, bounded by RUFU-928)", () => {
+  function makeLifecycle(): EmbeddedPostgresLifecycle {
+    return new EmbeddedPostgresLifecycle({
       dataDir: "/tmp/unused",
       database: "fusion",
       port: 55432,
       user: "postgres",
       password: "password",
     });
+  }
+
+  function getBoundShutdown(lifecycle: EmbeddedPostgresLifecycle) {
+    return (
+      lifecycle as unknown as {
+        boundShutdown: (signal: NodeJS.Signals | "beforeExit") => Promise<void>;
+      }
+    ).boundShutdown.bind(lifecycle);
+  }
+
+  /** Records process.kill/process.exit without killing the test runner. */
+  function withStubbedKillAndExit<T>(run: (killCalls: string[]) => Promise<T>): Promise<T> {
+    const killCalls: string[] = [];
+    const realKill = process.kill;
+    const realExit = process.exit;
+    (process as unknown as { kill: (pid: number, sig?: string | number) => void }).kill = (
+      pid: number,
+      sig?: string | number,
+    ) => {
+      if (pid === process.pid && sig) killCalls.push(String(sig));
+      // Don't actually kill — just record.
+    };
+    (process as unknown as { exit: (code?: number) => void }).exit = () => {
+      // no-op for test
+    };
+    return run(killCalls).finally(() => {
+      (process as unknown as { kill: typeof realKill }).kill = realKill;
+      (process as unknown as { exit: typeof realExit }).exit = realExit;
+    });
+  }
+
+  it("boundShutdown re-raises real signals via process.kill (unit, no process)", async () => {
+    // Verify the signal re-raise logic without a real cluster: construct a
+    // lifecycle, install the hook, then invoke the handler path directly with
+    // a stubbed stop. We assert that process.kill is called with the signal.
+    // This is the core of the P1 #23 fix: without re-raising, the process
+    // hangs after stop().
+    const lifecycle = makeLifecycle();
     // Stub the internal pg + running state so stop() is a no-op (we never
     // started a real cluster). The boundShutdown handler checks this.running.
     // We set it true to exercise the stop path, then stub stop to flip it.
     (lifecycle as unknown as { running: boolean }).running = true;
-    const killCalls: string[] = [];
-    const realKill = process.kill;
-    const realExit = process.exit;
-    try {
-      (process as unknown as { kill: (pid: number, sig?: string | number) => void }).kill = (
-        pid: number,
-        sig?: string | number,
-      ) => {
-        if (pid === process.pid && sig) {
-          killCalls.push(String(sig));
-        }
-        // Don't actually kill — just record.
-      };
-      (process as unknown as { exit: (code?: number) => void }).exit = () => {
-        // no-op for test
-      };
-
-      // Access the private boundShutdown handler.
-      const boundShutdown = (
-        lifecycle as unknown as {
-          boundShutdown: (signal: NodeJS.Signals | "beforeExit") => Promise<void>;
-        }
-      ).boundShutdown.bind(lifecycle);
-
-      await boundShutdown("SIGTERM");
+    let stopCalls = 0;
+    (lifecycle as unknown as { stop: () => Promise<void> }).stop = async () => {
+      stopCalls += 1;
+    };
+    await withStubbedKillAndExit(async (killCalls) => {
+      await getBoundShutdown(lifecycle)("SIGTERM");
       expect(killCalls).toContain("SIGTERM");
+      // The bound must not add a second stop path: exactly one stop per signal.
+      expect(stopCalls).toBe(1);
+    });
+  });
+
+  it("a stop() that never settles still re-raises the signal within the budget (RUFU-928)", async () => {
+    // The exact production hang shape: a stop that never answers must not keep the process alive.
+    // With the wait bounded, the handler resolves within budget + slack and re-raises anyway.
+    const lifecycle = makeLifecycle();
+    (lifecycle as unknown as { running: boolean }).running = true;
+    let stopCalls = 0;
+    (lifecycle as unknown as { stop: () => Promise<void> }).stop = () => {
+      stopCalls += 1;
+      return new Promise<void>(() => {
+        /* never settles — the unresolvable stop */
+      });
+    };
+    const prevBudget = process.env.FUSION_SHUTDOWN_BUDGET_MS;
+    process.env.FUSION_SHUTDOWN_BUDGET_MS = "50";
+    try {
+      await withStubbedKillAndExit(async (killCalls) => {
+        const t0 = Date.now();
+        await getBoundShutdown(lifecycle)("SIGTERM");
+        const elapsed = Date.now() - t0;
+        expect(killCalls).toContain("SIGTERM");
+        expect(stopCalls).toBe(1);
+        // Real timers, real elapsed time: the budget is 50 ms; 2 s of slack absorbs runner noise
+        // without hiding a regression to the old unbounded wait.
+        expect(elapsed).toBeLessThan(2000);
+      });
     } finally {
-      (process as unknown as { kill: typeof realKill }).kill = realKill;
-      (process as unknown as { exit: typeof realExit }).exit = realExit;
+      if (prevBudget === undefined) delete process.env.FUSION_SHUTDOWN_BUDGET_MS;
+      else process.env.FUSION_SHUTDOWN_BUDGET_MS = prevBudget;
+    }
+  });
+
+  it("a stop() that resolves still re-raises the signal (P1 #23 preserved under the bound)", async () => {
+    const lifecycle = makeLifecycle();
+    (lifecycle as unknown as { running: boolean }).running = true;
+    let stopCalls = 0;
+    (lifecycle as unknown as { stop: () => Promise<void> }).stop = async () => {
+      stopCalls += 1;
+      await new Promise<void>((r) => setTimeout(r, 5));
+    };
+    await withStubbedKillAndExit(async (killCalls) => {
+      await getBoundShutdown(lifecycle)("SIGTERM");
+      expect(killCalls).toContain("SIGTERM");
+      expect(stopCalls).toBe(1);
+    });
+  });
+
+  it("a process that does not own the postmaster stops nothing (RUFU-929 guard preserved)", async () => {
+    // The ownsProcess guard is the first stop decision: a joined process must not signal a cluster
+    // it did not start, and the bound must not change that — it bounds the WAIT, not the decision.
+    const lifecycle = makeLifecycle();
+    (lifecycle as unknown as { running: boolean }).running = true;
+    (lifecycle as unknown as { ownsProcess: boolean }).ownsProcess = false;
+    let stopCalls = 0;
+    (lifecycle as unknown as { stop: () => Promise<void> }).stop = async () => {
+      stopCalls += 1;
+    };
+    await withStubbedKillAndExit(async (killCalls) => {
+      await getBoundShutdown(lifecycle)("SIGTERM");
+      expect(stopCalls).toBe(0);
+      // The guard returns before the re-raise arm too: the original signal stays the
+      // application's business, exactly as before the bound.
+      expect(killCalls).toEqual([]);
+    });
+  });
+
+  it("beforeExit does not re-raise but still stops (no default-kill behavior)", async () => {
+    const lifecycle = makeLifecycle();
+    (lifecycle as unknown as { running: boolean }).running = true;
+    let stopCalls = 0;
+    (lifecycle as unknown as { stop: () => Promise<void> }).stop = async () => {
+      stopCalls += 1;
+    };
+    await withStubbedKillAndExit(async (killCalls) => {
+      await getBoundShutdown(lifecycle)("beforeExit");
+      expect(stopCalls).toBe(1);
+      expect(killCalls).toEqual([]);
+    });
+  });
+
+  it("the budget bounds the wait but the stop decision itself is unchanged (single stop path)", async () => {
+    // RUFU-929 landed decideClusterStopAction inside stop(); this card only bounds the WAIT on it.
+    // A stuck stop is abandoned, never retried, and never routed through a second stop path.
+    const lifecycle = makeLifecycle();
+    (lifecycle as unknown as { running: boolean }).running = true;
+    let stopCalls = 0;
+    (lifecycle as unknown as { stop: () => Promise<void> }).stop = () => {
+      stopCalls += 1;
+      return new Promise<void>(() => {});
+    };
+    const prevBudget = process.env.FUSION_SHUTDOWN_BUDGET_MS;
+    process.env.FUSION_SHUTDOWN_BUDGET_MS = "50";
+    try {
+      await withStubbedKillAndExit(async () => {
+        await getBoundShutdown(lifecycle)("SIGTERM");
+        // Give any hypothetical late re-issue a chance to surface; none must come.
+        await new Promise<void>((r) => setTimeout(r, 20));
+        expect(stopCalls).toBe(1);
+      });
+    } finally {
+      if (prevBudget === undefined) delete process.env.FUSION_SHUTDOWN_BUDGET_MS;
+      else process.env.FUSION_SHUTDOWN_BUDGET_MS = prevBudget;
     }
   });
 });

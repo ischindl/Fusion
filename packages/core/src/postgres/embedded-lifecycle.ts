@@ -70,6 +70,12 @@ import { createServer, type Server } from "node:net";
 import { dirname, join, basename, sep, resolve } from "node:path";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createLogger } from "../process/logger.js";
+/*
+FNXC:BoundedShutdown 2026-12-13-02:55 (RUFU-928):
+The shutdown budget knobs and the shared bounded-wait primitive. shutdown-budget.ts is dependency-free
+(no postgres, no task-store), so this import cannot create a cycle with the embedded lifecycle.
+*/
+import { boundedSettle, resolveShutdownBudget } from "../process/shutdown-budget.js";
 import { redactConnectionString } from "./credential-redact.js";
 import type { ResolvedBackend } from "./backend-resolver.js";
 /*
@@ -3085,14 +3091,36 @@ export class EmbeddedPostgresLifecycle {
     this.options.onLog(
       `embedded postgres: received ${signal}, stopping embedded cluster`,
     );
-    try {
-      await this.stop();
-    } catch (err) {
+    /*
+    FNXC:BoundedShutdown 2026-12-13-02:55 (RUFU-928):
+    The wait on stop() is now bounded by the shutdown budget. This handler is the exact shape that
+    kept the measured production hangs alive: registering process.once(signal, ...) SUPPRESSES Node's
+    default signal death, and the re-raise below only ran AFTER `await this.stop()` resolved - so an
+    unresolvable stop (a stop decision waiting on a census that never answers, a lease release that
+    never returns) meant the cluster may have been stopped but Node never exited, forever. Bounding
+    the wait and re-raising regardless of the outcome removes that dependency on voluntary settling.
+
+    The accepted trade-off is deliberate and owned by RUFU-929: exiting at the ceiling can leave a
+    postmaster running, which is preferred over a dying process issuing a stop that a live client is
+    still connected to. stop() still runs the FULL stop decision (decideClusterStopAction) - this bound
+    only stops WAITING for it. Reclamation of an orphaned cluster is RUFU-929's surface and is not
+    reopened here.
+    */
+    const { budgetMs } = resolveShutdownBudget();
+    const stopSettled = await boundedSettle(
+      budgetMs,
+      this.stop().catch((err: unknown) => {
+        this.options.onError(
+          `embedded postgres: error during signal shutdown: ${String(err)}`,
+        );
+      }),
+    );
+    if (!stopSettled.settled) {
       this.options.onError(
-        `embedded postgres: error during signal shutdown: ${String(err)}`,
+        `embedded postgres: signal shutdown did not settle within ${budgetMs}ms; exiting without it (the cluster stop decision may be unfinished - see the shutdown journal)`,
       );
     }
-    // Re-raise real signals so the process exits instead of hanging.
+    // Re-raise real signals so the process exits instead of hanging - regardless of how the stop wait ended.
     if (signal !== "beforeExit") {
       const signo = signalNumber(signal);
       try {

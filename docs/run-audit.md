@@ -1914,7 +1914,6 @@ payload is spread unchanged and two new keys ride beside it: `snapshotStale: tru
 (the snapshot's age in ms, `null` when the age is not finite). A monitor that only reads the pre-existing
 fields sees exactly what it saw before; the staleness facts never replace them.
 
-||||||| d7fa8058c3
 ## The agent-text charset warning the plan lane saves instead of refusing (RUFU-886)
 
 RUFU-307 added an explicitly enumerated agent-text allowlist (printable ASCII, CR/LF, and the Slovak diacritics) and wired refusal-or-warn at every agent-tool surface that writes operator-visible prose. Every refusing surface answers with a tool result naming the offending code points as `U+XXXX` and persists nothing. The single exception is the PROMPT.md write lane (`fn_task_prompt_write`), and the exception is a lifecycle decision, not softness: the plan's `## Original Description` block is copied verbatim from the stored card description, so a guard that refused there would make any card carrying disallowed code points un-plannable forever - the planner cannot rewrite text the plan contract requires it to preserve, the write fails every attempt, and the card dead-locks. The locked contract is therefore save-with-warning: the content persists, the tool response appends a `WARNING:` sentence naming every offending code point, and `task:agent-text-charset-warned` makes the retained text queryable instead of silent.
@@ -2765,6 +2764,55 @@ WHERE mutation_type = 'postgres:cluster-stop-declined'
 GROUP BY 1, 2, 3
 ORDER BY 4 DESC;
 ```
+
+### Graceful-shutdown ceiling (RUFU-928)
+
+`runtime:shutdown-ceiling-engaged` records one engaged graceful-shutdown ceiling: the global budget
+expired, so the process recorded what was still outstanding and exited rather than waiting for a step that
+would not finish. Three production shutdowns on 2026-11-10 (22 min, \>150 s, \>90 s) each needed `SIGKILL`
+and none could name the step still running, because the one diagnostic that could answer that — the
+pending-step census — was reachable only through `FUSION_DEBUG_SHUTDOWN`, a flag that must be set **before**
+the hang it would diagnose. On a hang that is never, so the evidence did not exist. The ceiling is now
+unconditional and this row is its countable mirror. Operator-facing detail: [Bounded shutdown and the
+shutdown journal](diagnostics.md#bounded-shutdown-and-the-shutdown-journal).
+
+**The journal is the record; this row is the telemetry.** The authoritative artifact is
+`<rootDir>/.fusion/logs/shutdown-journal.jsonl`, written synchronously immediately before the process
+leaves, so `SIGKILL` can destroy the process but not the record. This row is best-effort for two
+load-bearing reasons. RUFU-453 buffers an accepted emit below the seam in a 25 ms coalescing window, so a
+row accepted by a process that is already exiting may never reach disk — which is exactly why it cannot be
+the record. And the ceiling path is synchronous by contract, so an emit able to delay it would be a ceiling
+the hung step can outrun. Anything that must survive the kill reads the journal, never this row.
+
+Metadata is `launchShape` (`dashboard` / `dashboard-ui-only` / `serve` / `daemon`), `backendMode`
+(`embedded` / `external`), `budgetMs`, `stepBudgetMs`, `elapsedMs`, `reason` (`sigterm` / `sigint` /
+`restart` / `second-signal` / `supervisor-escalation` / `programmatic` — the last when a caller asked for
+shutdown with no signal at all, which `serve` and `daemon` both do on some paths), `ceilingSource`
+(`default` / `env`), `escalated`
+(boolean), and the counts and measurements `pendingStepCount`, `abandonedStepCount`, `completedStepCount`,
+`handleCount`, `sessions`, `auditSinkQueueDepth`, `heapUsedBytes`, `heapLimitBytes`.
+
+It carries fixed enums, booleans, counts and numeric measurements and deliberately not the step **labels**
+or the step-name **lists** the journal does carry. Run-audit metadata has no byte cap, so a metadata field
+holding a list of names is the one unbounded field in a record whose entire purpose is that it is written
+when the process can no longer afford unbounded work; the names live in the byte-capped file that is also
+the durable one. The two heap figures are the opposite case: fixed-width numbers that let one query across
+every host answer "was this ceiling engaged by a process already near its heap ceiling?" without reading a
+per-host file, and `backendMode` is what separates the embedded-cluster outage class from an external-
+database stall.
+`ceilingSource` distinguishes a default that was simply never widened from a default an operator tried to
+override with a value the parser refused — a `0` or `1.5` falls back rather than clamping, and a fallback
+with a typo in it must not read as a deliberate 10 s choice. `elapsedMs` is measured against the ceiling so
+a row can be checked against the bound it claims to have honoured.
+
+`pendingStepCount` and `abandonedStepCount` are counted separately because they are different questions:
+pending means started-and-never-finished, so something is still *running*; abandoned means never started,
+so nothing is. Merged, they answer neither.
+
+Like `runtime:heap-ceiling`, this event is deliberately absent from the curated delivery-pipeline
+catalogue — a process reaching the end of its own life is a process-lifecycle fact, not a delivery-pipeline
+step — and is declared in `@fusion/core`'s `RunAuditMutationType`, reached through the FN-9177 bounded seam
+so an absent, throwing, rejecting, or hanging sink cannot alter the exit it is reporting.
 
 ### The task list read that was not bound to a project (RUFU-871 slice 2, staged)
 

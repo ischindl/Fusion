@@ -55,6 +55,16 @@ import {
   */
   emitBoundedRunAudit,
   /*
+  FNXC:BoundedShutdown 2026-12-13-03:20 (RUFU-928):
+  The supervisor is the AUTHORITATIVE ceiling: an in-process timer cannot fire on a starved event loop, so
+  the SIGTERM-to-SIGKILL escalation and the journal read that names the last recorded step live HERE, in the
+  surviving parent, not in the child being killed. The budget pair resolves from the same knobs the child
+  reads, so child ceiling and supervisor grace can never disagree.
+  */
+  resolveShutdownBudget,
+  createShutdownJournal,
+  readShutdownJournalTail,
+  /*
   FNXC:VitestKillScopeAttribution 2026-12-04-01:07 (RUFU-1136):
   The TUI performs vitest kills but owns no store, so the host that opened the store records the
   degraded-attribution row on its behalf — the same shape as `onResolveWorktreesDir` above. The seam
@@ -163,6 +173,13 @@ import {
   installEnginePlatformTargetResolver,
 } from "@fusion/engine";
 import { setHostTaskStore, clearHostTaskStores } from "../extension.js";
+import {
+  wireShutdownCeiling,
+  shutdownCensusProbes,
+  describeActiveHandleCensus,
+  type ShutdownCeilingWiring,
+} from "../lib/shutdown-ceiling.js";
+import type { ShutdownCeilingReason } from "@fusion/core";
 import { DefaultPackageManager, SettingsManager, discoverAndLoadExtensions, createExtensionRuntime } from "@earendil-works/pi-coding-agent";
 import {
   getMergeStrategy,
@@ -1665,67 +1682,106 @@ let dashboardListener: import("node:http").Server | null = null;
    * FNXC:DashboardShutdown 2026-06-27-10:32:
    * Pressing `q`/Ctrl+C in the TUI routes through SIGINT so the graceful shutdown
    * runs (kills dev-server process groups, engines, mesh, central-core). That
-   * shutdown awaits several teardown steps with no timeout, so a single hung step
-   * (a dev-server child that won't die, an in-flight engine merge, a stuck
-   * central-core close) left `process.exit(0)` unreachable: the process never
-   * exited, and because the alt-screen was already restored the still-alive
-   * dashboard kept writing output onto the user's shell ("the TUI keeps rendering
-   * what happened"). The `shutdownInProgress` guard also swallowed repeat signals,
-   * so mashing `q` could not escape.
+   * shutdown awaits several teardown steps, so a single hung step (a dev-server
+   * child that won't die, an in-flight engine merge, a stuck central-core close)
+   * can keep `process.exit(0)` unreachable. The `shutdownInProgress` guard also
+   * swallowed repeat signals, so mashing `q` could not escape.
    *
-   * Guarantee exit two ways: (1) arm a hard-exit watchdog the moment shutdown
-   * begins so any hung teardown step still force-exits within the grace window,
-   * and (2) let a second signal force an immediate exit. The watchdog is unref'd
-   * so it never itself keeps the process alive.
+   * Guarantee exit two ways: (1) every teardown step runs under the shared bounded
+   * shutdown ceiling (see the FNXC:BoundedShutdown note below), which force-exits
+   * within the budget when a step refuses to finish, and (2) a second signal forces
+   * an immediate exit.
    *
-   * Instrumentation: each teardown step runs through timeShutdownStep, which
-   * records the in-flight step name in `currentShutdownStep`. A hang leaves that
-   * step's name set (its await never resolves), so the watchdog names the exact
-   * culprit on stderr before force-exiting — pinpointing the stall without a
-   * repro. Per-step timings are written to stderr when FUSION_DEBUG_SHUTDOWN is
-   * set; otherwise only steps slower than SHUTDOWN_STEP_SLOW_MS are surfaced.
+   * Instrumentation: each teardown step runs through timeShutdownStep, which bounds
+   * the step, makes it idempotent per label, and records the in-flight step name so
+   * a hang names the exact culprit in the durable journal and on stderr - pinpointing
+   * the stall without a repro. Per-step timings are written to stderr when
+   * FUSION_DEBUG_SHUTDOWN is set.
    * stderr is used (not logSink) so the lines are visible on the restored shell
    * after the TUI has been torn down.
    */
-  const SHUTDOWN_HARD_EXIT_GRACE_MS = 3000;
-  const SHUTDOWN_STEP_SLOW_MS = 1000;
-  let currentShutdownStep: string | null = null;
-  function armHardExitWatchdog(): void {
-    setTimeout(() => {
-      // Only surface the stall on stderr under FUSION_DEBUG_SHUTDOWN — by this
-      // point tui.stop() has restored the user's shell, so an unconditional
-      // write would itself paint the recovered prompt. The force-exit always
-      // happens regardless of the flag.
-      if (currentShutdownStep && process.env.FUSION_DEBUG_SHUTDOWN) {
-        process.stderr.write(
-          `fusion: graceful shutdown stalled on "${currentShutdownStep}" after ${SHUTDOWN_HARD_EXIT_GRACE_MS}ms — forcing exit\n`,
-        );
-      }
-      process.exit(shutdownExitCode);
-    }, SHUTDOWN_HARD_EXIT_GRACE_MS).unref();
+  /*
+   * FNXC:BoundedShutdown 2026-11-23-08:40 (RUFU-928):
+   * This block used to own two local shutdown authorities: `armHardExitWatchdog` (a fixed 3 s timer armed
+   * the moment shutdown began) and `timeShutdownStep` (which only named the in-flight step). The watchdog
+   * was the wrong shape twice over. Three seconds was a guess unrelated to any configured budget, so the
+   * process could be killed for a step that needed four, and the pending list it printed was reachable
+   * only under `FUSION_DEBUG_SHUTDOWN` - a flag that must be set BEFORE the hang it would diagnose, so on
+   * the three measured production hangs (22 min, >150 s, >90 s on 2026-11-10) it printed nothing at all.
+   * There was also no ceiling covering the sum of the steps: each await was individually instrumented and
+   * the sequence as a whole was unbounded.
+   *
+   * Both are replaced by the one shared orchestrator in `@fusion/core`, wired identically for every launch
+   * shape through `wireShutdownCeiling`. `timeShutdownStep` keeps its signature so the teardown sequence
+   * below reads exactly as it did, and now delegates to `runStep`, which bounds the step, makes it
+   * idempotent per label, and writes the ceiling record durably when the budget runs out. There is
+   * deliberately no second timer here: two authorities in one process is the shape that reintroduces the
+   * race this removed.
+   *
+   * What is unchanged: the teardown ORDER (engines and executors before the shared PostgreSQL backend,
+   * the backend before the mesh/cloud tail), the second-signal immediate exit, and the restart contract -
+   * the ceiling reads `shutdownExitCode` lazily, so a restart request still exits with
+   * `FUSION_RESTART_EXIT_CODE` and the respawn paths keep working.
+   *
+   * `FUSION_DEBUG_SHUTDOWN` keeps its narrowed remaining use: per-step timing on stderr. It no longer
+   * gates whether the pending list exists, because that is the record itself.
+   */
+  let shutdownCeiling: ShutdownCeilingWiring | null = null;
+
+  /*
+   * FNXC:BoundedShutdown 2026-11-23-10:05 (RUFU-928):
+   * The census's `sessions` slot, as a slot rather than a direct read, because `engineManager` lives inside
+   * the `!noEngine` block and the shutdown authority is built outside it. The default reads null, which is
+   * the honest answer for UI-only mode - there is no engine to count there - and the engine block overwrites
+   * it with the real map size once one exists. The probe stays SYNCHRONOUS: it is a `Map.size` read, which
+   * is what makes it admissible on the ceiling path. `CentralCore.getLiveRunningAgentCounts()` is async and
+   * DB-backed and is the trap this rule exists for - a ceiling that awaits its own diagnosis is not a
+   * ceiling, and a saturated database would otherwise hold the exit open through the census.
+   */
+  let liveSessionCountProbe: () => number | null = () => null;
+
+  /** Build the single shutdown authority for this process. Idempotent: the first shape seen wins. */
+  function ensureShutdownCeiling(
+    launchShape: "dashboard" | "dashboard-ui-only",
+    plan: readonly string[],
+    reason: ShutdownCeilingReason,
+  ): ShutdownCeilingWiring {
+    if (shutdownCeiling) return shutdownCeiling;
+    shutdownCeiling = wireShutdownCeiling({
+      launchShape,
+      rootDir: cwd,
+      // stderr, not logSink: tui.stop() has already restored the user's shell by the time a ceiling fires.
+      writeOperatorLine: (line) => { process.stderr.write(`${line}\n`); },
+      auditHost: store,
+      // Which backend this process stands on, read off the boot that already happened. Fixed enum, and it
+      // is what tells an embedded-cluster ceiling apart from an external-database stall.
+      backendMode: dashboardBackendBoot.backend.mode,
+      // Live engine count is a synchronous in-memory map size, which is what makes it admissible on the
+      // ceiling path. The async DB-backed `getLiveRunningAgentCounts()` is not, and is the trap the
+      // synchronous-probe rule exists for.
+      probes: shutdownCensusProbes({ sessions: () => liveSessionCountProbe() }),
+      exitCode: () => shutdownExitCode,
+      plan,
+      reason,
+      stepTrace: (line) => { process.stderr.write(`fusion: ${line}\n`); },
+    });
+    return shutdownCeiling;
   }
+
   async function timeShutdownStep(label: string, fn: () => Promise<void> | void): Promise<void> {
-    currentShutdownStep = label;
-    const startedAt = Date.now();
-    const debug = !!process.env.FUSION_DEBUG_SHUTDOWN;
-    if (debug) process.stderr.write(`fusion: shutdown step: ${label}…\n`);
-    try {
+    // A ceiling always exists before the first step (each shutdown closure calls ensureShutdownCeiling
+    // first). The direct-call fallback keeps this helper total for a step reached outside a teardown.
+    if (!shutdownCeiling) {
       await fn();
-      const ms = Date.now() - startedAt;
-      // Per-step timing only under the debug flag. A non-debug stderr write for
-      // "slow" steps would paint the shell tui.stop() already restored; the
-      // SHUTDOWN_STEP_SLOW_MS threshold only governs debug emphasis now.
-      if (debug) {
-        const slow = ms >= SHUTDOWN_STEP_SLOW_MS ? " (slow)" : "";
-        process.stderr.write(`fusion: shutdown step: ${label} done in ${ms}ms${slow}\n`);
-      }
-    } catch (err) {
-      // Best-effort teardown: log and continue so one failing step can't strand
-      // the process. The watchdog covers the hang case; this covers the throw.
-      const message = err instanceof Error ? err.message : String(err);
-      logSink.warn(`Shutdown step failed: ${label} after ${Date.now() - startedAt}ms — ${message}`, "dashboard");
-    } finally {
-      currentShutdownStep = null;
+      return;
+    }
+    const result = await shutdownCeiling.orchestrator.runStep(label, fn);
+    if (result.outcome === "threw") {
+      // Same best-effort contract the old catch had: one failing step must not strand the process, and
+      // only the error CLASS is kept, because a message can carry a connection string.
+      logSink.warn(`Shutdown step failed: ${label} after ${result.elapsedMs}ms`, "dashboard");
+    } else if (shutdownCeiling.orchestrator.ceilingReached() && result.outcome === "not-started") {
+      logSink.warn(`Shutdown step skipped by the ceiling: ${label}`, "dashboard");
     }
   }
 
@@ -2599,6 +2655,13 @@ let dashboardListener: import("node:http").Server | null = null;
       externalTaskStore: store,
     });
 
+    /*
+    FNXC:BoundedShutdown 2026-11-23-10:05 (RUFU-928):
+    Hand the shutdown census its engine count here, at the point the manager exists. A `Map.size` read, so
+    the ceiling can take it without awaiting; UI-only mode never reaches this line and keeps the null probe.
+    */
+    liveSessionCountProbe = () => engineManager.getAllEngines().size;
+
     // Start engines for all registered projects in the background. The
     // on-access fast path (server's onProjectFirstAccessed) and the
     // reconciliation loop below both cover correctness, so awaiting here
@@ -2829,13 +2892,23 @@ let dashboardListener: import("node:http").Server | null = null;
         (`shutdownInitWaitTimeoutMs`, default 5s) and rejects when a boot is still running after that,
         so it can report an incomplete stop but never a hang. This callback must not forward that
         rejection: it would skip the engine and central-core teardown queued behind it.
+
+        FNXC:BoundedShutdown 2026-11-23-09:15 (RUFU-928):
+        Each of these three is now reached through `timeShutdownStep` under the SAME label the shutdown
+        closure repeats it with, which is what makes "a step reachable from two call sites runs exactly
+        once" true. Before this, this callback and the shutdown closure both ran all three, doubling their
+        worst-case wall clock against a ceiling that had no idea they were the same work. The label the
+        dispose path claims is also the precise name a ceiling record needs - `disposeAsync` timing out
+        would say far less than `engineManager.stopAll` hanging.
         */
-        try {
-          await hybridExecutor.shutdown();
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          logSink.warn(`HybridExecutor shutdown incomplete: ${message}`, "engine");
-        }
+        await timeShutdownStep("hybridExecutor.shutdown", async () => {
+          try {
+            await hybridExecutor!.shutdown();
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            logSink.warn(`HybridExecutor shutdown incomplete: ${message}`, "engine");
+          }
+        });
       }
       /*
       FNXC:RemoteAccess 2026-09-01-02:54:
@@ -2847,8 +2920,12 @@ let dashboardListener: import("node:http").Server | null = null;
       A planned recycle (FUSION_RECYCLE_EXIT_CODE) is a supervised respawn exactly like a restart
       request: the tunnels are handed over, not killed.
       */
-      await engineManager.stopAll({ supervisedRestart: shutdownExitCode === FUSION_RESTART_EXIT_CODE || shutdownExitCode === FUSION_RECYCLE_EXIT_CODE });
-      await closeCentralCoreBestEffort(centralCoreForEngine, "dispose cleanup");
+      await timeShutdownStep("engineManager.stopAll", () =>
+        engineManager.stopAll({ supervisedRestart: shutdownExitCode === FUSION_RESTART_EXIT_CODE || shutdownExitCode === FUSION_RECYCLE_EXIT_CODE }),
+      );
+      await timeShutdownStep("closeCentralCore", () =>
+        closeCentralCoreBestEffort(centralCoreForEngine, "dispose cleanup"),
+      );
     });
 
     // Ensure plugin loading has completed before pluginLoader is handed off
@@ -2992,7 +3069,31 @@ let dashboardListener: import("node:http").Server | null = null;
       // force an immediate exit rather than being swallowed by the guard.
       if (shutdownInProgress) process.exit(shutdownExitCode);
       shutdownInProgress = true;
-      armHardExitWatchdog();
+      /*
+      FNXC:BoundedShutdown 2026-11-23-08:55 (RUFU-928):
+      The declared teardown sequence, so a ceiling that engages mid-sequence can name what it skipped.
+      Only unconditional steps are declared: naming `closeDashboardListener` (a restart-only step) as
+      abandoned on a plain SIGTERM would be a false claim about work that was never owed. `disposeAsync`
+      is declared as the step it is, and the engine/executor/core teardown it performs is declared by the
+      same labels the shutdown closure repeats, which is what makes those repeats no-ops.
+      */
+      const ceilingReason: ShutdownCeilingReason = signal === "SIGINT" ? "sigint" : "sigterm";
+      const ceiling = ensureShutdownCeiling(
+        "dashboard",
+        [
+          "logShutdownDiagnostics",
+          "disposeAsync",
+          "stopAllDevServers",
+          "hybridExecutor.shutdown",
+          "engineManager.stopAll",
+          "peerExchangeService.stop",
+          "mesh.stopDiscovery",
+          "mesh.setNodeOffline",
+          "stopCloudLinkPresence",
+          "closeCentralCore",
+        ],
+        ceilingReason,
+      );
 
       /*
       FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
@@ -3006,26 +3107,21 @@ let dashboardListener: import("node:http").Server | null = null;
         engineClaimGuard = null;
       }
 
-      // Log active handles at shutdown for diagnostics
-      const handleTypes: Record<string, number> = {};
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const handles = (process as any)._getActiveHandles?.() ?? [];
-        for (const handle of handles) {
-          const type = handle.constructor?.name ?? "unknown";
-          handleTypes[type] = (handleTypes[type] ?? 0) + 1;
-        }
-        const handleSummary = Object.entries(handleTypes)
-          .sort((a, b) => b[1] - a[1])
-          .map(([type, count]) => `${type}:${count}`)
-          .join(", ");
-        logSink.log(`active handles at shutdown: ${handleSummary}`, "dashboard");
-      } catch {
-        // Ignore errors getting handle types
-      }
+      // FNXC:BoundedShutdown 2026-11-23-10:15 (RUFU-928): the shared census every launch shape now
+      // uses; this used to be one copy-pasted block per shutdown closure.
+      const handleCensus = describeActiveHandleCensus();
+      if (handleCensus) logSink.log(`active handles at shutdown: ${handleCensus}`, "dashboard");
 
-      await logShutdownDiagnostics(signal);
-      await disposeAsync();
+      /*
+      FNXC:BoundedShutdown 2026-11-23-10:10 (RUFU-928):
+      The diagnostics read is now a bounded step rather than a bare await. It queries the whole board
+      (`listTasks` plus `countActiveTasks`), so before this it was the FIRST thing a shutdown did and a
+      saturated database could hold the process open there, before a single teardown step had even started -
+      the least informative shape a hang can have. Same read, same order, now inside its own budget and named
+      in the journal, so a stall here is attributable to the diagnostics rather than to whatever came next.
+      */
+      await timeShutdownStep("logShutdownDiagnostics", () => logShutdownDiagnostics(signal));
+      await timeShutdownStep("disposeAsync", () => disposeAsync());
       stopDiagnosticInterval();
 
       // Tear down user-project dev-server children (and their process groups)
@@ -3095,7 +3191,15 @@ let dashboardListener: import("node:http").Server | null = null;
         closeCentralCoreBestEffort(centralCoreForEngine, `shutdown (${signal})`),
       );
 
-      process.exit(shutdownExitCode);
+      /*
+      FNXC:BoundedShutdown 2026-11-23-09:00 (RUFU-928):
+      `finish` replaces the bare `process.exit(shutdownExitCode)`. On a clean teardown it exits with the
+      same code through the same lazily-read `shutdownExitCode`, so the restart contract is untouched; on a
+      teardown with anything still outstanding it engages the ceiling first, which writes the durable
+      record and the operator's one line before exiting. Anything still awaiting below this point is a step
+      the ceiling gave up on, and it is named there rather than being silently truncated.
+      */
+      await ceiling.orchestrator.finish(ceilingReason);
     };
     /*
     FNXC:SystemPanel 2026-07-12-11:00:
@@ -3343,29 +3447,35 @@ let dashboardListener: import("node:http").Server | null = null;
       // force an immediate exit rather than being swallowed by the guard.
       if (shutdownInProgress) process.exit(shutdownExitCode);
       shutdownInProgress = true;
-      armHardExitWatchdog();
+      // FNXC:BoundedShutdown 2026-11-23-09:05 (RUFU-928): the same single authority as engine mode, under
+      // its own launch shape so a ceiling row says which shape hung. Only the steps this shape actually
+      // runs are declared; there is no engine or executor to stop here.
+      const ceilingReason: ShutdownCeilingReason = signal === "SIGINT" ? "sigint" : "sigterm";
+      const ceiling = ensureShutdownCeiling(
+        "dashboard-ui-only",
+        [
+          "logShutdownDiagnostics",
+          "stopCloudLinkPresence",
+          "disposeAsync",
+          "stopAllDevServers",
+          "peerExchangeService.stop",
+          "mesh.stopDiscovery",
+          "mesh.setNodeOffline",
+          "closeCentralCore",
+        ],
+        ceilingReason,
+      );
 
-      // Log active handles at shutdown for diagnostics
-      const handleTypes: Record<string, number> = {};
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const handles = (process as any)._getActiveHandles?.() ?? [];
-        for (const handle of handles) {
-          const type = handle.constructor?.name ?? "unknown";
-          handleTypes[type] = (handleTypes[type] ?? 0) + 1;
-        }
-        const handleSummary = Object.entries(handleTypes)
-          .sort((a, b) => b[1] - a[1])
-          .map(([type, count]) => `${type}:${count}`)
-          .join(", ");
-        logSink.log(`active handles at shutdown: ${handleSummary}`, "dashboard");
-      } catch {
-        // Ignore errors getting handle types
-      }
+      // FNXC:BoundedShutdown 2026-11-23-10:15 (RUFU-928): the shared census every launch shape now
+      // uses; this used to be one copy-pasted block per shutdown closure.
+      const handleCensus = describeActiveHandleCensus();
+      if (handleCensus) logSink.log(`active handles at shutdown: ${handleCensus}`, "dashboard");
 
-      await logShutdownDiagnostics(signal);
+      // FNXC:BoundedShutdown 2026-11-23-10:10 (RUFU-928): bounded like its engine-mode twin - the full-board
+      // diagnostics read must not be the one unbounded await standing at the front of a shutdown.
+      await timeShutdownStep("logShutdownDiagnostics", () => logShutdownDiagnostics(signal));
       await timeShutdownStep("stopCloudLinkPresence", () => stopCloudLinkPresence());
-      await disposeAsync();
+      await timeShutdownStep("disposeAsync", () => disposeAsync());
       stopDiagnosticInterval();
       if (triggerScheduler) triggerScheduler.stop();
 
@@ -3406,7 +3516,7 @@ let dashboardListener: import("node:http").Server | null = null;
         );
       }
 
-      process.exit(shutdownExitCode);
+      await ceiling.orchestrator.finish(ceilingReason);
     };
     /*
     FNXC:SystemPanel 2026-07-12-11:00: System panel restart binding for
@@ -5140,6 +5250,13 @@ export interface SupervisedLoopDeps {
    * and signals the child at most once per child.
    */
   recycleCheckIntervalMs?: number;
+  /**
+   * FNXC:BoundedShutdown 2026-12-13-03:20 (RUFU-928):
+   * Liveness probe for the SIGKILL escalation: "is pid still alive?" The production default is a signal-0
+   * probe; tests inject a fake so escalation is asserted against an injected child without real
+   * processes. EPERM counts as alive (the process exists, owned by someone else).
+   */
+  probePidAlive?: (pid: number) => boolean;
 }
 
 export async function runDashboardSupervised(
@@ -5273,6 +5390,108 @@ export async function runDashboardSupervised(
 
   let activeChild: SupervisedChildHandle | null = null;
   /*
+  FNXC:BoundedShutdown 2026-12-13-03:20 (RUFU-928):
+  The authoritative SIGTERM-to-SIGKILL escalation. Measured on 2026-11-10: three SIGTERMs to a loaded
+  dashboard (22 minutes, over 150 s, over 90 s) all needed an EXTERNAL SIGKILL, because the supervisor
+  forwarded the signal and then awaited `activeChild.waitExit` with no deadline - an in-process ceiling
+  in the child cannot be trusted (a starved event loop cannot fire timers), so the escalation must live
+  in the surviving parent. The ladder mirrors terminateEntry() in packages/core/src/process/
+  process-supervisor.ts: SIGTERM, killGraceMs, SIGKILL, then a bounded post-kill wait. The grace is the
+  SAME resolved budget the child reads (resolveShutdownBudget), which is strictly greater than the
+  child's own ceiling by construction, so a child inside its stated budget is never killed from outside.
+
+  `stopping` is already latched when this runs, so an escalated (killed) child is never respawned, and
+  the exit branch below still derives the honest exit code from the child's recorded exit facts -
+  SIGKILL surfaces as a signal death, which the operator-stop leg handles without a crash record.
+  */
+  const killGraceMs = resolveShutdownBudget().killGraceMs;
+  const probePidAlive = deps.probePidAlive ?? ((pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      // EPERM means the process exists but is not ours to signal: alive.
+      return (err as NodeJS.ErrnoException).code === "EPERM";
+    }
+  });
+  // Mirrors MAX_KILL_WAIT_MS in process-supervisor.ts: the post-kill wait is bounded too, so the
+  // supervisor never outlives a child it already killed.
+  const MAX_KILL_WAIT_MS = 1_000;
+  // The child's journal is written under `<rootDir>/.fusion/logs/`; the supervisor resolves the same
+  // root the child would, off its injected project directory.
+  const journalRootDir = pathResolve(fusionDir, "..");
+  /** One escalation per child: a second signal during the grace must not re-arm the ladder. */
+  let escalationArmedFor: SupervisedChildHandle | null = null;
+
+  /** The last step the child recorded in its shutdown journal, or null when there is none. */
+  function readLastShutdownStep(): { label: string | null; path: string } {
+    try {
+      const tail = readShutdownJournalTail({ rootDir: journalRootDir });
+      const last = tail.rows[tail.rows.length - 1];
+      if (!last) return { label: null, path: tail.path };
+      const label = last.step ?? last.inFlightStep ?? null;
+      return { label: label === null ? null : `${last.phase} ${label}`, path: tail.path };
+    } catch {
+      return { label: null, path: shutdownJournalPathSafe() };
+    }
+  }
+  function shutdownJournalPathSafe(): string {
+    try {
+      return createShutdownJournal({ rootDir: journalRootDir }).path;
+    } catch {
+      return "<shutdown journal unavailable>";
+    }
+  }
+
+  /**
+   * Arm the grace-and-escalate ladder for one attached child. Idempotent per child handle, so repeat
+   * signals during the grace window forward their signal without arming a second ladder.
+   */
+  function armKillEscalation(child: SupervisedChildHandle, forwarded: NodeJS.Signals): void {
+    if (escalationArmedFor === child) return;
+    escalationArmedFor = child;
+    void (async () => {
+      const exitedWithinGrace = await Promise.race([
+        child.waitExit.then(() => true),
+        sleep(killGraceMs).then(() => false),
+      ]);
+      if (exitedWithinGrace) return;
+      // Re-check the attachment and the pid: the child may have exited between the grace elapsing
+      // and this probe resolving, and a stale child must never be signalled.
+      if (activeChild !== child) return;
+      const pid = child.child.pid ?? null;
+      if (pid !== null && !probePidAlive(pid)) return;
+      // Name what the child last recorded BEFORE the kill destroys the terminal context, so the
+      // diagnosis is visible in the terminal that survived the kill.
+      const lastStep = readLastShutdownStep();
+      logError(
+        `[dashboard:supervisor] child pid ${pid ?? "unknown"} did not exit within ${killGraceMs}ms of ${forwarded}; ` +
+        `escalating to SIGKILL. Last recorded shutdown step: ${lastStep.label ?? "none"} (journal: ${lastStep.path})`,
+      );
+      try {
+        child.child.kill("SIGKILL");
+      } catch {
+        // Child may already be gone; the waitExit race settles either way.
+      }
+      // The journal's `escalated` phase is written by the SURVIVING supervisor about the child it
+      // killed (see ShutdownJournalRow), so the durable record of the kill outlives both processes.
+      try {
+        createShutdownJournal({ rootDir: journalRootDir }).append({
+          phase: "escalated",
+          launchShape: "dashboard",
+          supervisorPid: process.pid,
+          budgetMs: killGraceMs,
+          reason: "supervisor-escalation",
+          inFlightStep: lastStep.label,
+        });
+      } catch {
+        // The journal never fails a shutdown; the stdout line above is the fallback record.
+      }
+      await Promise.race([child.waitExit, sleep(MAX_KILL_WAIT_MS)]);
+    })();
+  }
+
+  /*
   FNXC:DashboardRecycle 2026-12-08-19:26 (RUFU-460):
   One-shot respawn environment. Only the planned-recycle leg sets the re-attach marker; every other
   spawn (first boot, crash restart, operator restart) spawns without it, so a later crash always runs
@@ -5322,6 +5541,10 @@ export async function runDashboardSupervised(
     } catch {
       // Child may already be gone.
     }
+    // FNXC:BoundedShutdown 2026-12-13-03:20 (RUFU-928): forward, then enforce from outside. The grace
+    // is the resolved kill grace; a child that does not exit within it is SIGKILLed, because the only
+    // reliable exit on 2026-11-10 was SIGKILL from outside.
+    armKillEscalation(child, "SIGTERM");
   });
   registerExitHandler(() => {
     try {

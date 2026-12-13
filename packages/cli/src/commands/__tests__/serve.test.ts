@@ -728,6 +728,13 @@ resolveCliPackageVersionInfo: vi.fn(() => ({ version: "0.0.0-test", isUnresolved
     },
   })),
   resolveGitLabClient: vi.fn(),
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:40 (RUFU-928): src/lib/shutdown-ceiling.ts named-imports the boot heap
+  ceiling descriptor from this barrel, so the mock must surface it or every shutdown-wiring test dies on a
+  missing export before it reaches any assertion. The ceiling record falls back to v8.getHeapStatistics()
+  when the injected descriptor is absent, so a fixed default shape is faithful enough for these harnesses.
+  */
+  getBootHeapCeiling: vi.fn(() => ({ heapLimitBytes: 0, source: "v8-default", isV8Default: true })),
   getProjectSettingsPath: vi.fn().mockReturnValue("/tmp/project/.fusion/settings.json"),
   loadTlsCredentialsFromEnv: vi.fn().mockReturnValue(undefined),
   refreshAllCustomProviderModels: mocks.refreshAllCustomProviderModels,
@@ -1110,11 +1117,21 @@ describe("runServe", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(() => {
@@ -1490,11 +1507,21 @@ describe("runServe — Plugin wiring", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(() => {
@@ -1646,11 +1673,21 @@ describe("runServe — Memory Insight Automation wiring", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(async () => {
@@ -1812,11 +1849,21 @@ describe("runServe — Semaphore boundary (task lanes only)", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(async () => {
@@ -2000,11 +2047,21 @@ describe("runServe — Peer exchange and discovery", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(async () => {
@@ -2185,11 +2242,21 @@ describe("runServe --daemon flag", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(async () => {
@@ -2386,11 +2453,21 @@ describe("runServe — multi-project cwd/default engine resolution", () => {
   let cwdSpy: ReturnType<typeof vi.spyOn>;
   let processOnSpy: ReturnType<typeof vi.spyOn>;
 
+  /*
+  FNXC:BoundedShutdown 2026-12-13-02:45 (RUFU-928):
+  The bounded-shutdown wiring ends the clean teardown with `finish()`, whose single event-loop turn is a
+  `setTimeout(0)` macrotask. One tick here returned BEFORE the shutdown reached that turn, so the exit
+  landed during the NEXT test: a SIGTERM test observed the previous SIGINT shutdown's code, and a
+  "process.exit is NOT called" test observed a stale call. Drain the macrotask queue instead of guessing
+  a tick count - the shutdown is bounded, so this cannot loop long.
+  */
   async function triggerSignal(signal: "SIGINT" | "SIGTERM") {
     const handlers = signalHandlers[signal];
     expect(handlers.length).toBeGreaterThan(0);
     handlers[handlers.length - 1]();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
 
   beforeEach(async () => {

@@ -49,6 +49,13 @@ second masker, so "raw only at an interactive terminal" has a single definition 
 */
 import { maySurfaceSecret, secretForDisplay } from "./startup-secret.js";
 import {
+  wireShutdownCeiling,
+  shutdownCensusProbes,
+  inferBackendModeFromRegistry,
+  type ShutdownCeilingWiring,
+} from "../lib/shutdown-ceiling.js";
+import type { ShutdownCeilingReason } from "@fusion/core";
+import {
   DefaultPackageManager,
   SettingsManager,
   discoverAndLoadExtensions,
@@ -1304,9 +1311,52 @@ export async function runDaemon(opts: DaemonOptions = {}) {
   */
   const SIGNAL_EXIT_CODES: Record<string, number> = { SIGINT: 130, SIGTERM: 143 };
 
+  /*
+   * FNXC:BoundedShutdown 2026-11-23-11:25 (RUFU-928):
+   * The daemon's teardown was a chain of bare awaits with a `process.exit` only at the very end, so any one
+   * of them - the offline write, the engine stop, `store.close()`, CentralCore's release of its retained
+   * backend - could hold the process open forever with nothing said about which. One orchestrator now bounds
+   * the sequence under launch shape `daemon`. Preserved exactly: the 128+signal exit contract that lets
+   * `Restart=on-failure` see a memory-pressure kill as a failure, the `shuttingDown` re-entry guard, and the
+   * ownership ORDER this file's own comments guard - the offline write while the adopted pool is live, engine
+   * stores closed, and only then CentralCore's release, so the retained backend never terminates PostgreSQL
+   * under a live engine. The ceiling cannot reorder that: it only stops starting steps and exits.
+   */
+  let daemonCeiling: ShutdownCeilingWiring | undefined;
+
   const shutdown = async (signal?: NodeJS.Signals) => {
     if (shuttingDown) return;
     shuttingDown = true;
+
+    const reason: ShutdownCeilingReason = signal === "SIGINT" ? "sigint" : signal ? "sigterm" : "programmatic";
+    daemonCeiling = wireShutdownCeiling({
+      launchShape: "daemon",
+      rootDir: cwd,
+      // console.error: the daemon is a headless process whose operator reads its stdout/stderr (and systemd's
+      // journal), and by ceiling time no log sink is guaranteed to still be draining.
+      writeOperatorLine: (line) => { console.error(line); },
+      auditHost: store,
+      // Registry-inferred rather than boot-read: the daemon's backend boot lives inside CentralCore, so this
+      // is the strongest synchronous statement this shape can make about which backend it stands on.
+      backendMode: inferBackendModeFromRegistry(),
+      probes: shutdownCensusProbes({ sessions: () => engineManager.getAllEngines().size }),
+      exitCode: () => (signal ? (SIGNAL_EXIT_CODES[signal] ?? 128) : 0),
+      plan: [
+        "engine-claim-release",
+        "mesh.setNodeOffline",
+        "hybridExecutor.shutdown",
+        "engineManager.stopAll",
+        "clearHostTaskStores",
+        "store.close",
+        "peerExchangeService.stop",
+        "closeCentralCore",
+        "server.close",
+      ],
+      reason,
+      stepTrace: (line) => { console.log(`[daemon] ${line}`); },
+    });
+    const step = (label: string, fn: () => Promise<void> | void): Promise<unknown> =>
+      daemonCeiling!.orchestrator.runStep(label, fn);
 
     /*
     FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
@@ -1317,12 +1367,21 @@ export async function runDaemon(opts: DaemonOptions = {}) {
     `engineManager.stopAll()` below is what closes that store, so a release attempted after it would be
     writing a lease row into a closed store. A release failure stays a warning — the lease expires on its own
     — so telemetry and lease bookkeeping can never abort the shutdown that the operator asked for.
+
+    FNXC:BoundedShutdown 2026-12-13-02:33 (RUFU-928):
+    The release is the orchestrator's FIRST budgeted step, not a bare await in front of the sequence: the
+    ceiling is only evaluated inside `runStep`/`finish`, so a bare await ahead of the first step is itself
+    an unbounded await. Inside the step it keeps its position (first, ahead of any store-tearing step) and
+    gains its own budget; `engineClaimGuard = null` stays outside the step so the guard is cleared even if
+    the release was abandoned or threw.
     */
-    try {
-      await releaseEngineClaim();
-    } catch {
-      // best-effort: a lease this process could not hand back still expires on its own
-    }
+    await step("engine-claim-release", async () => {
+      try {
+        await releaseEngineClaim();
+      } catch {
+        // best-effort: a lease this process could not hand back still expires on its own
+      }
+    });
     engineClaimGuard = null;
 
     /*
@@ -1330,12 +1389,14 @@ export async function runDaemon(opts: DaemonOptions = {}) {
     CentralCore adopts an engine TaskStore layer but retains ownership of its original embedded backend lifecycle. Persist the local-node offline state while the adopted pool is live, then stop engine-owned stores, and only then close CentralCore so its retained backend lifecycle cannot terminate PostgreSQL under a live engine.
     */
     if (centralCore) {
-      try {
-        await centralCore.markLocalNodeOffline();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn(`[daemon] Failed to set local node offline: ${message}`);
-      }
+      await step("mesh.setNodeOffline", async () => {
+        try {
+          await centralCore!.markLocalNodeOffline();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[daemon] Failed to set local node offline: ${message}`);
+        }
+      });
     }
 
     // Stop all project engines uniformly; their runtimes own their TaskStores.
@@ -1347,47 +1408,60 @@ export async function runDaemon(opts: DaemonOptions = {}) {
       (`shutdownInitWaitTimeoutMs`, default 5s) and rejects on an incomplete stop — that must be a
       warning here, never a hang and never an aborted shutdown.
       */
-      try {
-        await hybridExecutor.shutdown();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`[daemon] Hybrid executor shutdown incomplete: ${message}`);
-      }
+      await step("hybridExecutor.shutdown", async () => {
+        try {
+          await hybridExecutor!.shutdown();
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          console.warn(`[daemon] Hybrid executor shutdown incomplete: ${message}`);
+        }
+      });
     }
 
-    await engineManager.stopAll();
+    await step("engineManager.stopAll", () => engineManager.stopAll());
 
     /*
     FNXC:PostgresResourceLifecycle 2026-07-14-22:07:
     Preserve the command-level TaskStore close barrier before CentralCore releases its retained backend. Runtime shutdown normally closes this store first; the idempotent explicit close also covers partial-start and test-owned runtimes.
     */
-    clearHostTaskStores();
-    await store.close();
+    await step("clearHostTaskStores", () => { clearHostTaskStores(); });
+    // The awaited store close is unchanged in kind: the daemon owns its store's lifecycle, so it waits. What
+    // is new is that the wait is now inside a budget, so an unreachable database cannot hold the daemon open
+    // past the ceiling - it exits with the signal code and the journal says which step never finished.
+    await step("store.close", () => store.close());
 
     // Stop peer exchange service
     if (peerExchangeService) {
-      try {
-        await peerExchangeService.stop();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.warn(`[daemon] Failed to stop peer exchange service: ${message}`);
-      }
+      await step("peerExchangeService.stop", async () => {
+        try {
+          await peerExchangeService!.stop();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[daemon] Failed to stop peer exchange service: ${message}`);
+        }
+      });
     }
 
     if (centralCore) {
-      await centralCore.close().catch(() => {
-        // best-effort
+      await step("closeCentralCore", async () => {
+        await centralCore!.close().catch(() => {
+          // best-effort
+        });
+        centralCore = null;
       });
-      centralCore = null;
     }
 
-    try {
-      server.close();
-    } catch {
-      // best-effort
-    }
+    await step("server.close", () => {
+      try {
+        server.close();
+      } catch {
+        // best-effort
+      }
+    });
 
-    process.exit(signal ? (SIGNAL_EXIT_CODES[signal] ?? 128) : 0);
+    // Same code, reached through the ceiling: `finish` exits immediately on a clean teardown and writes the
+    // durable record plus the operator's one line first when anything is still outstanding.
+    await daemonCeiling.orchestrator.finish(reason);
   };
 
   process.on("SIGINT", () => {

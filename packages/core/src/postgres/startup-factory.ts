@@ -62,6 +62,14 @@ import {
   ensureBootSchemaVerification,
 } from "./boot-schema-verification.js";
 import type { RunAuditSinkHost } from "../run-audit/emit-bounded-run-audit.js";
+/*
+FNXC:BoundedShutdown 2026-12-13-03:05 (RUFU-928):
+The shared bounded-wait primitive and the budget knobs. shutdown-budget.ts is dependency-free, so this
+import cannot create a cycle with the startup factory. The embedded stop wait and the TaskStore close
+wait are bounded with these; the wait on stop protects the NEXT process as much as this one, because
+a replacement startup waits on the owner's stopCompletion and an unbounded stop blocks the next boot.
+*/
+import { boundedSettle, resolveShutdownBudget } from "../process/shutdown-budget.js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { createAsyncDataLayer, type AsyncDataLayer } from "./data-layer.js";
 import {
@@ -375,27 +383,53 @@ export async function drainPoolQuiescers(list: readonly PoolQuiescer[]): Promise
  * releases only its opaque lease. This keeps synchronous backup resolution
  * aligned with physical cluster liveness without logging the credential URL.
  */
+/*
+FNXC:BoundedShutdown 2026-12-13-03:05 (RUFU-928):
+The recorded outcome of the bounded wait on the embedded stop. `settled` means stop() (and any lease
+release it dragged along) returned; `timed-out` means the budget elapsed first and the wait was
+abandoned. This bound protects the NEXT process, not only this one: active-backend-registry.ts makes a
+replacement startup wait on the owner's stopCompletion (EmbeddedRuntimeStoppingError), so an unbounded
+stop also blocks the next boot. There is deliberately ONE stop path - the bound stops waiting, it never
+adds a second stop, and it does not touch the ownership, claim, or stop-mode decision RUFU-929 landed.
+*/
+export type EmbeddedStopWaitOutcome = "settled" | "timed-out";
+
 async function stopEmbeddedRuntime(
   lifecycle: EmbeddedLifecycleLike | null,
   lease: EmbeddedRuntimeLease | null,
   runtimeUrl: string | null,
   ownsProcess: boolean,
-): Promise<void> {
-  if (!lease || !runtimeUrl) {
-    await lifecycle?.stop();
-    return;
+): Promise<EmbeddedStopWaitOutcome> {
+  const stopWork = (async (): Promise<void> => {
+    if (!lease || !runtimeUrl) {
+      await lifecycle?.stop();
+      return;
+    }
+    if (ownsProcess) {
+      await releaseEmbeddedRuntimeLease(lease, {
+        stopOwner: async () => { await lifecycle?.stop(); },
+      });
+      return;
+    }
+    try {
+      await lifecycle?.stop();
+    } finally {
+      await releaseEmbeddedRuntimeLease(lease);
+    }
+  })();
+  const { budgetMs } = resolveShutdownBudget();
+  const { settled } = await boundedSettle(budgetMs, stopWork);
+  if (!settled) {
+    // The abandoned wait stays abandoned: never awaited again. A stop that cannot answer within the
+    // budget is the measured production hang shape (22 minutes to reach stop() on 2026-11-10), and the
+    // surviving process must not inherit the tail. The cluster stop decision itself still runs inside
+    // stop(); reclamation of an unfinished stop is RUFU-929's surface.
+    log.warn(
+      `startup-factory: embedded PostgreSQL stop wait did not settle within ${budgetMs}ms (stopWaitOutcome: timed-out); abandoning the wait`,
+    );
+    return "timed-out";
   }
-  if (ownsProcess) {
-    await releaseEmbeddedRuntimeLease(lease, {
-      stopOwner: async () => { await lifecycle?.stop(); },
-    });
-    return;
-  }
-  try {
-    await lifecycle?.stop();
-  } finally {
-    await releaseEmbeddedRuntimeLease(lease);
-  }
+  return "settled";
 }
 
 /**
@@ -1827,10 +1861,23 @@ export async function createTaskStoreForBackend(
     backend: resolvedBackend,
     asyncLayer,
     async shutdown() {
-      // Close the TaskStore first (releases the AsyncDataLayer / pool), then
-      // stop the embedded cluster if one was started. Best-effort: log errors.
+      /*
+      FNXC:BoundedShutdown 2026-12-13-03:05 (RUFU-928):
+      Close the TaskStore first (releases the AsyncDataLayer / pool), then stop the embedded cluster if
+      one was started. Best-effort: log errors. The ORDER is unchanged - engines and executors have
+      already stopped when this runs, and the store close precedes the cluster stop by contract - but
+      each wait is now individually bounded: an unbounded store close would re-create the same tail the
+      embedded stop bound exists to remove, so the store close gets its own step budget and the stop
+      wait its own global budget, each with a recorded outcome (settled | timed-out).
+      */
+      const { stepBudgetMs } = resolveShutdownBudget();
       try {
-        await taskStore.close();
+        const { settled } = await boundedSettle(stepBudgetMs, taskStore.close());
+        if (!settled) {
+          log.warn(
+            `startup-factory: TaskStore.close() did not settle within ${stepBudgetMs}ms (stopWaitOutcome: timed-out); abandoning the wait`,
+          );
+        }
       } catch (err) {
         log.warn(`startup-factory: TaskStore.close() failed during shutdown: ${
           err instanceof Error ? err.message : String(err)
@@ -1838,12 +1885,15 @@ export async function createTaskStoreForBackend(
       }
       if (shutdownEmbedded) {
         try {
-          await stopEmbeddedRuntime(
+          const stopWaitOutcome = await stopEmbeddedRuntime(
             shutdownEmbedded,
             embeddedRuntimeLease,
             embeddedRuntimeUrl,
             embeddedOwnsProcess,
           );
+          if (stopWaitOutcome === "timed-out") {
+            log.warn(`startup-factory: shutdown recorded stopWaitOutcome: timed-out`);
+          }
         } catch (err) {
           log.warn(`startup-factory: embedded PostgreSQL stop failed during shutdown: ${
             err instanceof Error ? err.message : String(err)
@@ -1853,8 +1903,16 @@ export async function createTaskStoreForBackend(
     },
   
     async detachKeepingEmbedded() {
+      // Same bounded store-close shape as shutdown(): the detach caller may itself be on a shutdown
+      // path, and an unbounded store close here would re-create the tail this card removes.
+      const { stepBudgetMs } = resolveShutdownBudget();
       try {
-        await taskStore.close();
+        const { settled } = await boundedSettle(stepBudgetMs, taskStore.close());
+        if (!settled) {
+          log.warn(
+            `startup-factory: TaskStore.close() did not settle within ${stepBudgetMs}ms during detach (stopWaitOutcome: timed-out); abandoning the wait`,
+          );
+        }
       } catch (err) {
         log.warn(`startup-factory: TaskStore.close() failed during detach: ${
           err instanceof Error ? err.message : String(err)

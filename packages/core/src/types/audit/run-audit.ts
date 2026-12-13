@@ -417,6 +417,45 @@ export type RunAuditMutationType =
   */
   | "dashboard:child-exit"
   /*
+  FNXC:BoundedShutdown 2026-11-23-07:30 (RUFU-928):
+  One row per engaged graceful-shutdown ceiling: the global budget expired, so the process recorded what
+  was still outstanding and exited rather than waiting for a step that would not finish. The event exists
+  because three production shutdowns on 2026-11-10 (22 min, >150 s, >90 s) each needed `SIGKILL` and none
+  could name the step still running: the pending-step census was reachable only through
+  `FUSION_DEBUG_SHUTDOWN`, a flag that must be set BEFORE the hang it would diagnose, so on a hang the
+  evidence never existed. A ceiling is now unconditional and this row is its countable mirror.
+
+  The AUTHORITATIVE record is the shutdown journal (`<rootDir>/.fusion/logs/shutdown-journal.jsonl`),
+  written synchronously before the process leaves; this row is best-effort for two reasons and both are
+  load-bearing. First, RUFU-453 buffers an accepted emit below the seam in a 25 ms coalescing window, so
+  a row accepted by a process that is exiting may never reach disk - which is precisely why the journal is
+  the record and this is the telemetry. Second, the ceiling path is synchronous by contract, so an emit
+  that could delay it would be a ceiling the hung step can outrun.
+
+  Metadata is the closed set `launchShape` (fixed enum `dashboard` | `dashboard-ui-only` | `serve` |
+  `daemon`), `backendMode` (fixed enum `embedded` | `external`), `budgetMs`, `stepBudgetMs`, `elapsedMs`,
+  `reason` (fixed enum `sigterm` | `sigint` | `restart` | `second-signal` | `supervisor-escalation` |
+  `programmatic` — the last for a caller that asked for shutdown with no signal at all, which `serve` and
+  `daemon` both have),
+  `ceilingSource` (fixed enum `default` | `env`), `escalated` (boolean), and the counts and measurements
+  `pendingStepCount`, `abandonedStepCount`, `completedStepCount`, `handleCount`, `sessions`,
+  `auditSinkQueueDepth`, `heapUsedBytes`, `heapLimitBytes`. Fixed enums, booleans, counts and numeric
+  measurements only - and deliberately NOT the step LABELS or the step-name LISTS that the journal does
+  carry: run-audit metadata has no byte cap, so a row whose payload is a list of names is the one
+  unbounded field in a record whose whole point is that it is written when the process can no longer
+  afford unbounded work. The names belong to the byte-capped file, which is also the durable one. The
+  heap figures are the opposite case - two fixed-width numbers that let a whole-host query answer "was a
+  ceiling engaged by a process that was near its ceiling?" without reading a per-host file. Emitted
+  through the FN-9177 bounded core seam, so an absent, throwing, or hanging sink cannot alter the exit it
+  is reporting.
+
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue, the same exclusion `runtime:heap-ceiling`
+  carries: a process reaching the end of its own life is a process-lifecycle fact, not a delivery-pipeline
+  step, and adding it there would lock its key set against a table it does not belong to. Documented as
+  prose in `docs/run-audit.md` and in [docs/diagnostics.md](../../../docs/diagnostics.md).
+  */
+  | "runtime:shutdown-ceiling-engaged"
+  /*
   FNXC:ProjectRuntimeOff 2026-11-07-15:56:
   One row per OPERATOR switch of a project's runtime unload switch (`settings.runtimeEnabled`), in
   both directions. The row exists because the switch has no live effect the operator can see: a

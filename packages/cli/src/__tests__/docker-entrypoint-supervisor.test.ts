@@ -176,6 +176,65 @@ setInterval(() => {}, 1000);
     expect(await exited).toBe(0);
     expect(existsSync(signalled)).toBe(true);
   });
+
+  /*
+  FNXC:BoundedShutdown 2026-12-13-03:30 (RUFU-928):
+  The authoritative container ceiling. Measured 2026-11-10: `docker stop` relied on the container
+  timeout because the inner wait loop re-waited forever whenever the child's teardown never settled.
+  A stub that TRAPS SIGTERM and never exits is the exact production shape: the script must escalate
+  to SIGKILL within the grace, exit on its own, and the escalated child must be provably dead by pid
+  probe - not merely "elapsed time suggests it is".
+  */
+  it("escalates a child that traps SIGTERM to SIGKILL within the grace and exits on its own", async () => {
+    const root = makeRoot();
+    const ready = join(root, "ready");
+    const pidFile = join(root, "child.pid");
+    installStubCli(
+      root,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+// Trap SIGTERM and never exit: the unresolvable-teardown shape that hung docker stop for the
+// full container timeout before RUFU-928 added the escalation.
+process.on("SIGTERM", () => { /* trap: refuse to exit voluntarily */ });
+writeFileSync(${JSON.stringify(ready)}, "ready");
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const t0 = Date.now();
+    const shChild = execFile("sh", [entrypoint], {
+      env: { ...process.env, FUSION_APP_ROOT: root, FUSION_SHUTDOWN_KILL_GRACE_MS: "300" },
+    });
+    let stderr = "";
+    shChild.stderr?.on("data", (chunk) => { stderr += String(chunk); });
+    const exited = new Promise<number>((resolvePromise) => {
+      shChild.on("exit", (code) => resolvePromise(code ?? -1));
+      shChild.on("error", () => resolvePromise(-1));
+    });
+    await waitForFile(ready);
+    shChild.kill("SIGTERM");
+
+    // The script must exit ON ITS OWN within the grace plus slack - no external timeout, no container
+    // kill. 15 s is generous for a 1 s grace plus node boot; a re-waiting loop would blow it.
+    const code = await Promise.race([
+      exited,
+      new Promise<number>((_, reject) =>
+        setTimeout(() => reject(new Error("entrypoint did not exit on its own after SIGTERM")), 15_000),
+      ),
+    ]);
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(15_000);
+    // The escalated child is dead BY PID PROBE, not by elapsed time alone: kill(pid, 0) must answer
+    // ESRCH. A live pid here would be the surviving-child shape this test exists to prevent.
+    const childPid = Number(readFileSync(pidFile, "utf8"));
+    expect(childPid).toBeGreaterThan(0);
+    expect(() => process.kill(childPid, 0)).toThrow();
+    // And the supervisor said what it did: the escalation is named, with the journal path, on its log.
+    expect(stderr).toContain("escalating to SIGKILL");
+    // The exit status is the child's own (SIGKILL = 128 + 9), propagated, never a relaunch.
+    expect(code).toBe(137);
+  });
 });
 
 describe("docker entrypoint --from-source", () => {

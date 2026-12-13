@@ -2375,3 +2375,25 @@ Build, Gate) and the guard reads every artifact file in scope, so putting it in 
 wall-time decision a human owns. A deploy path that wants the guarantee calls the command directly on a
 tree whose bytes it just built - which is precisely the caller that was missing when RUFU-565 landed, and
 the reason three of its defects survived to `main`.
+
+## Bounded shutdown (all launch shapes)
+
+Every process-launching command (`fn dashboard`, `fn serve`, `fn daemon`) shuts down under a single
+global ceiling, and its supervisors escalate a hung child from SIGTERM to SIGKILL. Two environment
+knobs decide how long "how long" is:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `FUSION_SHUTDOWN_BUDGET_MS` | `10000` | The child's global ceiling on the graceful teardown. When it is reached the process records what is still pending and exits at the code the caller supplied, rather than waiting for a step that will not finish. |
+| `FUSION_SHUTDOWN_KILL_GRACE_MS` | `15000` | How long a supervisor waits past forwarding SIGTERM before escalating to SIGKILL. |
+
+Clamping rules (`resolveShutdownBudget`, `packages/core/src/process/shutdown-budget.ts`):
+
+- Values are accepted only as integers between `25` and `600000` ms. Non-numeric, fractional, non-positive, or out-of-range input falls back to the **default** rather than being clamped, because a clamped typo grants the unbounded shutdown this exists to remove.
+- The per-step bound is **derived**, not a third knob: `min(2000, budgetMs)`, each step further clamped to what the ceiling has left.
+- The kill grace is raised by construction to strictly greater than the budget (`budgetMs + 2000` when the configured value does not clear it), so the supervisor can never kill a child that was still inside its own stated budget. A longer grace is always honoured as written.
+
+When the ceiling is hit, the pending-step census is written unconditionally (no debug flag) to
+`<rootDir>/.fusion/logs/shutdown-journal.jsonl`, and a best-effort `runtime:shutdown-ceiling-engaged`
+run-audit row mirrors it. Both supervisors print the last recorded step on their own stdout before
+escalating. Full detail: `docs/diagnostics.md` → Bounded shutdown and the shutdown journal.

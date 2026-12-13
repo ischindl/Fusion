@@ -2265,6 +2265,7 @@ export type { OperatorChatCarryVerdict, OperatorChatCarryRefusal, OperatorChatCa
 export { LANE_CAPABILITY_DECLINE_CODE, LANE_CAPABILITY_DECLINE_REMEDY, REVIEW_CAPABILITY_DECLINE_CODE, REVIEW_CAPABILITY_DECLINE_REMEDY, REVIEWER_RUN_LANE_DECLINE_PREFIX, formatLaneCapabilityDeclineReason, formatReviewCapabilityDeclineReason, describeLaneCapabilityDecline, laneCapabilityDeclinePolicy, reviewerRunLaneDeclineReason, reviewerRunLaneDeclineSignature, buildLaneCapabilityFreezePatch, isLaneCapabilityDecline, hasLaneCapabilityFreeze } from "./tasks/lane-capability-decline.js";
 export type { LaneCapabilityDeclineDescriptor } from "./tasks/lane-capability-decline.js";
 export { emitBoundedRunAudit, submitRunAuditToSinkWriter } from "./run-audit/emit-bounded-run-audit.js";
+export type { RunAuditSinkHost } from "./run-audit/emit-bounded-run-audit.js";
 export type { RunAuditBufferedSubmitResult } from "./run-audit/emit-bounded-run-audit.js";
 export {
   createRunAuditSinkWriter,
@@ -2398,6 +2399,52 @@ export {
   writeProjectIdentityAsync,
 } from "./central/project-identity.js";
 export { ProcessSupervisor, superviseSpawn, releaseSupervisedChild, FUSION_RESTART_EXIT_CODE, FUSION_NON_RETRYABLE_EXIT_CODE, FUSION_RECYCLE_EXIT_CODE, FUSION_RECYCLE_RESTART_ENV, isRecycleReattachEnv } from "./process/process-supervisor.js";
+/*
+FNXC:BoundedShutdown 2026-11-23-06:05 (RUFU-928):
+The bounded-shutdown trio is exported next to the process supervisor on purpose: the orchestrator is the
+ceiling INSIDE a process and `ProcessSupervisor`/`terminateEntry` is the escalation OUTSIDE it, and the
+invariant that makes shutdown honest is the ordering between the two (the supervisor's SIGKILL grace must
+exceed the child's ceiling). All four launch shapes (dashboard engine mode, dashboard UI-only, serve,
+daemon) and both supervisors consume these exports rather than each keeping its own teardown timer.
+*/
+export {
+  createShutdownOrchestrator,
+  type ShutdownOrchestrator,
+  type ShutdownProbes,
+  type ShutdownCensus,
+  type ShutdownStepResult,
+  type ShutdownCeilingRecord,
+} from "./process/bounded-shutdown.js";
+export {
+  createShutdownJournal,
+  readShutdownJournalTail,
+  shutdownJournalPath,
+  SHUTDOWN_JOURNAL_FILENAME,
+  SHUTDOWN_JOURNAL_MAX_BYTES,
+  SHUTDOWN_JOURNAL_MAX_LINES,
+  SHUTDOWN_JOURNAL_TAIL_MAX_BYTES,
+  type ShutdownJournal,
+  type ShutdownJournalRow,
+  type ShutdownJournalPhase,
+  type ShutdownJournalStats,
+  type ShutdownLaunchShape,
+  type ShutdownCeilingReason,
+  type ShutdownStepOutcome,
+} from "./process/shutdown-journal.js";
+export {
+  resolveShutdownBudget,
+  parseShutdownMs,
+  SHUTDOWN_BUDGET_MS_DEFAULT,
+  SHUTDOWN_STEP_BUDGET_MS_DEFAULT,
+  SHUTDOWN_KILL_GRACE_MS_DEFAULT,
+  SHUTDOWN_BUDGET_FLOOR_MS,
+  SHUTDOWN_BUDGET_CEILING_MS,
+  SHUTDOWN_KILL_GRACE_HEADROOM_MS,
+  FUSION_SHUTDOWN_BUDGET_MS_ENV,
+  FUSION_SHUTDOWN_KILL_GRACE_MS_ENV,
+  type ShutdownBudget,
+  type ShutdownBudgetSource,
+} from "./process/shutdown-budget.js";
 /*
 FNXC:NonInteractiveGit 2026-09-11-22:40 (RUFU-210):
 The shared non-interactive git floor exported next to `superviseSpawn` on purpose: both engine
