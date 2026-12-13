@@ -3939,8 +3939,15 @@ export {
   classifier the engine's reclaim sweep consumes has to be named here too.
   */
   classifyWorkspaceWorktreeTeardownPath,
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:44 (RUFU-569):
+  Mirror of the `index.ts` entry for the member-path decision the acquire trigger, refusal gate, evidence
+  capture, and acquisition repair consume. An `index.ts`-only export would bind `undefined` in the
+  engine-core gate lane and fail `pnpm test:gate` alone.
+  */
+  classifyWorkspaceMemberWorktreePath,
 } from "./tasks/worktree-layout.js";
-export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict } from "./tasks/worktree-layout.js";
+export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict, WorkspaceMemberWorktreePathInput, WorkspaceMemberWorktreePathDecision } from "./tasks/worktree-layout.js";
 export { buildTaskResetWorktreePlan, SINGULAR_RESET_WORKTREE_REPO_REL } from "./tasks/task-reset-targets.js";
 export type { BuildTaskResetWorktreePlanOptions, TaskResetWorktreePlan, TaskResetWorktreeTarget } from "./tasks/task-reset-targets.js";
 /*

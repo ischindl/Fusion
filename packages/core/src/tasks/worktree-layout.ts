@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import type { Settings } from "../types/settings/settings-scope.js";
@@ -271,4 +272,98 @@ export function classifyWorkspaceWorktreeTeardownPath(
   if (anchor) return { state: "re-anchor", anchorPath: anchor.path };
   if (facts.persistedExists) return { state: "out-of-root-existing" };
   return { state: "retire-unregistered" };
+}
+
+/*
+FNXC:WorkspacePathMigration 2026-12-12-22:44 (RUFU-569):
+A project path migration leaves every persisted `task.workspaceWorktrees.*.worktreePath` pointing into
+the abandoned root while the project record answers for the NEW root. The teardown classifier above
+already decides that fact as a closed set; what it deliberately does NOT do is measure the disk
+(`persistedExists` / `repoRootExists` / `derived[].exists` are caller-supplied facts, so a decision that
+reaches a destructive operation stays re-derivable and testable across existence combinations).
+
+`classifyWorkspaceMemberWorktreePath` is the ONE thin call-site helper that supplies those measured
+facts and consumes the SAME classifier — no second out-of-root predicate, no sixth state, and the only
+place the closed state names are read as literals. The decision it returns answers the three questions
+the consumers actually ask, in product terms rather than state names:
+- `stale`: the persisted path is a pointer the current project root no longer owns. It is NOT a
+  checkout, it IS repairable by the next acquisition (which re-derives the member path from the current
+  root and rewrites the entry inside the acquiring transaction), and NOTHING under it is ever a
+  deletion target. `repo-root-missing` is deliberately NOT stale: the member clone absent under the
+  current root is RUFU-567's class, and RUFU-379 forbids manufacturing an acquire loop over it.
+- `inRoot`: the persisted path is inside the current root — today's behavior applies unchanged,
+  including a genuine pre-group checkout that escapes the task directory but stays in the root.
+- `undefined` (no decision object): the entry carries no persisted path at all — "never acquired",
+  never stale. Callers keep their existing missing-path handling for that shape.
+
+Realpath resolution with a lexical fallback is the RUFU-519 discipline: under a symlinked workspace
+root a purely lexical comparison would declare a perfectly good member worktree stale, and a stale
+pointer would look good. Symlinks are resolved when the OS can answer; `resolve()` is the fallback when
+it cannot (a dangling path still classifies by its lexical shape).
+*/
+export interface WorkspaceMemberWorktreePathInput {
+  /** The CURRENT project/workspace root the entry is measured against (`rootDir` / `workspaceRootDir`). */
+  rootDir: string;
+  taskId: string;
+  repoRelPath: string;
+  /** The persisted `workspaceWorktrees[repoRelPath].worktreePath`, if any. */
+  persistedPath: string | undefined;
+  settings?: Pick<Settings, "worktreesDir">;
+  /**
+   * Additional legitimate derived spellings for this entry, each measured for existence — normally the
+   * RUFU-390 root-member reuse target (the registered worktree already holding `fusion/<id>`). Priority
+   * order is preserved: the layout-derived path comes first, alternates after.
+   */
+  additionalDerivedPaths?: readonly string[];
+}
+
+export interface WorkspaceMemberWorktreePathDecision {
+  /** The classifier's closed verdict, for callers that need the anchor path or the exact state. */
+  verdict: WorkspaceWorktreeTeardownPathVerdict;
+  /** True for `re-anchor`, `out-of-root-existing`, `retire-unregistered`: stale, repairable, never a checkout, never a deletion target. */
+  stale: boolean;
+  /** True only for `in-root`: the persisted location is inside the current root and behaves as today. */
+  inRoot: boolean;
+}
+
+/** realpath when the OS can answer, lexical `resolve()` otherwise (RUFU-519 symlink discipline). */
+function canonicalizeForClassification(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+export function classifyWorkspaceMemberWorktreePath(
+  input: WorkspaceMemberWorktreePathInput,
+): WorkspaceMemberWorktreePathDecision | undefined {
+  const persistedPath = typeof input.persistedPath === "string" ? input.persistedPath.trim() : "";
+  if (!persistedPath) return undefined;
+  const rootDir = canonicalizeForClassification(input.rootDir);
+  const persisted = canonicalizeForClassification(persistedPath);
+  const repoRootDir = canonicalizeForClassification(join(rootDir, input.repoRelPath));
+  const taskDir = resolveWorkspaceTaskWorktreeDir(rootDir, input.settings, input.taskId);
+  const derivedCandidates = [
+    resolveWorkspaceRepoWorktreePath(taskDir, input.repoRelPath),
+    ...(input.additionalDerivedPaths ?? []),
+  ].map((path) => {
+    const canonical = canonicalizeForClassification(path);
+    return { path: canonical, exists: existsSync(canonical) };
+  });
+  const verdict = classifyWorkspaceWorktreeTeardownPath({
+    persistedPath: persisted,
+    rootDir,
+    repoRootDir,
+    repoRootExists: existsSync(repoRootDir),
+    persistedExists: existsSync(persisted),
+    derived: derivedCandidates,
+  });
+  return {
+    verdict,
+    stale: verdict.state === "re-anchor"
+      || verdict.state === "out-of-root-existing"
+      || verdict.state === "retire-unregistered",
+    inRoot: verdict.state === "in-root",
+  };
 }

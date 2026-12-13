@@ -5195,8 +5195,15 @@ export {
   symbol present in one and absent from the other compiles in one build lane and fails in the other.
   */
   classifyWorkspaceWorktreeTeardownPath,
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:44 (RUFU-569):
+  The member-path decision consumes the classifier above and supplies the measured facts it does not;
+  the acquire trigger, the write-node refusal gate, the evidence capture, and the acquisition repair all
+  read THIS one decision. Mirrored in both barrels per the RUFU-537 note above.
+  */
+  classifyWorkspaceMemberWorktreePath,
 } from "./tasks/worktree-layout.js";
-export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict } from "./tasks/worktree-layout.js";
+export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict, WorkspaceMemberWorktreePathInput, WorkspaceMemberWorktreePathDecision } from "./tasks/worktree-layout.js";
 export { buildTaskResetWorktreePlan, SINGULAR_RESET_WORKTREE_REPO_REL } from "./tasks/task-reset-targets.js";
 export type { BuildTaskResetWorktreePlanOptions, TaskResetWorktreePlan, TaskResetWorktreeTarget } from "./tasks/task-reset-targets.js";
 export type { AgentActivityEventType, AgentActivityAttribution, AgentActivityIdProvenance, AgentActivityIdCandidate, AgentActivityAttributionClaim, AgentActivityMetadataValueSpec, AgentActivityEvent, AgentActivityEventInput, AgentActivityQuery } from "./types/agents/agents.js";

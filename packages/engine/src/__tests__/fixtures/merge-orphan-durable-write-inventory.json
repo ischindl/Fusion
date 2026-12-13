@@ -215,6 +215,7 @@
     "packages/engine/src/merge/push-after-merge-policy.ts",
     "packages/engine/src/merge/stale-content-park.ts",
     "packages/engine/src/merge/stale-content-review-reroute.ts",
+    "packages/engine/src/merge/tip-advance-cheap-rebuild.ts",
     "packages/engine/src/merge/tip-advance-park.ts",
     "packages/engine/src/merge/workspace-commit-free-delivery.ts",
     "packages/engine/src/merge/workspace-fence-ref.ts",
@@ -319,6 +320,7 @@
     "packages/engine/src/util/emit-bounded-run-audit.ts",
     "packages/engine/src/util/notifier.ts",
     "packages/engine/src/util/orphaned-git-child-reaper.ts",
+    "packages/engine/src/util/platform-handoff-resolver.ts",
     "packages/engine/src/util/repeat-suppressed-log.ts",
     "packages/engine/src/util/run-audit.ts",
     "packages/engine/src/util/web-fetch.ts",
@@ -364,11 +366,13 @@
     "packages/engine/src/worktree/planning-lane-worktree-identity.ts",
     "packages/engine/src/worktree/prove-task-worktree-rebind.ts",
     "packages/engine/src/worktree/python-uv-inference.ts",
+    "packages/engine/src/worktree/retained-worktree-release.ts",
     "packages/engine/src/worktree/review-diff-fingerprint.ts",
     "packages/engine/src/worktree/secrets-env-writer.ts",
     "packages/engine/src/worktree/task-base-resolution.ts",
     "packages/engine/src/worktree/workspace-base-branch.ts",
     "packages/engine/src/worktree/workspace-base-refresh.ts",
+    "packages/engine/src/worktree/workspace-member-identity.ts",
     "packages/engine/src/worktree/workspace-paths.ts",
     "packages/engine/src/worktree/workspace-review-evidence.ts",
     "packages/engine/src/worktree/workspace-root-member.ts",
@@ -3649,7 +3653,7 @@
       "enclosingSymbolPath": "carryCanonicalTaskRouting",
       "writer": "store.moveTask",
       "ordinal": 1,
-      "lineHint": 1783,
+      "lineHint": 1802,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -3669,7 +3673,7 @@
       "enclosingSymbolPath": "carryCanonicalTaskRouting",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 1780,
+      "lineHint": 1799,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -3689,7 +3693,7 @@
       "enclosingSymbolPath": "clearPromptStagingBuffer",
       "writer": "store.deleteTaskDocument",
       "ordinal": 1,
-      "lineHint": 3714,
+      "lineHint": 3791,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "Agent prompt-staging episode reaching a terminal outcome (committed stage, staged-base drift, or aborted stage) clears its staging document."
@@ -3709,7 +3713,7 @@
       "enclosingSymbolPath": "clearPromptStagingBuffer",
       "writer": "store.upsertTaskDocument",
       "ordinal": 1,
-      "lineHint": 3720,
+      "lineHint": 3797,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "The same staging clear on a store without deleteTaskDocument: the staging document is overwritten with an empty body under a revision CAS."
@@ -3729,7 +3733,7 @@
       "enclosingSymbolPath": "createAgentTask>createdTask",
       "writer": "store.createTask",
       "ordinal": 1,
-      "lineHint": 2101,
+      "lineHint": 2120,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3747,7 +3751,7 @@
       "enclosingSymbolPath": "createChatTaskDocumentTools>document",
       "writer": "store.upsertTaskDocument",
       "ordinal": 1,
-      "lineHint": 4367,
+      "lineHint": 4469,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3765,7 +3769,7 @@
       "enclosingSymbolPath": "createHistoryReadTool>result",
       "writer": "store.listPatchnodeEntries",
       "ordinal": 1,
-      "lineHint": 2590,
+      "lineHint": 2667,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3783,7 +3787,7 @@
       "enclosingSymbolPath": "createInstallWorktreeDependenciesTool",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 3320,
+      "lineHint": 3397,
       "owningEntryPoint": "other",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3801,7 +3805,7 @@
       "enclosingSymbolPath": "createInstallWorktreeDependenciesTool",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 3365,
+      "lineHint": 3442,
       "owningEntryPoint": "other",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3819,7 +3823,7 @@
       "enclosingSymbolPath": "createTaskAddDepTool",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 6430,
+      "lineHint": 6532,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -3839,7 +3843,7 @@
       "enclosingSymbolPath": "createTaskAddDepTool",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 6424,
+      "lineHint": 6526,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -3859,7 +3863,7 @@
       "enclosingSymbolPath": "createTaskArchiveTool>task",
       "writer": "store.archiveTask",
       "ordinal": 1,
-      "lineHint": 5430,
+      "lineHint": 5532,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "A board or chat caller invokes the fn_task_archive tool and the archive transaction commits in that tool execution."
@@ -3879,7 +3883,7 @@
       "enclosingSymbolPath": "createTaskCloseExternalTool>result",
       "writer": "store.closeTaskOutsideWorkflow",
       "ordinal": 1,
-      "lineHint": 6095,
+      "lineHint": 6197,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "An operator-authorized fn_task_close_external call closes a card outside the workflow; without a durable human carrier the store refuses and writes nothing."
@@ -3899,7 +3903,7 @@
       "enclosingSymbolPath": "createTaskDeleteTool>task",
       "writer": "store.deleteTask",
       "ordinal": 1,
-      "lineHint": 5477,
+      "lineHint": 5579,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3917,7 +3921,7 @@
       "enclosingSymbolPath": "createTaskDocumentWriteTool>document",
       "writer": "store.upsertTaskDocument",
       "ordinal": 1,
-      "lineHint": 3210,
+      "lineHint": 3287,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3935,7 +3939,7 @@
       "enclosingSymbolPath": "createTaskDuplicateTool>task",
       "writer": "store.duplicateTask",
       "ordinal": 1,
-      "lineHint": 6165,
+      "lineHint": 6267,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -3948,12 +3952,12 @@
     },
     {
       "callSiteId": "packages/engine/src/agent-tools.ts::createTaskFileScopeAddTool::store.appendAgentLog::#1",
-      "callSiteFingerprint": "store .appendAgentLog(taskId,`Added to File Scope: ${toAdd.join(\", \")}${params.reason ? ` — ${params.reason}` : \"\"}`,\"status\")",
+      "callSiteFingerprint": "store .appendAgentLog(taskId,`Added to File Scope: ${toAdd.join(\", \")}${params.reason ? ` \u2014 ${params.reason}` : \"\"}`,\"status\")",
       "file": "packages/engine/src/agent-tools.ts",
       "enclosingSymbolPath": "createTaskFileScopeAddTool",
       "writer": "store.appendAgentLog",
       "ordinal": 1,
-      "lineHint": 4324,
+      "lineHint": 4426,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -3973,7 +3977,7 @@
       "enclosingSymbolPath": "createTaskFileScopeAddTool",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 4323,
+      "lineHint": 4425,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -3993,7 +3997,7 @@
       "enclosingSymbolPath": "createTaskLogTool",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 2796,
+      "lineHint": 2873,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4013,7 +4017,7 @@
       "enclosingSymbolPath": "createTaskLogToolWithContext",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 2865,
+      "lineHint": 2942,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4033,7 +4037,7 @@
       "enclosingSymbolPath": "createTaskParkForOperatorTool",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 5941,
+      "lineHint": 6043,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4053,7 +4057,7 @@
       "enclosingSymbolPath": "createTaskParkForOperatorTool",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 5930,
+      "lineHint": 6032,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4073,7 +4077,7 @@
       "enclosingSymbolPath": "createTaskPauseTool>task",
       "writer": "store.pauseTask",
       "ordinal": 1,
-      "lineHint": 5826,
+      "lineHint": 5928,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4091,7 +4095,7 @@
       "enclosingSymbolPath": "createTaskPromptWriteTool",
       "writer": "store.reconcileSpecDriftWhilePlanningLocked",
       "ordinal": 1,
-      "lineHint": 4054,
+      "lineHint": 4155,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4111,7 +4115,7 @@
       "enclosingSymbolPath": "createTaskPromptWriteTool",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 4064,
+      "lineHint": 4165,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4131,7 +4135,7 @@
       "enclosingSymbolPath": "createTaskPromptWriteTool>updated",
       "writer": "store.updateTaskUnlocked",
       "ordinal": 1,
-      "lineHint": 4052,
+      "lineHint": 4153,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4151,7 +4155,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 5571,
+      "lineHint": 5673,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4171,7 +4175,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 5625,
+      "lineHint": 5727,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -4191,7 +4195,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 5662,
+      "lineHint": 5764,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -4211,7 +4215,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.logEntry",
       "ordinal": 4,
-      "lineHint": 5713,
+      "lineHint": 5815,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4229,7 +4233,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.logEntry",
       "ordinal": 5,
-      "lineHint": 5802,
+      "lineHint": 5904,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4249,7 +4253,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.moveTask",
       "ordinal": 1,
-      "lineHint": 5801,
+      "lineHint": 5903,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4269,7 +4273,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 5656,
+      "lineHint": 5758,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4289,7 +4293,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 5699,
+      "lineHint": 5801,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4307,7 +4311,7 @@
       "enclosingSymbolPath": "createTaskRetryTool",
       "writer": "store.updateTask",
       "ordinal": 3,
-      "lineHint": 5780,
+      "lineHint": 5882,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4327,7 +4331,7 @@
       "enclosingSymbolPath": "createTaskUnarchiveTool>task",
       "writer": "store.unarchiveTask",
       "ordinal": 1,
-      "lineHint": 5454,
+      "lineHint": 5556,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "A board or chat caller restores an archived card into its restore lane through the fn_task_unarchive tool."
@@ -4347,7 +4351,7 @@
       "enclosingSymbolPath": "createTaskUnpauseTool>task",
       "writer": "store.pauseTask",
       "ordinal": 1,
-      "lineHint": 5867,
+      "lineHint": 5969,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4365,7 +4369,7 @@
       "enclosingSymbolPath": "createTaskUpdateTool",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 6300,
+      "lineHint": 6402,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4385,7 +4389,7 @@
       "enclosingSymbolPath": "createTaskUpdateTool",
       "writer": "store.updateStep",
       "ordinal": 1,
-      "lineHint": 6312,
+      "lineHint": 6414,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4403,7 +4407,7 @@
       "enclosingSymbolPath": "createTaskUpdateTool",
       "writer": "store.updateStep",
       "ordinal": 2,
-      "lineHint": 6313,
+      "lineHint": 6415,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4421,7 +4425,7 @@
       "enclosingSymbolPath": "createTaskUpdateTool",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 6257,
+      "lineHint": 6359,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4441,7 +4445,7 @@
       "enclosingSymbolPath": "createTaskUpdateTool",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 6294,
+      "lineHint": 6396,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4459,7 +4463,7 @@
       "enclosingSymbolPath": "createTaskUpdateTool>res",
       "writer": "store.updateTaskCustomFields",
       "ordinal": 1,
-      "lineHint": 6264,
+      "lineHint": 6366,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4477,7 +4481,7 @@
       "enclosingSymbolPath": "createWorkflowCreateTool>created",
       "writer": "store.createWorkflowDefinition",
       "ordinal": 1,
-      "lineHint": 6652,
+      "lineHint": 6754,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4495,7 +4499,7 @@
       "enclosingSymbolPath": "createWorkflowDeleteTool",
       "writer": "store.deleteWorkflowDefinition",
       "ordinal": 1,
-      "lineHint": 6772,
+      "lineHint": 6874,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4513,7 +4517,7 @@
       "enclosingSymbolPath": "createWorkflowSelectTool",
       "writer": "store.selectTaskWorkflowAndReconcile",
       "ordinal": 1,
-      "lineHint": 5284,
+      "lineHint": 5386,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4531,7 +4535,7 @@
       "enclosingSymbolPath": "createWorkflowSettingsTool>next",
       "writer": "store.updateWorkflowSettingValues",
       "ordinal": 1,
-      "lineHint": 6906,
+      "lineHint": 7008,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4549,7 +4553,7 @@
       "enclosingSymbolPath": "createWorkflowUpdateTool>updated",
       "writer": "store.updateWorkflowDefinition",
       "ordinal": 1,
-      "lineHint": 6716,
+      "lineHint": 6818,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4567,7 +4571,7 @@
       "enclosingSymbolPath": "recordPlanWriteRefusalNotice",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 3620,
+      "lineHint": 3697,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4587,7 +4591,7 @@
       "enclosingSymbolPath": "recordPlanWriteRefusalNotice",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 3617,
+      "lineHint": 3694,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -4607,7 +4611,7 @@
       "enclosingSymbolPath": "registerArtifactForAgent>artifact",
       "writer": "store.registerArtifact",
       "ordinal": 1,
-      "lineHint": 4625,
+      "lineHint": 4727,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -4625,7 +4629,7 @@
       "enclosingSymbolPath": "retractArtifactForAgent>artifact",
       "writer": "store.retractArtifact",
       "ordinal": 1,
-      "lineHint": 5078,
+      "lineHint": 5180,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -4645,7 +4649,7 @@
       "enclosingSymbolPath": "stagePromptWriteBody",
       "writer": "store.upsertTaskDocument",
       "ordinal": 1,
-      "lineHint": 3806,
+      "lineHint": 3883,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "A prompt-staging stage opens or extends the staging document, CAS-guarded by the revision just read so a concurrent second session is refused rather than interleaved."
@@ -5114,12 +5118,12 @@
     },
     {
       "callSiteId": "packages/engine/src/execution/lifecycle-move.ts::moveTaskWithLifecycleReason::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(taskId,`Lifecycle move deferred: ${task.column} → ${toColumn} (backward) — ${summary} (destination at capacity; retrying later))",
+      "callSiteFingerprint": "store.logEntry(taskId,`Lifecycle move deferred: ${task.column} \u2192 ${toColumn} (backward) \u2014 ${summary} (destination at capacity; retrying later))",
       "file": "packages/engine/src/execution/lifecycle-move.ts",
       "enclosingSymbolPath": "moveTaskWithLifecycleReason",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 174,
+      "lineHint": 177,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -5137,7 +5141,7 @@
       "enclosingSymbolPath": "moveTaskWithLifecycleReason",
       "writer": "store.moveTask",
       "ordinal": 1,
-      "lineHint": 166,
+      "lineHint": 169,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -5175,7 +5179,7 @@
       "enclosingSymbolPath": "moveTaskToReplanColumn",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 538,
+      "lineHint": 543,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -5188,7 +5192,7 @@
     },
     {
       "callSiteId": "packages/engine/src/execution/reviewer.ts::reviewStep::store.logEntry::#1",
-      "callSiteFingerprint": "options.store.logEntry(options.taskId,`${reviewType} review skipped — ${reason} active`)",
+      "callSiteFingerprint": "options.store.logEntry(options.taskId,`${reviewType} review skipped \u2014 ${reason} active`)",
       "file": "packages/engine/src/execution/reviewer.ts",
       "enclosingSymbolPath": "reviewStep",
       "writer": "store.logEntry",
@@ -5228,7 +5232,7 @@
     },
     {
       "callSiteId": "packages/engine/src/execution/reviewer.ts::reviewStep>buildPauseUnavailableResult::store.logEntry::#1",
-      "callSiteFingerprint": "options.store.logEntry(options.taskId,`${reviewType} review aborted before spawn — ${reason} active`)",
+      "callSiteFingerprint": "options.store.logEntry(options.taskId,`${reviewType} review aborted before spawn \u2014 ${reason} active`)",
       "file": "packages/engine/src/execution/reviewer.ts",
       "enclosingSymbolPath": "reviewStep>buildPauseUnavailableResult",
       "writer": "store.logEntry",
@@ -5668,12 +5672,12 @@
     },
     {
       "callSiteId": "packages/engine/src/executor/execute-workflow-graph.ts::executeWorkflowGraph::store.logEntry::#1",
-      "callSiteFingerprint": "deps.store.logEntry(task.id,`Workflow stage held — ${principalHoldReason}`)",
+      "callSiteFingerprint": "deps.store.logEntry(task.id,`Workflow stage held \u2014 ${principalHoldReason}`)",
       "file": "packages/engine/src/executor/execute-workflow-graph.ts",
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1573,
+      "lineHint": 1607,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5693,7 +5697,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1921,
+      "lineHint": 1955,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5713,7 +5717,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 1,
-      "lineHint": 1398,
+      "lineHint": 1432,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5733,7 +5737,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 2,
-      "lineHint": 1528,
+      "lineHint": 1562,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5753,7 +5757,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 3,
-      "lineHint": 1594,
+      "lineHint": 1628,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5773,7 +5777,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 885,
+      "lineHint": 893,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5793,7 +5797,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 1953,
+      "lineHint": 1987,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5813,7 +5817,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>closeContinuation",
       "writer": "store.transitionWorkflowWorkItem",
       "ordinal": 1,
-      "lineHint": 1624,
+      "lineHint": 1658,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5833,7 +5837,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>runner",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1094,
+      "lineHint": 1128,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5853,7 +5857,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>runner",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1324,
+      "lineHint": 1358,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5873,7 +5877,7 @@
       "enclosingSymbolPath": "executeWorkflowGraph>runner",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 1276,
+      "lineHint": 1310,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5893,7 +5897,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.lockCurrentPlanWhilePlanningLocked",
       "ordinal": 1,
-      "lineHint": 612,
+      "lineHint": 620,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5913,7 +5917,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 669,
+      "lineHint": 677,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5933,7 +5937,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.reconcileSpecDriftWhilePlanningLocked",
       "ordinal": 1,
-      "lineHint": 641,
+      "lineHint": 649,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5953,7 +5957,7 @@
       "enclosingSymbolPath": "persistWorkflowStepResultWithOutcome",
       "writer": "store.recordAgentActivity",
       "ordinal": 1,
-      "lineHint": 683,
+      "lineHint": 691,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5973,7 +5977,7 @@
       "enclosingSymbolPath": "writeWorkflowStepResultPatch>outcome",
       "writer": "store.updateWorkflowStepResultsFenced",
       "ordinal": 1,
-      "lineHint": 486,
+      "lineHint": 487,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -5993,7 +5997,7 @@
       "enclosingSymbolPath": "writeWorkflowStepResultPatch>task",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 505,
+      "lineHint": 506,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6013,7 +6017,7 @@
       "enclosingSymbolPath": "writeWorkflowStepResultPatch>task",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 493,
+      "lineHint": 494,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6033,7 +6037,7 @@
       "enclosingSymbolPath": "announceExecutionRearmParkDisturbed>attempt",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 449,
+      "lineHint": 456,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6053,7 +6057,7 @@
       "enclosingSymbolPath": "attemptExecutionRearm",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 635,
+      "lineHint": 642,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -6073,7 +6077,7 @@
       "enclosingSymbolPath": "attemptExecutionRearm",
       "writer": "store.replaceActiveTaskWorkflowContinuation",
       "ordinal": 1,
-      "lineHint": 601,
+      "lineHint": 608,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -6093,7 +6097,7 @@
       "enclosingSymbolPath": "attemptExecutionRearm",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 630,
+      "lineHint": 637,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -6113,7 +6117,7 @@
       "enclosingSymbolPath": "claimRearmSlot>updated",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 320,
+      "lineHint": 327,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -6133,7 +6137,7 @@
       "enclosingSymbolPath": "terminalizeRearmBudget",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 524,
+      "lineHint": 531,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -6153,7 +6157,7 @@
       "enclosingSymbolPath": "terminalizeRearmBudget",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 503,
+      "lineHint": 510,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -6213,7 +6217,7 @@
       "enclosingSymbolPath": "attemptMergeRearm",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 719,
+      "lineHint": 726,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6233,7 +6237,7 @@
       "enclosingSymbolPath": "attemptMergeRearm",
       "writer": "store.replaceActiveTaskWorkflowContinuation",
       "ordinal": 1,
-      "lineHint": 671,
+      "lineHint": 678,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6253,7 +6257,7 @@
       "enclosingSymbolPath": "attemptMergeRearm",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 714,
+      "lineHint": 721,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -6348,7 +6352,7 @@
     },
     {
       "callSiteId": "packages/engine/src/executor/overlap-acquisition-park.ts::recordOverlapAcquisitionPark::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(task.id,`Waiting on ${blockers} for file-scope delivery — execution withheld, no retry strike consumed`,`Missing artifact: ${artifacts.missingEvidence}; repositories: ${artifacts.repositories.join(\", \") || \"unknown\"}; episod)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Waiting on ${blockers} for file-scope delivery \u2014 execution withheld, no retry strike consumed`,`Missing artifact: ${artifacts.missingEvidence}; repositories: ${artifacts.repositories.join(\", \") || \"unknown\"}; episod)",
       "file": "packages/engine/src/executor/overlap-acquisition-park.ts",
       "enclosingSymbolPath": "recordOverlapAcquisitionPark",
       "writer": "store.logEntry",
@@ -6408,7 +6412,7 @@
     },
     {
       "callSiteId": "packages/engine/src/executor/review-empty-content-close.ts::terminalizeEmptyReviewContent::store.logEntry::#1",
-      "callSiteFingerprint": "deps.store.logEntry(taskId,`No reviewable content — terminal park recorded for ${fence.stepName}`,`Gate ${fence.workflowStepId} rejected a provably empty diff. No remediation round can help until new work exists.`,deps.getRunContextFor(taskId))",
+      "callSiteFingerprint": "deps.store.logEntry(taskId,`No reviewable content \u2014 terminal park recorded for ${fence.stepName}`,`Gate ${fence.workflowStepId} rejected a provably empty diff. No remediation round can help until new work exists.`,deps.getRunContextFor(taskId))",
       "file": "packages/engine/src/executor/review-empty-content-close.ts",
       "enclosingSymbolPath": "terminalizeEmptyReviewContent",
       "writer": "store.logEntry",
@@ -6724,7 +6728,7 @@
     },
     {
       "callSiteId": "packages/engine/src/executor/workflow-principal-before-node.ts::admitWorkflowPrincipalBeforeNode::store.logEntry::#1",
-      "callSiteFingerprint": "deps.store.logEntry(nodeTask.id,`Workflow principal fence write failed at node '${node.id}' — ${detail.slice(0, 300)}${cause}`)",
+      "callSiteFingerprint": "deps.store.logEntry(nodeTask.id,`Workflow principal fence write failed at node '${node.id}' \u2014 ${detail.slice(0, 300)}${cause}`)",
       "file": "packages/engine/src/executor/workflow-principal-before-node.ts",
       "enclosingSymbolPath": "admitWorkflowPrincipalBeforeNode",
       "writer": "store.logEntry",
@@ -6809,7 +6813,7 @@
       "enclosingSymbolPath": "captureBaseCommitSha",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 163,
+      "lineHint": 227,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -6840,7 +6844,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/auto-merge-finalization.ts::finalizeProvenAutoMergeTask::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(taskId,`Auto-merge finalization repaired column mismatch: ${latest.column} → ${completeColumn} after proven merge; cleared stal)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Auto-merge finalization repaired column mismatch: ${latest.column} \u2192 ${completeColumn} after proven merge; cleared stal)",
       "file": "packages/engine/src/merge/auto-merge-finalization.ts",
       "enclosingSymbolPath": "finalizeProvenAutoMergeTask",
       "writer": "store.logEntry",
@@ -7165,7 +7169,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "store.publishTaskOverlapDeliveries",
       "ordinal": 1,
-      "lineHint": 5750,
+      "lineHint": 6010,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -7185,7 +7189,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "store.publishTaskOverlapDeliveries",
       "ordinal": 2,
-      "lineHint": 5791,
+      "lineHint": 6051,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -7205,7 +7209,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "store.recordBranchGroupMemberLanded",
       "ordinal": 1,
-      "lineHint": 5887,
+      "lineHint": 6147,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "mid-review",
@@ -7227,7 +7231,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 5748,
+      "lineHint": 6008,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7251,7 +7255,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 5781,
+      "lineHint": 6041,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7275,7 +7279,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "store.upsertTaskCommitAssociation",
       "ordinal": 1,
-      "lineHint": 5766,
+      "lineHint": 6026,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7299,7 +7303,7 @@
       "enclosingSymbolPath": "finalizeMerged",
       "writer": "syncGroupPrOnLanding",
       "ordinal": 1,
-      "lineHint": 5898,
+      "lineHint": 6158,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -7319,7 +7323,7 @@
       "enclosingSymbolPath": "finalizeTask",
       "writer": "store.emit",
       "ordinal": 1,
-      "lineHint": 6032,
+      "lineHint": 6292,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7343,7 +7347,7 @@
       "enclosingSymbolPath": "finalizeTask>finalization",
       "writer": "finalizeProvenAutoMergeTask",
       "ordinal": 1,
-      "lineHint": 5963,
+      "lineHint": 6223,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -7363,7 +7367,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 4888,
+      "lineHint": 5012,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7387,7 +7391,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 4919,
+      "lineHint": 5043,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7411,7 +7415,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 4921,
+      "lineHint": 5045,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7435,7 +7439,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.logEntry",
       "ordinal": 4,
-      "lineHint": 4944,
+      "lineHint": 5068,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7459,7 +7463,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.logEntry",
       "ordinal": 5,
-      "lineHint": 4946,
+      "lineHint": 5070,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7483,7 +7487,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.publishTaskOverlapDeliveries",
       "ordinal": 1,
-      "lineHint": 4893,
+      "lineHint": 5017,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -7503,7 +7507,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 4870,
+      "lineHint": 4994,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7527,7 +7531,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask>cleanup",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 4909,
+      "lineHint": 5033,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7551,7 +7555,7 @@
       "enclosingSymbolPath": "finalizeWorkspaceTask>cleanup",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 4911,
+      "lineHint": 5035,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7575,7 +7579,7 @@
       "enclosingSymbolPath": "landOneRepo",
       "writer": "store.recordWorkspaceLandIntent",
       "ordinal": 1,
-      "lineHint": 1804,
+      "lineHint": 1914,
       "owningEntryPoint": "landOneRepo",
       "reachableDataStates": [
         "pre-land"
@@ -7595,7 +7599,7 @@
       "enclosingSymbolPath": "landOneRepo",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 1872,
+      "lineHint": 1982,
       "owningEntryPoint": "landOneRepo",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -7615,7 +7619,7 @@
       "enclosingSymbolPath": "landWorkspaceTask",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 4566,
+      "lineHint": 4690,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7639,7 +7643,7 @@
       "enclosingSymbolPath": "landWorkspaceTask",
       "writer": "store.releaseWorkspaceLease",
       "ordinal": 1,
-      "lineHint": 4233,
+      "lineHint": 4357,
       "owningEntryPoint": "landWorkspaceTask",
       "reachableDataStates": [
         "workspace-partial-land",
@@ -7660,7 +7664,7 @@
       "enclosingSymbolPath": "landWorkspaceTask",
       "writer": "store.releaseWorkspaceLease",
       "ordinal": 2,
-      "lineHint": 4261,
+      "lineHint": 4385,
       "owningEntryPoint": "landWorkspaceTask",
       "reachableDataStates": [
         "workspace-partial-land",
@@ -7681,7 +7685,7 @@
       "enclosingSymbolPath": "landWorkspaceTask",
       "writer": "store.releaseWorkspaceLease",
       "ordinal": 3,
-      "lineHint": 4478,
+      "lineHint": 4602,
       "owningEntryPoint": "landWorkspaceTask",
       "reachableDataStates": [
         "workspace-partial-land",
@@ -7702,7 +7706,7 @@
       "enclosingSymbolPath": "landWorkspaceTask",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 3976,
+      "lineHint": 4097,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7726,7 +7730,7 @@
       "enclosingSymbolPath": "landWorkspaceTask",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 4563,
+      "lineHint": 4687,
       "owningEntryPoint": "landWorkspaceTask",
       "reachableDataStates": [
         "pre-land",
@@ -7748,7 +7752,7 @@
       "enclosingSymbolPath": "landWorkspaceTask>log",
       "writer": "store.appendAgentLog",
       "ordinal": 1,
-      "lineHint": 3570,
+      "lineHint": 3691,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7772,7 +7776,7 @@
       "enclosingSymbolPath": "landWorkspaceTask>log",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 3569,
+      "lineHint": 3690,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7796,7 +7800,7 @@
       "enclosingSymbolPath": "landWorkspaceTask>resolved",
       "writer": "store.resolveWorkspaceLandIntent",
       "ordinal": 1,
-      "lineHint": 4347,
+      "lineHint": 4471,
       "owningEntryPoint": "landWorkspaceTask",
       "reachableDataStates": [
         "post-ref-advance"
@@ -7816,7 +7820,7 @@
       "enclosingSymbolPath": "mergeAndReview>carryEpisodeAcrossTipAdvance",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 5074,
+      "lineHint": 5212,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "mid-review"
@@ -7836,7 +7840,7 @@
       "enclosingSymbolPath": "mergeAndReview>invalidateEpisode",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 4995,
+      "lineHint": 5119,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "mid-review"
@@ -7856,7 +7860,7 @@
       "enclosingSymbolPath": "mergeAndReview>persistState",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 4980,
+      "lineHint": 5104,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "mid-review"
@@ -7870,13 +7874,53 @@
       "followUpTaskId": "none:no-follow-up-required"
     },
     {
+      "callSiteId": "packages/engine/src/merge/merger-ai.ts::mergeAndReview>recordCheapRebuildHistory::store.logEntry::#1",
+      "callSiteFingerprint": "store.logEntry(taskId,action,\"AiMergeCheapRebuild\")",
+      "file": "packages/engine/src/merge/merger-ai.ts",
+      "enclosingSymbolPath": "mergeAndReview>recordCheapRebuildHistory",
+      "writer": "store.logEntry",
+      "ordinal": 1,
+      "lineHint": 5410,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "mid-review"
+      ],
+      "axis1": "checkpoint-covered",
+      "axis1Evidence": "Duck-typed fallback when the store exposes no logEntryOnce: it appends one bounded History line describing a cheap rebuild whose durable decision was already recorded by recordCheapRebuildDecision, so the append has no lifecycle effect.",
+      "axis2Provisional": "benign-unfenced",
+      "axis2Final": "benign-unfenced",
+      "observedInSuite": "layerB-observed",
+      "executionProof": "static:logEntry writes an append-only History row and never mutates the task row or lifecycle state",
+      "followUpTaskId": "none:no-follow-up-required"
+    },
+    {
+      "callSiteId": "packages/engine/src/merge/merger-ai.ts::mergeAndReview>recordCheapRebuildHistory::store.logEntryOnce::#1",
+      "callSiteFingerprint": "onceStore.logEntryOnce(taskId,{?,outcome,dedupeKey,windowMs})",
+      "file": "packages/engine/src/merge/merger-ai.ts",
+      "enclosingSymbolPath": "mergeAndReview>recordCheapRebuildHistory",
+      "writer": "store.logEntryOnce",
+      "ordinal": 1,
+      "lineHint": 5402,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "mid-review"
+      ],
+      "axis1": "checkpoint-covered",
+      "axis1Evidence": "Production History surface for the cheap tip-advance re-application: the once-seam persists one row per (card, dedupeKey) inside its window and mutates no task row or lifecycle state; the durable carry itself is fenced by recordCheapRebuildDecision upstream.",
+      "axis2Provisional": "benign-unfenced",
+      "axis2Final": "benign-unfenced",
+      "observedInSuite": "layerB-observed",
+      "executionProof": "static:logEntryOnce appends one deduped History row per card inside its window and never changes lifecycle state",
+      "followUpTaskId": "none:no-follow-up-required"
+    },
+    {
       "callSiteId": "packages/engine/src/merge/merger-ai.ts::mergeAndReview>recordTipAdvanceHistory::store.logEntry::#1",
       "callSiteFingerprint": "store.logEntry(taskId,action,\"AiMergeTipAdvance\")",
       "file": "packages/engine/src/merge/merger-ai.ts",
       "enclosingSymbolPath": "mergeAndReview>recordTipAdvanceHistory",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 5024,
+      "lineHint": 5148,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "mid-review"
@@ -7896,7 +7940,7 @@
       "enclosingSymbolPath": "mergeAndReview>recordTipAdvanceHistory",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 5016,
+      "lineHint": 5140,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "mid-review"
@@ -7916,7 +7960,7 @@
       "enclosingSymbolPath": "persistRepoLandedSha",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 4698,
+      "lineHint": 4822,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7940,7 +7984,7 @@
       "enclosingSymbolPath": "pushAfterMergeToRemote>recordRecoveryBranch",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 5515,
+      "lineHint": 5775,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -7964,7 +8008,7 @@
       "enclosingSymbolPath": "recoverApprovedPreexistingAiMergeWorktree",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 651,
+      "lineHint": 657,
       "owningEntryPoint": "landOneRepo",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -7984,7 +8028,7 @@
       "enclosingSymbolPath": "recoverApprovedPreexistingAiMergeWorktree",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 657,
+      "lineHint": 663,
       "owningEntryPoint": "landOneRepo",
       "reachableDataStates": [
         "pre-land",
@@ -8005,7 +8049,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 2295,
+      "lineHint": 2416,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8024,12 +8068,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/merger-ai.ts::runAiMerge::store.logEntry::#2",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} — contained recovery target ${reboundColumn} with progre,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, branch, int)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} \u2014 contained recovery target ${reboundColumn} with progre,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, branch, int)",
       "file": "packages/engine/src/merge/merger-ai.ts",
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 2341,
+      "lineHint": 2462,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8053,7 +8097,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 2538,
+      "lineHint": 2659,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8072,12 +8116,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/merger-ai.ts::runAiMerge::store.logEntry::#4",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} — contained recovery target ${reboundColumn} with progre,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, branch, int)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} \u2014 contained recovery target ${reboundColumn} with progre,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, branch, int)",
       "file": "packages/engine/src/merge/merger-ai.ts",
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 4,
-      "lineHint": 2583,
+      "lineHint": 2704,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "single-repository merge finalization or fenced merge-failure recovery"
@@ -8097,7 +8141,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 5,
-      "lineHint": 2682,
+      "lineHint": 2803,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "single-repository merge finalization or fenced merge-failure recovery"
@@ -8112,12 +8156,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/merger-ai.ts::runAiMerge::store.logEntry::#6",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (overseer failed-executor veto): ${vetoReason} — contained recovery target ${reboundColumn} with progr,JSON.stringify({ executorSignal: executorMemory?.signal, executorSignalObservedAt: executorMemory?.observedAt, branch, i)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (overseer failed-executor veto): ${vetoReason} \u2014 contained recovery target ${reboundColumn} with progr,JSON.stringify({ executorSignal: executorMemory?.signal, executorSignalObservedAt: executorMemory?.observedAt, branch, i)",
       "file": "packages/engine/src/merge/merger-ai.ts",
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 6,
-      "lineHint": 2772,
+      "lineHint": 2893,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8137,7 +8181,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.logEntry",
       "ordinal": 7,
-      "lineHint": 2828,
+      "lineHint": 2949,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "RUFU-312 step 5: reviewed by reading the code at this call site; the scanner derives no frontier entry point for it."
@@ -8157,7 +8201,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 2335,
+      "lineHint": 2456,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8181,7 +8225,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 2577,
+      "lineHint": 2698,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8205,7 +8249,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.updateTask",
       "ordinal": 3,
-      "lineHint": 2670,
+      "lineHint": 2791,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8229,7 +8273,7 @@
       "enclosingSymbolPath": "runAiMerge",
       "writer": "store.updateTask",
       "ordinal": 4,
-      "lineHint": 2766,
+      "lineHint": 2887,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "single-repository merge finalization or fenced merge-failure recovery"
@@ -8249,7 +8293,7 @@
       "enclosingSymbolPath": "runAiMerge>log",
       "writer": "store.appendAgentLog",
       "ordinal": 1,
-      "lineHint": 2218,
+      "lineHint": 2339,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8273,7 +8317,7 @@
       "enclosingSymbolPath": "runAiMerge>log",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 2217,
+      "lineHint": 2338,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8292,12 +8336,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/merger-ai.ts::runPushAfterMergeStep::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote failed after merge — task finalized anyway; local ${integrationBranch} may diverge from ${pushOutcome.re,\"PushToRemoteFailed\")",
+      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote failed after merge \u2014 task finalized anyway; local ${integrationBranch} may diverge from ${pushOutcome.re,\"PushToRemoteFailed\")",
       "file": "packages/engine/src/merge/merger-ai.ts",
       "enclosingSymbolPath": "runPushAfterMergeStep",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 2958,
+      "lineHint": 3079,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8321,7 +8365,7 @@
       "enclosingSymbolPath": "runPushAfterMergeStep",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 2979,
+      "lineHint": 3100,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8340,12 +8384,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/merger-ai.ts::runPushAfterMergeStep::store.logEntry::#3",
-      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote threw after merge — task finalized anyway; local ${integrationBranch} may diverge from ${publishRemote ?,\"PushToRemoteFailed\")",
+      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote threw after merge \u2014 task finalized anyway; local ${integrationBranch} may diverge from ${publishRemote ?,\"PushToRemoteFailed\")",
       "file": "packages/engine/src/merge/merger-ai.ts",
       "enclosingSymbolPath": "runPushAfterMergeStep",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 2991,
+      "lineHint": 3112,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8369,7 +8413,7 @@
       "enclosingSymbolPath": "runPushAfterMergeStep",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 2948,
+      "lineHint": 3069,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8393,7 +8437,7 @@
       "enclosingSymbolPath": "writeTransientMergeStatus",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 368,
+      "lineHint": 374,
       "owningEntryPoint": "runAiMerge",
       "reachableDataStates": [
         "pre-land",
@@ -8790,12 +8834,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/pre-merge-gate-reseed.ts::openContinuationHoldRerunEpisode::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(taskId,`${continuationHoldGateEpisodeResetMarker(gateId)} continuation-hold budget reopened — an explicit` + ` operator restart)",
+      "callSiteFingerprint": "store.logEntry(taskId,`${continuationHoldGateEpisodeResetMarker(gateId)} continuation-hold budget reopened \u2014 an explicit` + ` operator restart)",
       "file": "packages/engine/src/merge/pre-merge-gate-reseed.ts",
       "enclosingSymbolPath": "openContinuationHoldRerunEpisode",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 946,
+      "lineHint": 995,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8808,12 +8852,12 @@
     },
     {
       "callSiteId": "packages/engine/src/merge/pre-merge-gate-reseed.ts::openVerdictlessGateRerunEpisode::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(taskId,`${verdictlessGateEpisodeResetMarker(gateId)} verdict-less re-run budget reopened — an explicit` + ` operator restart op)",
+      "callSiteFingerprint": "store.logEntry(taskId,`${verdictlessGateEpisodeResetMarker(gateId)} verdict-less re-run budget reopened \u2014 an explicit` + ` operator restart op)",
       "file": "packages/engine/src/merge/pre-merge-gate-reseed.ts",
       "enclosingSymbolPath": "openVerdictlessGateRerunEpisode",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 441,
+      "lineHint": 490,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8831,7 +8875,7 @@
       "enclosingSymbolPath": "recordContinuationHoldRefusal",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 917,
+      "lineHint": 966,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8849,7 +8893,7 @@
       "enclosingSymbolPath": "recordContinuationHoldRefusal",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 926,
+      "lineHint": 975,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8861,14 +8905,14 @@
       "followUpTaskId": "none:out-of-frontier"
     },
     {
-      "callSiteId": "packages/engine/src/merge/pre-merge-gate-reseed.ts::rerouteUnrunPreMergeGateToReview::store.logEntry::#1",
+      "callSiteId": "packages/engine/src/merge/pre-merge-gate-reseed.ts::rerouteUnrunPreMergeGateToReviewImpl::store.logEntry::#1",
       "callSiteFingerprint": "store.logEntry(task.id,`${verdictlessGateRerunLogMarker(node.id)} verdict-less failure, re-seeded in place for a fresh run` + ` (rerun ${reseed)",
       "file": "packages/engine/src/merge/pre-merge-gate-reseed.ts",
-      "enclosingSymbolPath": "rerouteUnrunPreMergeGateToReview",
+      "enclosingSymbolPath": "rerouteUnrunPreMergeGateToReviewImpl",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1384,
-      "owningEntryPoint": "none:out-of-frontier",
+      "lineHint": 1492,
+      "owningEntryPoint": "indeterminate",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
       "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
@@ -8879,14 +8923,14 @@
       "followUpTaskId": "none:out-of-frontier"
     },
     {
-      "callSiteId": "packages/engine/src/merge/pre-merge-gate-reseed.ts::rerouteUnrunPreMergeGateToReview>result::store.seedWorkspaceCodeReviewContinuationIfIdle::#1",
+      "callSiteId": "packages/engine/src/merge/pre-merge-gate-reseed.ts::rerouteUnrunPreMergeGateToReviewImpl>result::store.seedWorkspaceCodeReviewContinuationIfIdle::#1",
       "callSiteFingerprint": "store.seedWorkspaceCodeReviewContinuationIfIdle({taskId,nodeId,kind,state,runId,stableWorkflowRunId,continuationSequence,sourceColumn,targetColumn,irHash,?},{claimLiveness})",
       "file": "packages/engine/src/merge/pre-merge-gate-reseed.ts",
-      "enclosingSymbolPath": "rerouteUnrunPreMergeGateToReview>result",
+      "enclosingSymbolPath": "rerouteUnrunPreMergeGateToReviewImpl>result",
       "writer": "store.seedWorkspaceCodeReviewContinuationIfIdle",
       "ordinal": 1,
-      "lineHint": 1343,
-      "owningEntryPoint": "none:out-of-frontier",
+      "lineHint": 1451,
+      "owningEntryPoint": "indeterminate",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
       "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
@@ -8903,7 +8947,7 @@
       "enclosingSymbolPath": "seedPreMergeReviewIfIdle",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1651,
+      "lineHint": 1759,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -8921,7 +8965,7 @@
       "enclosingSymbolPath": "seedPreMergeReviewIfIdle>result",
       "writer": "store.seedWorkspaceCodeReviewContinuationIfIdle",
       "ordinal": 1,
-      "lineHint": 1634,
+      "lineHint": 1742,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -8941,7 +8985,7 @@
       "enclosingSymbolPath": "rerouteSingularStaleContentToReview>result",
       "writer": "store.seedWorkspaceCodeReviewContinuationIfIdle",
       "ordinal": 1,
-      "lineHint": 109,
+      "lineHint": 121,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
@@ -9076,7 +9120,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.appendAgentLog::#1",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`Pre-merge auto-prerebase: ${branch} → local HEAD ${mainHead.slice(0, 8)} (${prerebaseDecision.reason})`,\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`Pre-merge auto-prerebase: ${branch} \u2192 local HEAD ${mainHead.slice(0, 8)} (${prerebaseDecision.reason})`,\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.appendAgentLog",
@@ -9096,7 +9140,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.appendAgentLog::#2",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`Pre-merge rebase: ${branch} → ${remoteRef}`,\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`Pre-merge rebase: ${branch} \u2192 ${remoteRef}`,\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.appendAgentLog",
@@ -9196,7 +9240,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.appendAgentLog::#7",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,summaryParts.join(\" · \"),\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,summaryParts.join(\" \u00b7 \"),\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.appendAgentLog",
@@ -9274,7 +9318,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.logEntry::#11",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} — moving back to todo with progress preserved`,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, classificat)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} \u2014 moving back to todo with progress preserved`,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, classificat)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.logEntry",
@@ -9474,7 +9518,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.logEntry::#20",
-      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote failed after merge — task marked done anyway; local main may diverge from ${publishRemote ?? \"the publis,\"PushToRemoteFailed\")",
+      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote failed after merge \u2014 task marked done anyway; local main may diverge from ${publishRemote ?? \"the publis,\"PushToRemoteFailed\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.logEntry",
@@ -9512,7 +9556,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.logEntry::#22",
-      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote threw after merge — task marked done anyway; local main may diverge from ${publishRemote ?? \"the publish,\"PushToRemoteFailed\")",
+      "callSiteFingerprint": "store.logEntry(taskId,`Push to remote threw after merge \u2014 task marked done anyway; local main may diverge from ${publishRemote ?? \"the publish,\"PushToRemoteFailed\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.logEntry",
@@ -9530,7 +9574,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.logEntry::#3",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} — moving back to todo with progress preserved`,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, classificat)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} \u2014 moving back to todo with progress preserved`,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, classificat)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.logEntry",
@@ -9590,7 +9634,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask::store.logEntry::#6",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked: unproven ownership evidence (${classification.reason}); no owned landed commit was found — auto-retry,JSON.stringify(classification.details, null, 2))",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked: unproven ownership evidence (${classification.reason}); no owned landed commit was found \u2014 auto-retry,JSON.stringify(classification.details, null, 2))",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask",
       "writer": "store.logEntry",
@@ -10180,7 +10224,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#10",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`In-merge verification fix attempt ${fixAttempt} failed`,\"tool_error\",`${fixAttemptDurationMs}ms — verification still fails`,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`In-merge verification fix attempt ${fixAttempt} failed`,\"tool_error\",`${fixAttemptDurationMs}ms \u2014 verification still fails`,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10200,7 +10244,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#11",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Verification fix finalize: task already landed on main — recovered\",\"tool_result\",`via=${finalized.strategy} sha=${finalized.mergeSha?.slice(0, 8)}`,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Verification fix finalize: task already landed on main \u2014 recovered\",\"tool_result\",`via=${finalized.strategy} sha=${finalized.mergeSha?.slice(0, 8)}`,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10220,7 +10264,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#2",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`Verification failed — attempting in-merge fix (up to ${maxFixRetries} attempts)`,\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`Verification failed \u2014 attempting in-merge fix (up to ${maxFixRetries} attempts)`,\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10260,7 +10304,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#4",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`In-merge verification fix succeeded on attempt ${fixAttempt}`,\"tool_result\",`${fixAttemptDurationMs}ms — verification now passes`,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`In-merge verification fix succeeded on attempt ${fixAttempt}`,\"tool_result\",`${fixAttemptDurationMs}ms \u2014 verification now passes`,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10280,7 +10324,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#5",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`In-merge verification fix attempt ${fixAttempt} failed`,\"tool_error\",`${fixAttemptDurationMs}ms — verification still fails`,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`In-merge verification fix attempt ${fixAttempt} failed`,\"tool_error\",`${fixAttemptDurationMs}ms \u2014 verification still fails`,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10300,7 +10344,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#6",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Verification fix finalize: task already landed on main — recovered\",\"tool_result\",`via=${finalized.strategy} sha=${finalized.mergeSha?.slice(0, 8)}`,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Verification fix finalize: task already landed on main \u2014 recovered\",\"tool_result\",`via=${finalized.strategy} sha=${finalized.mergeSha?.slice(0, 8)}`,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10320,7 +10364,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.appendAgentLog::#7",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Build verification failed — attempting in-merge fix\",\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Build verification failed \u2014 attempting in-merge fix\",\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.appendAgentLog",
@@ -10400,7 +10444,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.logEntry::#10",
-      "callSiteFingerprint": "store.logEntry(taskId,`[timing] In-merge verification fix attempt ${fixAttempt} — verification still fails (${fixAttemptDurationMs}ms)`)",
+      "callSiteFingerprint": "store.logEntry(taskId,`[timing] In-merge verification fix attempt ${fixAttempt} \u2014 verification still fails (${fixAttemptDurationMs}ms)`)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.logEntry",
@@ -10440,7 +10484,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.logEntry::#12",
-      "callSiteFingerprint": "store.logEntry(taskId,\"Build failed — retrying merge attempt\")",
+      "callSiteFingerprint": "store.logEntry(taskId,\"Build failed \u2014 retrying merge attempt\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.logEntry",
@@ -10460,7 +10504,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.logEntry::#2",
-      "callSiteFingerprint": "store.logEntry(taskId,`Verification failed during merge — attempting in-merge fix (up to ${maxFixRetries} attempts)`)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Verification failed during merge \u2014 attempting in-merge fix (up to ${maxFixRetries} attempts)`)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.logEntry",
@@ -10500,7 +10544,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.logEntry::#4",
-      "callSiteFingerprint": "store.logEntry(taskId,`[timing] In-merge verification fix succeeded on attempt ${fixAttempt} in ${fixAttemptDurationMs}ms — verification now p)",
+      "callSiteFingerprint": "store.logEntry(taskId,`[timing] In-merge verification fix succeeded on attempt ${fixAttempt} in ${fixAttemptDurationMs}ms \u2014 verification now p)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.logEntry",
@@ -10520,7 +10564,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.logEntry::#5",
-      "callSiteFingerprint": "store.logEntry(taskId,`[timing] In-merge verification fix attempt ${fixAttempt} — verification still fails (${fixAttemptDurationMs}ms)`)",
+      "callSiteFingerprint": "store.logEntry(taskId,`[timing] In-merge verification fix attempt ${fixAttempt} \u2014 verification still fails (${fixAttemptDurationMs}ms)`)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.logEntry",
@@ -10560,7 +10604,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>mergeAttempt::store.logEntry::#7",
-      "callSiteFingerprint": "store.logEntry(taskId,`Build verification failed during merge — attempting in-merge fix`)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Build verification failed during merge \u2014 attempting in-merge fix`)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>mergeAttempt",
       "writer": "store.logEntry",
@@ -10736,7 +10780,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::aiMergeTask>runLocalBaseRebase::store.appendAgentLog::#1",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`Pre-merge rebase: ${branch} → local HEAD ${localHead.slice(0, 8)}${label ? ` (${label})` : \"\"}`,\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`Pre-merge rebase: ${branch} \u2192 local HEAD ${localHead.slice(0, 8)}${label ? ` (${label})` : \"\"}`,\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "aiMergeTask>runLocalBaseRebase",
       "writer": "store.appendAgentLog",
@@ -10896,7 +10940,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::attemptInMergeVerificationFix::store.appendAgentLog::#2",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,`Fix agent made no changes — skipping verification re-run`,\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,`Fix agent made no changes \u2014 skipping verification re-run`,\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "attemptInMergeVerificationFix",
       "writer": "store.appendAgentLog",
@@ -10916,7 +10960,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::attemptInMergeVerificationFix::store.appendAgentLog::#3",
-      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Out-of-scope verification failure detected — not retrying\",\"status\",undefined,\"merger\")",
+      "callSiteFingerprint": "store.appendAgentLog(taskId,\"Out-of-scope verification failure detected \u2014 not retrying\",\"status\",undefined,\"merger\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "attemptInMergeVerificationFix",
       "writer": "store.appendAgentLog",
@@ -10996,7 +11040,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::attemptInMergeVerificationFix::store.logEntry::#2",
-      "callSiteFingerprint": "store.logEntry(taskId,`In-merge fix agent made no changes — skipping verification re-run (attempt ${fixAttemptNumber ?? \"unknown\"})`)",
+      "callSiteFingerprint": "store.logEntry(taskId,`In-merge fix agent made no changes \u2014 skipping verification re-run (attempt ${fixAttemptNumber ?? \"unknown\"})`)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "attemptInMergeVerificationFix",
       "writer": "store.logEntry",
@@ -11332,7 +11376,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::runAiAgentForCommit::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(taskId,\"Context limit reached during merge after auto-compaction — retrying with reduced prompt\")",
+      "callSiteFingerprint": "store.logEntry(taskId,\"Context limit reached during merge after auto-compaction \u2014 retrying with reduced prompt\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "runAiAgentForCommit",
       "writer": "store.logEntry",
@@ -11728,7 +11772,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::runDeterministicVerification::store.logEntry::#8",
-      "callSiteFingerprint": "store.logEntry(taskId,`Deterministic test verification failed (exit ${testResult.exitCode}) — see prior [verification] entry for truncated out,\"VerificationError\")",
+      "callSiteFingerprint": "store.logEntry(taskId,`Deterministic test verification failed (exit ${testResult.exitCode}) \u2014 see prior [verification] entry for truncated out,\"VerificationError\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "runDeterministicVerification",
       "writer": "store.logEntry",
@@ -11748,7 +11792,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::runDeterministicVerification::store.logEntry::#9",
-      "callSiteFingerprint": "store.logEntry(taskId,`Deterministic build verification failed (exit ${buildResult.exitCode}) — see prior [verification] entry for truncated o,\"VerificationError\")",
+      "callSiteFingerprint": "store.logEntry(taskId,`Deterministic build verification failed (exit ${buildResult.exitCode}) \u2014 see prior [verification] entry for truncated o,\"VerificationError\")",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "runDeterministicVerification",
       "writer": "store.logEntry",
@@ -11986,7 +12030,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::sweepAutostashOrphans::store.logEntry::#1",
-      "callSiteFingerprint": "store .logEntry(taskId,`Cleaned up ${subsumed.length} subsumed autostash orphan(s) — their content already on HEAD`,subsumed.map((o) => `${o.ref}@${o.sha.slice(0, 7)} (${o.label})`).join(\"\\n\"))",
+      "callSiteFingerprint": "store .logEntry(taskId,`Cleaned up ${subsumed.length} subsumed autostash orphan(s) \u2014 their content already on HEAD`,subsumed.map((o) => `${o.ref}@${o.sha.slice(0, 7)} (${o.label})`).join(\"\\n\"))",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "sweepAutostashOrphans",
       "writer": "store.logEntry",
@@ -12006,7 +12050,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::sweepAutostashOrphans::store.logEntry::#2",
-      "callSiteFingerprint": "store .logEntry(taskId,`${live.length} autostash orphan(s) still hold uncommitted dev work — recover manually`,live .map( (o) => `${o.ref}@${o.sha.slice(0, 7)} (${o.label})\\n recover: git stash apply ${o.sha}`, ) .join(\"\\n\\n\"))",
+      "callSiteFingerprint": "store .logEntry(taskId,`${live.length} autostash orphan(s) still hold uncommitted dev work \u2014 recover manually`,live .map( (o) => `${o.ref}@${o.sha.slice(0, 7)} (${o.label})\\n recover: git stash apply ${o.sha}`, ) .join(\"\\n\\n\"))",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "sweepAutostashOrphans",
       "writer": "store.logEntry",
@@ -12084,7 +12128,7 @@
     },
     {
       "callSiteId": "packages/engine/src/merger.ts::tryEarlyEmptyOwnDiffFinalize::store.logEntry::#2",
-      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} — moving back to todo with progress preserved`,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, branch, mer)",
+      "callSiteFingerprint": "store.logEntry(taskId,`Finalize blocked (no-commits incomplete-work guard): ${reason} \u2014 moving back to todo with progress preserved`,JSON.stringify({ doneCount: noCommitsFinalize.doneCount, incompleteCount: noCommitsFinalize.incompleteCount, branch, mer)",
       "file": "packages/engine/src/merger.ts",
       "enclosingSymbolPath": "tryEarlyEmptyOwnDiffFinalize",
       "writer": "store.logEntry",
@@ -12372,12 +12416,12 @@
     },
     {
       "callSiteId": "packages/engine/src/review/record-review-verdict.ts::recordHeartbeatReviewVerdict::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(live.id,\"Heartbeat review verdict refused — the live code-review row is an archived remediation carrier (FN-295). Restore it thr)",
+      "callSiteFingerprint": "store.logEntry(live.id,\"Heartbeat review verdict refused \u2014 the live code-review row is an archived remediation carrier (FN-295). Restore it thr)",
       "file": "packages/engine/src/review/record-review-verdict.ts",
       "enclosingSymbolPath": "recordHeartbeatReviewVerdict",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 308,
+      "lineHint": 326,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -12397,7 +12441,7 @@
       "enclosingSymbolPath": "invalidateMismatchedFileScopeLeaseRelease",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 1020,
+      "lineHint": 1042,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "scheduler-owned receipt clearing outside the orphan-merge frontier"
@@ -12417,7 +12461,7 @@
       "enclosingSymbolPath": "revalidateFileScopeLeaseReleases>revalidated",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 1033,
+      "lineHint": 1055,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "scheduler-owned receipt clearing outside the orphan-merge frontier"
@@ -12437,7 +12481,7 @@
       "enclosingSymbolPath": "narrateStrandedContinuationRepairFailure>attempt",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 20040,
+      "lineHint": 20386,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "unobservable:human classification required for new durable write"
@@ -12457,7 +12501,7 @@
       "enclosingSymbolPath": "narrateStrandedContinuationRepairFailure>attempt",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 20038,
+      "lineHint": 20384,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "unobservable:human classification required for new durable write"
@@ -12477,7 +12521,7 @@
       "enclosingSymbolPath": "reArmTipAdvanceExhaustionPark>attempt",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 16888,
+      "lineHint": 17234,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "unobservable:human classification required for new durable write"
@@ -12497,7 +12541,7 @@
       "enclosingSymbolPath": "reArmTipAdvanceExhaustionPark>attempt",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 16886,
+      "lineHint": 17232,
       "owningEntryPoint": "indeterminate",
       "reachableDataStates": [
         "unobservable:human classification required for new durable write"
@@ -12517,7 +12561,7 @@
       "enclosingSymbolPath": "recoverApprovedStrandedAiMergeCommit>finalized",
       "writer": "finalizeProvenAutoMergeTask",
       "ordinal": 1,
-      "lineHint": 28934,
+      "lineHint": 29807,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -12537,7 +12581,7 @@
       "enclosingSymbolPath": "recoverMergedReviewTasks>finalization",
       "writer": "finalizeProvenAutoMergeTask",
       "ordinal": 1,
-      "lineHint": 27707,
+      "lineHint": 28580,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13351,8 +13395,128 @@
       "followUpTaskId": "none:out-of-frontier"
     },
     {
+      "callSiteId": "packages/engine/src/worktree/retained-worktree-release.ts::clearEntryPath::store.mergeWorkspaceWorktreeEntry::#1",
+      "callSiteFingerprint": "deps.store.mergeWorkspaceWorktreeEntry(taskId,key,{worktreePath},{requireExistingEntry})",
+      "file": "packages/engine/src/worktree/retained-worktree-release.ts",
+      "enclosingSymbolPath": "clearEntryPath",
+      "writer": "store.mergeWorkspaceWorktreeEntry",
+      "ordinal": 1,
+      "lineHint": 316,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/retained-worktree-release.ts::clearEntryPath::store.updateTask::#1",
+      "callSiteFingerprint": "deps.store.updateTask(taskId,{worktree})",
+      "file": "packages/engine/src/worktree/retained-worktree-release.ts",
+      "enclosingSymbolPath": "clearEntryPath",
+      "writer": "store.updateTask",
+      "ordinal": 1,
+      "lineHint": 313,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/retained-worktree-release.ts::recordDormantRetainedRefusalHistory::store.logEntry::#1",
+      "callSiteFingerprint": "store.logEntry(taskId,action,code)",
+      "file": "packages/engine/src/worktree/retained-worktree-release.ts",
+      "enclosingSymbolPath": "recordDormantRetainedRefusalHistory",
+      "writer": "store.logEntry",
+      "ordinal": 1,
+      "lineHint": 363,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/retained-worktree-release.ts::recordDormantRetainedRefusalHistory::store.logEntryOnce::#1",
+      "callSiteFingerprint": "store.logEntryOnce(taskId,{?,outcome,dedupeKey,windowMs})",
+      "file": "packages/engine/src/worktree/retained-worktree-release.ts",
+      "enclosingSymbolPath": "recordDormantRetainedRefusalHistory",
+      "writer": "store.logEntryOnce",
+      "ordinal": 1,
+      "lineHint": 355,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/retained-worktree-release.ts::releaseDormantRetainedWorktree::store.logEntry::#1",
+      "callSiteFingerprint": "deps.store.logEntry(taskId,action,\"released\")",
+      "file": "packages/engine/src/worktree/retained-worktree-release.ts",
+      "enclosingSymbolPath": "releaseDormantRetainedWorktree",
+      "writer": "store.logEntry",
+      "ordinal": 1,
+      "lineHint": 265,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/retained-worktree-release.ts::releaseDormantRetainedWorktree::store.logEntryOnce::#1",
+      "callSiteFingerprint": "deps.store.logEntryOnce(taskId,{?,outcome,dedupeKey,windowMs})",
+      "file": "packages/engine/src/worktree/retained-worktree-release.ts",
+      "enclosingSymbolPath": "releaseDormantRetainedWorktree",
+      "writer": "store.logEntryOnce",
+      "ordinal": 1,
+      "lineHint": 257,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
       "callSiteId": "packages/engine/src/worktree/workspace-base-refresh.ts::refreshWorkspaceRepoWorktreeBases::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(task.id,`Workspace base refresh skipped [${repoRelPath}] (${result.kind}) — kept local base; the merge-time rebase will retry wi,result.detail,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Workspace base refresh skipped [${repoRelPath}] (${result.kind}) \u2014 kept local base; the merge-time rebase will retry wi,result.detail,runContext)",
       "file": "packages/engine/src/worktree/workspace-base-refresh.ts",
       "enclosingSymbolPath": "refreshWorkspaceRepoWorktreeBases",
       "writer": "store.logEntry",
@@ -13397,7 +13561,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 862,
+      "lineHint": 873,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13417,7 +13581,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1729,
+      "lineHint": 1740,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13437,7 +13601,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1354,
+      "lineHint": 1365,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13457,7 +13621,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1482,
+      "lineHint": 1493,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13477,7 +13641,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 1499,
+      "lineHint": 1510,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13492,12 +13656,12 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireTaskWorktree>acquirePinnedWorktree::store.logEntry::#4",
-      "callSiteFingerprint": "store.logEntry(task.id,`Preserved orphaned task-pinned directory ${pinnedPath} before recreation${ preserveForContentPolicy ? ` — the checkout ,preservedPath,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Preserved orphaned task-pinned directory ${pinnedPath} before recreation${ preserveForContentPolicy ? ` \u2014 the checkout ,preservedPath,runContext)",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree",
       "writer": "store.logEntry",
       "ordinal": 4,
-      "lineHint": 1634,
+      "lineHint": 1645,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13517,7 +13681,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree",
       "writer": "store.logEntry",
       "ordinal": 5,
-      "lineHint": 1669,
+      "lineHint": 1680,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "Executor acquisition of a pinned checkout: ownership-proven renamed-branch assignment or failed reclaim diagnostic."
@@ -13537,7 +13701,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 1674,
+      "lineHint": 1685,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13557,7 +13721,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>acquirePinnedWorktree>persisted",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 1460,
+      "lineHint": 1471,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "Executor acquisition of a pinned checkout: ownership-proven renamed-branch assignment or failed reclaim diagnostic."
@@ -13577,7 +13741,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>assertFreshBaseNotDiverged",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 670,
+      "lineHint": 681,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -13595,7 +13759,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>createFreshWorktreeFromReturnGuard",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1276,
+      "lineHint": 1287,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13615,7 +13779,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1122,
+      "lineHint": 1133,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13635,7 +13799,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1124,
+      "lineHint": 1135,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13655,7 +13819,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 1126,
+      "lineHint": 1137,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13675,7 +13839,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 4,
-      "lineHint": 1180,
+      "lineHint": 1191,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13695,7 +13859,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 5,
-      "lineHint": 1201,
+      "lineHint": 1212,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13715,7 +13879,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 6,
-      "lineHint": 1215,
+      "lineHint": 1226,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13735,7 +13899,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 7,
-      "lineHint": 1229,
+      "lineHint": 1240,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13755,7 +13919,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>finalizeCreatedWorktree",
       "writer": "store.logEntry",
       "ordinal": 8,
-      "lineHint": 1233,
+      "lineHint": 1244,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
@@ -13773,7 +13937,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>hydrate",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 883,
+      "lineHint": 894,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13793,7 +13957,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>hydrate",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 887,
+      "lineHint": 898,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13813,7 +13977,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>hydrate",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 889,
+      "lineHint": 900,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13833,7 +13997,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>logConfiguredCopyFileResults",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1004,
+      "lineHint": 1015,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13853,7 +14017,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>logConfiguredCopyFileResults",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1007,
+      "lineHint": 1018,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13873,7 +14037,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>notifyFallback",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 567,
+      "lineHint": 578,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13893,7 +14057,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>persistWorktreeAssignment",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 482,
+      "lineHint": 493,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13913,7 +14077,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>persistWorktreeAssignment",
       "writer": "store.updateTask",
       "ordinal": 2,
-      "lineHint": 487,
+      "lineHint": 498,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13933,7 +14097,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>reconcileStaleWorktreePointer",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 822,
+      "lineHint": 833,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13953,7 +14117,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>reconcileStaleWorktreePointer",
       "writer": "store.logEntryOnce",
       "ordinal": 1,
-      "lineHint": 815,
+      "lineHint": 826,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13973,7 +14137,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>reconcileStaleWorktreePointer",
       "writer": "store.updateTaskAtomic",
       "ordinal": 1,
-      "lineHint": 767,
+      "lineHint": 778,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -13993,7 +14157,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>refreshExistingWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 513,
+      "lineHint": 524,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14008,12 +14172,12 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireTaskWorktree>refreshExistingWorktree::store.logEntry::#2",
-      "callSiteFingerprint": "store.logEntry(task.id,`Worktree base refresh skipped (${refresh.kind}) — kept local base; the merge-time rebase will retry with conflict resol,refresh.detail,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Worktree base refresh skipped (${refresh.kind}) \u2014 kept local base; the merge-time rebase will retry with conflict resol,refresh.detail,runContext)",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireTaskWorktree>refreshExistingWorktree",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 531,
+      "lineHint": 542,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14033,7 +14197,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>refreshExistingWorktree",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 536,
+      "lineHint": 547,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14053,7 +14217,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>resolveDependencyReadinessForPreparedWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1042,
+      "lineHint": 1053,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14073,7 +14237,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>resolveDependencyReadinessForPreparedWorktree",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 1052,
+      "lineHint": 1063,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14093,7 +14257,7 @@
       "enclosingSymbolPath": "acquireTaskWorktree>reuseWarmWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1319,
+      "lineHint": 1330,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14108,12 +14272,12 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.logEntry::#1",
-      "callSiteFingerprint": "store.logEntry(task.id,`Remembered workspace worktree for ${repoRelPath} is no longer usable; re-acquiring`,existing.worktreePath,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Workspace member ${repoRelPath} records a worktree outside the current project root (stale project-path migration): re-,`${existing.worktreePath} -> ${staleRepairTargetPath}`,runContext)",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1969,
+      "lineHint": 2161,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14128,12 +14292,12 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.logEntry::#2",
-      "callSiteFingerprint": "store.logEntry(task.id,message,undefined,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Remembered workspace worktree for ${repoRelPath} is no longer usable; re-acquiring`,existing.worktreePath,runContext)",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.logEntry",
       "ordinal": 2,
-      "lineHint": 2110,
+      "lineHint": 2215,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14148,12 +14312,12 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.logEntry::#3",
-      "callSiteFingerprint": "store.logEntry(task.id,`Workspace member ${repoRelPath} is the workspace root repository, not a sub-repository: reusing the registered worktree,undefined,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,message,undefined,runContext)",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.logEntry",
       "ordinal": 3,
-      "lineHint": 2173,
+      "lineHint": 2402,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14168,16 +14332,56 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.logEntry::#4",
-      "callSiteFingerprint": "store.logEntry(task.id,`Workspace sub-repo acquisition failed for ${repoRelPath}: ${message}`,undefined,runContext)",
+      "callSiteFingerprint": "store.logEntry(task.id,`Workspace member ${repoRelPath} is the workspace root repository, not a sub-repository: reusing the registered worktree,undefined,runContext)",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.logEntry",
       "ordinal": 4,
-      "lineHint": 2535,
+      "lineHint": 2472,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
       "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.logEntry::#5",
+      "callSiteFingerprint": "store.logEntry(task.id,`Workspace member ${repoRelPath} is a member repository whose task branch ${workingBranch} is already claimed by a live ,undefined,runContext)",
+      "file": "packages/engine/src/worktree/worktree-acquisition.ts",
+      "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
+      "writer": "store.logEntry",
+      "ordinal": 5,
+      "lineHint": 2533,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "unobservable:closure-wide production fixture pending"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo to acquireWorkspaceRepoWorktree; this imported module belongs to the legacy/independent subsystem closure.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.logEntry::#6",
+      "callSiteFingerprint": "store.logEntry(task.id,`Workspace sub-repo acquisition failed for ${repoRelPath}: ${message}`,undefined,runContext)",
+      "file": "packages/engine/src/worktree/worktree-acquisition.ts",
+      "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
+      "writer": "store.logEntry",
+      "ordinal": 6,
+      "lineHint": 3001,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "unobservable:closure-wide production fixture pending"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo to acquireWorkspaceRepoWorktree; this imported module belongs to the legacy/independent subsystem closure.",
       "axis2Provisional": "out-of-frontier",
       "axis2Final": "out-of-frontier",
       "observedInSuite": "out-of-frontier",
@@ -14191,7 +14395,7 @@
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.mergeWorkspaceWorktreeEntry",
       "ordinal": 1,
-      "lineHint": 2168,
+      "lineHint": 2467,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14206,16 +14410,36 @@
     },
     {
       "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.mergeWorkspaceWorktreeEntry::#2",
-      "callSiteFingerprint": "store.mergeWorkspaceWorktreeEntry(task.id,repoRelPath,async (freshTask) => { const callbackStore = new Proxy(store, { get(target, property) { if (property === \"logEntry\") { r,{clearSingularWorktree,validateBeforePersist})",
+      "callSiteFingerprint": "store.mergeWorkspaceWorktreeEntry(task.id,repoRelPath,{worktreePath,branch})",
       "file": "packages/engine/src/worktree/worktree-acquisition.ts",
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.mergeWorkspaceWorktreeEntry",
       "ordinal": 2,
-      "lineHint": 2200,
+      "lineHint": 2528,
       "owningEntryPoint": "none:out-of-frontier",
       "reachableDataStates": [],
       "axis1": "out-of-frontier",
       "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo; this scanned closure call belongs to another engine caller.",
+      "axis2Provisional": "out-of-frontier",
+      "axis2Final": "out-of-frontier",
+      "observedInSuite": "out-of-frontier",
+      "executionProof": "none:out-of-frontier",
+      "followUpTaskId": "none:out-of-frontier"
+    },
+    {
+      "callSiteId": "packages/engine/src/worktree/worktree-acquisition.ts::acquireWorkspaceRepoWorktree::store.mergeWorkspaceWorktreeEntry::#3",
+      "callSiteFingerprint": "store.mergeWorkspaceWorktreeEntry(task.id,repoRelPath,async (freshTask) => { const callbackStore = new Proxy(store, { get(target, property) { if (property === \"logEntry\") { r,{clearSingularWorktree,validateBeforePersist})",
+      "file": "packages/engine/src/worktree/worktree-acquisition.ts",
+      "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
+      "writer": "store.mergeWorkspaceWorktreeEntry",
+      "ordinal": 3,
+      "lineHint": 2560,
+      "owningEntryPoint": "indeterminate",
+      "reachableDataStates": [
+        "unobservable:closure-wide production fixture pending"
+      ],
+      "axis1": "out-of-frontier",
+      "axis1Evidence": "No call edge from runAiMerge, landWorkspaceTask, or landOneRepo to acquireWorkspaceRepoWorktree; this imported module belongs to the legacy/independent subsystem closure.",
       "axis2Provisional": "out-of-frontier",
       "axis2Final": "out-of-frontier",
       "observedInSuite": "out-of-frontier",
@@ -14229,7 +14453,7 @@
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.releaseWorkspaceLease",
       "ordinal": 1,
-      "lineHint": 2119,
+      "lineHint": 2411,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14249,7 +14473,7 @@
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree",
       "writer": "store.releaseWorkspaceLease",
       "ordinal": 2,
-      "lineHint": 2572,
+      "lineHint": 3038,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14269,7 +14493,7 @@
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree>callbackStore>get",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 2216,
+      "lineHint": 2576,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14289,7 +14513,7 @@
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree>callbackStore>get",
       "writer": "store.pauseTask",
       "ordinal": 1,
-      "lineHint": 2231,
+      "lineHint": 2591,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14309,7 +14533,7 @@
       "enclosingSymbolPath": "acquireWorkspaceRepoWorktree>callbackStore>get",
       "writer": "store.updateTask",
       "ordinal": 1,
-      "lineHint": 2223,
+      "lineHint": 2583,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14329,7 +14553,7 @@
       "enclosingSymbolPath": "maybeWarnForeignTaskStartPoint",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 357,
+      "lineHint": 368,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"
@@ -14349,7 +14573,7 @@
       "enclosingSymbolPath": "verifyResumeBranchNotMisbound",
       "writer": "store.logEntry",
       "ordinal": 1,
-      "lineHint": 1802,
+      "lineHint": 1813,
       "owningEntryPoint": "other",
       "reachableDataStates": [
         "unobservable:closure-wide production fixture pending"

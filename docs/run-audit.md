@@ -293,6 +293,22 @@ Two corrections to the audit that motivated this work belong here, because both 
 
 The prover owns the counters (it tracks reuse and proof events as they happen); the emit happens where a store exists — the `scheduler.ts` and `self-healing.ts` lanes only — because the prover holds no store and cannot emit itself. Each lane snapshots the cumulative counters around its fan-out, emits the delta, and the shared core wedge cooldown (`WEDGE_RENOTIFY_COOLDOWN_MS`, imported — never a copied literal) bounds a sustained candidate set to one row per window per `(source, freshnessClass)` via `claimEmptinessCadenceWindow`. `target` is the fixed non-path literal `checkout-emptiness` and the `runId` is a bucketed synthetic id (`checkout-emptiness-cadence:<source>:<class>:<window-bucket>`); `domain` is `"git"` and the event is declared in `GitMutationType` — an out-of-enum domain silently destroyed every row of an event once (RUFU-430). Metadata is ids/counts/fixed enums only: `candidates`, `reusedCount`, `provenCount`, `backoffStage` (the high-water stable-reuse count any entry reached), `reprovenReason` (one of the prover's closed re-prove reasons, `mixed` when several causes share a pass, or `none` when everything was reused), and `freshnessClass`. Paths, branch names, ref chains, error text, and checkout content never enter this row — the per-card story already lives on the card's History lines. Emission uses the FN-9175 bounded seam: an absent, throwing, rejecting, or hanging sink leaves proof, reuse, and every classification decision identical. The event is deliberately **outside** the curated delivery-pipeline catalogue and is documented here as prose rather than as a table row whose leading cell is a backticked event name.
 
+### Worktree pin re-derivation (`worktree:pin-rederived`)
+
+`worktree:pin-rederived` records one acquisition-corrected cache disagreement per repaired pointer, through the FN-9175 bounded seam under `domain: "git"`. It is deliberately outside the curated delivery-pipeline catalogue and has no table row here; it is documented as prose. The closed `source` vocabulary (declared in `packages/engine/src/util/run-audit.ts` as `WORKTREE_PIN_REDERIVED_SOURCES`) is:
+
+- `acquire` — the singular pinned-worktree pointer repair in `acquireTaskWorktree`, carrying `{ taskId, previous, derived, source }` (SHAs and branch names only).
+- `workspace-member-acquire` (RUFU-569) — a workspace MEMBER entry whose persisted `worktreePath` sat outside the current project root and was re-derived by `acquireWorkspaceRepoWorktree` inside the acquiring task-locked transaction. Its row carries exactly `{ taskId, source }`: no paths in the row (the old and derived paths live on the card's History/task-log line), no branch names, no extra metadata keys. `target` is the member's repo-relative path.
+
+<!--
+FNXC:WorkspacePathMigration 2026-12-13-00:15:
+RUFU-569 added the second source value only; the event already meant "acquisition corrects a
+persisted cache that disagrees with the derived path", so no new mutationType and no table row were
+invented. The row's purpose is to make a project-path-migration repair countable after the fact:
+branch, baseCommitSha, and landedSha are untouched by the repair, and the old workspace tree is
+never deleted by this lane — deletion stays an operator decision taken after the rows are repointed.
+-->
+
 ### Vanished task-directory detection
 
 `task:vanished-approved-work` records one finding from `reconcile-vanished-task-dirs` (RUFU-283): a `.fusion/tasks/<ID>/task.json` mirror whose id resolves on **no** board read. It exists because RUFU-225 kept its mirror, its `in-review` column, an `APPROVE_WITH_NOTES` code-review verdict and 3 unmerged commits while resolving on no board read, and the board's silence was the only report — the integrity report is row-only (`status: "ok"` was correct), and FN-6783's orphan re-import needs a fully absent id plus a 7-day window the mirror never reached.

@@ -182,6 +182,64 @@ describe("workspace graph-node checkout reuse", () => {
     expect(harness.ensureGraphCustomNodeWorktree).toHaveBeenCalledTimes(1);
   });
 
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-23:10 (RUFU-569):
+  The saneca reproduction at the ONE surface the whole fix turns on: the `missingRepository` acquire
+  trigger. The old path is still READABLE, so `existsSync` alone concludes "checkout exists", never
+  requests acquisition, and the Step 3 rewrite can never fire. The widened trigger must count the
+  out-of-root verdict as "no checkout" (Step 1 decision, not a second existsSync), and the refusal
+  gate must ignore the same verdict so a refused acquisition cannot execute at the old root.
+  */
+  it("requests acquisition when a scoped checkout's persisted path escaped the current project root", async () => {
+    const root = await mkdtemp(join(tmpdir(), "fusion-rufu569-node-root-"));
+    const oldRoot = await mkdtemp(join(tmpdir(), "fusion-rufu569-node-old-"));
+    roots.push(root, oldRoot);
+    // The member clones exist under the CURRENT root, so the verdict is a repairable out-of-root
+    // state (re-anchor / out-of-root-existing), never repo-root-missing.
+    await mkdir(join(root, "repo-a"), { recursive: true });
+    await mkdir(join(root, "repo-b"), { recursive: true });
+    const paths = await workspacePaths(root);
+    // repo-a's entry points at a readable directory under a SECOND root outside `root`.
+    const stalePath = join(oldRoot, ".fusion", "worktrees", "fn-207", "repo-a");
+    await mkdir(stalePath, { recursive: true });
+    const row = task(root, { "repo-a": stalePath, "repo-b": paths["repo-b"] });
+    const harness = deps(root, row);
+    harness.ensureGraphCustomNodeWorktree.mockImplementation(async () => {
+      /*
+      Scripting the spy to apply the real `mergeWorkspaceWorktreeEntry` shape is honest here: this
+      harness exposes no store seam for the key-merging entry write, and the rewrite semantics are
+      owned by Step 3's real-git test (workspace-stale-project-path.test.ts).
+      */
+      row.workspaceWorktrees!["repo-a"] = {
+        worktreePath: paths["repo-a"],
+        branch: "fusion/fn-207-repo-a",
+        baseCommitSha: "base",
+      };
+      return row;
+    });
+    reviewWorkspacePerRepoMock.mockResolvedValue({ verdict: "APPROVE", review: "approved", summary: "approved", retryable: false });
+
+    const result = await runGraphCustomNode(harness as never, CODE_REVIEW_NODE as never, row, {} as never);
+
+    // (i) Acquisition WAS requested for the out-of-root repository — the trigger, not the gate.
+    expect(harness.ensureGraphCustomNodeWorktree).toHaveBeenCalledTimes(1);
+    expect(harness.store.logEntry.mock.calls.flat().join(" ")).toContain("acquiring configured workspace checkout 'repo-a'");
+    // (ii) The outcome is NOT no-worktree-for-write-node once the scripted acquire repointed the entry.
+    expect(result.outcome).toBe("success");
+    expect((result as { value?: string }).value).not.toBe("no-worktree-for-write-node");
+    // (iii) The row carries the entry repointed to the current-root-derived path with the
+    // branch/baseCommitSha untouched.
+    expect(row.workspaceWorktrees!["repo-a"]).toMatchObject({
+      worktreePath: paths["repo-a"],
+      branch: "fusion/fn-207-repo-a",
+      baseCommitSha: "base",
+    });
+    // The inverse half of the invariant: the fresh in-root sibling was never re-acquired
+    // (one call total), so the widened trigger is not a re-acquire on every node run. The
+    // unchanged "reuses every present scoped checkout" case above proves the same for an
+    // all-fresh map.
+  });
+
   it("allows Plan Review to reacquire a recorded checkout that vanished", async () => {
     const root = await mkdtemp(join(tmpdir(), "fusion-fn207-workspace-"));
     roots.push(root);

@@ -371,6 +371,51 @@ describe("isWorkspaceMemberCheckoutMissingFailure / review admission (RUFU-466)"
     expect(isWorkspaceMemberCheckoutMissingFailure(`${bothWrappers} ${unresolvable.classification}`)).toBe(false);
   });
 
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+  The stale-project-path class shares the missing-member class's recovery owner: same remedy (the next
+  acquisition re-derives the member path from the current root and rewrites the entry), and the
+  preserved `workspaceWorktrees` map is the progress this recovery must not lose. Both base codes stay
+  out: `workspace-member-base-unresolvable` fails closed FIRST even when the stale literal rides the
+  same sentence, and `member-base-unrecorded` carries neither admitted prefix.
+  */
+  it("admits the stale-project-path refusal bare and behind both wrappers", () => {
+    const stalePath = "/old-project/.fusion/worktrees/sane-423/lager-2026";
+    const outside = new WorkspaceMemberEvidenceError(MEMBER, stalePath, "member-worktree-outside-project");
+    const outsideClassification = `workspace-member-worktree-outside-project:${MEMBER}`;
+    expect(outside.classification).toBe(outsideClassification);
+    expect(isWorkspaceMemberCheckoutMissingFailure(outsideClassification)).toBe(true);
+    expect(isWorkspaceMemberCheckoutMissingFailure(
+      `Cannot capture fresh merge evidence for workspace task SANE-423: ${outsideClassification} - ${outside.message}`,
+    )).toBe(true);
+    expect(isWorkspaceMemberCheckoutMissingFailure(
+      `AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-423: ${outsideClassification} - ${outside.message}`,
+    )).toBe(true);
+  });
+
+  it("never admits a base code alongside the stale class", () => {
+    const outsideClassification = `workspace-member-worktree-outside-project:${MEMBER}`;
+    const unresolvable = new WorkspaceMemberEvidenceError(MEMBER, MISSING_PATH, "member-base-unresolvable");
+    expect(isWorkspaceMemberCheckoutMissingFailure(`${outsideClassification} ${unresolvable.classification}`)).toBe(false);
+    const unrecorded = new WorkspaceMemberEvidenceError(MEMBER, MISSING_PATH, "member-base-unrecorded");
+    expect(isWorkspaceMemberCheckoutMissingFailure(unrecorded.classification)).toBe(false);
+    expect(isWorkspaceMemberCheckoutMissingFailure(
+      `AUTO_MERGE_RETRY_REJECTED: ${unrecorded.classification} - ${unrecorded.message}`,
+    )).toBe(false);
+  });
+
+  it("a failed-status stale-project-path park admits the member-checkout arm and NOT the merge-active arm", () => {
+    const outsideClassification = `workspace-member-worktree-outside-project:${MEMBER}`;
+    const task = parked({
+      error: `AUTO_MERGE_RETRY_REJECTED: Cannot capture fresh merge evidence for workspace task SANE-423: ${outsideClassification}`,
+    });
+    expect(isRecoverableWorkspaceMemberCheckoutReviewFailure(task, REVIEW_LANES)).toBe(true);
+    expect(isMergeActiveMissingWorktreeSessionStartFailure(task, REVIEW_LANES)).toBe(false);
+    expect(isRecoverableMissingWorktreeReviewFailure(task, REVIEW_LANES)).toBe(true);
+    // The session-start family still refuses it: this refusal is not a session start.
+    expect(isMissingWorktreeSessionStartFailure(task.error ?? "")).toBe(false);
+  });
+
   it("does not claim a session-start refusal, which stays with its own arms", () => {
     expect(isWorkspaceMemberCheckoutMissingFailure(sessionStart)).toBe(false);
     expect(isMissingWorktreeSessionStartFailure(sessionStart)).toBe(true);

@@ -5,7 +5,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile 
 import { exec } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import { acquireWorktreePathReservation, assertWorkspaceRepoRelPath, canonicalizeWorktreePath, classifyTaskBranchOrigin, isLegacyWorkspaceWorktreeLayout, isTaskExternallyBlocked, isWorkspaceTask, resolveEngineIncarnationId, resolveEngineNodeId, resolveWorkspaceRepoWorktreePath, resolveWorkspaceTaskWorktreeDir, workspaceWorktreeGroupSegment, WORKSPACE_GROUP_MARKER_FILENAME, type RunMutationContext, type Settings, type Task, type TaskStore, type SecretsStore, type WorkspaceConfig, type WorkspaceLeaseHandle, type WorkspaceWorktreeContext } from "@fusion/core";
+import { acquireWorktreePathReservation, assertWorkspaceRepoRelPath, canonicalizeWorktreePath, classifyTaskBranchOrigin, classifyWorkspaceMemberWorktreePath, isLegacyWorkspaceWorktreeLayout, isTaskExternallyBlocked, isWorkspaceTask, resolveEngineIncarnationId, resolveEngineNodeId, resolveWorkspaceRepoWorktreePath, resolveWorkspaceTaskWorktreeDir, workspaceWorktreeGroupSegment, WORKSPACE_GROUP_MARKER_FILENAME, type RunMutationContext, type Settings, type Task, type TaskStore, type SecretsStore, type WorkspaceConfig, type WorkspaceLeaseHandle, type WorkspaceWorktreeContext } from "@fusion/core";
 import { resolveTaskWorkingBranchWithOrigin } from "./worktree-names.js";
 import { findWorktreeHoldingBranch, resolveWorkspaceRootMembership } from "./workspace-root-member.js";
 import {
@@ -2120,7 +2120,51 @@ export async function acquireWorkspaceRepoWorktree(
   if it is dead, drop it and fall through to re-acquire a fresh worktree.
   */
   const existing = task.workspaceWorktrees?.[repoRelPath];
-  if (existing) {
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:59 (RUFU-569):
+  A project path migration leaves the persisted member path pointing into the abandoned root while the
+  project record answers for the new one. The ONE decision core owns (RUFU-537's classifier through the
+  RUFU-569 facts builder) decides it HERE, before any reuse: a stale entry is never reused
+  (`alreadyAcquired`), never honoured as a location, and never deleted — the next acquisition
+  re-derives the member path from the current root and rewrites the entry inside the acquiring
+  transaction. `repo-root-missing` is deliberately NOT stale (RUFU-567's class; RUFU-379 forbids an
+  acquire loop over a clone that is not there), and an entry with no persisted path at all is
+  "never acquired", which the ordinary creation path already handles.
+  */
+  const memberPathDecision = existing
+    ? classifyWorkspaceMemberWorktreePath({
+        rootDir: workspaceRootDir,
+        taskId: task.id,
+        repoRelPath,
+        persistedPath: existing.worktreePath,
+        settings,
+      })
+    : undefined;
+  const staleMemberRepair = memberPathDecision?.stale ? memberPathDecision : undefined;
+  /*
+  The repair destination: the classifier's re-anchor target when the current root already derives a real
+  checkout, otherwise the current-root-derived member path. Nothing is created or adopted at the stale
+  path itself, and nothing under the OLD root is ever removed, moved, or pruned by this code — deleting
+  the old workspace is an operator decision taken after the rows are repointed.
+  */
+  const staleRepairTargetPath = staleMemberRepair
+    ? staleMemberRepair.verdict.anchorPath
+      ?? resolveWorkspaceRepoWorktreePath(resolveWorkspaceTaskWorktreeDir(workspaceRootDir, settings, task.id), repoRelPath)
+    : undefined;
+  /*
+  The effective destination for creation/adoption: the stale repair destination wins over the caller's
+  `opts.worktreePath`, which a legacy-layout caller may legitimately leave undefined (the layout gate in
+  `acquireWorkspaceTaskWorktrees` also derives the current-root path per stale entry, so both sites agree).
+  */
+  const effectiveWorktreePath = staleMemberRepair ? staleRepairTargetPath : opts.worktreePath;
+  if (existing && staleMemberRepair) {
+    await store.logEntry(
+      task.id,
+      `Workspace member ${repoRelPath} records a worktree outside the current project root (stale project-path migration): re-acquiring at the current-root-derived location instead of honouring the stored path`,
+      `${existing.worktreePath} -> ${staleRepairTargetPath}`,
+      runContext,
+    );
+  } else if (existing) {
     /*
     FNXC:Workspace 2026-06-21-20:10:
     Idempotency across (taskId, repo): a re-acquire of an already-acquired sub-repo
@@ -2581,16 +2625,31 @@ export async function acquireWorkspaceRepoWorktree(
 
           const concurrentExisting = freshTask.workspaceWorktrees?.[repoRelPath];
           if (concurrentExisting) {
-            const concurrentRemembered = await inspectRememberedWorkspaceMember({
+            /*
+            FNXC:WorkspacePathMigration 2026-12-12-22:59 (RUFU-569):
+            The same stale decision, re-asked under the transaction lock. A concurrent writer that left a
+            stale pointer gets the repair, never the reuse; a concurrent writer that already repaired the
+            entry (now in-root) takes the ordinary reuse path, which is what makes the repair idempotent.
+            */
+            const concurrentDecision = classifyWorkspaceMemberWorktreePath({
+              rootDir: workspaceRootDir,
+              taskId: freshTask.id,
               repoRelPath,
-              workspaceRootDir,
-              repoAbsPath,
-              worktreePath: concurrentExisting.worktreePath,
-              taskLaneDirs,
+              persistedPath: concurrentExisting.worktreePath,
+              settings,
             });
-            if (concurrentRemembered.outcome === "usable" || concurrentRemembered.outcome === "gitlink-synced" || concurrentRemembered.outcome === "gitlink-drift-preserved") {
-              acquisitionResult = { ...concurrentExisting, alreadyAcquired: true };
-              return concurrentExisting;
+            if (!concurrentDecision?.stale) {
+              const concurrentRemembered = await inspectRememberedWorkspaceMember({
+                repoRelPath,
+                workspaceRootDir,
+                repoAbsPath,
+                worktreePath: concurrentExisting.worktreePath,
+                taskLaneDirs,
+              });
+              if (concurrentRemembered.outcome === "usable" || concurrentRemembered.outcome === "gitlink-synced" || concurrentRemembered.outcome === "gitlink-drift-preserved") {
+                acquisitionResult = { ...concurrentExisting, alreadyAcquired: true };
+                return concurrentExisting;
+              }
             }
           }
 
@@ -2626,7 +2685,7 @@ export async function acquireWorkspaceRepoWorktree(
     working tree is genuinely gone, so a member that still holds content keeps it and the create refusal
     stays honest instead of becoming silent data loss.
     */
-    const releaseMemberPath = opts.worktreePath
+    const releaseMemberPath = effectiveWorktreePath
       ?? resolveWorkspaceRepoWorktreePath(resolveWorkspaceTaskWorktreeDir(workspaceRootDir, settings, freshTask.id), repoRelPath);
     const releaseTargets = await resolveMemberReleaseTargets({
       memberPath: releaseMemberPath,
@@ -2648,13 +2707,13 @@ export async function acquireWorkspaceRepoWorktree(
     const result = await acquireTaskWorktree({
       task: {
         ...freshTask,
-        worktree: opts.worktreePath,
+        worktree: effectiveWorktreePath,
         branch: workspaceWorkingBranch.origin === "operator-supplied" ? workspaceWorkingBranch.branch : undefined,
         executionStartBranch: resolvedBase.branch,
       },
       suppressSingularWorktreePersist: true,
       workspaceContext: { workspaceRootDir, repoRelPath },
-      forceWorktreePath: Boolean(opts.worktreePath),
+      forceWorktreePath: Boolean(effectiveWorktreePath),
       rootDir: repoAbsPath,
       store: callbackStore,
       // FNXC:Workspace 2026-07-07-08:40 (FN-7360 regression — strip shared branch overrides for per-repo start-point):
@@ -2781,16 +2840,28 @@ export async function acquireWorkspaceRepoWorktree(
     single-repo.
     */
         assertAcquireLeaseLive();
+        /*
+        FNXC:WorkspacePathMigration 2026-12-12-22:59 (RUFU-569):
+        The stale-pointer repair rewrites the LOCATION only. `branch` and `baseCommitSha` are pinned to
+        the recorded values and `landedSha` is never in the patch, so the key-merging entry write keeps
+        them byte-identical: a stale path says nothing about the branch's history (SANE-480 — zero commits
+        over a parent in ONE member proves nothing about siblings), and a base that is genuinely gone
+        from the new clone is the evidence lane's honest `member-base-unresolvable` floor, not a reason
+        to overwrite the recorded fact here.
+        */
+        const effectiveBaseCommitSha = staleMemberRepair && existing?.baseCommitSha !== undefined
+          ? existing.baseCommitSha
+          : baseCommitSha;
         acquisitionResult = {
           worktreePath: result.worktreePath,
           branch: result.branch,
-          baseCommitSha,
+          baseCommitSha: effectiveBaseCommitSha,
           alreadyAcquired: false,
         };
         return {
           worktreePath: result.worktreePath,
           branch: result.branch,
-          baseCommitSha,
+          baseCommitSha: effectiveBaseCommitSha,
           /*
           FNXC:BranchBaseIdentity 2026-09-13-00:20:
           RUFU-231 (Mission defect 1): the per-repository entry previously recorded
@@ -2872,6 +2943,27 @@ export async function acquireWorkspaceRepoWorktree(
     if (acquisitionResult.alreadyAcquired) return acquisitionResult;
     if (!baseResolution) {
       throw new Error(`Workspace sub-repo acquisition for ${repoRelPath} completed without a base resolution`);
+    }
+    /*
+    FNXC:WorkspacePathMigration 2026-12-12-22:59 (RUFU-569):
+    One audit row per repaired entry, through the EXISTING `worktree:pin-rederived` event with the new
+    closed `workspace-member-acquire` source (vocabulary declared beside the union in util/run-audit.ts).
+    No new mutationType, no docs/run-audit.md table row, no extra metadata keys, and no paths in the row —
+    the old and derived paths live on the task log line written above. Best-effort: a dead or hanging
+    audit sink must never fail an acquisition that already succeeded.
+    */
+    if (staleMemberRepair && existing && acquisitionResult.worktreePath !== existing.worktreePath) {
+      await safeObserve(async () => {
+        await emitBoundedRunAudit(store, {
+          taskId: task.id,
+          agentId: runContext?.agentId ?? "workspace-acquire",
+          runId: runContext?.runId ?? generateSyntheticRunId("workspace-acquire", task.id),
+          domain: "git",
+          mutationType: "worktree:pin-rederived",
+          target: repoRelPath,
+          metadata: { taskId: task.id, source: "workspace-member-acquire" },
+        });
+      });
     }
     await recordWorkspaceBaseBranchDecision({
       store,
@@ -3064,6 +3156,25 @@ export async function acquireWorkspaceTaskWorktrees(
   if (!legacyLayout) await mkdir(taskWorktreeDir, { recursive: true });
 
   for (const repoRelPath of repoRelPaths) {
+    /*
+    FNXC:WorkspacePathMigration 2026-12-12-22:59 (RUFU-569):
+    Per-entry layout truth. `legacyLayout` is a task-level `.some()`, so a task carrying one out-of-root
+    entry would otherwise hand EVERY member `worktreePath: undefined` + `forceWorktreePath: false` and
+    derive the `<member>/.fusion/worktrees/<task>` shape RUFU-561 records as "178 member branch refs
+    carrying no checkout". A stale entry gets the current-root-derived path here; `acquireWorkspaceRepoWorktree`
+    applies the same decision for callers that reach it directly, and prefers the classifier's re-anchor
+    target when the current root already derives a real checkout.
+    */
+    const persistedMemberPath = current.workspaceWorktrees?.[repoRelPath]?.worktreePath;
+    const memberPathDecision = persistedMemberPath
+      ? classifyWorkspaceMemberWorktreePath({
+          rootDir: opts.workspaceRootDir,
+          taskId: current.id,
+          repoRelPath,
+          persistedPath: persistedMemberPath,
+          settings: opts.settings,
+        })
+      : undefined;
     const acquired = await acquireWorkspaceRepoWorktree({
       repoRelPath,
       workspaceRootDir: opts.workspaceRootDir,
@@ -3079,7 +3190,9 @@ export async function acquireWorkspaceTaskWorktrees(
       runConfiguredCommand: opts.runConfiguredCommand,
       ensureDependencyReadiness: opts.ensureDependencyReadiness,
       taskEnv: opts.taskEnv,
-      worktreePath: legacyLayout ? undefined : resolveWorkspaceRepoWorktreePath(taskWorktreeDir, repoRelPath),
+      worktreePath: (!legacyLayout || memberPathDecision?.stale)
+        ? resolveWorkspaceRepoWorktreePath(taskWorktreeDir, repoRelPath)
+        : undefined,
       runInitCommand: opts.runInitCommand,
     });
     opts.addActiveWorktree?.(opts.task.id, acquired.worktreePath);

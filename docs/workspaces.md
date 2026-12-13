@@ -78,6 +78,16 @@ An explicit `workspaceMode: false` in `.fusion/config.json` prevents `ensureGitR
 
 A workspace task owns one task directory containing a child Git worktree for **every repository configured in** `.fusion/workspace.json`. Fusion acquires that complete set when the task starts, using the task ID for each checkout name, and keeps the set stable for the task lifetime. That directory is the session cwd, the single isolation-boundary root, and (when enabled) the sandbox writable root; there is no positional coordinator repository. Repository-relative paths such as `api/src/server.ts` therefore work naturally in one session. The singular `task.worktree` field remains unset for workspace tasks.
 
+<!--
+FNXC:WorkspacePathMigration 2026-12-13-00:20:
+Member checkout locations are derived from the project root at acquisition, so a project path
+repoint invalidates any persisted member path that still points at the old root (RUFU-569). The
+paragraph below records that this is a named stale-path condition with an automatic repair, not a
+per-card git failure and not a deletion target.
+-->
+
+Because member checkout locations are derived from the project root at acquisition, repointing a workspace project's path invalidates any persisted `task.workspaceWorktrees.*.worktreePath` still pointing at the old root. The next acquisition of an affected card treats such an out-of-root entry as "no checkout", re-derives the member path under the current root, and rewrites the entry inside the acquiring transaction — keeping `branch`, `baseCommitSha`, and `landedSha` untouched. The old directory is never deleted or moved by Fusion; deletion is an operator decision taken after the rows are repointed. Execute, review, merge, and land refuse this state under the named class `workspace-member-worktree-outside-project:<member>`, never as a per-card git problem.
+
 Planning, prompt-based Plan Review, implementation, and read-only graph gates run from that task directory under a `workspace-task-dir` boundary. The boundary declares every configured child repository and never permits a session to fall back to the operator checkout. Workspace Plan Review scripts remain unsupported because the script runner cannot yet receive this multi-root boundary.
 
 Agents do not choose, acquire, or extend individual repository checkouts. `.fusion/workspace.json` is the single source of membership; the durable repository scope is a confirmed snapshot for review evidence and landing, not a planner heading or an operator selection.

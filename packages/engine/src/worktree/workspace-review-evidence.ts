@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join } from "node:path";
-import type { Settings, Task } from "@fusion/core";
+import { classifyWorkspaceMemberWorktreePath, type WorkspaceMemberWorktreePathDecision, type Settings, type Task } from "@fusion/core";
 import { isSamePath } from "./lane-legs.js";
 import { resolveWorkspaceRepoBaseBranch } from "./workspace-base-branch.js";
 import {
@@ -51,7 +51,19 @@ could not resolve: "the checkout is fine, the base fact was never recorded". It 
 original codes and their classification bytes are unchanged, and the recovery matcher (RUFU-466) only
 consumes the missing-member prefix.
 */
-export type WorkspaceMemberEvidenceFailure = "member-worktree-missing" | "member-base-unresolvable" | "member-base-unrecorded";
+export type WorkspaceMemberEvidenceFailure =
+  | "member-worktree-missing"
+  | "member-base-unresolvable"
+  | "member-base-unrecorded"
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+  A project path migration leaves the persisted member path pointing into the abandoned root. That is a
+  NAMED stale-project-path condition, never a live checkout, never a "missing member", and never a
+  deletion target: the remedy is the next acquisition, which re-derives the member path from the current
+  root and rewrites the entry. Today this shape surfaces as `member-worktree-missing`, which reads as a
+  per-card git problem and sends an operator into hand-materialising directories in a doomed tree.
+  */
+  | "member-worktree-outside-project";
 
 /*
 FNXC:WorkspaceReviewEvidence 2026-11-24-00:05 (RUFU-466):
@@ -70,6 +82,18 @@ of the constant so a prefix test can never admit `...-unresolvable:<member>`.
 export const WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX =
   "workspace-member-worktree-missing:";
 
+/*
+FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+One literal for both halves of the stale-project-path contract, exactly as the missing-member prefix
+above is: the capture side authors it into `classification`, and the recovery matcher
+(`isWorkspaceMemberCheckoutMissingFailure` in `restart-recovery-coordinator.ts`) matches a parked
+`task.error` against THIS imported constant rather than restating it. Same wrapper shapes apply
+(`AUTO_MERGE_RETRY_REJECTED: ` and the merger-ai sentence), matched as a SUBSTRING; the trailing colon
+keeps a prefix test from admitting `...-outside-project-something`.
+*/
+export const WORKSPACE_MEMBER_WORKTREE_OUTSIDE_PROJECT_CLASSIFICATION_PREFIX =
+  "workspace-member-worktree-outside-project:";
+
 export class WorkspaceMemberEvidenceError extends Error {
   readonly repository: string;
   readonly worktreePath: string;
@@ -78,9 +102,11 @@ export class WorkspaceMemberEvidenceError extends Error {
   constructor(repository: string, worktreePath: string, reasonCode: WorkspaceMemberEvidenceFailure) {
     super(reasonCode === "member-worktree-missing"
       ? `Workspace repository "${repository}" has no worktree at ${worktreePath}; the path resolves to an enclosing repository, so its evidence cannot be measured there.`
-      : reasonCode === "member-base-unrecorded"
-        ? `Workspace repository "${repository}" has no recorded base, and the base derived from ${worktreePath} is unresolvable.`
-        : `Workspace repository "${repository}" has no recorded base reachable from ${worktreePath}.`);
+      : reasonCode === "member-worktree-outside-project"
+        ? `Workspace repository "${repository}" records a worktree at ${worktreePath}, outside the current project root: the persisted path is stale after a project path migration. The remedy is the next acquisition, which re-derives the member path from the current root and rewrites the entry; creating directories at the stale location is never the fix.`
+        : reasonCode === "member-base-unrecorded"
+          ? `Workspace repository "${repository}" has no recorded base, and the base derived from ${worktreePath} is unresolvable.`
+          : `Workspace repository "${repository}" has no recorded base reachable from ${worktreePath}.`);
     this.name = "WorkspaceMemberEvidenceError";
     this.repository = repository;
     this.worktreePath = worktreePath;
@@ -95,9 +121,13 @@ export class WorkspaceMemberEvidenceError extends Error {
    * away from the value this error emits. Output is byte-identical to the previous template form.
    */
   get classification(): string {
-    return this.reasonCode === "member-worktree-missing"
-      ? `${WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX}${this.repository}`
-      : `workspace-${this.reasonCode}:${this.repository}`;
+    if (this.reasonCode === "member-worktree-missing") {
+      return `${WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX}${this.repository}`;
+    }
+    if (this.reasonCode === "member-worktree-outside-project") {
+      return `${WORKSPACE_MEMBER_WORKTREE_OUTSIDE_PROJECT_CLASSIFICATION_PREFIX}${this.repository}`;
+    }
+    return `workspace-${this.reasonCode}:${this.repository}`;
   }}
 
 async function git(args: string[], cwd: string): Promise<string> {
@@ -137,7 +167,17 @@ async function classifyMemberEvidenceFailure(
   repository: string,
   worktreePath: string,
   recordedBase: string | undefined,
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+  The member-path decision computed at the top of the capture loop. An out-of-root failure prefers the
+  named stale class over the base codes: a stale pointer says nothing about the base, and admitting a
+  base code here would hand the recovery matcher a refusal whose remedy is not re-acquisition.
+  */
+  memberPathDecision?: WorkspaceMemberWorktreePathDecision,
 ): Promise<WorkspaceMemberEvidenceError> {
+  if (memberPathDecision?.stale) {
+    return new WorkspaceMemberEvidenceError(repository, worktreePath, "member-worktree-outside-project");
+  }
   const toplevel = await git(["rev-parse", "--show-toplevel"], worktreePath).catch(() => "");
   if (!toplevel || !await isSamePath(toplevel, worktreePath)) {
     return new WorkspaceMemberEvidenceError(repository, worktreePath, "member-worktree-missing");
@@ -173,6 +213,26 @@ export async function captureWorkspaceReviewEvidence(options: {
 
   for (const [repository, entry] of Object.entries(task.workspaceWorktrees ?? {}).sort(([left], [right]) => left.localeCompare(right))) {
     if (!entry.branch) throw new Error(`Workspace repository ${repository} has no task branch for review evidence`);
+    /*
+    FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+    Decide the persisted path against the CURRENT project root BEFORE the identity probe. A path outside
+    the current root is a named stale-project-path condition, never a live checkout: today it falls into
+    the `member-worktree-missing` throw below (when the path resolves to an enclosing repository) or is
+    silently measured in the abandoned tree (when it still resolves to the old clone). Both read as a
+    per-card git problem; the named class routes the card to its recovery owner, whose remedy is the next
+    acquisition. The decision is core's ONE consumer of the RUFU-537 classifier (realpath-resolved, so a
+    symlinked root never invents staleness).
+    */
+    const memberPathDecision = classifyWorkspaceMemberWorktreePath({
+      rootDir: workspaceRootDir,
+      taskId: task.id,
+      repoRelPath: repository,
+      persistedPath: entry.worktreePath,
+      settings,
+    });
+    if (memberPathDecision?.stale) {
+      throw new WorkspaceMemberEvidenceError(repository, entry.worktreePath, "member-worktree-outside-project");
+    }
     /*
     FNXC:WorkspaceReviewEvidence 2026-10-03-00:57 (RUFU-519): identity before measurement.
     A member entry that is not its own repository top-level cannot be measured at all, and probing it
@@ -212,7 +272,7 @@ export async function captureWorkspaceReviewEvidence(options: {
       the checkout stays readable, an unmeasurable base means no diff can be computed at all. Report it
       as the named condition so the merge door, the sweep, and the operator read the same cause.
       */
-      throw await classifyMemberEvidenceFailure(repository, entry.worktreePath, entry.baseCommitSha);
+      throw await classifyMemberEvidenceFailure(repository, entry.worktreePath, entry.baseCommitSha, memberPathDecision);
     }
     const range = `${baseCommitSha}..${branch}`;
     const names = await git(["diff", "--name-only", range], entry.worktreePath);

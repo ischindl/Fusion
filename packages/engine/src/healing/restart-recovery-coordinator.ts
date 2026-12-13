@@ -11,7 +11,7 @@ The matcher consumes the producer's OWN literal rather than restating it, so a r
 cannot silently orphan every parked card. `healing/` is below `worktree/` in the dependency order and
 nothing in that module's closure imports this file, so this edge adds no cycle.
 */
-import { WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX } from "../worktree/workspace-review-evidence.js";
+import { WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX, WORKSPACE_MEMBER_WORKTREE_OUTSIDE_PROJECT_CLASSIFICATION_PREFIX } from "../worktree/workspace-review-evidence.js";
 
 /*
 FNXC:WorkflowResolvedColumns 2026-07-31-15:20 (fleet — the one arm left after main made the others required):
@@ -192,6 +192,16 @@ combiner, and stays out of the session-start family entirely.
 MATCHED AS A SUBSTRING because of the two wrappers above; a `startsWith` test could never fire. The
 member-missing prefix `workspace-member-worktree-missing:` and the honest floor
 `workspace-member-base-unresolvable` are disjoint literals, so the substring test cannot admit the floor.
+
+FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+The stale-project-path prefix `workspace-member-worktree-outside-project:` rides the SAME owner, because
+its remedy is the same: the next acquisition re-derives the member path from the current root and
+rewrites the entry, and the preserved `workspaceWorktrees` map is the progress this recovery must not
+lose. It is admitted through the producer's OWN exported constant, never a restated literal. The honest
+floor still fails closed FIRST: the new class must never admit `workspace-member-base-unresolvable` (the
+commit is missing from the CORRECT store — not re-acquirable) nor turn the pre-RUFU-519 legacy-stderr
+wrapper arm's contract into something else. `member-base-unrecorded` stays out of admission by
+construction: it carries neither admitted prefix.
 */
 
 /**
@@ -224,6 +234,8 @@ export function isWorkspaceMemberCheckoutMissingFailure(error: unknown): boolean
   /* Fail closed on the honest floor even if both literals somehow ride one sentence. */
   if (error.includes("workspace-member-base-unresolvable")) return false;
   if (error.includes(WORKSPACE_MEMBER_WORKTREE_MISSING_CLASSIFICATION_PREFIX)) return true;
+  /* FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569): same remedy, same owner, own constant. */
+  if (error.includes(WORKSPACE_MEMBER_WORKTREE_OUTSIDE_PROJECT_CLASSIFICATION_PREFIX)) return true;
   if (!error.includes(LEGACY_MEMBER_EVIDENCE_WRAPPER)) return false;
   return LEGACY_MEMBER_EVIDENCE_STDERR_MARKERS.some((marker) => error.includes(marker));
 }

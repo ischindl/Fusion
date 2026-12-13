@@ -849,6 +849,21 @@ export type GitMutationType =
    */
   | "stash:pop-conflict";
 
+/*
+FNXC:WorkspacePathMigration 2026-12-12-22:59 (RUFU-569):
+Closed `source` vocabulary for the EXISTING `worktree:pin-rederived` event. The event already means
+"acquisition corrects a persisted cache that disagrees with the derived path", so a project-path
+migration repair adds NO new mutationType and NO docs/run-audit.md table row — only this new closed
+source value:
+- `"acquire"` — the singular pinned-worktree pointer repair in `acquireTaskWorktree` (pre-existing).
+- `"workspace-member-acquire"` — a workspace MEMBER entry whose persisted path sat outside the current
+  project root and was re-derived by `acquireWorkspaceRepoWorktree` (RUFU-569). Its row carries only
+  `{ taskId, source }`: no paths in the row (the old and derived paths live on the task log), no extra
+  metadata keys.
+*/
+export const WORKTREE_PIN_REDERIVED_SOURCES = ["acquire", "workspace-member-acquire"] as const;
+export type WorktreePinRederivedSource = (typeof WORKTREE_PIN_REDERIVED_SOURCES)[number];
+
 // ── Database mutation types ────────────────────────────────────────────────────
 
 export type DatabaseMutationType =

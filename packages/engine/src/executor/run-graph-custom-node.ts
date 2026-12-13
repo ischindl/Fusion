@@ -19,7 +19,7 @@ import type {
   WorkflowStep,
   WorkspaceConfig,
 } from "@fusion/core";
-import { applyNonInteractiveGitEnv, buildCiRepositoryNotRunOutput, isFastExecutionMode, isFastLaneSkippableCustomNode, isLegacyWorkspaceWorktreeLayout, parseReviewInputProofReason, POST_MERGE_CI_REPOSITORY_NOT_RUN_REASON, POST_MERGE_CI_REPOSITORY_PLACEHOLDER, POST_MERGE_CI_REPOSITORY_SETTING_KEY, requiresContentReviewProof, resolveEffectiveAgent, resolvePostMergeCiRepository, resolveWorkspaceTaskWorktreeDir, substituteCiRepositoryVariable, THINKING_LEVELS, WORKFLOW_STEP_NOT_RUN_REASONS } from "@fusion/core";
+import { applyNonInteractiveGitEnv, buildCiRepositoryNotRunOutput, classifyWorkspaceMemberWorktreePath, isFastExecutionMode, isFastLaneSkippableCustomNode, isLegacyWorkspaceWorktreeLayout, parseReviewInputProofReason, POST_MERGE_CI_REPOSITORY_NOT_RUN_REASON, POST_MERGE_CI_REPOSITORY_PLACEHOLDER, POST_MERGE_CI_REPOSITORY_SETTING_KEY, requiresContentReviewProof, resolveEffectiveAgent, resolvePostMergeCiRepository, resolveWorkspaceTaskWorktreeDir, substituteCiRepositoryVariable, THINKING_LEVELS, WORKFLOW_STEP_NOT_RUN_REASONS } from "@fusion/core";
 import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import type { WorkflowNodeResult } from "../workflows/workflow-graph-executor.js";
@@ -567,12 +567,38 @@ export async function runGraphCustomNode(
       return { outcome: "failure", value: "workspace-plan-review-script-readonly-required" };
     }
 
+    /*
+    FNXC:WorkspacePathMigration 2026-12-12-23:10 (RUFU-569):
+    ONE detection decision for the whole block, consumed from the Step 1 facts-builder (which maps
+    core's landed closed verdict set): a persisted member path outside the CURRENT project root is
+    "no checkout" for acquisition purposes even though `existsSync` says the abandoned path is
+    readable — that single boolean is exactly why the saneca state was unrepairable: the old path
+    existed, `missingRepository` yielded undefined, acquisition was never requested, and the Step 3
+    rewrite could never fire. `repo-root-missing` is deliberately NOT stale: a member clone absent
+    under the current root is never newly acquireable here (RUFU-567 owns that class; manufacturing
+    an acquire loop is the defect being removed).
+    */
+    const memberPathDecisionFor = (repository: string) => {
+      const path = executionTarget.workspaceWorktrees?.[repository]?.worktreePath;
+      return typeof path === "string"
+        ? classifyWorkspaceMemberWorktreePath({
+            rootDir: deps.rootDir,
+            taskId: executionTarget.id,
+            repoRelPath: repository,
+            persistedPath: path,
+            settings,
+          })
+        : undefined;
+    };
+
     if (workspaceConfig?.repos.length) {
       // Re-read the configured set, but only write-capable execution may provision it.
       executionTarget = await deps.store.getTask(live.id);
       const missingRepository = workspaceConfig.repos.find((repository) => {
         const path = executionTarget.workspaceWorktrees?.[repository]?.worktreePath;
-        return typeof path !== "string" || !existsSync(path);
+        if (typeof path !== "string") return true;
+        if (memberPathDecisionFor(repository)?.stale) return true;
+        return !existsSync(path);
       });
       if (writeCapable && missingRepository) {
         await deps.store.logEntry(
@@ -607,12 +633,26 @@ export async function runGraphCustomNode(
     const legacyWorkspacePath = isWorkspaceTask && workspaceTaskDir
       && isLegacyWorkspaceWorktreeLayout(executionTarget, workspaceTaskDir)
       ? workspaceConfig!.repos
-        .map((repoRelPath) => executionTarget.workspaceWorktrees?.[repoRelPath]?.worktreePath)
-        .find((path): path is string => typeof path === "string" && path.length > 0)
+        .map((repoRelPath): string | undefined => {
+          const path = executionTarget.workspaceWorktrees?.[repoRelPath]?.worktreePath;
+          if (typeof path !== "string" || path.length === 0) return undefined;
+          /*
+          FNXC:WorkspacePathMigration 2026-12-12-23:10 (RUFU-569):
+          The refusal gate and the cwd selection ignore the same stale verdict, so a stale path can
+          neither satisfy `no-worktree-for-write-node` nor steer `planLaneRootFallback` / `worktreePath`
+          / `legacyWorkspaceLayout` into the abandoned root. This block does NOT request acquisition —
+          that is the `missingRepository` predicate above; editing only here was the mechanism error.
+          */
+          if (memberPathDecisionFor(repoRelPath)?.stale) return undefined;
+          return path;
+        })
+        .find((path): path is string => typeof path === "string")
       : undefined;
     const hasWorkspaceCheckout = Boolean(workspaceConfig?.repos.some((repoRelPath) => {
       const path = executionTarget.workspaceWorktrees?.[repoRelPath]?.worktreePath;
-      return typeof path === "string" && existsSync(path);
+      if (typeof path !== "string") return false;
+      if (memberPathDecisionFor(repoRelPath)?.stale) return false;
+      return existsSync(path);
     }));
     if (writeCapable && !executionTarget.worktree && !legacyWorkspacePath && !hasWorkspaceCheckout) {
       return { outcome: "failure", value: "no-worktree-for-write-node" };

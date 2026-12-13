@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   assertWorkspaceRepoRelPath,
+  classifyWorkspaceMemberWorktreePath,
   classifyWorkspaceWorktreeTeardownPath,
   isStrictDescendantPath,
   resolveLegacyWorktreesDirLayout,
@@ -282,6 +283,135 @@ describe("workspace worktree layout", () => {
         persistedExists: false,
         derived: [{ path: root, exists: true }],
       }))).toEqual({ state: "retire-unregistered" });
+    });
+  });
+
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:44 (RUFU-569):
+  The member-path decision is the ONE consumed form of the teardown classifier at the call sites that
+  repair a migrated project root. These tests pin the consumption contract on REAL directories (the
+  decision reads existence from disk): what counts as stale, what stays in-root, that a missing member
+  clone is its own class and never a repair, and that an absent persisted path is "never acquired"
+  rather than stale. The classifier's own ladder stays pinned by the suite above, unchanged.
+  */
+  describe("classifyWorkspaceMemberWorktreePath", () => {
+    let migrationRoot: string;
+    let oldRoot: string;
+    let workspaceRoot: string;
+    let oldMemberCheckout: string;
+    let newMemberClone: string;
+    let linkedWorkspaceRoot: string;
+
+    beforeAll(() => {
+      migrationRoot = mkdtempSync(join(tmpRoot, "migration-"));
+      oldRoot = join(migrationRoot, "old-project");
+      workspaceRoot = join(migrationRoot, "new-project");
+      oldMemberCheckout = join(oldRoot, ".fusion", "worktrees", "fn-900", "api");
+      newMemberClone = join(workspaceRoot, "api");
+      mkdirSync(oldMemberCheckout, { recursive: true });
+      mkdirSync(newMemberClone, { recursive: true });
+      mkdirSync(join(workspaceRoot, ".fusion"), { recursive: true });
+      linkedWorkspaceRoot = join(migrationRoot, "linked-workspace");
+      symlinkSync(workspaceRoot, linkedWorkspaceRoot);
+    });
+
+    const decide = (over: Partial<Parameters<typeof classifyWorkspaceMemberWorktreePath>[0]>) =>
+      classifyWorkspaceMemberWorktreePath({
+        rootDir: workspaceRoot,
+        taskId: "FN-900",
+        repoRelPath: "api",
+        persistedPath: undefined,
+        ...over,
+      });
+
+    it("treats a missing or empty persisted path as never acquired, never stale", () => {
+      expect(decide({ persistedPath: undefined })).toBeUndefined();
+      expect(decide({ persistedPath: "" })).toBeUndefined();
+      expect(decide({ persistedPath: "   " })).toBeUndefined();
+    });
+
+    it("keeps an in-root derived checkout unchanged", () => {
+      const derived = join(workspaceRoot, ".fusion", "worktrees", "fn-901", "api");
+      mkdirSync(derived, { recursive: true });
+      const decision = decide({ taskId: "FN-901", persistedPath: derived });
+      expect(decision?.inRoot).toBe(true);
+      expect(decision?.stale).toBe(false);
+      expect(decision?.verdict.state).toBe("in-root");
+    });
+
+    it("keeps a genuine pre-group checkout that escapes the task directory but stays in the root", () => {
+      const preGroup = join(workspaceRoot, "positional", "api");
+      mkdirSync(preGroup, { recursive: true });
+      const decision = decide({ taskId: "FN-902", persistedPath: preGroup });
+      expect(decision?.inRoot).toBe(true);
+      expect(decision?.stale).toBe(false);
+    });
+
+    it("resolves a symlinked workspace root so a good path never reads as stale", () => {
+      const derived = join(linkedWorkspaceRoot, ".fusion", "worktrees", "fn-903", "api");
+      mkdirSync(derived, { recursive: true });
+      // The persisted path arrives through the symlink; the decision canonicalizes both sides.
+      const decision = decide({ taskId: "FN-903", persistedPath: join(linkedWorkspaceRoot, ".fusion", "worktrees", "fn-903", "api") });
+      expect(decision?.inRoot).toBe(true);
+      expect(decision?.stale).toBe(false);
+      expect(decision?.verdict.state).toBe("in-root");
+    });
+
+    it("names an existing path under the OLD root as stale and repairable, not a checkout", () => {
+      const decision = decide({ taskId: "FN-904", persistedPath: oldMemberCheckout });
+      expect(decision?.stale).toBe(true);
+      expect(decision?.inRoot).toBe(false);
+      expect(decision?.verdict.state).toBe("out-of-root-existing");
+    });
+
+    it("re-anchors when the current root already derives a real checkout", () => {
+      const derived = join(workspaceRoot, ".fusion", "worktrees", "fn-905", "api");
+      mkdirSync(derived, { recursive: true });
+      const decision = decide({ taskId: "FN-905", persistedPath: oldMemberCheckout });
+      expect(decision?.stale).toBe(true);
+      expect(decision?.verdict.state).toBe("re-anchor");
+      expect(decision?.verdict.anchorPath).toBe(realpathSync(derived));
+    });
+
+    it("decides a gone old-root directory to retire-unregistered, still stale and repairable", () => {
+      const gone = join(oldRoot, "gone", "api");
+      const decision = decide({ taskId: "FN-906", persistedPath: gone });
+      expect(decision?.stale).toBe(true);
+      expect(decision?.verdict.state).toBe("retire-unregistered");
+    });
+
+    it("decides an absolute or `..` escape that resolves outside the root to out-of-root-existing", () => {
+      const escapeTarget = join(oldRoot, "api");
+      mkdirSync(escapeTarget, { recursive: true });
+      // An absolute path through the old root, and a `..` spelling that walks out of the current root.
+      expect(decide({ taskId: "FN-907", persistedPath: escapeTarget })?.verdict.state).toBe("out-of-root-existing");
+      expect(decide({ taskId: "FN-908", persistedPath: join(workspaceRoot, "..", "old-project", "api") })?.verdict.state).toBe("out-of-root-existing");
+    });
+
+    it("lets repo-root-missing win first and never manufactures a repair", () => {
+      /*
+      RUFU-379's acquire loop is the reason: a member clone absent under the CURRENT root is RUFU-567's
+      class, so the decision must not read it as repairable-by-acquisition even when the persisted path
+      sits outside the root and exists.
+      */
+      const decision = classifyWorkspaceMemberWorktreePath({
+        rootDir: join(migrationRoot, "no-clone-project"),
+        taskId: "FN-900",
+        repoRelPath: "api",
+        persistedPath: oldMemberCheckout,
+      });
+      expect(decision?.verdict.state).toBe("repo-root-missing");
+      expect(decision?.stale).toBe(false);
+      expect(decision?.inRoot).toBe(false);
+    });
+
+    it("accepts an additional legitimate derived spelling as a re-anchor target", () => {
+      const rootMemberTarget = join(workspaceRoot, ".fusion", "worktrees", "holding-fn-909", "api");
+      mkdirSync(rootMemberTarget, { recursive: true });
+      const decision = decide({ taskId: "FN-909", persistedPath: oldMemberCheckout, additionalDerivedPaths: [rootMemberTarget] });
+      expect(decision?.stale).toBe(true);
+      expect(decision?.verdict.state).toBe("re-anchor");
+      expect(decision?.verdict.anchorPath).toBe(realpathSync(rootMemberTarget));
     });
   });
 });

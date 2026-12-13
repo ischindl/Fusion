@@ -134,6 +134,54 @@ describe("captureWorkspaceReviewEvidence — which repository a member is measur
     await expect(captureWorkspaceReviewEvidence({ task, workspaceRootDir: workspaceRoot, settings: {} }))
       .rejects.toMatchObject({ name: "WorkspaceMemberEvidenceError", reasonCode: "member-base-unresolvable" });
   });
+
+  /*
+  FNXC:WorkspacePathMigration 2026-12-12-22:52 (RUFU-569):
+  The saneca shape: a project path migration left the persisted member path pointing into the abandoned
+  root while the project record answers for the new one. That is a NAMED stale-project-path condition —
+  never `member-worktree-missing` (which reads as a per-card git problem and invites hand-materialising
+  directories in a doomed tree) and never a silent measurement in the old tree. The in-root missing
+  member above keeps `member-worktree-missing`: this change preserves that case deliberately.
+  */
+  it("names a member whose persisted path sits under the OLD project root as the stale class, not as missing", async () => {
+    const oldWorkspace = join(root, "old-project-root");
+    const staleMemberPath = join(oldWorkspace, ".fusion", "worktrees", "sane-900", "old-member");
+    mkdirSync(staleMemberPath, { recursive: true });
+    // The member clone exists under the CURRENT root, so the decision reaches the out-of-root arm.
+    mkdirSync(join(workspaceRoot, "old-member"), { recursive: true });
+
+    const task = taskWith({ "old-member": {
+      worktreePath: staleMemberPath,
+      branch: "fusion/sane-900",
+      baseCommitSha: memberBaseSha,
+    } });
+    await expect(captureWorkspaceReviewEvidence({ task, workspaceRootDir: workspaceRoot, settings: {} }))
+      .rejects.toMatchObject({
+        name: "WorkspaceMemberEvidenceError",
+        repository: "old-member",
+        reasonCode: "member-worktree-outside-project",
+        classification: "workspace-member-worktree-outside-project:old-member",
+      });
+  });
+
+  it("carries the stale class opaquely into the merge-content descriptor reason", async () => {
+    // The descriptor reason is what reaches `getTaskMergeBlocker` and the sweep's `gatesSatisfied`; it
+    // must carry the same cause the operator sees, with no substring logic on either side.
+    const oldWorkspace = join(root, "old-project-root-descriptor");
+    const staleMemberPath = join(oldWorkspace, ".fusion", "worktrees", "sane-900", "old-member");
+    mkdirSync(staleMemberPath, { recursive: true });
+    mkdirSync(join(workspaceRoot, "old-member"), { recursive: true });
+
+    const task = taskWith({ "old-member": {
+      worktreePath: staleMemberPath,
+      branch: "fusion/sane-900",
+      baseCommitSha: memberBaseSha,
+    } });
+    const descriptor = await captureMergeContentDescriptor(task, { workspaceRootDir: workspaceRoot, settings: {} });
+    expect(descriptor.kind).toBe("workspace");
+    expect(descriptor.repositories?.state).toBe("unavailable");
+    expect(descriptor.repositories?.reason).toBe("workspace-member-worktree-outside-project:old-member");
+  });
 });
 
 describe("captureWorkspaceReviewEvidence — a healthy member is measured in its own repository", () => {
