@@ -49,6 +49,7 @@ import { useBackgroundSessions } from "./hooks/useBackgroundSessions";
 import { useGitHubStarPromptState, markGitHubStarPromptShown, refreshGitHubStarPromptDismissal } from "./hooks/useGitHubStarPrompt";
 import { useSessionBannersHidden } from "./hooks/useSessionBannerPref";
 import { useTasks } from "./hooks/useTasks";
+import { scopeTasksToBoard } from "./utils/nodeBoardScope";
 import { useBoardWorkflows } from "./hooks/useBoardWorkflows";
 import { useTaskReveal } from "./hooks/useTaskReveal";
 import type { ExecutorColumnFlags } from "./hooks/useExecutorStats";
@@ -912,7 +913,20 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     : remoteTaskSource.readiness === "ready" && !remoteData.error
       ? remoteData.tasks
       : [];
-  const footerTasks = boardSourceTasks;
+  /*
+  FNXC:NodeScopedBoard 2026-12-13-21:47 (RUFU-1461):
+  Operator directive 2026-12-13: selecting a WORKER node scopes the board to that node's
+  responsible set; the base nodes (`local`, project owners such as `rufu`) keep the unfiltered
+  board. Ownership is read from the CENTRAL project rows (`projects`), never from the remote
+  node's folded availability — a mirror's availability is a routing fact, not ownership.
+  Every consumer of `boardSourceTasks` below reads `boardScopeTasks` so Board, List, the dock,
+  and the header counts can never disagree about what "this node's work" is.
+  */
+  const boardScopeTasks = useMemo(
+    () => scopeTasksToBoard(boardSourceTasks, currentNode, projects),
+    [boardSourceTasks, currentNode, projects],
+  );
+  const footerTasks = boardScopeTasks;
   const footerColumnFlagsByTaskId = useMemo(() => {
     const index = new Map<string, ExecutorColumnFlags>();
     // FNXC:ConcurrencyIndicators 2026-08-04-10:00: remote tasks belong to a
@@ -1329,12 +1343,12 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
   });
 
   const inProgressCount = useMemo(
-    () => boardSourceTasks.filter((task) => task.column === "in-progress").length,
-    [boardSourceTasks],
+    () => boardScopeTasks.filter((task) => task.column === "in-progress").length,
+    [boardScopeTasks],
   );
   const inReviewCount = useMemo(
-    () => boardSourceTasks.filter((task) => task.column === "in-review").length,
-    [boardSourceTasks],
+    () => boardScopeTasks.filter((task) => task.column === "in-review").length,
+    [boardScopeTasks],
   );
   const { signal: capacityRiskSignal, dismissed: capacityRiskDismissed, dismiss: handleDismissCapacityRisk } = useCapacityRiskBanner({
     agentStats,
@@ -2333,7 +2347,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
   const { rightDock, windows: desktopRightDockWindows } = useAppDesktopRightDockComposition({
     projectId: currentProject?.id,
     owner: appRightDockWindows,
-    controllerInput: { active: rightDockActive, addToast, columnFlagsByTaskId: footerColumnFlagsByTaskId, settingsLoaded, researchReadinessVersion, goalAnchorId, tasks: boardSourceTasks, workflowSteps, subscribePluginEvents, openDetailTask: mobileDrawerActive ? openTaskDetailInMainPanel : openDetailTask, notesController, registerNotesGuard: registerDesktopDockNotesGuard, openFileInBrowser, onUpdateTask: updateTask, onDeleteTask: deleteTask, onRevertTask: revertTask, onRestoreRevertTask: restoreTaskRevert, onMergeTask: mergeTask, onRetryTask: retryTask, onOpenChatWithPrefill: openChatWithPrefill, onPauseTask: pauseTask, onUnpauseTask: unpauseTask, onArchiveTask: archiveTask, onUnarchiveTask: unarchiveTask, onBypassReview: bypassReview, onResumeWorkflowStep: resumeWorkflowStep, onResetTask: resetTask, onDuplicateTask: duplicateTask, onTaskUpdated: (task: Task) => ingestCreatedTasks([task]), openSettings: (section?: string) => openSettingsWithNav(section as SectionId), onOpenUsage: openUsageWithNav, onOpenActivityLog: openActivityLogWithNav, onOpenGitHubImport: openGitHubImportWithNav, onOpenGitManager: openGitManagerWithNav, onOpenSchedules: openSchedulesWithNav, onSendSelectionToTask: modalManager.openNewTaskWithDescription, onCreateTaskFromInsight: handleInsightTaskCreate, onNavigateToMission: handleOpenMission, onTaskCreated: (task: Task) => ingestCreatedTasks([task]), prAuthAvailable, autoMerge, taskDetailDefaultTab, renderListView: isMobile || taskView === "list" ? undefined : renderDockListView, onSendAsReport: handleSendChatMessageAsReport, visibilityOptions: { hostMode: desktopNavigationActive ? "desktop" : "standard", experimentalFeatures: { insights: insightsEnabled, memoryView: memoryEnabled, devServerView: devServerEnabled, researchView: researchEnabled, evalsView: evalsEnabled, goalsView: goalsEnabled }, showSkillsTab: skillsEnabled, pluginDashboardViews, listViewAvailable: !isMobile }, footerVisible: shellFooterReservationVisible },
+    controllerInput: { active: rightDockActive, addToast, columnFlagsByTaskId: footerColumnFlagsByTaskId, settingsLoaded, researchReadinessVersion, goalAnchorId, tasks: boardScopeTasks, workflowSteps, subscribePluginEvents, openDetailTask: mobileDrawerActive ? openTaskDetailInMainPanel : openDetailTask, notesController, registerNotesGuard: registerDesktopDockNotesGuard, openFileInBrowser, onUpdateTask: updateTask, onDeleteTask: deleteTask, onRevertTask: revertTask, onRestoreRevertTask: restoreTaskRevert, onMergeTask: mergeTask, onRetryTask: retryTask, onOpenChatWithPrefill: openChatWithPrefill, onPauseTask: pauseTask, onUnpauseTask: unpauseTask, onArchiveTask: archiveTask, onUnarchiveTask: unarchiveTask, onBypassReview: bypassReview, onResumeWorkflowStep: resumeWorkflowStep, onResetTask: resetTask, onDuplicateTask: duplicateTask, onTaskUpdated: (task: Task) => ingestCreatedTasks([task]), openSettings: (section?: string) => openSettingsWithNav(section as SectionId), onOpenUsage: openUsageWithNav, onOpenActivityLog: openActivityLogWithNav, onOpenGitHubImport: openGitHubImportWithNav, onOpenGitManager: openGitManagerWithNav, onOpenSchedules: openSchedulesWithNav, onSendSelectionToTask: modalManager.openNewTaskWithDescription, onCreateTaskFromInsight: handleInsightTaskCreate, onNavigateToMission: handleOpenMission, onTaskCreated: (task: Task) => ingestCreatedTasks([task]), prAuthAvailable, autoMerge, taskDetailDefaultTab, renderListView: isMobile || taskView === "list" ? undefined : renderDockListView, onSendAsReport: handleSendChatMessageAsReport, visibilityOptions: { hostMode: desktopNavigationActive ? "desktop" : "standard", experimentalFeatures: { insights: insightsEnabled, memoryView: memoryEnabled, devServerView: devServerEnabled, researchView: researchEnabled, evalsView: evalsEnabled, goalsView: goalsEnabled }, showSkillsTab: skillsEnabled, pluginDashboardViews, listViewAvailable: !isMobile }, footerVisible: shellFooterReservationVisible },
     chatWindowProps: { addToast, experimentalFeatures, onSendAsReport: handleSendChatMessageAsReport },
     noteWindowProps: {
       addToast,
@@ -2591,8 +2605,8 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     graphWorkflowSelection,
     setGraphWorkflowSelection,
     isRemote,
-    remoteData: { ...remoteData, tasks: boardSourceTasks },
-    tasks: boardSourceTasks,
+    remoteData: { ...remoteData, tasks: boardScopeTasks },
+    tasks: boardScopeTasks,
     workflowSteps,
     subscribePluginEvents,
     openDetailTask,
@@ -2646,7 +2660,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     nodesEnabled,
     handleGitHubImport,
     devServerEnabled,
-    filteredBoardTasks: boardSourceTasks,
+    filteredBoardTasks: boardScopeTasks,
     maxConcurrent,
     maxWorktrees,
     showWorktreeGrouping,
@@ -3142,12 +3156,12 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
           <ActivityLogModal
             isOpen
             onClose={closeToolPanel}
-            tasks={boardSourceTasks as Task[]}
+            tasks={boardScopeTasks as Task[]}
             projects={effectiveProjects}
             projectId={currentProject.id}
             onOpenTaskDetail={(taskId: string) => {
               closeToolPanel();
-              const task = boardSourceTasks.find((candidate) => candidate.id === taskId);
+              const task = boardScopeTasks.find((candidate) => candidate.id === taskId);
               if (task) openDetailTask(task);
             }}
             presentation="embedded"

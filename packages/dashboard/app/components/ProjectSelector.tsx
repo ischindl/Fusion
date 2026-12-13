@@ -21,6 +21,7 @@ import { getTrailingPath } from "../utils/pathDisplay";
 import { getProjectStatusConfig, isInitializingStatus } from "../utils/projectStatusConfig";
 import { projectStateGroup, sortProjectsByStateThenName } from "../utils/projectDisplayOrder";
 import { useProjectBookmarks } from "../hooks/useProjectBookmarks";
+import { useNodeRegistry, type NodeRegistry } from "../context/NodeRegistryContext";
 
 /*
 FNXC:CrossProjectHandoff 2026-09-10-00:05 (RUFU-211):
@@ -196,6 +197,36 @@ function renderProjectStateIcon(project: ProjectInfo, t: (key: string, fallback:
   );
 }
 
+/*
+FNXC:ProjectHostNodeChip 2026-12-13-21:47 (RUFU-1461):
+Operator directive 2026-12-13: when picking a project the operator must primarily SEE the node
+that hosts it (RunFusion → `rufu`; ownerless projects → the central `local` node). The chip is a
+module-scope render function returning elements — never a component declared in render — for the
+same FN-8606 remount reason as the state line above. The registry is the only naming authority:
+an unresolvable owner id and an empty registry render NOTHING, never a fabricated node name.
+*/
+function resolveHostNodeName(project: ProjectInfo, registry: NodeRegistry): string | undefined {
+  if (project.nodeId) return registry.get(project.nodeId)?.name;
+  for (const node of registry.values()) {
+    if (node.type === "local") return node.name;
+  }
+  return undefined;
+}
+
+function renderHostNodeChip(project: ProjectInfo, registry: NodeRegistry, t: (key: string, fallback: string, options?: Record<string, unknown>) => string) {
+  const name = resolveHostNodeName(project, registry);
+  if (!name) return null;
+  return (
+    <span
+      className="project-selector__item-node"
+      data-testid={`project-host-node-${project.id}`}
+      title={t("projectSelector.hostedOnTitle", "Hosted on node {{node}}", { node: name })}
+    >
+      {t("projectSelector.hostedOn", "on {{node}}", { node: name })}
+    </span>
+  );
+}
+
 export interface ProjectSelectorProps {
   projects: ProjectInfo[];
   currentProject: ProjectInfo | null;
@@ -300,6 +331,12 @@ export function ProjectSelector({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
   const { bookmarkedIds, toggleBookmark, isBookmarked } = useProjectBookmarks();
+  /*
+  FNXC:ProjectHostNodeChip 2026-12-13-21:47 (RUFU-1461):
+  The registry snapshot arrives via the shared NodeRegistryProvider (App's single useNodes()
+  owner), so the chip adds no polling and no prop drilling through Header.
+  */
+  const nodeRegistry = useNodeRegistry();
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -658,6 +695,7 @@ export function ProjectSelector({
         <span className="project-selector__trigger-text">
           {triggerLabel ?? (currentProject?.name || projectsLabel)}
         </span>
+        {currentProject && renderHostNodeChip(currentProject, nodeRegistry, t)}
         <ChevronDown
           size={14}
           className={`project-selector__trigger-chevron ${isOpen ? "rotate" : ""}`}
@@ -729,6 +767,7 @@ export function ProjectSelector({
                   <span className="project-selector__item-name">
                     {project.name}
                   </span>
+                  {renderHostNodeChip(project, nodeRegistry, t)}
                   {renderBookmarkToggle(project.id)}
                   {currentProject?.id === project.id && (
                     <Check size={14} className="project-selector__item-check" />
@@ -765,6 +804,7 @@ export function ProjectSelector({
                     <span className="project-selector__item-name">
                       {project.name}
                     </span>
+                    {renderHostNodeChip(project, nodeRegistry, t)}
                     {renderBookmarkToggle(project.id)}
                     {currentProject?.id === project.id && (
                       <Check size={14} className="project-selector__item-check" />
@@ -839,6 +879,7 @@ export function ProjectSelector({
                           />
                         </span>
                       )}
+                      {renderHostNodeChip(project, nodeRegistry, t)}
                       {renderProjectStateLine(project, t)}
                     </div>
                     {isExactMatch && (

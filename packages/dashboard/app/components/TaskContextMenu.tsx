@@ -168,6 +168,19 @@ export interface BuildTaskActionMenuModelOptions {
   */
   onTransferToProject?: () => void;
   /*
+  FNXC:NodeTaskRouting 2026-12-13-21:47 (RUFU-1461):
+  Operator directive 2026-12-13: a card waiting in todo/planning must be routable to another node
+  and back via the context menu. The HOST decides eligibility (pre-delivery lanes only) and owns
+  the registry read; the builder stays a pure renderer — it pushes one "Route to <node>" entry per
+  target plus "Route back to main" when the task carries a pin. Omitted entirely (undefined
+  `routeTargets`) on hosts that cannot route, so no dead menu shell renders — the same handler-gating
+  rule as `onTransferToProject` above.
+  */
+  routeTargets?: { id: string; name: string }[];
+  onRouteToNode?: (nodeId: string) => void;
+  /** Present only while the task carries a node pin; clearing the pin IS routing back to main. */
+  onRouteBackToMain?: () => void;
+  /*
   FNXC:TaskContextMenu 2026-09-15-10:40:
   FN-417 removes the `merge` review action from every TASK CONTEXT MENU because the engine drives
   delivery automatically; the single remaining manual merge command is Task Detail's review footer
@@ -459,6 +472,25 @@ export function buildTaskActionMenuModel(options: BuildTaskActionMenuModelOption
   */
   if (options.onTransferToProject) {
     actions.push({ id: "transfer-to-project", label: t("taskDetail.transfer.menuItem", "Transfer to project…"), onSelect: options.onTransferToProject });
+  }
+
+  /*
+  FNXC:NodeTaskRouting 2026-12-13-21:47 (RUFU-1461):
+  Node routing sits beside Transfer: both move the card's future, but Transfer mints a copy in
+  another PROJECT while routing re-pins WHERE this card executes. "Route back to main" clears the
+  pin — an unpinned card routes by the project default, which is what "main" means operationally.
+  */
+  if (options.routeTargets) {
+    for (const target of options.routeTargets) {
+      actions.push({
+        id: `route-to-${target.id}`,
+        label: t("taskDetail.routeToNode", "Route to {{node}}", { node: target.name }),
+        onSelect: () => options.onRouteToNode?.(target.id),
+      });
+    }
+    if (options.onRouteBackToMain) {
+      actions.push({ id: "route-back-to-main", label: t("taskDetail.routeBackToMain", "Route back to main"), onSelect: options.onRouteBackToMain });
+    }
   }
 
   /*

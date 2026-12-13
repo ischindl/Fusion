@@ -944,3 +944,62 @@ describe("a declined waiver names its reason on the shared menu surface (RUFU-58
     expect(noHandler.bypassDeclineHint).toBeUndefined();
   });
 });
+
+/*
+FNXC:NodeTaskRouting 2026-12-13-21:47 (RUFU-1461):
+Operator directive 2026-12-13 — context-menu node routing. The builder is a pure renderer: the
+host owns eligibility and the registry read, so these tests pin the SHAPE contract only — one
+"Route to <node>" entry per target, "Route back to main" only when the host declares a pin to
+clear, and NOTHING routing-shaped when the host passes no routeTargets (no dead menu shells).
+*/
+describe("FNXC NodeTaskRouting entries", () => {
+  it("pushes one Route entry per target plus Route back to main when the host declares a pin", () => {
+    const ids = actionIds(makeTask({ column: "todo" }), {
+      routeTargets: [
+        { id: "n-wh", name: "wh-01" },
+        { id: "n-rufu", name: "rufu" },
+      ],
+      onRouteToNode: vi.fn(),
+      onRouteBackToMain: vi.fn(),
+    });
+    expect(ids).toContain("route-to-n-wh");
+    expect(ids).toContain("route-to-n-rufu");
+    expect(ids).toContain("route-back-to-main");
+  });
+
+  it("omits Route back to main when the host declares no current pin", () => {
+    const ids = actionIds(makeTask({ column: "todo" }), {
+      routeTargets: [{ id: "n-wh", name: "wh-01" }],
+      onRouteToNode: vi.fn(),
+    });
+    expect(ids).toContain("route-to-n-wh");
+    expect(ids).not.toContain("route-back-to-main");
+  });
+
+  it("renders nothing routing-shaped when the host passes no routeTargets", () => {
+    const ids = actionIds(makeTask({ column: "todo" }), {});
+    expect(ids.every((id) => !id.startsWith("route-"))).toBe(true);
+  });
+
+  it("interpolates the node name into the Route label", () => {
+    const model = buildTaskActionMenuModel({
+      task: makeTask({ column: "todo" }),
+      t,
+      routeTargets: [{ id: "n-wh", name: "wh-01" }],
+      onRouteToNode: vi.fn(),
+    });
+    expect(model.actions.find((a) => a.id === "route-to-n-wh")?.label).toBe("Route to wh-01");
+  });
+
+  it("wires onSelect to the host callback with the target id", () => {
+    const onRouteToNode = vi.fn();
+    const model = buildTaskActionMenuModel({
+      task: makeTask({ column: "todo" }),
+      t,
+      routeTargets: [{ id: "n-wh", name: "wh-01" }],
+      onRouteToNode,
+    });
+    model.actions.find((a) => a.id === "route-to-n-wh")?.onSelect?.();
+    expect(onRouteToNode).toHaveBeenCalledWith("n-wh");
+  });
+});

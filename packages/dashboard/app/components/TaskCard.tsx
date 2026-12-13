@@ -980,7 +980,7 @@ interface TaskCardProps {
   globalPaused?: boolean;
   onUpdateTask?: (
     id: string,
-    updates: { title?: string; description?: string; dependencies?: string[]; dismissNearDuplicate?: boolean; githubTracking?: { enabled?: boolean } }
+    updates: { title?: string; description?: string; dependencies?: string[]; dismissNearDuplicate?: boolean; githubTracking?: { enabled?: boolean }; nodeId?: string | null }
   ) => Promise<Task>;
   onRevertTask?: (id: string, body?: RevertTaskOptions) => Promise<RevertTaskResult>;
   /*
@@ -3591,6 +3591,45 @@ function TaskCardComponent({
       addToast(t("taskDetail.updateFailed", "Failed to update {{id}}: {{error}}", { id: task.id, error: getErrorMessage(err) }), "error");
     }
   }, [addToast, onUpdateTask, task.id, t]);
+  /*
+  FNXC:NodeTaskRouting 2026-12-13-21:47 (RUFU-1461):
+  Operator directive 2026-12-13: from the context menu, a card waiting in todo/planning is
+  routable to another registered node and back ("medzi main a wh a naspäť"). Eligibility is the
+  PRE-DELIVERY lane test on the host's own column-flag mirror — a WIP, review, complete, or
+  archived card never offers routing, because by then the delivery has a node and re-pinning it
+  mid-flight races the engine's own admission. The registry comes from the shared
+  NodeRegistryProvider snapshot (the single useNodes() owner), never a per-card poll. "Back to
+  main" clears the pin: an unpinned card routes by the project default.
+  */
+  const routingNodeRegistry = useNodeRegistry();
+  const nodeRoutingAllowed = Boolean(onUpdateTask)
+    && taskColumnFlags?.countsTowardWip !== true
+    && taskColumnFlags?.complete !== true
+    && taskColumnFlags?.archived !== true
+    && taskColumnFlags?.humanReview !== true
+    && taskColumnFlags?.mergeOrchestration !== true;
+  const routeTargetsForMenu = useMemo(() => {
+    if (!nodeRoutingAllowed) return undefined;
+    return [...routingNodeRegistry.values()]
+      .filter((node) => node.type === "remote" && node.id !== task.nodeId)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((node) => ({ id: node.id, name: node.name }));
+  }, [nodeRoutingAllowed, routingNodeRegistry, task.nodeId]);
+  const handleRouteToNode = useCallback(async (targetNodeId: string | null) => {
+    if (!onUpdateTask) return;
+    const targetName = targetNodeId ? routingNodeRegistry.get(targetNodeId)?.name : undefined;
+    try {
+      await onUpdateTask(task.id, { nodeId: targetNodeId });
+      addToast(
+        targetNodeId
+          ? t("taskDetail.routeToNodeDone", "Routed {{id}} to {{node}}", { id: task.id, node: targetName ?? targetNodeId })
+          : t("taskDetail.routeBackToMainDone", "Routed {{id}} back to main", { id: task.id }),
+        "info",
+      );
+    } catch (err) {
+      addToast(t("taskDetail.updateFailed", "Failed to update {{id}}: {{error}}", { id: task.id, error: getErrorMessage(err) }), "error");
+    }
+  }, [addToast, onUpdateTask, routingNodeRegistry, task.id, t]);
   const taskColumnLabel = useCallback((column: ColumnId) => (
     taskMoveColumns?.find((candidate) => candidate.id === column)?.label ?? columnLabel(column)
   ), [columnLabel, taskMoveColumns]);
@@ -3620,6 +3659,9 @@ function TaskCardComponent({
     onStartPrReview: () => setIsPrCreateOpen(true),
     onCheckPrStatus: task.prInfo ? handleTaskActionCheckPrStatus : undefined,
     onEnableGithubTracking: onUpdateTask ? handleTaskActionEnableGithubTracking : undefined,
+    routeTargets: routeTargetsForMenu,
+    onRouteToNode: nodeRoutingAllowed && routeTargetsForMenu ? (targetId) => { void handleRouteToNode(targetId); } : undefined,
+    onRouteBackToMain: nodeRoutingAllowed && task.nodeId ? () => { void handleRouteToNode(null); } : undefined,
   }), [
     task,
     t,
@@ -3634,6 +3676,10 @@ function TaskCardComponent({
     handleTaskActionCheckPrStatus,
     handleTaskActionDelete,
     handleTaskActionEnableGithubTracking,
+    routeTargetsForMenu,
+    handleRouteToNode,
+    nodeRoutingAllowed,
+    task.nodeId,
     handleTaskActionDuplicate,
     handleTaskActionMerge,
     handleTaskActionReset,

@@ -2327,7 +2327,7 @@ export function useTasks(options?: UseTasksOptions) {
 
   const updateTask = useCallback(async (
     id: string,
-    updates: { title?: string; description?: string; dependencies?: string[]; dismissNearDuplicate?: boolean; githubTracking?: { enabled?: boolean } }
+    updates: { title?: string; description?: string; dependencies?: string[]; dismissNearDuplicate?: boolean; githubTracking?: { enabled?: boolean }; nodeId?: string | null }
   ): Promise<Task> => {
     const previousTask = tasksRef.current.find((t) => t.id === id);
     const optimisticTask = previousTask

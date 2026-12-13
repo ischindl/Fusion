@@ -863,3 +863,24 @@ just the slot the row already had.
 .project-selector__item-state-icon--unknown {
   color: var(--text-dim);
 }
+
+/*
+FNXC:ProjectHostNodeChip 2026-12-13-21:47 (RUFU-1461):
+The host-node chip ("on rufu" / "on local") rides the muted secondary-text vocabulary of the
+selector — it is orientation, not state, so it gets no status colour. Tokens only, per the
+styling guide; the trigger variant sits inline beside the project name.
+*/
+.project-selector__item-node {
+  align-self: flex-start;
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 10%, transparent);
+  white-space: nowrap;
+}
+
+.project-selector__trigger .project-selector__item-node {
+  margin-left: var(--space-xs);
+}
