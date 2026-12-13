@@ -9,7 +9,8 @@ import { ProjectAdmissionCoordinator, type AdmissionCandidate } from "../concurr
 /*
 FNXC:PlanningRecencyAdmission 2026-11-23-00:13 (RUFU-1168):
 AC1 asserted on the ADMISSION DECISION, not on a sorted array, because the two are not the same claim here.
-`discoverReadyPlanningTasks` sorts candidates oldest-first and `ProjectAdmissionCoordinator.admitNext` then
+`discoverReadyPlanningTasks` sorts candidates in the shared queue order (RUFU-1042: `sortTasksByQueueOrder`,
+effective Boost first then arrival) and `ProjectAdmissionCoordinator.admitNext` then
 re-sorts them with `compareAdmissionCandidates`; a partition applied to the discovery list would therefore be
 inert while every sorted-array assertion still passed. This suite drives the seam that actually picks the
 winner, so it goes red against an implementation that partitions the wrong list.

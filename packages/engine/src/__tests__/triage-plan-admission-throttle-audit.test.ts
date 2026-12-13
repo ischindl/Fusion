@@ -53,7 +53,7 @@ vi.mock("@fusion/core", async (importOriginal) => {
 });
 
 /** A todo card with no steps and no spec on disk — i.e. eligible for planning. */
-function eligibleTodoTask(id: string): Task {
+function eligibleTodoTask(id: string, overrides: Partial<Task> = {}): Task {
   return {
     id,
     description: "Add ability to favorite projects on mobile",
@@ -64,7 +64,24 @@ function eligibleTodoTask(id: string): Task {
     log: [],
     createdAt: "2026-07-26T15:37:52.786Z",
     updatedAt: "2026-07-26T15:37:52.786Z",
+    ...overrides,
   } as Task;
+}
+
+/*
+FNXC:TaskQueueOrder 2026-12-13-05:45 (RUFU-1042):
+an EFFECTIVE boost on a card's current stay: `column` and `columnEntryAt` (which
+`resolveTaskColumnEntryAt` derives from `columnMovedAt`) must both match the row, exactly
+as the production boost writer scopes them.
+*/
+function effectiveBoostFor(task: Task, sequence: string) {
+  return {
+    sequence,
+    workflowId: "builtin:coding",
+    column: task.column as string,
+    columnEntryAt: task.columnMovedAt ?? task.createdAt,
+    requestId: `req-${sequence}`,
+  };
 }
 
 interface RecordedEvent { type: string; target: string; metadata?: Record<string, unknown> }
@@ -285,6 +302,67 @@ describe("plan admission throttle run-audit (FN-8600)", () => {
       maxConcurrent: 1,
       eligibleCount: 1,
       eligibleTaskIds: ["FN-8600"],
+    });
+  });
+
+  /*
+  FNXC:TaskQueueOrder 2026-12-13-05:45 (RUFU-1042):
+  The reported operator symptom: a boosted card led the board but the throttle report named
+  a different card first, because planning discovery sorted its eligible set by raw creation
+  time while every reporting surface shared the queue order. Discovery now returns the shared
+  queue order, and this case reads the durable event back from the store's recorded calls —
+  the same idiom the rest of the suite uses — asserting the boosted NEWER card is the head.
+  The stall episode and the History mirror are written from the same `eligibleTasks` slice
+  (triage.ts), so they inherit the order this case proves; the mirror coverage for that slice
+  is the "mirrors the capacity sentence onto every refused card" case below, which is
+  order-insensitive by design (it asserts one row per card, not their order).
+  */
+  it("names the boosted card first in eligibleTaskIds when the newer card carries an effective boost", async () => {
+    const older = eligibleTodoTask("FN-1042-OLD", { createdAt: "2026-07-26T15:00:00.000Z", updatedAt: "2026-07-26T15:00:00.000Z" });
+    const newer = eligibleTodoTask("FN-1042-NEW", {
+      createdAt: "2026-07-26T16:00:00.000Z",
+      updatedAt: "2026-07-26T16:00:00.000Z",
+      columnMovedAt: "2026-07-26T16:00:00.000Z",
+    });
+    newer.queueBoost = effectiveBoostFor(newer, "42");
+
+    const store = createStore([older, newer], recorded);
+    await pollWithExhaustedProjectCapacity(store);
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    // The durable event carries the shared queue order: boost head, newest boost first.
+    expect(throttle[0].metadata).toMatchObject({
+      eligibleCount: 2,
+      eligibleTaskIds: ["FN-1042-NEW", "FN-1042-OLD"],
+    });
+  });
+
+  it("does not let a stale boost hijack the throttle report's head", async () => {
+    const older = eligibleTodoTask("FN-1042-STALE-OLD", { createdAt: "2026-07-26T15:00:00.000Z", updatedAt: "2026-07-26T15:00:00.000Z" });
+    const stale = eligibleTodoTask("FN-1042-STALE-NEW", {
+      createdAt: "2026-07-26T16:00:00.000Z",
+      updatedAt: "2026-07-26T16:00:00.000Z",
+      columnMovedAt: "2026-07-26T17:00:00.000Z",
+    });
+    // The boost was minted for an EARLIER stay: its columnEntryAt no longer matches the row.
+    stale.queueBoost = {
+      sequence: "7",
+      workflowId: "builtin:coding",
+      column: "todo",
+      columnEntryAt: "2026-07-26T16:00:00.000Z",
+      requestId: "req-stale",
+    };
+
+    const store = createStore([stale, older], recorded);
+    await pollWithExhaustedProjectCapacity(store);
+
+    const throttle = recorded.filter((event) => event.type === "task:plan-admission-throttled");
+    expect(throttle).toHaveLength(1);
+    // Arrival order decides: the inert boost is invisible and the older card leads.
+    expect(throttle[0].metadata).toMatchObject({
+      eligibleCount: 2,
+      eligibleTaskIds: ["FN-1042-STALE-OLD", "FN-1042-STALE-NEW"],
     });
   });
 

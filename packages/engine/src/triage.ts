@@ -57,7 +57,7 @@ import {
   resolveTaskSeamPrompt,
   resolvePersistAgentThinkingLog,
   resolvePlanningFallbackModel,
-  compareTaskIdNumeric,
+  sortTasksByQueueOrder,
   resolveAgentMemoryInclusionMode,
   resolvePlanApprovalRequired,
   /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 per-card decision predicates. */
@@ -3221,16 +3221,26 @@ export class TriageProcessor {
         }
       }
     }
-    return [...eligibleTriageTasks, ...eligibleTodoTasks].sort((a, b) => {
-      const aTime = Date.parse(a.createdAt);
-      const bTime = Date.parse(b.createdAt);
-      const aValid = Number.isFinite(aTime);
-      const bValid = Number.isFinite(bTime);
-      if (aValid !== bValid) return aValid ? -1 : 1;
-      if (aValid && aTime !== bTime) return aTime - bTime;
-      const numeric = compareTaskIdNumeric(a.id, b.id);
-      return numeric !== 0 ? numeric : a.id.localeCompare(b.id);
-    });
+    /*
+    FNXC:TaskQueueOrder 2026-12-13-05:20 (RUFU-1042):
+    Planning discovery had its OWN private ordering — raw `Date.parse(createdAt)` with a numeric-id
+    tiebreak — while execution admission ranks the same cards through `compareAdmissionCandidates`
+    (concurrency.ts), which delegates to the single queue authority `compareTasksByQueueOrder`.
+    The asymmetry meant an operator Boost moved a card to the head of every reported surface except
+    the one that decided: the `task:plan-admission-throttled` report, its History mirror and the
+    stall episode are written from THIS list's order, so a boosted card could be first on the board
+    and last in the engine's own answer to "who is waiting to be planned". core's invariant is one
+    queue, one comparator, and a lane that grew a second one is a bug — this line was that bug.
+
+    The substitution changes ONLY the ordering of the eligible set, never its membership: every
+    filter and branch above is untouched, and the coordinator still re-ranks admitted candidates
+    through `compareAdmissionCandidates` before dispatch. The RUFU-526 display ladder stays a
+    presentation term and is deliberately NOT consulted here (see the engine guard, which forbids
+    naming that ladder in this package's production code); no boost scope option is passed, so the
+    workflow-identity clause of `resolveEffectiveQueueBoost` is skipped exactly as the admission
+    mirror skips it — the two lanes agree by construction.
+    */
+    return sortTasksByQueueOrder([...eligibleTriageTasks, ...eligibleTodoTasks]);
   }
 
   /**

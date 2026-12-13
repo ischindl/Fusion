@@ -194,6 +194,22 @@ describe("board-feed projection — shape invariants the parity claim rests on",
     }
   });
 
+  /*
+   * FNXC:TaskQueueOrder 2026-12-13-05:15 (RUFU-1042):
+   * Planning discovery now sorts its candidate set with the shared queue comparator, which reads the
+   * boost inputs (`queueBoost` and the `columnMovedAt`-derived column-entry marker) off the SAME slim
+   * read the lane already performs (`listTasks({ slim: true, ... })`). Both fields survive that read
+   * today, so these assertions pass without any production change; their job is to go RED if a later
+   * slimming drops either input, because a boost the read cannot carry is silently inert — the
+   * discovery order would stop honoring the operator's Boost while every unit test still passed.
+   * `columnEntryAt` is not a stored column: `resolveTaskColumnEntryAt` derives it from
+   * `columnMovedAt ?? createdAt`, so pinning `columnMovedAt` here pins the derived marker's source.
+   */
+  it("keeps the queue-boost inputs the planning lane's shared queue order reads", () => {
+    expect(slimKeys, "a future slimming dropped queueBoost; planning discovery would silently ignore the operator's Boost").toContain("queueBoost");
+    expect(slimKeys, "a future slimming dropped columnMovedAt; resolveTaskColumnEntryAt would lose the column-entry marker a boost's scope is matched against").toContain("columnMovedAt");
+  });
+
   it("drops exactly the columns board compaction already discards, and nothing else", () => {
     const keys = Object.keys(off);
     for (const column of BOARD_FEED_DROPPED_COLUMNS) {
