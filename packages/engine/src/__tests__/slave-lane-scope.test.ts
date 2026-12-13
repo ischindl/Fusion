@@ -11,6 +11,7 @@ import {
   getSlaveTaskScope,
   isTaskRoutedToThisNode,
   setSlaveTaskScope,
+  canMergeLocallyOnThisNode,
 } from "../node-task-scope.js";
 import { dispatchUnpauseResume } from "../executor/unpause-resume.js";
 import type { Task } from "@fusion/core";
@@ -44,6 +45,38 @@ describe("isTaskRoutedToThisNode", () => {
     expect(isTaskRoutedToThisNode({ nodeId: null })).toBe(false);
     setSlaveTaskScope(undefined);
     expect(isTaskRoutedToThisNode({ nodeId: null })).toBe(true);
+  });
+});
+
+/*
+FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
+the merge lane's predicate is STRONGER than the routing predicate: a positively-known slave defers
+ALL merges, including cards routed to itself, because the integration checkout belongs to the project
+owner and the slave's checkout can be stale or divergent (measured RUFU-1392 on workhorse-01).
+*/
+describe("canMergeLocallyOnThisNode (merge lane ownership predicate)", () => {
+  it("a master (no slave context) merges locally — pre-existing fail-open preserved", () => {
+    expect(getSlaveTaskScope()).toBeUndefined();
+    expect(canMergeLocallyOnThisNode()).toBe(true);
+  });
+
+  it("a slave never merges locally, for EVERY card shape — including the card routed to itself", () => {
+    // The `nodeId: OWN` case is the design decision and gets its own named assertion: the measured
+    // RUFU-1392 incident was a card routed to WH-01 itself, and a slave's per-card routing cannot
+    // make a local merge safe.
+    setSlaveTaskScope(OWN);
+    expect(canMergeLocallyOnThisNode(), "nodeId: OWN (the design decision)").toBe(false);
+    expect(canMergeLocallyOnThisNode(), "nodeId: OTHER").toBe(false);
+    expect(canMergeLocallyOnThisNode(), "nodeId: null").toBe(false);
+    expect(canMergeLocallyOnThisNode(), "nodeId: ''").toBe(false);
+    expect(canMergeLocallyOnThisNode(), "no nodeId key").toBe(false);
+  });
+
+  it("clearing the scope restores local merging (unresolved identity fails open to master)", () => {
+    setSlaveTaskScope(OWN);
+    expect(canMergeLocallyOnThisNode()).toBe(false);
+    setSlaveTaskScope(undefined);
+    expect(canMergeLocallyOnThisNode()).toBe(true);
   });
 });
 

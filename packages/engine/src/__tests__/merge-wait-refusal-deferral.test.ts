@@ -12,6 +12,10 @@ import {
   MERGE_ENQUEUE_REJECTED_MESSAGE_PREFIX,
   WORKSPACE_MERGE_DISPATCH_BUSY_MESSAGE_PREFIX,
 } from "../merge/merge-wait-refusal.js";
+import {
+  MERGE_DEFERRED_TO_OWNER_MESSAGE_PREFIX,
+  MergeDeferredToOwnerNodeError,
+} from "../merge/merge-node-deferral.js";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX } from "../merge/stale-content-park.js";
 import { routeGraphMergeFailureToRetry } from "../executor/route-graph-merge-failure-to-retry.js";
 import { createMockStore } from "./executor-test-helpers.js";
@@ -131,6 +135,20 @@ describe("wait-class merge refusals are waits, not merge failures", () => {
       class: "merge-enqueue-deferred",
       holderTaskId: "RUFU-670",
     });
+
+    // FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): constructed through the PRODUCER class,
+    // never a hand-typed name/message — the anti-drift contract of this suite.
+    const deferred = new MergeDeferredToOwnerNodeError("RUFU-1392");
+    expect(deferred.name).toBe("MergeDeferredToOwnerNodeError");
+    expect(classifyMergeWaitRefusal(deferred.message, deferred.name)).toEqual({
+      class: "merge-deferred-to-owner",
+      holderTaskId: null,
+    });
+    // The message-prefix fallback survives a re-wrap that drops the error class.
+    expect(classifyMergeWaitRefusal(
+      `${MERGE_DEFERRED_TO_OWNER_MESSAGE_PREFIX}RUFU-1392 — slave scope`,
+      "Error",
+    )?.class).toBe("merge-deferred-to-owner");
   });
 
   it("matches on the message when a rejection arm drops the error class", () => {
@@ -184,6 +202,10 @@ describe("routeGraphMergeFailureToRetry defers a wait-class refusal", () => {
       new WorkspaceMergeDispatchBusyError("SANE-585", "RUFU-1038FIX")],
     ["workspace merge dispatch superseded",
       new WorkspaceMergeDispatchSupersededError("RUFU-1038FIX")],
+    // FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): the owning-node deferral flows through the
+    // SAME wait arm — status-null, no budget burn, no AUTO_MERGE_RETRY_REJECTED: park.
+    ["merge deferred to owning node (slave-scope deferral)",
+      new MergeDeferredToOwnerNodeError("RUFU-1038FIX")],
   ];
 
   for (const [name, rejection] of waitRejections) {

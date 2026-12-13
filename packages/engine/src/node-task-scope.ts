@@ -49,3 +49,25 @@ export function isTaskRoutedToThisNode(task: { nodeId?: string | null }): boolea
 export function getSlaveTaskScope(): { ownNodeId: string } | undefined {
   return slaveScope;
 }
+
+/*
+FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
+Why the merge lane's rule is STRONGER than `isTaskRoutedToThisNode`: a slave's per-card routing
+proves nothing about checkout safety. The integration checkout a merge advances belongs to the
+project OWNER, and a slave's main can be stale or divergent (measured 2026-12-12: RUFU-1392 was
+pinned to workhorse-01 itself — exactly the card shape that must defer, so even `nodeId === OWN`
+returns false here). A positively-known slave therefore defers ALL merges to the owner; the
+scheduler's fail-safe doctrine (unresolved identity behaves as master) is preserved for IDENTITY
+resolution — no scope installed means master means merging proceeds — but deferral is preferred
+once a slave identity is positively known.
+*/
+
+/**
+ * May this process land a merge locally? Master (no slave context): always true (pre-existing
+ * fail-open preserved). Slave: always false — the merge lane defers every card, including cards
+ * routed to the slave itself, because only the project owner's integration checkout is safe to
+ * advance. Consumers must import THIS predicate; re-typed node-id comparisons are drift.
+ */
+export function canMergeLocallyOnThisNode(): boolean {
+  return !slaveScope;
+}

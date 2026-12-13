@@ -91,6 +91,9 @@ function mergeWaitSentence(waitClass: MergeWaitRefusalClass): string {
       return "this pass lost its workspace merge dispatch lease and durable recovery owns the land";
     case "merge-enqueue-deferred":
       return "the merge pump already has this card queued or capacity-deferred in its single-flight pass";
+    // FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): slave-scope deferral — the owner merges.
+    case "merge-deferred-to-owner":
+      return "this engine runs with an installed slave scope and never lands merges; the project owner's engine merges this card against its integration checkout";
   }
 }
 

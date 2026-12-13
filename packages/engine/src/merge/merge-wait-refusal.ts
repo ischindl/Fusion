@@ -24,9 +24,12 @@ where the periodic merge sweep admits it again. It matches on the SAME exported 
 write, never on a re-typed copy of their prose — a repeated string on the matching side is drift that
 orphans every parked card.
 
-This is a leaf module: it imports nothing from the engine so the merge classes, `project-engine`, and
-the retry router can all depend on it without a cycle.
+This is a leaf module: it imports nothing from the engine except the RUFU-1452 deferral producer's
+shared sentence literal, so the merge classes, `project-engine`, and the retry router can all depend
+on it without a cycle.
 */
+
+import { MERGE_DEFERRED_TO_OWNER_MESSAGE_PREFIX } from "./merge-node-deferral.js";
 
 /** Producer: `IntegrationLandClaimBusyError` (`merge/integration-land-claim.ts`). */
 export const INTEGRATION_LAND_CLAIM_BUSY_MESSAGE_PREFIX = "integration branch claim for ";
@@ -49,6 +52,7 @@ export const MERGE_WAIT_REFUSAL_CLASSES = [
   "workspace-dispatch-busy",
   "workspace-dispatch-superseded",
   "merge-enqueue-deferred",
+  "merge-deferred-to-owner",
 ] as const;
 
 export type MergeWaitRefusalClass = (typeof MERGE_WAIT_REFUSAL_CLASSES)[number];
@@ -129,6 +133,15 @@ export function classifyMergeWaitRefusal(
   if (message.startsWith(MERGE_ENQUEUE_REJECTED_MESSAGE_PREFIX)) {
     const holder = message.slice(MERGE_ENQUEUE_REJECTED_MESSAGE_PREFIX.length).trim();
     return { class: "merge-enqueue-deferred", holderTaskId: holder.length > 0 ? holder : null };
+  }
+
+  // FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): the owning-node deferral names no holder —
+  // the owner is the project's engine, not a task id — so holderTaskId is an honest null.
+  if (
+    name === "MergeDeferredToOwnerNodeError"
+    || message.startsWith(MERGE_DEFERRED_TO_OWNER_MESSAGE_PREFIX)
+  ) {
+    return { class: "merge-deferred-to-owner", holderTaskId: null };
   }
 
   return null;
