@@ -16,6 +16,10 @@ import {
 } from "@fusion/core";
 import {
   MAX_MEMORY_LENGTH,
+  MIN_KEPT_INLINE_BYTES,
+  INLINE_OMISSION_NOTICE_MAX_BYTES,
+  INLINE_BLOCK_OVERHEAD_BYTES,
+  INLINE_SHARE_MIN_BYTES,
   resolveAgentInstructions,
   resolveAgentInstructionsWithRatings,
   buildAgentChatPrompt,
@@ -792,8 +796,13 @@ describe("buildAgentChatPrompt", () => {
   /*
   FNXC:ChatContextBudget 2026-09-16-12:40:
   Review finding: the inline-memory demote branch compared bytes but sliced code units. A
-  multibyte inline memory must be clamped BY BYTES (shared clampUtf8) — the old slice kept 3x
+  multibyte inline memory must be clamped BY BYTES — the old slice kept 3x
   the intended bytes for CJK content.
+
+  FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142): extended, not narrowed. The share is still
+  1000 bytes (inline-only, so the full budget) and the kept slice is now 676 bytes minus the
+  notice ceiling slack — the `<= 1000` bound is unchanged and now slack because the kept slice
+  gives up the notice ceiling, so every pre-existing assertion still measures the same contract.
   */
   it("clamps multibyte inline agent memory by bytes in the demote branch", async () => {
     const prompt = await buildAgentChatPrompt({
@@ -809,6 +818,9 @@ describe("buildAgentChatPrompt", () => {
     expect(clamped.length).toBeGreaterThan(0);
     expect(Buffer.byteLength(clamped, "utf8")).toBeLessThanOrEqual(1000);
     expect(clamped).not.toContain("\uFFFD"); // no split multi-byte characters
+    // RUFU-1142: the capped slice now announces its omission, and the kept run is real content.
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+    expect(Buffer.byteLength(clamped, "utf8")).toBeGreaterThanOrEqual(MIN_KEPT_INLINE_BYTES);
   });
   it("keeps agent memory fully inlined when the combined size fits the cap", async () => {
     await mkdir(join(testDir, ".fusion", "agent-memory", "agent-test"), { recursive: true });
@@ -1435,6 +1447,18 @@ const INLINE_CLAMP_NOTICE =
 const BLOB_CLAMP_NOTICE =
   /_(?:Workspace memory|Inline agent memory): kept the newest (\d+) of (\d+) chars within the (\d+)-char inline memory budget, so (\d+) chars of heading-less text are NOT in this prompt/;
 
+/*
+ * FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142): the capped branch's own omission notice.
+ * Textually disjoint from the three notices above: each of those requires the wording "chars within
+ * the N-char inline memory budget", while this one reports BYTES (a byte cut does not respect
+ * `## ` section boundaries, so a section count would be a false figure) and must never be reworded
+ * into containing the phrase "inline memory budget" — five pre-existing guards depend on that
+ * phrase being absent from capped renders. Groups: 1=K (kept bytes), 2=T (source bytes), 3=B
+ * (resolved share), 4=C (memoryCapChars), 5=D (omitted bytes, T - K).
+ */
+const CAPPED_INLINE_OMISSION_NOTICE =
+  /_Inline agent memory: kept the newest (\d+) of (\d+) bytes in this session's (\d+)-byte inline share of the (\d+)-char memory budget, so the older (\d+) bytes are NOT in this prompt\._/;
+
 /** How many of a fixture's sections actually reached the rendered prompt (newest entry included). */
 function presentSentinelCount(
   rendered: string,
@@ -1713,12 +1737,14 @@ describe("inline long-term memory clamp keeps the newest entries (RUFU-443)", ()
   });
 
   /*
-   * FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): both inputs oversized at once, capped. The
-   * index takes the workspace's newest window while the INLINE slice stays a front-cut — that
-   * asymmetry is a separate, still-undecided contract (named in the code note at the changed line);
-   * this case pins today's observable shape rather than silently leaving it uncovered.
+   * FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142): both inputs oversized at once, capped.
+   * RUFU-824's residual is CLOSED: the index takes the workspace's newest window AND the inline
+   * slice keeps the NEWEST bytes with its own omission notice — one recency rule across the whole
+   * section. The old pin asserted the opposite inline shape (`OLD-INLINE-` present, `NEWEST-INLINE`
+   * absent); that pinned the front cut's observable shape, not a requirement, and is rewritten here
+   * to state what the render now contains. Neither assertion is weakened or deleted.
    */
-  it("indexes the newest workspace window while slicing the inline memory when both are oversized", async () => {
+  it("indexes the newest workspace window AND keeps the newest inline bytes when both are oversized", async () => {
     await writeWorkspaceMemory(testDir, sectionedMemory(220));
 
     const prompt = await buildAgentChatPrompt({
@@ -1731,12 +1757,18 @@ describe("inline long-term memory clamp keeps the newest entries (RUFU-443)", ()
       memoryCapChars: 4_000,
     });
 
+    // Index side — RUFU-824's contract, unchanged.
     expect(prompt).toContain("## Agent Memory Index (use fn_memory_search / fn_memory_get to read)");
     expect(renderedHeadingTitles(prompt).at(-1)).toBe(`Lesson ${padEntry(220)}`);
-    expect(prompt).toContain("OLD-INLINE-"); // the inline slice rendered — and it is front-cut today
-    expect(prompt).toContain("…"); // the inline clamp marker; the 159-heading index fits its 3000-byte share
     expect(prompt).not.toContain("NEWEST-SENTINEL"); // no workspace body text
-    expect(prompt).not.toContain("NEWEST-INLINE"); // no inline body text from the newest section
+
+    // Inline side — RUFU-1142's contract: the newest inline bytes render, the oldest are gone.
+    expect(prompt).toContain("NEWEST-INLINE");
+    // Specific, not the bare prefix: at cap 4_000 the kept window (~676 bytes) can legitimately
+    // reach the second-newest section, whose sentinel carries the OLD-INLINE- prefix.
+    expect(prompt).not.toContain("OLD-INLINE-001");
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+    expect(prompt).toContain("…"); // the inline slice's LEADING ellipsis marks the dropped head
     expect(prompt).not.toContain("inline memory budget");
   });
 
@@ -1816,5 +1848,268 @@ describe("inline long-term memory clamp keeps the newest entries (RUFU-443)", ()
     expect(indexMode).toContain("index mode");
     expect(indexMode).not.toContain("NEWEST-SENTINEL");
     expect(indexMode).not.toContain("inline memory budget");
+  });
+});
+
+/*
+ * FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142): the capped chat path's inline slice.
+ * Every block measurement below is taken from the SLICED render (the notice's first character to
+ * the end of the prompt — the inline block is the capped branch's last lines entry), never from the
+ * whole section. The three bounds that must hold together at every cap: block <= share, kept >=
+ * MIN_KEPT_INLINE_BYTES whenever bytes were dropped, notice <= INLINE_OMISSION_NOTICE_MAX_BYTES.
+ */
+describe("capped inline slice byte-side recency (RUFU-1142)", () => {
+  let testDir: string;
+
+  beforeEach(async () => {
+    testDir = await mkdtemp(join(tmpdir(), "agent-instr-capped-"));
+  });
+
+  afterEach(async () => {
+    await rm(testDir, { recursive: true, force: true });
+  });
+
+  /** The rendered inline block: from the notice's first character to the end of the prompt. */
+  function cappedInlineBlock(prompt: string): string {
+    const start = prompt.indexOf("_Inline agent memory:");
+    expect(start).toBeGreaterThanOrEqual(0);
+    return prompt.slice(start);
+  }
+
+  /** Splits the block into its notice line and its kept slice, asserting the leading ellipsis. */
+  function cappedInlineParts(block: string): { notice: string; kept: string } {
+    const sep = block.indexOf("\n");
+    expect(sep).toBeGreaterThan(-1);
+    const notice = block.slice(0, sep);
+    const body = block.slice(sep + 1);
+    // The LEADING ellipsis marks the dropped beginning; the old shape put the marker at the end.
+    expect(body.startsWith("\u2026")).toBe(true);
+    return { notice, kept: body.slice(1) };
+  }
+
+  async function buildCapped(memory: string, cap: number): Promise<string> {
+    return buildAgentChatPrompt({
+      agent: makeAgent({ name: "Avery", memory }),
+      rootDir: testDir,
+      basePrompt: "You are a chat assistant.",
+      memoryCapChars: cap,
+    });
+  }
+
+  it("derives the block floor from the kept-content minimum, the notice ceiling, and the overhead", () => {
+    // The arithmetic identity: a floor naming only the notice and the content is one byte short of
+    // the block it bounds, so a later edit that emits another byte without growing the floor is red.
+    expect(INLINE_SHARE_MIN_BYTES).toBe(
+      MIN_KEPT_INLINE_BYTES + INLINE_OMISSION_NOTICE_MAX_BYTES + INLINE_BLOCK_OVERHEAD_BYTES,
+    );
+    // The incumbent inline-share floor's value, carried forward as a floor on KEPT content — not
+    // lowered, and the overhead is the 1-byte newline plus the 3-byte U+2026 ellipsis.
+    expect(MIN_KEPT_INLINE_BYTES).toBe(256);
+    expect(INLINE_BLOCK_OVERHEAD_BYTES).toBe(4);
+  });
+
+  it("symptom: the capped inline slice keeps the newest bytes and says so on a real capped render", async () => {
+    await writeWorkspaceMemory(testDir, sectionedMemory(220));
+    const memory = sectionedMemory(220, { prefix: "OLD-INLINE", newestSentinel: "NEWEST-INLINE" });
+    const prompt = await buildCapped(memory, 4_000);
+
+    const share = Math.max(INLINE_SHARE_MIN_BYTES, Math.floor(4_000 * 0.25));
+    const block = cappedInlineBlock(prompt);
+    const { notice, kept } = cappedInlineParts(block);
+
+    // The symptom's two assertions: the newest inline content is present, the oldest is absent.
+    expect(prompt).toContain("NEWEST-INLINE");
+    expect(prompt).not.toContain("OLD-INLINE-001");
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+
+    // All three bounds hold together.
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(share);
+    expect(Buffer.byteLength(kept, "utf8")).toBeGreaterThanOrEqual(MIN_KEPT_INLINE_BYTES);
+    expect(Buffer.byteLength(notice, "utf8")).toBeLessThanOrEqual(INLINE_OMISSION_NOTICE_MAX_BYTES);
+
+    // Position: the block STARTS with the notice and the content starts with the leading ellipsis.
+    expect(block.startsWith("_Inline agent memory:")).toBe(true);
+    expect(prompt.endsWith(kept)).toBe(true);
+
+    // The notice's figures equal the byte counts measured from the render.
+    const m = prompt.match(CAPPED_INLINE_OMISSION_NOTICE)!;
+    expect(Number(m[1])).toBe(Buffer.byteLength(kept, "utf8")); // K from the emitted slice
+    expect(Number(m[2])).toBe(Buffer.byteLength(memory.trim(), "utf8")); // T from the trimmed source
+    expect(Number(m[3])).toBe(share); // B
+    expect(Number(m[4])).toBe(4_000); // C
+    expect(Number(m[5])).toBe(Number(m[2]) - Number(m[1])); // D = T - K
+    expect(prompt).not.toContain("inline memory budget");
+  });
+
+  it("renders the inline-only capped slice with the full cap share and no index", async () => {
+    const prompt = await buildCapped(
+      sectionedMemory(220, { prefix: "OLD-INLINE", newestSentinel: "NEWEST-INLINE" }),
+      4_000,
+    );
+
+    // No workspace file: the index half never renders and the inline slice gets the whole cap.
+    expect(prompt).not.toContain("## Agent Memory Index");
+    const share = Math.max(INLINE_SHARE_MIN_BYTES, 4_000);
+    const block = cappedInlineBlock(prompt);
+    const { notice, kept } = cappedInlineParts(block);
+
+    expect(prompt).toContain("NEWEST-INLINE");
+    expect(prompt).not.toContain("OLD-INLINE-001");
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(share);
+    expect(Buffer.byteLength(kept, "utf8")).toBeGreaterThanOrEqual(MIN_KEPT_INLINE_BYTES);
+    expect(Buffer.byteLength(notice, "utf8")).toBeLessThanOrEqual(INLINE_OMISSION_NOTICE_MAX_BYTES);
+  });
+
+  it("cuts multi-byte inline content on code-point boundaries with the newest side kept", async () => {
+    // The head marker is the oldest content; the tail run is the newest. The kept run must be the
+    // tail bytes, and the marker before the run must be the ellipsis, not the content.
+    const prompt = await buildCapped(`OLD-HEAD ${"記".repeat(3000)}`, 1_000);
+
+    const block = cappedInlineBlock(prompt);
+    const { kept } = cappedInlineParts(block);
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(1_000);
+    expect(prompt).not.toContain("OLD-HEAD");
+    expect(prompt).not.toContain("\uFFFD");
+    // Position, not mere presence: the content run is the last thing in the prompt and the
+    // ellipsis sits before it (the old shape ended with the marker).
+    const run = prompt.match(/記+/)?.[0] ?? "";
+    expect(run.length).toBeGreaterThan(0);
+    expect(prompt.endsWith(run)).toBe(true);
+    expect(block.indexOf("\u2026")).toBeLessThan(block.indexOf(run));
+    expect(Buffer.byteLength(kept, "utf8")).toBe(Buffer.byteLength(run, "utf8"));
+    expect(Buffer.byteLength(kept, "utf8")).toBeGreaterThanOrEqual(MIN_KEPT_INLINE_BYTES);
+  });
+
+  it("keeps astral inline content surrogate-safe on the capped path", async () => {
+    const prompt = await buildCapped(`OLD-EMOJI ${"\u{1F600}".repeat(3000)}TAIL-EMOJI`, 1_000);
+
+    expect(prompt).not.toContain("\uFFFD");
+    expect(prompt).not.toContain("OLD-EMOJI");
+    // The tail marker is at the end of the inline slice — the newest content survived the cut.
+    expect(prompt.endsWith("TAIL-EMOJI")).toBe(true);
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+    expect(Buffer.byteLength(cappedInlineBlock(prompt), "utf8")).toBeLessThanOrEqual(1_000);
+  });
+
+  it("holds all three bounds together at a floor-biting cap (300)", async () => {
+    /*
+     * The block floor is derived from the content minimum precisely because a fixed notice cannot
+     * live inside the incumbent 256-byte budget. This is the only below-floor cap in the suite and
+     * both pre-existing cap-300 cases (the layer-2 case above and the parse-work cap-at-floor case)
+     * render with an EMPTY inline memory, so neither is touched by the growth.
+     */
+    await writeWorkspaceMemory(testDir, sectionedMemory(220));
+    const prompt = await buildCapped(
+      sectionedMemory(220, { prefix: "OLD-INLINE", newestSentinel: "NEWEST-INLINE" }),
+      300,
+    );
+
+    // floor(300 * 0.25) = 75 < 580, so the derived floor decides the share.
+    expect(Math.floor(300 * 0.25)).toBeLessThan(INLINE_SHARE_MIN_BYTES);
+    const block = cappedInlineBlock(prompt);
+    const { notice, kept } = cappedInlineParts(block);
+
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(INLINE_SHARE_MIN_BYTES);
+    expect(Buffer.byteLength(kept, "utf8")).toBeGreaterThanOrEqual(MIN_KEPT_INLINE_BYTES);
+    expect(Buffer.byteLength(notice, "utf8")).toBeLessThanOrEqual(INLINE_OMISSION_NOTICE_MAX_BYTES);
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+    // No sentinel assertion here: at cap 300 the kept 256 bytes are the newest window's TAIL,
+    // which sits past the newest section's sentinel — the bounds and positions are the contract.
+    expect(block.startsWith("_Inline agent memory:")).toBe(true);
+    expect(prompt.endsWith(kept)).toBe(true);
+  });
+
+  it("resolves the same share as before at every cap a real path or pre-existing test uses", async () => {
+    // Inline-only first (no workspace file yet): cap 1_000 resolves the same 1_000-byte share as
+    // before — inline-only any cap >= 580 keeps floor(cap * 1) above the derived floor.
+    const inlineOnly = await buildCapped("x".repeat(2_000), 1_000);
+    const mInline = inlineOnly.match(CAPPED_INLINE_OMISSION_NOTICE)!;
+    expect(Number(mInline[3])).toBe(1_000);
+
+    // Both sources oversized: with both oversized any cap >= 2_320 keeps floor(cap * 0.25) >= 580,
+    // so the production cap 8_000 (share 2_000) and the 4_000 case (share 1_000) are unchanged.
+    await writeWorkspaceMemory(testDir, sectionedMemory(220));
+    const at8000 = await buildCapped(sectionedMemory(220, { prefix: "OLD-INLINE" }), 8_000);
+    const m8 = at8000.match(CAPPED_INLINE_OMISSION_NOTICE)!;
+    expect(Number(m8[3])).toBe(2_000);
+    expect(Buffer.byteLength(cappedInlineBlock(at8000), "utf8")).toBeLessThanOrEqual(2_000);
+
+    const at4000 = await buildCapped(sectionedMemory(220, { prefix: "OLD-INLINE" }), 4_000);
+    const m4 = at4000.match(CAPPED_INLINE_OMISSION_NOTICE)!;
+    expect(Number(m4[3])).toBe(1_000);
+    expect(Buffer.byteLength(cappedInlineBlock(at4000), "utf8")).toBeLessThanOrEqual(1_000);
+  });
+
+  it("bounds the widest notice render and matches its figures to the render", async () => {
+    // The largest byte total the path can produce with a four-digit cap: an inline source at
+    // MAX_MEMORY_LENGTH characters of 4-byte content (the clamp guard is a pass-through at exactly
+    // MAX_MEMORY_LENGTH chars, so T counts every byte and no window drop confounds the figures).
+    const prompt = await buildCapped("\u{1F600}".repeat(MAX_MEMORY_LENGTH), 9_999);
+
+    const block = cappedInlineBlock(prompt);
+    const { notice, kept } = cappedInlineParts(block);
+    expect(Buffer.byteLength(notice, "utf8")).toBeLessThanOrEqual(INLINE_OMISSION_NOTICE_MAX_BYTES);
+    expect(Buffer.byteLength(block, "utf8")).toBeLessThanOrEqual(9_999);
+    expect(Buffer.byteLength(kept, "utf8")).toBeGreaterThanOrEqual(MIN_KEPT_INLINE_BYTES);
+
+    const m = prompt.match(CAPPED_INLINE_OMISSION_NOTICE)!;
+    expect(Number(m[1])).toBe(Buffer.byteLength(kept, "utf8")); // K
+    expect(Number(m[2])).toBe(MAX_MEMORY_LENGTH * 4); // T: 50,000 four-byte chars
+    expect(Number(m[3])).toBe(9_999); // B
+    expect(Number(m[4])).toBe(9_999); // C
+    expect(Number(m[5])).toBe(Number(m[2]) - Number(m[1])); // D
+  });
+
+  it("renders an inline source that fits the share verbatim with no notice", async () => {
+    // Combined size exceeds the cap (the branch is selected) but the inline source is within its
+    // own share: the reserve is not spent when nothing is dropped.
+    await writeWorkspaceMemory(testDir, sectionedMemory(220));
+    const inline = `FIT-MARKER ${"filler ".repeat(140)}`.trim(); // 990 bytes, within the 1_000-byte share
+    expect(Buffer.byteLength(inline, "utf8")).toBeLessThanOrEqual(1_000);
+
+    const prompt = await buildCapped(inline, 4_000);
+
+    expect(prompt.endsWith(inline)).toBe(true); // verbatim, last in the section — no trailing ellipsis
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).toBeNull();
+    expect(prompt).not.toContain("are NOT in this prompt");
+  });
+
+  it("matches only its own notice regex and never the full-render notice wordings", async () => {
+    await writeWorkspaceMemory(testDir, sectionedMemory(220));
+    const prompt = await buildCapped(sectionedMemory(220, { prefix: "OLD-INLINE" }), 4_000);
+
+    expect(prompt.match(CAPPED_INLINE_OMISSION_NOTICE)).not.toBeNull();
+    expect(prompt.match(INLINE_CLAMP_NOTICE)).toBeNull();
+    expect(prompt.match(WORKSPACE_CLAMP_NOTICE)).toBeNull();
+    expect(prompt.match(BLOB_CLAMP_NOTICE)).toBeNull();
+    // The drafted wording contains "C-char memory budget" but never "inline memory budget" — the
+    // five pre-existing guards above depend on that phrase being absent from capped renders.
+    expect(prompt).not.toContain("inline memory budget");
+  });
+
+  it("never renders the capped notice in a full-mode or under-cap render", async () => {
+    const oversizedInline = sectionedMemory(220, { prefix: "OLD-INLINE", newestSentinel: "NEWEST-INLINE" });
+
+    // Uncapped engine lane: full render, RUFU-443 notices only.
+    const full = await resolveAgentInstructions(makeAgent({ memory: oversizedInline }), testDir);
+    expect(full).toContain("NEWEST-INLINE");
+    expect(full.match(CAPPED_INLINE_OMISSION_NOTICE)).toBeNull();
+    expect(full).not.toContain("-byte inline share");
+
+    // Cap set but not biting: full-render fall-through, no capped notice.
+    const underCap = await buildCapped(oversizedInline, 60_000);
+    expect(underCap).not.toContain("exceeds this session's 60000-char context budget");
+    expect(underCap.match(CAPPED_INLINE_OMISSION_NOTICE)).toBeNull();
+  });
+
+  it("is deterministic on the capped path", async () => {
+    await writeWorkspaceMemory(testDir, sectionedMemory(220));
+    const memory = sectionedMemory(220, { prefix: "OLD-INLINE", newestSentinel: "NEWEST-INLINE" });
+
+    const first = await buildCapped(memory, 4_000);
+    const second = await buildCapped(memory, 4_000);
+
+    expect(second).toBe(first);
   });
 });

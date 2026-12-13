@@ -170,13 +170,29 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
      **oldest headings of that window** and ends in the `…` marker. This is unchanged on purpose: flipping it
      would flip the project-memory index and the helper's own unit tests at the same time. "Newest window"
      therefore does not mean "newest headings always visible".
-   Two consequences of a newest-kept input are contract, not defect: a file whose single newest section is
+   One consequence of a newest-kept input is contract, not defect: a file whose single newest section is
    itself over 50,000 characters yields a window with no `## ` line at all, so the index renders its
    `(no headings; use fn_memory_search / fn_memory_get to read)` pointer and lists no title (no window that
-   honours recency can hold a heading for that shape); and the branch's **inline** slice is still a front-cut
-   while its index is newest-kept, a separate undecided contract with its own follow-up. RUFU-824 changed no
+   honours recency can hold a heading for that shape). RUFU-824 changed no
    constant either: 50,000 characters is roughly 14K tokens, which is what a 64K-context chat model can afford inline
    (`FNXC:ChatContextBudget 2026-08-20-11:56`).
+   Since RUFU-1142 the branch's **inline** slice obeys the same recency rule as its index, so one rendered
+   section no longer carries two opposite ones: the slice keeps the **newest** bytes of the newest-kept
+   window — the clamp input is the window (`inlineClamp.text`), never the head slice, whose tail is the
+   character at the 50,000 mark rather than the newest content — marks the dropped head with a
+   **leading** `…`, and announces the omission in-prompt with byte figures and the
+   `fn_memory_search` / `fn_memory_get` retrieval path. The slice budget is measured in **bytes** while
+   the full-render clamp stays in **characters**, and a byte cut does not respect `## ` boundaries, so the
+   capped notice reports bytes only and its omitted figure counts every byte left out across both layers,
+   including what the upstream `MAX_MEMORY_LENGTH` window dropped. The budget arithmetic is an equation,
+   not a literal: `MIN_KEPT_INLINE_BYTES` (256) is a floor on **kept** inline content, and the block floor
+   is that minimum plus the notice ceiling plus the newline-and-ellipsis overhead (256 + 320 + 4 = 580),
+   with the kept budget subtracting the **ceiling** — never the notice's rendered length, which would tie
+   the bound to how many digits the notice printed — so the notice and a real slice always fit at every
+   cap. Both costs are disclosed: wherever bytes are dropped the kept slice gives up to 324 bytes of
+   content, and wherever the derived floor decides the share the block grows. What stays unchanged:
+   the index side's own byte floor stays 256, the project-memory index floor stays 512, layer 2 is
+   unchanged, and the 3:1 index/inline ratio is unchanged.
    RUFU-965 adds a **fourth** number, the write ceiling, and it sits *between* two of the three above, which is
    the whole point of its value: `MEMORY_LONG_TERM_HOT_TARGET_BYTES` (24,576) < `MEMORY_LONG_TERM_BYTE_BUDGET`
    (32,768) < `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` (49,152) <= `MAX_MEMORY_LENGTH` expressed in bytes (50,000).

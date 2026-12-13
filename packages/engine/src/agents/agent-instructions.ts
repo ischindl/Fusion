@@ -18,7 +18,7 @@ import type { PluginRunner } from "../plugins/plugin-runner.js";
 import { buildRequestVolatileContext } from "../execution/prompt-layers.js";
 import { createLogger } from "../logger.js";
 import { readAgentMemoryWorkspaceLongTerm } from "../agent-tools.js";
-import { buildMemoryIndex, buildMemoryHeadingIndex, clampUtf8 } from "./agent-memory-index.js";
+import { buildMemoryIndex, buildMemoryHeadingIndex } from "./agent-memory-index.js";
 /*
 FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824): `MAX_MEMORY_LENGTH` moved to the dependency-free leaf
 `./memory-limits.ts` and is re-exported here so the existing `import { MAX_MEMORY_LENGTH } from
@@ -82,6 +82,62 @@ function keepNewestChars(value: string, maxChars: number): string {
   const tail = value.slice(value.length - maxChars);
   const first = tail.charCodeAt(0);
   return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
+}
+
+/*
+FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142):
+Budget arithmetic for the capped inline slice, named as constants so the bound is an expression a
+test can read rather than a literal it must retype. Three bounds must hold jointly at every cap:
+`byteLength(inlineBlock) <= share`, `byteLength(kept) >= MIN_KEPT_INLINE_BYTES` whenever bytes were
+dropped, and `byteLength(notice) <= INLINE_OMISSION_NOTICE_MAX_BYTES`. They are jointly satisfiable
+only because the block floor is DERIVED from everything the block emits: MIN_KEPT_INLINE_BYTES (a
+floor on KEPT content — the incumbent inline-share floor's value, carried forward, not lowered)
+plus INLINE_OMISSION_NOTICE_MAX_BYTES (a CEILING on the notice, measured: the widest real render is
+289 bytes, so 320 keeps headroom for digit growth and the notice is never shortened to fit) plus
+INLINE_BLOCK_OVERHEAD_BYTES (the one newline between notice and slice plus the 3-byte U+2026
+ellipsis — every byte the block emits besides notice text and kept slice). A floor naming only the
+notice and the content is one byte short of the block it bounds. The kept budget subtracts the
+CEILING, never the notice's rendered length: subtracting a rendered length ties the bound to how
+many digits K happened to print and makes the notice's own K figure circular. Chain: notice <= 320
+=> block <= 320 + 4 + (share - 4 - 320) = share; share >= 580 => kept >= 256.
+*/
+export const MIN_KEPT_INLINE_BYTES = 256;
+export const INLINE_OMISSION_NOTICE_MAX_BYTES = 320;
+export const INLINE_BLOCK_OVERHEAD_BYTES = 4;
+export const INLINE_SHARE_MIN_BYTES =
+  MIN_KEPT_INLINE_BYTES + INLINE_OMISSION_NOTICE_MAX_BYTES + INLINE_BLOCK_OVERHEAD_BYTES;
+
+/**
+ * Keep the LAST `maxBytes` UTF-8 bytes of `value`, cut on a code-point boundary.
+ *
+ * FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142):
+ * The byte-side sibling of the two clamps above, added because the capped inline branch's budget is
+ * expressed in BYTES (see `FNXC:ChatContextBudget 2026-09-16-12:40`, which fixed the byte-versus-char
+ * disagreement in the chat demote branch) while `keepNewestChars` cuts in UTF-16 code units and
+ * `clampUtf8` (`./agent-memory-index.ts`) is the same-unit FRONT cut this mirrors on the opposite
+ * side. Reusing either for a byte budget would re-open that defect: a char-side cut of multi-byte
+ * content keeps up to 3x the intended bytes, and a front cut drops the freshest content, which is
+ * exactly the recency inversion this card removes.
+ *
+ * Cheap by construction: every UTF-16 code unit encodes to at least one UTF-8 byte, so the last
+ * `maxBytes` code units always hold at least `maxBytes` bytes; the loop then drops leading units
+ * until the byte length fits — bounded by the budget, never a whole-string scan. A leading lone
+ * surrogate is dropped so a cut never renders `\uFFFD`.
+ */
+function keepNewestBytes(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let tail = value.slice(Math.max(0, value.length - maxBytes));
+  while (Buffer.byteLength(tail, "utf8") > maxBytes) {
+    tail = tail.slice(1);
+  }
+  // A cut can land inside a surrogate pair: never start on a lone surrogate (it renders U+FFFD).
+  const first = tail.charCodeAt(0);
+  const next = tail.charCodeAt(1);
+  const pairComplete = next >= 0xdc00 && next <= 0xdfff;
+  const loneLead = first >= 0xd800 && first <= 0xdbff && !pairComplete;
+  const loneTrail = first >= 0xdc00 && first <= 0xdfff;
+  return loneLead || loneTrail ? tail.slice(1) : tail;
 }
 
 /**
@@ -478,10 +534,11 @@ async function formatMemorySection(
   window that honours recency can hold a heading for that shape, so "no headings, search" is the honest
   answer rather than a stale title for the oldest section.
 
-  Not changed, and deliberately so: the capped branch's INLINE slice (`clampUtf8(inlineTrimmed, …)`) is
-  still a front-cut while the index is now newest-kept. Making it consistent needs a byte-side
-  newest-keeping primitive plus its own omission notice — filed as separate follow-up work rather than
-  folded into this card.
+  Originally deferred here ("the capped branch's INLINE slice … is still a front-cut … filed as
+  separate follow-up work"); that residual is CLOSED by RUFU-1142 — the inline slice is now a
+  newest-keeping byte cut with its own omission notice (see the `FNXC:CappedInlineRecency` block at
+  the changed line below). What stays unchanged from this note: the two truncation layers and the
+  layer-2 shape described above.
 
   Cost: the capped path pays one `parseMemoryFile` per oversized source, and that parse runs over the
   WHOLE trimmed source, never over a budget-sized slice: the clamp's first guard is a length guard on
@@ -586,11 +643,59 @@ async function formatMemorySection(
         Review finding: the inline slice compared Buffer.byteLength (bytes) against the budget but
         cut with .slice(0, budget) (code units) — for multi-byte text the check and the cut
         disagreed, and the fixed 25% share starved the inline memory when no heading index used
-        the remaining 75%. The clamp now enforces the budget in bytes via the shared clampUtf8,
-        and the index/inline split only reserves the 3:1 ratio when both parts actually render.
+        the remaining 75%. The budget is enforced in BYTES, and the index/inline split only reserves
+        the 3:1 ratio when both parts actually render.
+
+        FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142):
+        The byte-side unit is now `keepNewestBytes` (beside `keepNewestChars`), the byte tail clamp
+        this branch's byte budget needs: `clampUtf8` is a FRONT cut and `keepNewestChars` cuts in
+        code units, so neither may be reused here (the byte-versus-char disagreement
+        `FNXC:ChatContextBudget 2026-09-16-12:40` fixed would re-open, and a front cut drops the
+        freshest content — the recency inversion RUFU-443/RUFU-824 exist to remove).
+
+        The clamp INPUT is `inlineClamp.text` — the newest-kept, at-most-MAX_MEMORY_LENGTH-character
+        window RUFU-824 hoisted above branch selection — NOT `inlineTrimmed`. `inlineTrimmed` is a
+        HEAD slice whose tail is the character at the 50,000 mark rather than the newest content;
+        feeding it to a tail clamp would silently re-drop exactly what this card restores, while
+        `inlineClamp.text` preserves the #3620 bound that keeps heading parsing inside
+        MAX_MEMORY_LENGTH characters.
+
+        The floor is DERIVED, not literal: the inline share is
+        `max(INLINE_SHARE_MIN_BYTES, floor(cap * ratio))` with
+        INLINE_SHARE_MIN_BYTES = 256 (kept-content minimum) + 320 (notice ceiling) + 4 (the newline
+        and the 3-byte ellipsis) = 580, and the kept budget subtracts the CEILING — never the
+        notice's rendered length, which would tie the bound to digit counts and make the notice's
+        own K figure circular. Bounds close by construction: block <= share, kept >= 256 when bytes
+        were dropped, notice <= 320. Two disclosed costs: wherever bytes are dropped the kept slice
+        gives up to 324 bytes (ceiling + overhead) that the old shape spent on text, and the block
+        GROWS wherever the derived floor decides the share (the old shape's block was share + 3,
+        its ellipsis appended outside the clamp, so 256 was never a block bound either).
+
+        The notice reports BYTES ONLY — a byte cut does not respect `## ` section boundaries, so a
+        section count would be a false figure. T is the byte length of the agent's trimmed inline
+        memory as it holds it, so when the source also exceeded the MAX_MEMORY_LENGTH window, T
+        counts the bytes that window dropped and D = T - K names the whole omission across both
+        layers. Figures are measured from what this call rendered: one pass, no recompute loop.
+        No server-side log.warn is added: the agent-visible notice is the surface, and the
+        telemetry shape is not this card's subject.
         */
-        const inlineBudget = Math.max(256, Math.floor(memoryCapChars * (workspaceTrimmed ? 0.25 : 1)));
-        lines.push(Buffer.byteLength(inlineTrimmed, "utf8") > inlineBudget ? `${clampUtf8(inlineTrimmed, inlineBudget)}…` : inlineTrimmed);
+        const inlineBudget = Math.max(INLINE_SHARE_MIN_BYTES, Math.floor(memoryCapChars * (workspaceTrimmed ? 0.25 : 1)));
+        const inlineSource = inlineClamp.text;
+        const sourceBytes = Buffer.byteLength(inlineSource, "utf8");
+        if (sourceBytes <= inlineBudget) {
+          // Nothing was dropped, so nothing may be claimed dropped: verbatim, no notice, no ellipsis.
+          lines.push(inlineSource);
+        } else {
+          const keptBudget = inlineBudget - INLINE_BLOCK_OVERHEAD_BYTES - INLINE_OMISSION_NOTICE_MAX_BYTES;
+          const kept = keepNewestBytes(inlineSource, keptBudget);
+          const keptBytes = Buffer.byteLength(kept, "utf8");
+          const totalBytes = Buffer.byteLength(memory.trim(), "utf8");
+          lines.push(
+            `_Inline agent memory: kept the newest ${keptBytes} of ${totalBytes} bytes in this session's ${inlineBudget}-byte inline share of the ${memoryCapChars}-char memory budget, so the older ${totalBytes - keptBytes} bytes are NOT in this prompt._ ` +
+              `The newest entries are always kept; read the omitted ones with fn_memory_search, then fn_memory_get.` +
+              `\n…${kept}`,
+          );
+        }
       }
       return lines.join("\n");
     }
@@ -607,8 +712,14 @@ async function formatMemorySection(
   selection (see the note there) so the `memoryCapChars` bounded-index branch enumerates recent
   headings too. What stays exactly as RUFU-443 left it: the `inlineTrimmed` / `workspaceTrimmed`
   head-slice pre-clamp remains the emptiness guard and the `combinedChars` branch-selection input, so
-  WHICH branch renders is byte-identical to today, and the capped branch still renders no clamp notice
-  because its own budget sentence already self-announces.
+  WHICH branch renders is byte-identical.
+
+  FNXC:CappedInlineRecency 2026-12-13-15:48 (RUFU-1142): the clause this note used to end with —
+  "the capped branch still renders no clamp notice because its own budget sentence already
+  self-announces" — described the index half only. The capped branch now renders its OWN byte-side
+  omission notice for the inline slice (see the `FNXC:CappedInlineRecency` block at the changed
+  line); the full-render clamp notices below remain full-render-only, and the capped branch's budget
+  sentence still self-announces the index half.
   */
   /*
   FNXC:MemoryInlineClamp 2026-11-21-06:49 (RUFU-824):
