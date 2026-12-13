@@ -23,7 +23,7 @@ vi.mock("../../hooks/useToast", () => ({
 import { NavigationHistoryProvider, useNavigationHistory } from "../../hooks/useNavigationHistory";
 import { useOverlayDismiss } from "../../hooks/useOverlayDismiss";
 import type { ConfirmOptions } from "../../hooks/useConfirm";
-import { type Task, type TaskDetail } from "@fusion/core";
+import { type Task, type TaskDetail, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, STALE_CONTENT_APPROVAL_BLOCKER } from "@fusion/core";
 /*
 FNXC:TaskPriority 2026-10-09-16:15:
 FN-509 (fa5cdf67ce) retired task priority levels for an arrival-ordered queue plus a per-card Boost,
@@ -3425,6 +3425,40 @@ describe("TaskCard", () => {
     );
 
     expect(screen.getByText("Paused stall")).toBeDefined();
+  });
+
+  /*
+  FNXC:StaleContentParkCopy 2026-12-13-13:33 (RUFU-1066, rescued from RUFU-342):
+  The card face of RUFU-301's shape. This card is paused, in review, and carries the stale-paused
+  signal, so it used to wear "Paused stall" with the tooltip "unpause, retry, archive" — while the real
+  condition was an approval recorded against different content that a self-healing pass re-reads on its
+  own. The badge is the operator's only always-visible statement about the card, so the park's own badge
+  must replace it here and not merely in the detail view.
+  */
+  it("badges the engine's stale-content stall park as a review re-check rather than a plain pause", () => {
+    render(
+      <TaskCard
+        task={makeTask({
+          column: "in-review",
+          paused: true,
+          pausedReason: IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
+          status: "failed",
+          error: `In-review stall deadlock: merge-blocker repeated 3x without progress. ${STALE_CONTENT_APPROVAL_BLOCKER}`,
+          stalePausedReview: {
+            code: "stale-paused-review",
+            reason: "Task has remained paused in review beyond threshold",
+            observedAt: "2026-05-14T00:00:00.000Z",
+            ageMs: 86_400_000,
+            thresholdMs: 86_400_000,
+          },
+        })}
+        onOpenDetail={noop}
+        addToast={noop}
+      />,
+    );
+
+    expect(screen.getByText("Review re-check")).toBeDefined();
+    expect(screen.queryByText("Paused stall")).toBeNull();
   });
 
   it("hides stale paused review badge when signal missing", () => {

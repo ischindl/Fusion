@@ -119,6 +119,20 @@ export type DiffBaseRefOptions = {
    * precedence exists). Absent/null → the resolver's historic `"main"` default, unchanged.
    */
   integrationBranch?: string | null;
+  /*
+  FNXC:ReviewInputProofBase 2026-12-13-12:58:
+  RUFU-1066 (rescue of RUFU-342's layer `226dd42b54`) — a CONTENT PROOF must never be measured from the
+  terminal `HEAD~1` fallback. `HEAD~1` is not a fork point at all: it is whichever commit happens to sit
+  below HEAD, so a proof measured from it binds an arbitrary one-commit slice of history while still
+  LOOKING like a satisfied content gate (RUFU-301, 2026-09-26: two views of one card reached two bases and
+  the merge door parked forever). Scoping callers (modified-file lists, invariant probes, shortstat
+  context) keep their falsy-base contract byte-for-byte with the fallback enabled; the proof-producing
+  seams pass `allowHeadFallback: false` and answer "no provable content" (provenance `unresolved`) instead.
+  Default `true` keeps every existing call site unchanged — this is the landed authority extended, never a
+  second resolver beside it.
+  */
+  /** When `false`, the terminal `HEAD~1` leg is skipped and an otherwise-unresolvable base answers `undefined` with provenance `unresolved`. */
+  allowHeadFallback?: boolean;
 };
 
 /** Fixed provenance enum for {@link resolveDiffBaseRefWithProvenance}: which rule produced the base. */
@@ -159,6 +173,16 @@ export async function resolveDiffBaseRefWithProvenance(
   });
   if (resolved.base && resolved.provenance) {
     return { base: resolved.base, provenance: resolved.provenance, integrationBranch: resolved.branch };
+  }
+
+  /*
+  FNXC:ReviewInputProofBase 2026-12-13-12:58 (RUFU-1066):
+  A proof caller that refuses the head fallback answers `unresolved` HERE, at the authority, so no
+  consumer has to re-derive "was this base invented?" from the provenance enum after the fact. The
+  scoping callers keep the fallback (default) and their falsy-base contract is byte-identical.
+  */
+  if (options.allowHeadFallback === false) {
+    return { base: undefined, provenance: "unresolved", ...(resolved.branch ? { integrationBranch: resolved.branch } : {}) };
   }
 
   try {

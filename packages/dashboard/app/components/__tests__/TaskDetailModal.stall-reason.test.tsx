@@ -27,7 +27,7 @@ import {
   setupTaskDetailModalHooks,
 } from "./TaskDetailModal.test-helpers";
 import { TaskDetailContent } from "../TaskDetailModal";
-import type { Task } from "@fusion/core";
+import { IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, STALE_CONTENT_APPROVAL_BLOCKER, type Task } from "@fusion/core";
 
 setupTaskDetailModalHooks();
 
@@ -68,6 +68,44 @@ describe("TaskDetailModal generic stall banner", () => {
   it("stays silent for a plain resting card (undefined stall)", () => {
     renderDetail(makeTask({ id: "FN-FLOW", column: "todo", status: "pending" }));
     expect(screen.queryByTestId("task-detail-stall-reason-FN-FLOW")).toBeNull();
+  });
+
+  /*
+  FNXC:StaleContentParkCopy 2026-12-13-13:33 (RUFU-1066, rescued from RUFU-342):
+  The detail half of RUFU-301's card. Its `status: "failed"` makes the generic stall banner defer to the
+  failure alert, so the review-lane section is the only place the detail explains the pause. Before this
+  change that section read "Paused in review beyond threshold" with "unpause, retry, archive" — a
+  disposition list for a card whose condition is a content comparison another lane re-reads.
+  */
+  it("explains the engine's stale-content stall park in the review-lane section", () => {
+    renderDetail(
+      makeTask({
+        id: "RUFU-301",
+        column: "in-review",
+        status: "failed",
+        paused: true,
+        pausedReason: IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON,
+        error: `In-review stall deadlock: merge-blocker repeated 3x without progress. ${STALE_CONTENT_APPROVAL_BLOCKER}`,
+        stalePausedReview: {
+          code: "stale-paused-review",
+          reason: "Task has remained paused in review beyond threshold",
+          observedAt: "2026-05-14T00:00:00.000Z",
+          ageMs: 86_400_000,
+          thresholdMs: 86_400_000,
+        },
+      }),
+    );
+
+    const section = document.querySelector(".detail-in-review-stall--stale-paused-review");
+    // The review-lane stall sections live behind the Pull Request tab, like their siblings.
+    expect(section).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Pull Request" }));
+
+    const reviewSection = document.querySelector(".detail-in-review-stall--stale-paused-review");
+    expect(reviewSection).not.toBeNull();
+    expect(reviewSection?.textContent).toContain("Waiting for a review of the current content");
+    expect(reviewSection?.textContent).toContain("Review re-check");
+    expect(reviewSection?.textContent).not.toContain("unpause, retry, archive");
   });
 
   it("defers to the failure alert for a failed card instead of stacking a generic banner", () => {

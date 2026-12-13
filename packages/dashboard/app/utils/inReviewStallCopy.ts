@@ -1,5 +1,6 @@
 import type { InReviewStallCode, InReviewStallSignal, Task } from "@fusion/core";
 import { isReviewColumnRole } from "./columnRoles";
+import { getStaleContentParkCopy, type StaleContentParkSubject } from "./staleContentParkCopy";
 import { MAX_AUTO_MERGE_RETRIES } from "../hooks/useBlockerFanout";
 import { getUnifiedTaskProgress } from "./taskProgress";
 import { getTaskLogEntryAction } from "./taskLogEntryDisplay";
@@ -211,8 +212,22 @@ const IN_REVIEW_STALL_DEADLOCK_COPY: InReviewStallDeadlockCopy = {
  * FNXC:TaskLogs 2026-06-14-14:27:
  * In-review deadlock detection must tolerate legacy/operator task log entries that may not have an `action` field.
  * Route through getTaskLogEntryAction so older persisted activity logs cannot crash dashboard rendering while checking for the self-healing marker.
+ *
+ * FNXC:StaleContentParkCopy 2026-12-13-13:33 (RUFU-1066, rescued from RUFU-342):
+ * The generic deadlock copy instructs "recover manually, then unpause". For the park whose recorded
+ * blocker is the stale-content approval refusal that is the wrong instruction - the condition is a
+ * content comparison, and a recovery lane re-reads it - so that park resolves through the same
+ * authority the stall resolver and the stale-paused badge use. A park with no readable blocker sentence
+ * keeps the generic copy: this narrows words, it never invents a condition it cannot read.
  */
-export function getInReviewStallDeadlockCopy(task: Pick<Task, "pausedReason" | "log">): InReviewStallDeadlockCopy | undefined {
+export function getInReviewStallDeadlockCopy(
+  task: Pick<Task, "pausedReason" | "log"> & Partial<StaleContentParkSubject>,
+): InReviewStallDeadlockCopy | undefined {
+  const park = getStaleContentParkCopy(task as StaleContentParkSubject);
+  if (park) {
+    return { headline: park.headline, description: park.description, nextAction: park.suggestedAction };
+  }
+
   if (task.pausedReason === "in-review-stall-deadlock") {
     return IN_REVIEW_STALL_DEADLOCK_COPY;
   }

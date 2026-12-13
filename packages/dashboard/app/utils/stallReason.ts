@@ -26,6 +26,7 @@ panel and the tool refusal cannot tell three versions of one decision. `taskRetr
 import { resolveRetryRefusalHint } from "./taskRetryCopy";
 import { getInReviewStallCopy } from "./inReviewStallCopy";
 import { getStalePausedReviewCopy } from "./stalePausedReviewCopy";
+import { getStaleContentParkCopy } from "./staleContentParkCopy";
 
 /*
 FNXC:StallReason 2026-09-01-17:48 (RUFU-175):
@@ -200,6 +201,14 @@ export interface StallSubject
     | "stalledReview"
     | "updatedAt"
     | "error"
+    /*
+    FNXC:StaleContentParkCopy 2026-12-13-13:33 (RUFU-1066, rescued from RUFU-342):
+    The stale-content park's disposition is decided by the release lane's own consent gate, which reads
+    exactly these two fields: a workspace delivery and a card under the project's human-review hold are
+    refused there, so the card face may not describe them as awaiting an automatic re-check.
+    */
+    | "autoMerge"
+    | "workspaceWorktrees"
     // FNXC:ApprovalDestroyingRetry 2026-11-14-02:10 (RUFU-599 Step 7): the server's own refusal, hydrated on every read next to `reviewBypass`, so the remedy printed here cannot name an action the server will refuse.
     | "retryRefusal"
   > {
@@ -1223,6 +1232,27 @@ export function resolveStallReason(subject: StallSubject, context: StallContext)
     };
   }
 
+  /*
+  FNXC:StaleContentParkCopy 2026-12-13-13:33 (RUFU-1066, rescued from RUFU-342):
+  Ranks with the pause family because that is what it is, and ahead of the generic engine-paused rung
+  below it because the generic copy is a false instruction for this park: "Resume the card" neither
+  names the recorded condition nor says who re-checks it, and RUFU-301 stayed badged as a plain pause
+  for exactly that reason. The `code` stays `engine-paused` on purpose — visibility, pause-family
+  suppression, and `data-stall-code` keep their existing behavior; only the words change, and only for
+  a park whose pause the engine authored AND whose blocker sentence is the canonical stale-content one.
+  */
+  const staleContentPark = getStaleContentParkCopy(subject);
+  if (staleContentPark) {
+    return {
+      code: "engine-paused",
+      badgeLabel: pausedBadgeLabel("engine-paused", context),
+      headline: staleContentPark.headline,
+      description: staleContentPark.description,
+      suggestedAction: staleContentPark.suggestedAction,
+      ageMs: elapsedSinceMs(toEpochMs(subject.updatedAt) ?? (context.dataAsOfMs ?? 0), context.dataAsOfMs),
+    };
+  }
+
   // 3. agent-paused — some agent paused this card (carries a pausedByAgentId). A userPaused overlay
   //    that still carries the agent owner is an agent pause first (matches TaskCard's badge precedence).
   if (subject.pausedByAgentId && (subject.paused === true || subject.userPaused === true)) {
@@ -1343,9 +1373,11 @@ export function resolveStallReason(subject: StallSubject, context: StallContext)
     };
   }
 
-  // 14. stale-paused-review — delegate to the existing copy module (same one-authority reason).
+  // 14. stale-paused-review — delegate to the existing copy module (same one-authority reason). A park
+  //     whose pause the engine authored for a stale-content refusal gets that park's copy from the same
+  //     authority the stall resolver uses above (RUFU-342, rescued by RUFU-1066).
   if (subject.stalePausedReview) {
-    const copy = getStalePausedReviewCopy(subject.stalePausedReview);
+    const copy = getStalePausedReviewCopy(subject.stalePausedReview, subject);
     return {
       code: "stale-paused-review",
       badgeLabel: copy.badgeLabel,

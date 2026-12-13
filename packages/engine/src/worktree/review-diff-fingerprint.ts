@@ -147,6 +147,16 @@ async function resolveHeadLegBaseRef(
     const resolved = await resolveDiffBaseRefWithProvenance(worktreePath, {
       baseCommitSha: recordedBaseCommitSha,
       ...(integrationBranch !== undefined ? { integrationBranch } : {}),
+      /*
+      FNXC:ReviewInputProofBase 2026-12-13-12:58 (RUFU-1066):
+      This is the HEAD leg of a CONTENT PROOF (the branchless legacy path and the overlap-resume
+      re-probe), so it refuses the terminal `HEAD~1` fallback: an unresolvable fork point answers
+      `unresolved` here and the probe reports `no-diff-base` / `missing-worktree-or-base` upstream,
+      instead of binding the reviewer to an arbitrary one-commit slice the merge door will not
+      reproduce. Ported from RUFU-342's `resolveContentProofBaseRef` as an option on the landed
+      authority rather than a second resolver (RUFU-734 owns the single-authority rule).
+      */
+      allowHeadFallback: false,
     });
     return { base: resolved.base, provenance: resolved.provenance };
   } catch {

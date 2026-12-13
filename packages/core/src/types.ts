@@ -830,6 +830,17 @@ export {
 
 export type { OverlapWaitPhase, OverlapWaitDecision, OverlapWaitFreshness, OverlapWaitLandedPath, OverlapWaitDeliverySnapshot, OverlapWaitDeliveryProof, OverlapWaitReceipt, TaskOverlapWait, OverlapWaitClaim, OverlapWaitExecutionIdentity } from "./types/task/task-overlap-wait.js";
 
+/*
+FNXC:StaleContentParkCopy 2026-12-13-14:01 (RUFU-1066):
+The dashboard card face recognizes the engine's stale-content stall park and must read the park's
+pause reason and the canonical blocker sentence as VALUES. The production bundle aliases the
+`@fusion/core` root to this leaf, so the two browser-safe leaves that define them are re-exported
+here; both defining modules (merge/task-merge.ts, tasks/manual-retry-reset.ts) re-export the same
+bindings, so index.ts and every engine/CLI consumer are untouched by this addition.
+*/
+export { STALE_CONTENT_APPROVAL_BLOCKER, isStaleContentApprovalBlocker } from "./merge/stale-content-blocker.js";
+export { IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON } from "./tasks/task-pause-reasons.js";
+
 // ── task-core ──────────────────────────────────────────────────────────
 // FNXC:CodeOrganization 2026-07-22-14:00: Peels live in types/task-core.ts
 

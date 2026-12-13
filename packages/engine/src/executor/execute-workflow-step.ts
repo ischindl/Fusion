@@ -123,7 +123,7 @@ import {
   type WorkflowStepOutcome,
   type WorkflowStepVerdictNoNotesReason,
 } from "./workflow-step-verdict.js";
-import { resolveDiffBaseRef } from "./worktree-git-refs.js";
+import { resolveDiffBaseRefWithProvenance, type DiffBaseProvenance } from "./worktree-git-refs.js";
 import { resolveIntegrationBranch } from "../merge/integration-branch.js";
 import { emitReviewInputBaseDrift } from "../merge/merge-content-capture.js";
 import {
@@ -625,12 +625,23 @@ export async function executeWorkflowStep(
         reviewIntegrationBranch = undefined;
       }
     }
+    /*
+    FNXC:ReviewInputProofBase 2026-12-13-12:58 (RUFU-1066):
+    `baseRef` keeps the authority's full contract for its SCOPING uses (shortstat prompt context, the
+    recapture classification's ancestor probe). The provenance is held beside it so the post-review
+    RECATURE probe below can refuse a `head-fallback` base: a recaptured fingerprint is a content proof
+    like any other, and RUFU-342's rescued invariant is that a proof is never measured from one arbitrary
+    commit the reviewer never saw. Scoping behaviour is byte-identical (the fallback stays reachable).
+    */
+    let baseProvenance: DiffBaseProvenance | undefined;
     const baseRefOptions = {
       baseCommitSha: diffBaseCommitSha,
       ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
     };
     try {
-      baseRef = await resolveDiffBaseRef(worktreePath, baseRefOptions);
+      const resolvedBase = await resolveDiffBaseRefWithProvenance(worktreePath, baseRefOptions);
+      baseRef = resolvedBase.base;
+      baseProvenance = resolvedBase.provenance;
     } catch {
       // The content-proof resolver below reports the fail-closed diagnostic when this step binds content.
     }
@@ -2037,7 +2048,15 @@ CRITICAL SCOPING RULES — read before doing anything else:
                 */
                 const recaptureProbe = await probeSingularReviewDiffFingerprint({
                   worktreePath,
-                  recordedBaseCommitSha: baseRef,
+                  /*
+                  FNXC:ReviewInputProofBase 2026-12-13-12:58 (RUFU-1066):
+                  A `head-fallback` base is a scoping hint, never a proof base: the recapture probe
+                  re-validates its recorded base as an ancestor of the branch tip, and `HEAD~1` always
+                  passes that check, so handing it over would re-open exactly the hole the fail-closed
+                  authority option closes. The recapture then answers `no-diff-base` (probe unavailable,
+                  the already-recorded approval identity preserved) instead of binding HEAD~1.
+                  */
+                  recordedBaseCommitSha: baseProvenance === "head-fallback" ? undefined : baseRef,
                   branchRef: reviewTargetBranch,
                   ...(reviewIntegrationBranch !== undefined ? { integrationBranch: reviewIntegrationBranch } : {}),
                 });

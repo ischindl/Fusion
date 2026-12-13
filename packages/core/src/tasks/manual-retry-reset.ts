@@ -13,8 +13,14 @@ may open an episode in this family. Default `false` keeps that structural rather
 import { gateReseedReArmPatch } from "./pre-merge-gate-reseed-budget.js";
 import { isOperatorClosureDisposition } from "./task-external-block.js";
 import type { TaskStore } from "../store.js";
-
-export const IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON = "in-review-stall-deadlock";
+/*
+FNXC:TaskPauseReasonLeaf 2026-12-13-14:01 (RUFU-1066):
+IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON moved to the browser-safe leaf tasks/task-pause-reasons.ts (the
+dashboard card face recognizes this park and the bundle aliases the core root to the types-only leaf).
+Re-exported here so every existing import path keeps resolving to the same binding.
+*/
+import { IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON } from "./task-pause-reasons.js";
+export { IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON } from "./task-pause-reasons.js";
 export const BRANCH_CONFLICT_UNRECOVERABLE_PAUSE_REASON = "branch-conflict-unrecoverable";
 /*
 FNXC:BranchConflictRecovery 2026-11-02-22:10 (RUFU-432):

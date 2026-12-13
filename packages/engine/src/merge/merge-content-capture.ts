@@ -215,6 +215,15 @@ export async function captureMergeContentDescriptor(
     ? await resolveDiffBaseRef(task.worktree, {
         baseCommitSha: recordedReviewBase?.baseSha ?? task.baseCommitSha,
         ...(integrationBranch !== undefined ? { integrationBranch } : {}),
+        /*
+        FNXC:ReviewInputProofBase 2026-12-13-12:58 (RUFU-1066):
+        The merge door's capture is a CONTENT PROOF, so it refuses the authority's terminal `HEAD~1`
+        fallback: a card with no recorded base and no resolvable fork point answers `unavailable`
+        (fail closed) instead of a fingerprint measured from one arbitrary commit that the review side
+        never approved. Ported from RUFU-342's `resolveContentProofBaseRef` as an option on the landed
+        authority (RUFU-734), never as a second resolver.
+        */
+        allowHeadFallback: false,
       })
     : undefined;
   /*

@@ -2119,7 +2119,8 @@ function TaskCardComponent({
     })
     : undefined;
   const hasStalePausedReview = shouldShowStalePausedReviewBadge(task, taskColumnFlags);
-  const stalePausedReviewCopy = task.stalePausedReview ? getStalePausedReviewCopy(task.stalePausedReview) : undefined;
+  // RUFU-342 (rescued by RUFU-1066): the card is passed so an engine-authored stale-content stall park reads as that park.
+  const stalePausedReviewCopy = task.stalePausedReview ? getStalePausedReviewCopy(task.stalePausedReview, task) : undefined;
   const hasTaskAgeStaleness = shouldShowTaskAgeStalenessBadge(task);
   const taskAgeStalenessCopy = getTaskAgeStalenessCopy(task.ageStaleness);
   /*

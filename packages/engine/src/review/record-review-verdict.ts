@@ -224,6 +224,15 @@ async function probeDoorReviewInput(task: Task, settings?: Record<string, unknow
   const recordedBaseCommitSha = await resolveDiffBaseRefWithProvenance(worktreePath, {
     baseCommitSha: task.baseCommitSha,
     ...(integrationBranch !== undefined ? { integrationBranch } : {}),
+    /*
+    FNXC:ReviewInputProofBase 2026-12-13-12:58 (RUFU-1066):
+    The verdict row's fingerprint is a CONTENT PROOF measured the way the merge door measures it, so it
+    refuses the terminal `HEAD~1` fallback too: an unresolvable base leaves the row without a fingerprint
+    and a base identity (absent means unknown, never drift) instead of freezing an arbitrary one-commit
+    slice onto the approval. Ported from RUFU-342's `resolveContentProofBaseRef` as an option on the
+    landed authority (RUFU-734), never as a second resolver.
+    */
+    allowHeadFallback: false,
   }).then((resolved) => resolved.base);
   return await probeSingularReviewDiffFingerprint({
     worktreePath,

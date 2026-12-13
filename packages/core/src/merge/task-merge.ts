@@ -423,13 +423,14 @@ export const PRE_MERGE_STEPS_NOT_RUN_BLOCKER =
   "task has enabled pre-merge workflow steps that never ran";
 
 /*
-FNXC:PreMergeApproval 2026-09-06-00:11:
-Four production sites and three merge doors classify this blocker after it is wrapped in their
-own error text. Keeping the wording as a named contract prevents an editorial change from silently
-disabling stale-content recovery at every door.
+FNXC:StaleContentBlockerLeaf 2026-12-13-14:01 (RUFU-1066):
+The stale-content blocker sentence and its classifier moved to the browser-safe leaf
+merge/stale-content-blocker.ts (the dashboard bundle needs them as values and aliases the core root to
+the types-only leaf). Re-exported here so every existing import path - core index.ts, index.gate.ts,
+engine barrels, relative core imports - keeps resolving to the same binding.
 */
-export const STALE_CONTENT_APPROVAL_BLOCKER =
-  "task has a pre-merge approval recorded against different content";
+import { STALE_CONTENT_APPROVAL_BLOCKER } from "./stale-content-blocker.js";
+export { STALE_CONTENT_APPROVAL_BLOCKER, isStaleContentApprovalBlocker } from "./stale-content-blocker.js";
 
 /*
 FNXC:MergeLaneDecline 2026-11-24-20:29 (RUFU-604):
@@ -654,10 +655,8 @@ export function isPreMergeStepsNotRunRefusal(refusal: string | null | undefined)
   return typeof refusal === "string" && refusal.includes(PRE_MERGE_STEPS_NOT_RUN_BLOCKER);
 }
 
-/** True when a merge door or terminal park reports an approval against superseded content. */
-export function isStaleContentApprovalBlocker(blocker: string | undefined | null): boolean {
-  return typeof blocker === "string" && blocker.trim().endsWith(STALE_CONTENT_APPROVAL_BLOCKER);
-}
+// FNXC:StaleContentBlockerLeaf 2026-12-13-14:01 (RUFU-1066): isStaleContentApprovalBlocker moved to
+// merge/stale-content-blocker.ts and is re-exported near the top of this file.
 
 export const TASK_DONE_BYPASS_BLOCKER_MESSAGE =
   "done bypass requires merge confirmation or explicit no-commits policy";

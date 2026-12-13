@@ -6453,7 +6453,8 @@ export function TaskDetailContent({
                     );
                   })()}
                   {shouldShowStalePausedReviewBadge(workingTask, detailColumnFlags) && workingTask.stalePausedReview && (() => {
-                    const copy = getStalePausedReviewCopy(workingTask.stalePausedReview);
+                    // RUFU-342 (rescued by RUFU-1066): pass the card so an engine-authored stale-content stall park reads as that park.
+                    const copy = getStalePausedReviewCopy(workingTask.stalePausedReview, workingTask);
                     const logMatch = [...(workingTask.log ?? [])].reverse().find((entry) => {
                       const match = getTaskLogEntryAction(entry).match(STALE_PAUSED_REVIEW_LOG_REGEX);
                       return match?.[1] === workingTask.stalePausedReview?.code;
