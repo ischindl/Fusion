@@ -36,6 +36,7 @@ import {
   type CheckoutEmptinessProver,
 } from "../worktree/checkout-emptiness.js";
 import type { IntegrationBranchSettings } from "../merge/integration-branch.js";
+import { createRepeatSuppressedLog } from "../util/repeat-suppressed-log.js";
 
 const concurrencyLog = createLogger("concurrency");
 
@@ -148,16 +149,106 @@ export function compareAdmissionCandidates(
   );
 }
 
+/**
+ * How long an admission caller waits for the project's currently-registered drain, and the same
+ * bound applied to that drain's own read awaits.
+ *
+ * FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+ * This is THE fix for the 113 force-opens in one production day. `admitNext` and `reserveIfAvailable`
+ * both opened with `const existing = this.draining.get(projectId); if (existing) await existing;` — an
+ * UNBOUNDED wait on another lane's drain body. Because the coordinator is one process-wide object
+ * shared by the triage poll, the scheduler pass, the merge drain and the continuation drain, a single
+ * wedged body (a provider `refresh()`, an `occupiedCount()` store read, a `winner.start()` handoff that
+ * never returns) hung all four lanes at once — which is exactly why the operator's log shows the
+ * `[plan]` and `[scheduler]` watchdog lines co-occurring. Bounding this wait is what lets a pump reach
+ * its own `finally` and release its in-flight marker deterministically, instead of waiting for a
+ * watchdog that fires after 2-10 minutes and then hangs on the same shared choke point itself.
+ *
+ * 30 s is chosen from what a legitimate drain actually does: in-memory provider `refresh()` fan-out
+ * plus full-row store reads, and the planning/scheduler `start()` handoff returns immediately. It is
+ * two orders of magnitude above an honest pass and one to two below the watchdogs it is meant to
+ * pre-empt (triage 120 s, scheduler 600 s, merge 1 800 s). Overridable in tests via
+ * `admissionDrainWaitTimeoutMs`, the way `mergeBodySettleTimeoutMs` is.
+ */
+export const ADMISSION_DRAIN_WAIT_TIMEOUT_MS = 30_000;
+
+/**
+ * Where a drain body is sitting right now. This is what decides whether an expired wait may evict it:
+ * a read is harmless to abandon, a `start` may be mid-handoff.
+ *
+ * FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593) Design lock B: a `start`-phase drain is NEVER
+ * evicted. Unwinding a `start()` that may already have handed work off is worse than a slow one, so a
+ * wedged handoff holds its callers past the bound (they are still released, as "no admission") and the
+ * pump's own watchdog remains the fuse for that case.
+ */
+export type AdmissionDrainPhase = "read" | "start";
+
+/**
+ * A registered drain: the body promise plus the ownership facts a bare promise carried nowhere.
+ *
+ * FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+ * The map used to hold `Promise<void>` only — no phase, no owner, no generation — so an evicted drain
+ * could not be told apart from a live one, and "who is stuck" was unanswerable from the inside. The
+ * record governs the MAP ENTRY; Design lock C (`drainIsOwned` at every mutation seam) is what disarms
+ * the body itself. An `abandoned` flag alone would only have moved the wedge.
+ */
+interface AdmissionDrainRecord {
+  readonly projectId: string;
+  /** Which lanes this drain was refreshing, so an eviction names the wedged lane in the log. */
+  readonly lane: string;
+  /** Monotonic per-coordinator id. A successor's record never reuses a superseded generation. */
+  readonly generation: number;
+  /** Settles when the body finishes. Resolves (never rejects) so a waiter cannot produce an unhandled rejection. */
+  readonly settled: Promise<void>;
+  /** Resolve for {@link settled}; body-settle and abandonment both fire it. */
+  readonly settle: () => void;
+  readonly startedAt: number;
+  phase: AdmissionDrainPhase;
+  /** True once this drain lost the right to mutate: evicted, abandoned by its own read bound, or reset. */
+  abandoned: boolean;
+}
+
 /*
 FNXC:ConcurrencyAdmission 2026-08-03-12:00:
 FN-8453 / #2359 requires a per-project oldest-first authority rather than
 independent triage/execute/merge polls or semaphore lane priority. Lanes refresh
 candidates then hand their starts here; nested runNested helpers are deliberately
 not candidates because they remain parent-internal soft breaches.
+
+FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+The serialization this class provides stays, but it is now BOUNDED and OWNER-AWARE. Three rules a
+reader must keep:
+ 1. A caller never waits a prior drain unboundedly (`acquireDrain`), and a timed-out wait performs no
+    admission at all — it returns "nothing this call" rather than sneaking past the serialization.
+ 2. A drain is registered BEFORE its body runs. Previously the body was constructed first
+    (`const drain = (async () => {...})()` and only then `this.draining.set(...)`), so two callers that
+    both finished `await existing` could each build a drain and both `set`, leaving one running
+    completely unregistered. Registration-first plus a re-check after every wait closes that.
+ 3. Every mutation seam re-proves ownership (`drainIsOwned`). A drain that lost the map entry cannot
+    reserve, take a host slot, register a pre-held executor slot, or start a session.
 */
 export class ProjectAdmissionCoordinator {
-  private draining = new Map<string, Promise<void>>();
+  private draining = new Map<string, AdmissionDrainRecord>();
+  /** Generation source for drain records; monotonic and never reset, so an orphan cannot re-match. */
+  private drainGeneration = 0;
+  /** Overridable in tests via `admissionDrainWaitTimeoutMs`, mirroring `mergeBodySettleTimeoutMs`. */
+  private admissionDrainWaitTimeoutMs = ADMISSION_DRAIN_WAIT_TIMEOUT_MS;
+  /**
+   * How many times a waiter re-checks the registration after a prior drain settles. Bounded so a
+   * pathological hand-off chain cannot spin; exhausting it refuses the call, which is always safe.
+   */
+  private static readonly MAX_DRAIN_REGISTRATION_RECHECKS = 3;
   private providers = new Map<string, Map<string, AdmissionProvider>>();
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-11:05 (RUFU-593):
+  A wedge is a STATE, not an event. A persistently frozen provider read makes every later pass on that
+  project print the same abandonment or start-phase sentence, which buries the one line that says the lane
+  actually wedged — the exact failure mode `createRepeatSuppressedLog` exists for. Instance-scoped, so a
+  fresh coordinator (every test, every engine boot) starts with a clean keyspace and keys cannot collide
+  across subsystems. Identical repeats drop to `debug()`; a CHANGED lane, phase, or project is a real
+  transition and logs at full level again.
+  */
+  private readonly wedgeLog = createRepeatSuppressedLog();
   /**
    * Reservations bridge coordinator selection and durable task liveness. They
    * are deliberately project-scoped, so a prompt handoff cannot let a second
@@ -245,6 +336,12 @@ export class ProjectAdmissionCoordinator {
   */
   clearReservationsForTests(): void {
     this.reservations.clear();
+    // Abandon-and-settle before dropping the map: a test that clears mid-drain must not leave a
+    // waiter parked on a record that no longer exists anywhere.
+    for (const record of this.draining.values()) {
+      record.abandoned = true;
+      record.settle();
+    }
     this.draining.clear();
     this.providers.clear();
     this.releaseListeners.clear();
@@ -262,6 +359,223 @@ export class ProjectAdmissionCoordinator {
       draining: this.draining.has(projectId),
       providerIds: [...(this.providers.get(projectId)?.keys() ?? [])].sort(),
     };
+  }
+
+  /*
+  FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+  Separate readout on purpose. `inspectProjectStateForTests` has exact-shape (`toEqual`) assertions in
+  concurrency.test.ts and triage.test.ts, so adding phase/owner keys there would break two unrelated
+  suites for a diagnostic this task owns alone. This answers "which drain is registered here, in which
+  phase, for how long, and has it been disarmed" — the four facts that made the production wedge
+  unreadable, and the seam the eviction / non-eviction tests assert on.
+  */
+  inspectDrainForTests(projectId: string): {
+    lane: string;
+    phase: AdmissionDrainPhase;
+    ageMs: number;
+    generation: number;
+    abandoned: boolean;
+  } | undefined {
+    const record = this.draining.get(projectId);
+    if (!record) return undefined;
+    return {
+      lane: record.lane,
+      phase: record.phase,
+      ageMs: Date.now() - record.startedAt,
+      generation: record.generation,
+      abandoned: record.abandoned,
+    };
+  }
+
+  /** Name the lanes a drain is about to refresh, so an eviction log line identifies the wedged lane. */
+  private describeDrainLane(projectId: string, hasOneShotRefresh: boolean): string {
+    const ids = [...(this.providers.get(projectId)?.keys() ?? [])];
+    if (hasOneShotRefresh) ids.push("one-shot-refresh");
+    return ids.length > 0 ? ids.join("+") : "no-registered-lane";
+  }
+
+  /**
+   * Register a fresh drain for a project. Callers must go through {@link acquireDrain}, which refuses
+   * while another drain owns the slot.
+   */
+  private beginDrain(projectId: string, lane: string): AdmissionDrainRecord {
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    const record: AdmissionDrainRecord = {
+      projectId,
+      lane,
+      generation: ++this.drainGeneration,
+      settled,
+      settle,
+      startedAt: Date.now(),
+      phase: "read",
+      abandoned: false,
+    };
+    // Registration happens before ANY body work, so a concurrent caller can never observe a project
+    // with an in-flight but unregistered drain (the last-writer race this replaces).
+    this.draining.set(projectId, record);
+    return record;
+  }
+
+  /**
+   * True while `record` is still THE registered, non-abandoned drain for its project.
+   *
+   * Design lock C: this is the check every mutation seam runs. Map identity plus the abandoned flag is
+   * the whole test — an evicted or self-abandoned drain cannot reserve, acquire, register a pre-held
+   * slot, or start a session, and reads (`occupiedCount`, `refresh()`) stay harmless without it.
+   */
+  private drainIsOwned(record: AdmissionDrainRecord): boolean {
+    return !record.abandoned && this.draining.get(record.projectId) === record;
+  }
+
+  private setDrainPhase(record: AdmissionDrainRecord, phase: AdmissionDrainPhase): void {
+    if (record.abandoned) return;
+    record.phase = phase;
+  }
+
+  /** End a drain: drop its map entry only if it is still the registered one, and always release waiters. */
+  private endDrain(record: AdmissionDrainRecord): void {
+    if (this.draining.get(record.projectId) === record) this.draining.delete(record.projectId);
+    // Settle regardless of identity: an evicted body still reaches this finally, and its waiters were
+    // already released by the eviction (resolving twice is a no-op).
+    record.settle();
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-11:05 (RUFU-593): an honest end is what makes the NEXT wedge news
+    again, so the suppressed-repeat memory is forgotten only on that path — never on the abandoned one, or
+    a still-frozen lane would reprint its sentence every pass.
+    */
+    if (!record.abandoned) this.clearWedgeLogKeys(record.projectId);
+  }
+
+  private clearWedgeLogKeys(projectId: string): void {
+    this.wedgeLog.clear(`drain:${projectId}`);
+    this.wedgeLog.clear(`start-wait:${projectId}`);
+  }
+
+  /**
+   * Disarm a drain and hand its slot back. Used by the waiter-side eviction, by a body whose own read
+   * bound expired, and by the test reset.
+   */
+  private abandonDrain(record: AdmissionDrainRecord, reason: string): void {
+    if (record.abandoned) return;
+    record.abandoned = true;
+    // Repeat-suppressed: a lane that stays wedged re-wedges on every pass, and only the first says so.
+    this.wedgeLog.logOnce(
+      concurrencyLog,
+      `drain:${record.projectId}`,
+      `${record.lane}|${record.phase}`,
+      `Admission drain abandoned for ${record.projectId} after ${Date.now() - record.startedAt}ms `
+      + `(lane=${record.lane}, phase=${record.phase}, generation=${record.generation}): ${reason}`,
+      "warn",
+    );
+    this.endDrain(record);
+  }
+
+  /**
+   * Await a registered drain under the bound.
+   *
+   * @returns true when it settled inside the bound, false when the bound expired.
+   */
+  private awaitDrain(record: AdmissionDrainRecord, remainingMs: number): Promise<boolean> {
+    if (remainingMs <= 0) return Promise.resolve(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), remainingMs);
+      // Never hold the process open for a wait that exists to bound someone else's hang.
+      timer.unref?.();
+    });
+    const waiter: Promise<boolean> = Promise.race([record.settled, timeout]).then((result) => {
+      if (result === "timeout") return false;
+      return true;
+    });
+    return waiter.finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  /**
+   * Take the project's drain slot, or refuse.
+   *
+   * FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593) — this replaces both
+   * `const existing = this.draining.get(...); if (existing) await existing;` sites, which were the
+   * cross-lane choke point. Design lock B decides what an expired bound may do:
+   *  - a read-phase drain is abandoned (authority revoked, entry removed, the wedged lane named in the
+   *    log) so the NEXT call starts fresh;
+   *  - a `start`-phase drain is left exactly where it is, because unwinding a possibly-accepted handoff
+   *    is worse than a slow one.
+   * Either way the current call admits nothing: bounding the wait must not silently bypass the
+   * serialization the coordinator exists to provide.
+   */
+  private async acquireDrain(projectId: string, lane: string): Promise<AdmissionDrainRecord | undefined> {
+    const waitDeadlineAt = Date.now() + this.admissionDrainWaitTimeoutMs;
+    for (let rechecks = 0; rechecks <= ProjectAdmissionCoordinator.MAX_DRAIN_REGISTRATION_RECHECKS; rechecks += 1) {
+      const prior = this.draining.get(projectId);
+      if (!prior) return this.beginDrain(projectId, lane);
+      if (!(await this.awaitDrain(prior, waitDeadlineAt - Date.now()))) {
+        if (prior.phase === "start") {
+          // Repeat-suppressed on the wedged handoff, not on the generation: a new `start` is a new event,
+          // waiting longer behind the SAME one is not.
+          this.wedgeLog.logOnce(
+            concurrencyLog,
+            `start-wait:${projectId}`,
+            `${prior.lane}|${prior.generation}`,
+            `Admission wait for ${projectId} expired after ${this.admissionDrainWaitTimeoutMs}ms with the `
+            + `drain in start phase (lane=${prior.lane}, generation=${prior.generation}) — not evicting a `
+            + `possible in-flight handoff; this call admits nothing and the owning pump's watchdog stays the fuse`,
+            "warn",
+          );
+          return undefined;
+        }
+        this.abandonDrain(prior, `a waiting admission caller exceeded ${this.admissionDrainWaitTimeoutMs}ms`);
+        return undefined;
+      }
+      // The prior settled while we were parked. Another waiter may have registered its own drain in
+      // that window, so the loop re-checks the registration instead of assuming the slot is free.
+    }
+    concurrencyLog.warn(
+      `Admission for ${projectId} exhausted its drain-registration re-checks — admitting nothing this call`,
+    );
+    return undefined;
+  }
+
+  /**
+   * Run one of a drain's READ awaits under the same bound.
+   *
+   * A timed-out read abandons the drain: the body cannot go on computing capacity from a snapshot it
+   * will never see, and every later mutation seam then refuses it. Body errors propagate unchanged — a
+   * throwing provider `refresh()` still rejects the caller exactly as before.
+   */
+  private async boundedDrainRead<T>(
+    record: AdmissionDrainRecord,
+    what: string,
+    work: () => Promise<T> | T,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
+    if (!this.drainIsOwned(record)) return { ok: false };
+    const timeoutMs = this.admissionDrainWaitTimeoutMs;
+    const reading = Promise.resolve().then(work);
+    if (timeoutMs <= 0) {
+      return { ok: true, value: await reading };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      const result = await Promise.race([reading, timeout]);
+      if (result !== "timeout") return { ok: true, value: result as T };
+      // The read outlived its bound. Silence its eventual settlement so an abandoned provider read
+      // cannot surface as an unhandled rejection, then disarm the drain that can no longer act.
+      void reading.catch(() => undefined);
+      this.abandonDrain(record, `bounded read of ${what} exceeded ${timeoutMs}ms`);
+      return { ok: false };
+    } catch (error) {
+      // Preserve the old contract: a lane that throws fails the admission, it does not quietly widen it.
+      this.abandonDrain(record, `read threw: ${error instanceof Error ? error.name : "unknown"}`);
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private reservationCount(projectId: string, worktreeOnly = false): number {
@@ -325,25 +639,30 @@ export class ProjectAdmissionCoordinator {
     claimed: () => Promise<number> | number;
     claimedTaskIds?: () => Promise<Iterable<string>> | Iterable<string>;
   }): Promise<boolean> {
-    const existing = this.draining.get(params.projectId);
-    if (existing) await existing;
-    let reserved = false;
-    const drain = (async () => {
-      const current = this.reservations.get(params.projectId);
-      if (current?.has(params.taskId)) {
-        reserved = true;
-        return;
-      }
-      if (await this.occupiedCount(params) >= params.maxConcurrent) return;
-      this.reserve(params.projectId, params.taskId, params.consumesWorktree);
-      reserved = true;
-    })();
-    this.draining.set(params.projectId, drain);
+    /*
+    FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+    The idempotent "you already hold this reservation" answer is a pure in-memory read, so it is taken
+    BEFORE the bounded drain wait. Read inside the old body it cost nothing to move, and leaving it
+    behind the wait would let a wedged foreign drain turn "this task already owns a slot" into a
+    refusal — a capacity answer that changes with the caller's luck, which is the class of bug this
+    task is removing rather than adding to.
+    */
+    if (this.reservations.get(params.projectId)?.has(params.taskId)) return true;
+    const record = await this.acquireDrain(params.projectId, `compat-reserve:${params.taskId}`);
+    if (!record) return false;
     try {
-      await drain;
-      return reserved;
+      // Design lock C: an abandoned drain performs no reservation, even though it is still running.
+      if (!this.drainIsOwned(record)) return false;
+      const occupied = await this.boundedDrainRead(record, "occupiedCount", () => this.occupiedCount(params));
+      if (!occupied.ok) return false;
+      if (occupied.value >= params.maxConcurrent) return false;
+      // Re-prove ownership immediately before the mutation: the read above was an await point, so this
+      // drain may have been evicted while it was computing.
+      if (!this.drainIsOwned(record)) return false;
+      this.reserve(params.projectId, params.taskId, params.consumesWorktree);
+      return true;
     } finally {
-      if (this.draining.get(params.projectId) === drain) this.draining.delete(params.projectId);
+      this.endDrain(record);
     }
   }
 
@@ -387,13 +706,37 @@ export class ProjectAdmissionCoordinator {
     /** Clock injected so the window test is deterministic under fake timers. */
     recencyNowMs?: number;
   }): Promise<string | undefined> {
-    const existing = this.draining.get(params.projectId);
-    if (existing) await existing;
-    let admitted: string | undefined;
-    const drain = (async () => {
+    /*
+    FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+    This call used to open with `const existing = this.draining.get(projectId); if (existing) await
+    existing;` — an unbounded wait on another lane's drain body, shared by all four engine pumps. It is
+    now a bounded, owner-aware acquisition (`acquireDrain`), and a timed-out wait admits NOTHING: the
+    bound releases the caller's hang, it does not license it to bypass the per-project serialization
+    FN-8453 exists for. Capacity arithmetic is unchanged — still at most one admission per call, still
+    one reservation per accepted candidate, still the decline-and-continue walk below.
+    */
+    const record = await this.acquireDrain(
+      params.projectId,
+      this.describeDrainLane(params.projectId, params.refresh !== undefined),
+    );
+    if (!record) return undefined;
+    try {
       const providers = [...(this.providers.get(params.projectId)?.values() ?? [])];
       if (params.refresh) providers.push({ projectId: params.projectId, refresh: params.refresh });
-      const sortedCandidates = (await Promise.all(providers.map((provider) => provider.refresh())))
+      /*
+      FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593):
+      The read awaits are bounded with the same constant. A provider `refresh()` (or the store read
+      behind it — the Postgres pool carries no statement_timeout) that never settles used to make this
+      drain immortal and therefore every other lane's next pass immortal behind it. An abandoned read
+      ends the drain; the pump that called us then settles, and releases its own in-flight marker.
+      */
+      const refreshed = await this.boundedDrainRead(
+        record,
+        "provider refresh fan-out",
+        () => Promise.all(providers.map((provider) => provider.refresh())),
+      );
+      if (!refreshed.ok) return undefined;
+      const sortedCandidates = refreshed.value
         .flat()
         .filter((candidate) => candidate.projectId === params.projectId)
         .sort(compareAdmissionCandidates);
@@ -406,7 +749,9 @@ export class ProjectAdmissionCoordinator {
       // in-memory handoffs to count until they either become live or are dropped.
       // Persisted task rows lag a fire-and-forget lane start, so omitting these
       // reservations lets a second coordinator pass over-admit one project.
-      if (candidates.length === 0 || await this.occupiedCount(params) >= params.maxConcurrent) return;
+      const occupied = await this.boundedDrainRead(record, "occupiedCount", () => this.occupiedCount(params));
+      if (!occupied.ok) return undefined;
+      if (candidates.length === 0 || occupied.value >= params.maxConcurrent) return undefined;
       // Older test/runtime semaphore wrappers predate tryAcquire. They still
       // exercise project admission, while production semaphores atomically take
       // the host slot here.
@@ -429,30 +774,52 @@ export class ProjectAdmissionCoordinator {
       this function exists to prevent.
       */
       for (const winner of candidates) {
+        // A declined handoff returns the drain to read work, so the next candidate is evictable again.
+        this.setDrainPhase(record, "read");
         /*
         FNXC:CapacityModel 2026-09-01-14:49:
         A worktree-blocked execute candidate must not starve checkout-free planning candidates ordered
         behind it. Continue through the same deterministic candidate list; returning here would couple
         the two limits again even though the planning candidate consumes no execution-worktree slot.
         */
-        if (
-          winner.consumesWorktree
-          && params.worktreeGate
-          && await this.occupiedCount({
-            projectId: params.projectId,
-            claimed: params.worktreeGate.claimed,
-            claimedTaskIds: params.worktreeGate.claimedTaskIds,
-            worktreeOnly: true,
-          }) >= params.worktreeGate.limit
-        ) {
-          continue;
+        if (winner.consumesWorktree && params.worktreeGate) {
+          // Narrowed once: the nested callbacks below run after an await, where TS drops the guard's
+          // narrowing of a property access on a parameter object.
+          const worktreeGate = params.worktreeGate;
+          const worktreeUsed = await this.boundedDrainRead(
+            record,
+            "worktree gate occupiedCount",
+            () => this.occupiedCount({
+              projectId: params.projectId,
+              claimed: worktreeGate.claimed,
+              claimedTaskIds: worktreeGate.claimedTaskIds,
+              worktreeOnly: true,
+            }),
+          );
+          if (!worktreeUsed.ok) return undefined;
+          if (worktreeUsed.value >= params.worktreeGate.limit) continue;
         }
+        /*
+        FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593) Design lock C — the four mutation seams.
+        Each is re-proved against the live registration, and each unwinds EXACTLY what its attempt has
+        already taken, so a drain that was evicted (or that abandoned itself on a timed-out read) while
+        it was computing is provably incapable of taking a host slot, reserving project capacity,
+        registering a pre-held executor slot, or handing work to a lane. The `abandoned` flag plus the
+        identity-checked delete would only have governed the map entry; the checks below are what
+        actually disarm the body.
+        */
+        if (!this.drainIsOwned(record)) return undefined;
         const acquiredHostSlot = hasReservableHostSlot
           ? params.semaphore!.tryAcquire()
           : true;
         // The host semaphore is exhausted for everyone, not just this candidate:
         // trying younger candidates cannot succeed, so stop rather than spin.
-        if (!acquiredHostSlot) return;
+        if (!acquiredHostSlot) return undefined;
+        if (!this.drainIsOwned(record)) {
+          // Only the host slot exists to unwind here — no reservation and no pre-held registration yet.
+          if (hasReservableHostSlot) params.semaphore?.release();
+          return undefined;
+        }
         // The project reservation is independent of the optional host semaphore.
         // It bridges every lane's dispatch-to-persist gap, including runtimes
         // where the cross-project semaphore is intentionally absent.
@@ -480,26 +847,37 @@ export class ProjectAdmissionCoordinator {
           if (hasReservableHostSlot) params.semaphore?.release();
         };
         try {
+          if (!this.drainIsOwned(record)) {
+            releaseAttempt();
+            return undefined;
+          }
           winner.reserve?.();
+          if (!this.drainIsOwned(record)) {
+            releaseAttempt();
+            return undefined;
+          }
+          /*
+          FNXC:PumpGuardOwnership 2026-11-13-08:35 (RUFU-593) Design lock B: from here the drain is in
+          its `start` phase and is NOT evictable, and `winner.start()` is deliberately NOT wrapped in a
+          deadline — it may already have accepted the handoff, and unwinding an accepted handoff is worse
+          than waiting for a slow one. A caller parked behind this drain is released by the bound as
+          "no admission this call", never by force.
+          */
+          this.setDrainPhase(record, "start");
           const accepted = await winner.start();
           if (accepted === false) {
             releaseAttempt();
             continue;
           }
-          admitted = winner.taskId;
-          return;
+          return winner.taskId;
         } catch (error) {
           releaseAttempt();
           throw error;
         }
       }
-    })();
-    this.draining.set(params.projectId, drain);
-    try {
-      await drain;
-      return admitted;
+      return undefined;
     } finally {
-      if (this.draining.get(params.projectId) === drain) this.draining.delete(params.projectId);
+      this.endDrain(record);
     }
   }
 }

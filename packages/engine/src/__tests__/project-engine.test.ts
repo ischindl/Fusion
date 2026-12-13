@@ -4363,7 +4363,7 @@ describe("ProjectEngine stale mergeActive rescue (FN-3900)", () => {
       mergeQueue: string[];
       mergeActive: Set<string>;
       activeMergeTaskId: string | null;
-      mergeRunning: boolean;
+      mergeDrainGuard: { claim: (label: string) => unknown };
       internalEnqueueMerge: (taskId: string) => void;
     };
     const warnSpy = vi.spyOn(runtimeLog, "warn").mockImplementation(() => {});
@@ -4373,7 +4373,9 @@ describe("ProjectEngine stale mergeActive rescue (FN-3900)", () => {
     privateEngine.mergeActive = new Set(["FN-leaked2"]);
     privateEngine.mergeQueue = [];
     privateEngine.activeMergeTaskId = null;
-    privateEngine.mergeRunning = true;
+    // RUFU-593: the drain's in-flight marker is a guard now, so "a drain is busy" is expressed by
+    // claiming it rather than by writing a boolean no caller reads.
+    privateEngine.mergeDrainGuard.claim("test-held-drain");
 
     privateEngine.internalEnqueueMerge("FN-leaked2");
 

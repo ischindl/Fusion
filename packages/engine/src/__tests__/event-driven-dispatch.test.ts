@@ -31,7 +31,15 @@ D. returning the last shared reservation wakes the OTHER waiting candidates.
 
 /** The only settling primitive allowed here: drain microtasks, never a timer. */
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 12; i++) await Promise.resolve();
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): the settle budget is 32 turns, not 12. An admission
+  pass now awaits a bounded drain registration (`acquireDrain`) and bounds each of its own reads
+  (`boundedDrainRead`), so a pass costs a few more microtask turns before a handoff lands. This is a settle
+  BUDGET, not an assertion: every case here still asserts exact admission counts, and no timer is advanced,
+  so a wider drain cannot manufacture an extra admission — it only stops a legitimately-deeper pass from
+  being read as a lost wake. The 30 s read bounds inside the pass are never reached by these turns.
+  */
+  for (let i = 0; i < 32; i++) await Promise.resolve();
 }
 
 function createTask(overrides: Partial<Task> = {}): Task {
@@ -145,12 +153,19 @@ describe("A — admissible card reaches planning discovery with no clock advance
     // FIRST event-driven pass holding the re-entrance guard — not startup.
     let armGate = false;
     const poll = vi.spyOn(processor as any, "poll").mockImplementation(async () => {
-      (processor as any).polling = true;
+      /*
+      FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): this mock stands in for a real pass, so it now
+      holds the guard for its duration the way the real wrapper does, and replays the nudge only AFTER
+      releasing — which is where `poll()` does it. Claiming and then replaying while still holding would
+      re-set the pending flag instead of dispatching, i.e. the mock would test a shape production no longer
+      has.
+      */
+      const held = (processor as any).pollGuard.claim("test-gated-pass");
       if (armGate) {
         armGate = false;
         await gate;
       }
-      (processor as any).polling = false;
+      (processor as any).pollGuard.release(held);
       if ((processor as any).nudgeDuringPoll) {
         (processor as any).nudgeDuringPoll = false;
         processor.requestImmediatePoll();

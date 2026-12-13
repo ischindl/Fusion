@@ -20,7 +20,7 @@ simultaneously by construction, and it has exactly one caller (the worktree-reus
 handoff in `merger-integration-worktree.ts`). Ordinary merges never take it. The
 serialization lives HERE, in the pump:
 
-  1. `drainMergeQueue`'s `mergeRunning` re-entrancy latch  (project-engine.ts)
+  1. `drainMergeQueue`'s `mergeDrainGuard` single-flight claim  (project-engine.ts)
   2. `activeMergeTaskId` — a single-slot identity, never a counter
   3. `mergeBodyInFlight` — blocks the NEXT generation until an aborted orphan settles
   4. one `ProjectEngine` per projectId (`project-engine-manager.ts` engines Map)
@@ -93,7 +93,7 @@ const SETTINGS = { autoMerge: true, globalPause: false, enginePaused: false };
 /**
  * A store whose `getSettings` parks on a gate the test controls. `getSettings` is
  * the first await inside `drainMergeQueue`'s while-loop body, so parking it holds
- * the pump mid-iteration with `mergeRunning === true` — exactly the window a
+ * the pump mid-iteration with the drain guard claimed — exactly the window a
  * second concurrent drain must be refused in.
  *
  * The gate is ARMED explicitly, because `ProjectEngine.start()` also reads settings
@@ -148,9 +148,13 @@ describe("merge is single-flight per project — fixed at 1, not configurable", 
   });
 
   /*
-  THE CORE RATCHET. Reverting `if (this.mergeRunning) return;` in drainMergeQueue
-  makes the second drain enter the loop body and call getSettings a second time
-  while the first is still parked — this assertion goes red.
+  THE CORE RATCHET. Reverting the guard claim in drainMergeQueue (i.e. running the body without
+  `claim()` refusing a second owner) makes the second drain enter the loop body and call getSettings a
+  second time while the first is still parked — this assertion goes red.
+
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): this is the same ratchet it always was. What changed
+  is that the latch is a generation-owned guard rather than a bare boolean, so the read below is the guard's
+  ownership rather than a flag any caller could have cleared.
   */
   it("refuses a second concurrent drain while one merge is in flight", async () => {
     const gate = deferred();
@@ -159,7 +163,7 @@ describe("merge is single-flight per project — fixed at 1, not configurable", 
     const engine = createEngine();
     const privateEngine = engine as unknown as {
       mergeQueue: string[];
-      mergeRunning: boolean;
+      mergeDrainGuard: { state: { active: boolean } };
       drainMergeQueue(): Promise<void>;
     };
 
@@ -171,7 +175,7 @@ describe("merge is single-flight per project — fixed at 1, not configurable", 
     // First drain enters and parks on the gated getSettings.
     const first = privateEngine.drainMergeQueue();
     await vi.waitFor(() => expect(store.getSettings).toHaveBeenCalledTimes(1));
-    expect(privateEngine.mergeRunning).toBe(true);
+    expect(privateEngine.mergeDrainGuard.state.active).toBe(true);
 
     /*
     Second drain, issued while the first is mid-flight, must be a no-op.
@@ -194,9 +198,9 @@ describe("merge is single-flight per project — fixed at 1, not configurable", 
 
   /*
   The latch must RELEASE on the failure path too. A merge body that throws must not
-  leave mergeRunning latched — that is the FNXC:MergeQueue 2026-07-15-09:50 wedge
-  (no merging badge board-wide, later enqueues silently no-op). Reverting the
-  `finally { this.mergeRunning = false; }` turns this red.
+  leave the drain guard claimed — that is the FNXC:MergeQueue 2026-07-15-09:50 wedge
+  (no merging badge board-wide, later enqueues silently no-op). Reverting the guarded
+  pass's release-on-exit turns this red.
   */
   it("releases the single-flight latch when the pump throws", async () => {
     const gate = deferred();
@@ -205,7 +209,7 @@ describe("merge is single-flight per project — fixed at 1, not configurable", 
     const engine = createEngine();
     const privateEngine = engine as unknown as {
       mergeQueue: string[];
-      mergeRunning: boolean;
+      mergeDrainGuard: { state: { active: boolean } };
       drainMergeQueue(): Promise<void>;
     };
 
@@ -220,7 +224,7 @@ describe("merge is single-flight per project — fixed at 1, not configurable", 
     gate.resolve();
     await first.catch(() => undefined);
 
-    expect(privateEngine.mergeRunning).toBe(false);
+    expect(privateEngine.mergeDrainGuard.state.active).toBe(false);
     await engine.stop();
   });
 

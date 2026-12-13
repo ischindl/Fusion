@@ -75,6 +75,8 @@ import { checkAndRecordUnplannedExecutionBlock, runHoldReleaseSweep, isUnplanned
 import { evaluateParkedAgentTaskLink } from "./agents/task-agent-sync.js";
 import { decideMissionSymbolAdmission, resolveMissionFeatureForTask } from "./missions/mission-symbol-admission.js";
 import { computeRecoveryDecision, formatDelay, MAX_RECOVERY_RETRIES } from "./healing/recovery-policy.js";
+import { createSingleFlightGuard, GuardSupersededError, type GuardFence, type GuardHandle } from "./util/single-flight-guard.js";
+import { runGuardedPass } from "./util/pump-deadline.js";
 
 const SYMBOL_LOCK_LEASE_MS = 10 * 60_000;
 type TaskUpdatePatch = Parameters<TaskStore["updateTask"]>[1];
@@ -469,6 +471,22 @@ type SchedulePassPhase =
   | "post-sweep-reread"
   | "advisory-reporters";
 
+/*
+FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+What a nested seam of a schedule pass needs in order to write anything: the pass's write-authority fence
+and its progress clock. REQUIRED, not optional — the parameter is what makes an unfenced call site a
+compile error rather than an optional one a runtime surprise, which is the shape Design lock A needs.
+`runHoldReleaseSweepPass` is where the scheduler's real mutations live (the `status: "queued"` stamp, the
+worktree/file-scope reservation, the symbol-lock acquire, the `admitNext` handoff), so threading this
+parameter is what puts the fence on the seams that matter instead of on the ones that are easy to reach.
+*/
+export interface SchedulePassAuthority {
+  /** Refuses a write whose authoring pass has been superseded or abandoned. */
+  readonly fence: GuardFence;
+  /** Labels the leg this pass is in and keeps its watchdog bound honest. */
+  markProgress(phase: SchedulePassPhase): void;
+}
+
 /** A pass at or above this wall clock gets one info line; healthy passes stay silent. */
 const SLOW_SCHEDULE_PASS_LOG_MS = 30_000;
 
@@ -478,6 +496,20 @@ the force-open decision and the audit row that reports it — so it stops being 
 exactly 600_000: widening it would silently reduce how often a stuck pass is reported.
 */
 const STUCK_PASS_GUARD_MS = 600_000;
+
+/*
+FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+The deterministic release for a wedged schedule pass. A pass older than this has its write authority
+revoked by whoever claims the guard next, so the successor does not have to wait out the 600 s fuse to
+be certain the wedged pass cannot still write.
+
+The number sits above the slow-pass log bound (a pass that finishes in 30 s is normal and stays silent)
+and below STUCK_PASS_GUARD_MS, so the fence always pre-empts the fuse and the fuse still covers a pass
+that is old but still marking progress. It is a separate constant on purpose: the threshold that decides
+"this pass is worth an operator's attention" is not the threshold that decides "this pass may no longer
+write", and folding them would re-couple a diagnostic bound to a correctness bound.
+*/
+const SCHEDULE_PASS_DEADLINE_MS = 420_000;
 const DEFAULT_DISPATCH_OSCILLATION_THRESHOLD = 5;
 const DEFAULT_DISPATCH_OSCILLATION_WINDOW_MS = 60_000;
 
@@ -1500,8 +1532,24 @@ export class Scheduler {
    * read this gate exists to eliminate.
    */
   private runtimeGateOpen = true;
-  private scheduling = false;
-  private schedulingSince = 0;
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  `scheduling` / `schedulingSince` were a bare boolean and a clock with no generation, so a pass could be
+  cleared by a caller that never authored it and the only automatic release was the 600 s watchdog fuse.
+  The marker is now a SingleFlightGuard, so release is owner-checked and a pass older than its deadline is
+  force-opened deterministically with its write authority revoked.
+
+  `schedulingPhase` stays the scheduler's own leg label: it is what `describeStuckPass()` and the
+  `scheduler:pass-stalled` audit row render, and both are pinned by tests. It is written through
+  `markPassPhase()`, which refuses a stale generation, because the guard's own progress mark does — a
+  superseded pass that kept labelling its legs would keep a successor's watchdog from ever firing.
+  */
+  private readonly passGuard = createSingleFlightGuard();
+
+  /** Whether a schedule pass currently owns the guard — the read-only half of the old `scheduling` flag. */
+  private get passInFlight(): boolean {
+    return this.passGuard.state.active;
+  }
   /*
   FNXC:SchedulerPassPhase 2026-10-29-20:05 (RUFU-823):
   The schedule watchdog force-opens its re-entrance guard after 600 s and named only the elapsed time, so an operator reading `previous pass still marked in-flight after 600s` could not say WHICH board was stuck or WHERE inside the pass it sat. The sibling continuation-drain watchdog already solves this with a `workflowContinuationDrainPhase` label (in-process-runtime.ts); this field gives `schedule()` the same property. Measured need: 66 force-open warnings in one 3-hour window across a 20-project process, with no way to attribute a single one of them.
@@ -1552,6 +1600,13 @@ export class Scheduler {
   private wasDispatchQueuedReasonLogged = new Set<string>();
   /** Tracks per-task symbol-lock renewal outcomes so a persistent loss/error reports once, not once per poll. */
   private readonly symbolLockRenewalLog = createRepeatSuppressedLog();
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-11:05 (RUFU-593):
+  The hold/release abandonment sentence is evaluated PER CANDIDATE, so a revoked pass walking a 300-card
+  board used to print 300 identical warn lines for one event. The wedge is the transition; the candidates
+  after it are the same state. Suppressed to one line per wedged pass, re-armed by the next healthy pass.
+  */
+  private readonly holdReleaseAbandonLog = createRepeatSuppressedLog();
   /** Tracks per-task candidacy fingerprints for task:updated auto-claim invalidation gating. */
   private lastAutoClaimFingerprint = new Map<string, string>();
   /** Tracks observed overlap blockers so only their removal can trigger an event-driven reevaluation. */
@@ -2417,7 +2472,7 @@ export class Scheduler {
    * this file's tests can see an outstanding claim.
    */
   private async refreshExecuteLaneView(_projectId: string): Promise<AdmissionCandidate[]> {
-    if (!this.running || this.scheduling || this.laneBoardPaused) return [];
+    if (!this.running || this.passInFlight || this.laneBoardPaused) return [];
     const published = (this.sweepResult?.capacityDeclinedCandidates ?? [])
       .filter((candidate) => !this.executeHandoffs.has(candidate.taskId));
     return [...published].sort(compareAdmissionCandidates);
@@ -2513,6 +2568,15 @@ export class Scheduler {
   stop(): void {
     this.running = false;
     this.immediateSchedulePending = false;
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-10:40 (RUFU-593):
+    Drop a wedged pass's claim at the lifecycle boundary. `reset()` aborts the active handle first, so a
+    schedule pass that never settled loses its write authority as well as the guard — and the first pass
+    after a start() is no longer silently dropped by an owner that stop() had already abandoned. Without
+    this the stale-claim-across-restart case the guard's own docstring cites as the reason `reset()` exists
+    stayed live for the scheduler, because nothing in production ever called it.
+    */
+    this.passGuard.reset();
     if (this.pollInterval) {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
@@ -2545,6 +2609,7 @@ export class Scheduler {
     this.wasPermanentAgentUnavailable.clear();
     this.wasDispatchQueuedReasonLogged.clear();
     this.symbolLockRenewalLog.reset();
+    this.holdReleaseAbandonLog.reset();
     this.overlapBlockedTaskIds.clear();
     this.overlapBlockerHydrationGeneration += 1;
     this.overlapBlockerHydration = Promise.resolve();
@@ -2995,7 +3060,7 @@ export class Scheduler {
    */
   requestImmediateSchedule(): void {
     if (!this.running) return;
-    if (this.scheduling) {
+    if (this.passInFlight) {
       this.immediateSchedulePending = true;
       return;
     }
@@ -3005,7 +3070,7 @@ export class Scheduler {
   /**
    * Run one scheduling pass.
    *
-   * Uses a re-entrance guard (`this.scheduling`) to prevent overlapping
+   * Uses a re-entrance guard (`passGuard`, read as `passInFlight`) to prevent overlapping
    * passes. Because `schedule()` is async but triggered by `setInterval`,
    * a slow pass could still be running when the next interval fires.
    * Without the guard, two passes would snapshot the same task list and
@@ -3053,40 +3118,93 @@ export class Scheduler {
     });
   }
 
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  Same three dispositions the triage poll now has: a pass still marking progress drops; a pass whose
+  progress has been frozen past STUCK_PASS_GUARD_MS logs the historical attribution sentence and the
+  durable `scheduler:pass-stalled` row and is superseded (the fuse); a pass past its own deadline is
+  force-opened deterministically with its write authority revoked. The audit row and the 600 s threshold
+  are unchanged — RUFU-830's durable record and RUFU-823's leg attribution both stay exactly where they
+  were, and no second stall event is introduced.
+  */
+  /**
+   * Label the leg this pass is standing in, for `describeStuckPass()` and the `scheduler:pass-stalled`
+   * row, and stamp the guard's progress clock so a pass doing honest slow work is never force-opened.
+   *
+   * FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): the generation check is not decoration. The
+   * guard ignores a stale handle's `markProgress`; if the operator-visible label were written
+   * unconditionally, a superseded pass could keep relabelling — and clearing — the leg a *successor*
+   * reports, which is how "which board, which leg" becomes unrecoverable again.
+   */
+  private markPassPhase(handle: GuardHandle, phase: SchedulePassPhase): void {
+    if (this.passGuard.activeHandle()?.generation !== handle.generation) return;
+    this.schedulingPhase = phase;
+    this.passGuard.markProgress(handle, phase);
+  }
+
   async schedule(): Promise<void> {
     if (!this.running) return;
     /*
     FNXC:ProjectRuntimeOff 2026-11-07-15:56:
     The pass entry is the enforcement boundary for a project whose runtime was unloaded while
     the process stayed up: the NEXT pass returns here before its first store read, while a pass
-    already inside the body is never interrupted (the `scheduling` guard is what keeps this
-    re-entrance-safe, and no cancel/abort is performed anywhere). `start()` already cleared the
-    poll interval when the gate closed, so this is the belt for event-driven wakes, not the
-    source of wakeups.
+    already inside the body is never interrupted. `start()` already cleared the poll interval when the
+    gate closed, so this is the belt for event-driven wakes, not the source of wakeups.
+
+    RUFU-593 keeps this check BEFORE the claim: a gated project must not consume the guard at all, so a
+    later pass for the same project is not blocked behind a pass that never read anything.
     */
     if (!this.runtimeGateOpen) return;
-    if (this.scheduling) {
-      /* FNXC:PumpWatchdog 2026-08-01-02:00: one hung pass leaves the guard closed forever and every later tick/wake drops SILENTLY (the triage-poll death, 00769fad7c/e51ebff381). Past the threshold, warn with the stuck duration and force the guard open; the hung pass's own finally re-clearing it later is harmless. Dispatch prep runs real git work per candidate, so the threshold is generous. */
-      const stuckMs = this.schedulingSince > 0 ? Date.now() - this.schedulingSince : 0;
-      if (stuckMs < STUCK_PASS_GUARD_MS) return;
-      schedulerLog.warn(this.describeStuckPass(stuckMs));
+    let passRan = false;
+    try {
+      await runGuardedPass<void>({
+      guard: this.passGuard,
+      ownerLabel: "schedule-pass",
+      deadlineMs: SCHEDULE_PASS_DEADLINE_MS,
+      watchdogMs: STUCK_PASS_GUARD_MS,
+      onFuse: ({ stuckMs }) => {
+        schedulerLog.warn(this.describeStuckPass(stuckMs));
+        /*
+        FNXC:SchedulerPassPhase 2026-10-30-13:58 (RUFU-830): the log line alone is not a record. Measured
+        the same day RUFU-828 shipped: the process log at /tmp/fusion-prod-20261006.log lost everything
+        before 13:53 in place (same inode, truncated), which erased 66 force-open readings, 3 465 pass
+        durations and all 13 leg attributions from disk. The stall is therefore also written as a durable
+        run-audit row through the FN-9175 bounded seam, so telemetry cannot become a lifecycle dependency
+        and an absent, throwing, or hanging sink cannot block dispatch. Metadata is fixed-enum + counts
+        only: no root path, no task list, no error text.
+        */
+        if (!this.stallReportedForPass) {
+          this.stallReportedForPass = true;
+          this.reportStuckPass(stuckMs);
+        }
+      },
+      warn: (message) => schedulerLog.warn(message),
+      body: (handle) => {
+        passRan = true;
+        return this.runSchedulePass(handle);
+      },
+      });
+    } finally {
       /*
-      FNXC:SchedulerPassPhase 2026-10-30-13:58 (RUFU-830): the log line alone is not a record. Measured
-      the same day RUFU-828 shipped: the process log at /tmp/fusion-prod-20261006.log lost everything
-      before 13:53 in place (same inode, truncated), which erased 66 force-open readings, 3 465 pass
-      durations and all 13 leg attributions from disk. The stall is therefore also written as a durable
-      run-audit row through the FN-9175 bounded seam, so telemetry cannot become a lifecycle dependency
-      and an absent, throwing, or hanging sink cannot block dispatch. Metadata is fixed-enum + counts
-      only: no root path, no task list, no error text.
+      FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+      The pending-wake replay moved out of the pass's own `finally` to AFTER the guard is released. Replaying
+      it inside the body meant `requestImmediateSchedule()` saw this same pass still holding the guard and set
+      the pending flag again instead of dispatching — a wake consumed by the pass that was about to finish.
+
+      It stays a `finally`, and `passRan` is set by the body factory rather than read off the outcome, because
+      `runGuardedPass` re-throws a failing pass: a pass that threw must still deliver the wake it was asked to
+      re-check, exactly as the pre-refactor `finally` did, and the guard is already released by then either way.
       */
-      if (!this.stallReportedForPass) {
-        this.stallReportedForPass = true;
-        this.reportStuckPass(stuckMs);
+      if (passRan && this.running && this.immediateSchedulePending) {
+        this.immediateSchedulePending = false;
+        void this.schedule();
       }
     }
-    this.scheduling = true;
-    this.schedulingSince = Date.now();
-    this.schedulingPhase = "board-read";
+  }
+
+  /** One scheduling pass. `handle` carries this pass's write authority and progress clock. */
+  private async runSchedulePass(handle: GuardHandle): Promise<void> {
+    this.markPassPhase(handle, "board-read");
     this.stallReportedForPass = false;
 
     try {
@@ -3128,7 +3246,7 @@ export class Scheduler {
       // Refresh the poll interval if the persisted setting has changed
       this.refreshPollInterval(settings.pollIntervalMs);
 
-      this.schedulingPhase = "mission-symbol-locks";
+      this.markPassPhase(handle, "mission-symbol-locks");
       await this.renewActiveMissionSymbolLocks(tasks);
 
       // Global pause (hard stop): halt all scheduling activity
@@ -3173,8 +3291,11 @@ export class Scheduler {
       Workflow columns graduated from Experimental and are now the scheduler's only dispatch model. The hold/release sweep owns todo→in-progress pickup, so do not fall through into the legacy pull-from-todo dispatcher after the sweep runs.
       */
       if (shouldRunWorkflowColumnScheduler(settings)) {
-        this.schedulingPhase = "hold-release-sweep";
-        const pass = await this.runHoldReleaseSweepPass(tasks, settings);
+        this.markPassPhase(handle, "hold-release-sweep");
+        const pass = await this.runHoldReleaseSweepPass(tasks, settings, {
+          fence: handle.fence,
+          markProgress: (phase) => this.markPassPhase(handle, phase),
+        });
         /*
         FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
         The sweep result IS the execute lane's durable view between passes. A pass that died keeps the
@@ -3205,7 +3326,7 @@ export class Scheduler {
         another process already moved means a double dispatch, so both tick reads keep a
         guaranteed-fresh read instead of inheriting that ceiling.
         */
-        this.schedulingPhase = "post-sweep-reread";
+        this.markPassPhase(handle, "post-sweep-reread");
         // FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): the post-sweep re-read keeps the SAME
         // read shape as the pass above, so the two comparisons see the same fields.
         tasks = await readSchedulerBoardRows(this.store);
@@ -3213,7 +3334,7 @@ export class Scheduler {
         settings = await this.store.getSettings();
         await this.emitHighOverlapFanoutWarnings(tasks);
 
-        this.schedulingPhase = "advisory-reporters";
+        this.markPassPhase(handle, "advisory-reporters");
         const staleWarningWindows = [settings.staleInProgressWarningMs, settings.staleInReviewWarningMs]
           .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
         const minWarningMs = staleWarningWindows.length > 0 ? Math.min(...staleWarningWindows) : 0;
@@ -3248,6 +3369,10 @@ export class Scheduler {
         return;
       }
     } catch (err) {
+      if (err instanceof GuardSupersededError) {
+        schedulerLog.warn("schedule pass abandoned: its pass deadline had already revoked its write authority");
+        return;
+      }
       schedulerLog.error("Scheduling error:", err);
     } finally {
       /*
@@ -3255,19 +3380,23 @@ export class Scheduler {
       duration at all, so "is 600 s of in-flight a leak, or honest work on a 2 417-row board" was
       unanswerable from the log. One bounded line per SLOW pass (not per tick) names the project and the
       wall clock. SLOW_SCHEDULE_PASS_LOG_MS keeps healthy passes silent so this cannot flood.
+
+      RUFU-593: the clock now comes from the guard, which still reports this pass's own claim instant —
+      the wrapper releases the guard after this `finally` runs. The guard fields this pass used to clear
+      by hand (`scheduling`, `schedulingSince`) are released by the wrapper, owner-checked.
       */
-      const passMs = this.schedulingSince > 0 ? Date.now() - this.schedulingSince : 0;
-      this.schedulingPhase = "idle";
-      this.scheduling = false;
-      this.schedulingSince = 0;
+      const since = this.passGuard.state.since;
+      const passMs = since > 0 ? Date.now() - since : 0;
+      this.markPassPhase(handle, "idle");
       /*
       FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879): the pass-end belt.
       A handoff this pass did not dispatch ends HERE, in the pass that received it. Sitting anywhere
       earlier is what makes the difference observable: this `finally` is the one place that runs on the
       normal path, on both pause early returns, and on a sweep that threw, so "an unused claim returns
       its reservation and its host slot inside the pass that failed to use it" needs no other owner.
-      It also has to run BEFORE the immediate-schedule drain below, or a claim would be carried into a
-      second pass and the operator would see a card hold capacity across two passes for no reason.
+      It also has to run BEFORE the immediate-schedule drain (which RUFU-593 moved to after the guard
+      release in `schedule()`), or a claim would be carried into a second pass and the operator would
+      see a card hold capacity across two passes for no reason.
       */
       this.passEndRetiredReservations = this.executeHandoffs.retireAll("pass-end");
       if (this.sweepResult) {
@@ -3278,10 +3407,6 @@ export class Scheduler {
         schedulerLog.log(
           `schedule pass finished in ${Math.round(passMs / 1000)}s (project=${this.store.getRootDir()})`,
         );
-      }
-      if (this.running && this.immediateSchedulePending) {
-        this.immediateSchedulePending = false;
-        void this.schedule();
       }
     }
   }
@@ -3397,7 +3522,10 @@ export class Scheduler {
     }
   }
 
-  private async runHoldReleaseSweepPass(tasks: Task[], settings: Settings): Promise<HoldReleaseSweepPassResult | null> {
+  private async runHoldReleaseSweepPass(tasks: Task[], settings: Settings, authority: SchedulePassAuthority): Promise<HoldReleaseSweepPassResult | null> {
+    // Re-arm the one-line-per-wedge announcement: this pass holds its authority, so the NEXT revocation
+    // is a real transition again (see `holdReleaseAbandonLog`).
+    if (!authority.fence.isRevoked()) this.holdReleaseAbandonLog.clear("hold-release-sweep");
     /*
     FNXC:ConcurrencyAdmission 2026-12-05-01:38 (RUFU-879):
     The pass-level record of what the admission gate refused. It is collected HERE rather than inside
@@ -4041,6 +4169,30 @@ export class Scheduler {
           Outside a sweep there is no pass and no observer — the call runs unwrapped, no behavior change.
           */
           const obsNet = <T>(name: string, fn: () => Promise<T>): Promise<T> => (pass ? pass.wallNet(name, fn) : Promise.resolve(fn()));
+          /*
+          FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+          The candidate boundary is the scheduler's cancellation checkpoint, and it sits HERE on purpose —
+          before this candidate reads, reserves, or writes anything — because it is the one boundary in the
+          dispatch path where stopping costs nothing. Everything after a successful `admitNext` handoff, after
+          `acquireSymbolLocks`, and after `registerPreHeldExecutorSlot` must run to its own unwind (drop the
+          slot, release the scope, return the lock), so a checkpoint placed inside one of those regions would
+          leak capacity the successor then inherits. Those regions are fenced at their seams below instead of
+          interrupted here.
+
+          Marking progress per candidate is also what keeps a big board honest: a sweep slowly working 300
+          candidates is advancing, and an advancing pass is never force-opened.
+          */
+          authority.markProgress("hold-release-sweep");
+          if (authority.fence.isRevoked()) {
+            this.holdReleaseAbandonLog.logOnce(
+              schedulerLog,
+              "hold-release-sweep",
+              "revoked",
+              "hold/release sweep abandoned: this schedule pass no longer holds write authority",
+              "warn",
+            );
+            return null;
+          }
           let reservedScope = false;
           let priorActiveScope: string[] | undefined;
           let priorActiveScopeColumn: Task["column"] | undefined;
@@ -4148,7 +4300,7 @@ export class Scheduler {
                 return mission?.status === "blocked";
               });
               if (missionBlocked) {
-                await this.store.updateTask(task.id, { status: "queued" });
+                await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, { status: "queued" }));
                 await this.logDispatchQueuedReason(task.id, "queued — mission is blocked");
                 return refuseReservation(pass, task.id, { gate: "mission-blocked" });
               }
@@ -4186,28 +4338,28 @@ export class Scheduler {
               can recreate the specification through its normal lifecycle fence.
               */
               const message = `Filesystem validation exhausted its retry cadence; scheduling a fresh in-place replan.`;
-              await this.store.updateTask(task.id, {
+              await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, {
                 status: "needs-replan",
                 error: null,
                 recoveryRetryCount: null,
                 recoveryDisposition: "escalated-reseed",
                 nextRecoveryAt: null,
-              });
-              await this.store.logEntry(task.id, message, validation.reason);
+              }));
+              await authority.fence.performWrite("log", () => this.store.logEntry(task.id, message, validation.reason));
               return refuseReservation(pass, task.id, { gate: "filesystem-validation" });
             }
             const attempt = decision.nextState.recoveryRetryCount ?? MAX_RECOVERY_RETRIES;
-            await this.store.updateTask(task.id, {
+            await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, {
               status: "needs-replan",
               error: null,
               recoveryRetryCount: decision.nextState.recoveryRetryCount,
               nextRecoveryAt: decision.nextState.nextRecoveryAt,
-            });
-            await this.store.logEntry(
+            }));
+            await authority.fence.performWrite("log", () => this.store.logEntry(
               task.id,
               `Task retained in ${task.column} for in-place specification repair — filesystem validation failed (attempt ${attempt}/${MAX_RECOVERY_RETRIES} in ${formatDelay(decision.delayMs)})`,
               validation.reason,
-            );
+            ));
             return refuseReservation(pass, task.id, { gate: "filesystem-validation" });
           }
 
@@ -4244,27 +4396,34 @@ export class Scheduler {
               });
               if (!stalenessDecision.shouldRetry) {
                 const error = `SPEC_STALENESS_RECOVERY_EXHAUSTED: specification stayed stale (${staleness.reason}) after ${MAX_RECOVERY_RETRIES} automatic replans.`;
-                await this.store.updateTask(task.id, {
+                /*
+                FNXC:PumpGuardFence 2026-12-12-21:48 (RUFU-593 code review P2):
+                This write sits after awaits inside the per-candidate body, so a superseded
+                pass could reach it after its fence was revoked. Route it through the
+                candidate's write fence like the sibling rebound writes above, so a
+                superseded scheduler pass cannot stamp a card's status after eviction.
+                */
+                await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, {
                   status: "failed",
                   error,
                   recoveryRetryCount: null,
                   nextRecoveryAt: null,
-                });
-                await this.store.logEntry(task.id, error, staleness.reason);
+                }));
+                await authority.fence.performWrite("log", () => this.store.logEntry(task.id, error, staleness.reason));
                 return refuseReservation(pass, task.id, { gate: "spec-staleness" });
               }
               const stalenessAttempt = stalenessDecision.nextState.recoveryRetryCount ?? MAX_RECOVERY_RETRIES;
-              await this.store.updateTask(task.id, {
+              await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, {
                 status: "needs-replan",
                 error: null,
                 recoveryRetryCount: stalenessDecision.nextState.recoveryRetryCount,
                 nextRecoveryAt: stalenessDecision.nextState.nextRecoveryAt,
-              });
-              await this.store.logEntry(
+              }));
+              await authority.fence.performWrite("log", () => this.store.logEntry(
                 task.id,
                 `Task retained in ${task.column} for in-place specification repair — specification is stale (attempt ${stalenessAttempt}/${MAX_RECOVERY_RETRIES} in ${formatDelay(stalenessDecision.delayMs)})`,
                 staleness.reason,
-              );
+              ));
               return refuseReservation(pass, task.id, { gate: "spec-staleness" });
             }
           }
@@ -4300,7 +4459,7 @@ export class Scheduler {
           const freshTask = await obs("slot:fresh-read", readReservationFreshRow);
           if (!freshTask || freshTask.column !== task.column || freshTask.paused || freshTask.userPaused) {
             if (freshTask?.userPaused === true && freshTask.status !== "queued") {
-              await this.store.updateTask(task.id, { status: "queued" });
+              await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, { status: "queued" }));
               await this.logDispatchQueuedReason(task.id, "queued — user paused (manual move to todo)");
             }
             return refuseReservation(pass, task.id, { gate: "stale-snapshot" });
@@ -4337,7 +4496,7 @@ export class Scheduler {
             ));
             if (!recovered) {
               await this.options.leaseManager.reconcileLeaseRow(freshTask.id);
-              await this.store.updateTask(freshTask.id, { status: "queued" });
+              await authority.fence.performWrite("lifecycle", () => this.store.updateTask(freshTask.id, { status: "queued" }));
               await this.logDispatchQueuedReason(freshTask.id, "queued — checkout lease recovery blocked dispatch");
               return refuseReservation(pass, task.id, { gate: "checkout-lease-recovery" });
             }
@@ -4636,7 +4795,7 @@ export class Scheduler {
               const cleared = await clearObservedOverlapIfStillStale(freshTask, observedOverlapBlockedBy);
               if (cleared) observedOverlapBlockedBy = null;
             }
-            await this.store.updateTask(task.id, { status: "queued", blockedBy: null });
+            await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, { status: "queued", blockedBy: null }));
             await this.logDispatchQueuedReason(task.id, `queued — mission lineage blocked: ${missionAdmission.reason}`);
             return refuseReservation(pass, task.id, { gate: "mission-lineage" });
           }
@@ -4783,8 +4942,20 @@ export class Scheduler {
               column: task.column,
               ...(task.columnMovedAt ? { columnMovedAt: task.columnMovedAt } : {}),
               ...(task.queueBoost ? { queueBoost: task.queueBoost } : {}),
-              reserve: () => registerPreHeldExecutorSlot(task.id, this.options.semaphore !== undefined),
+              /*
+              FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593 Design lock A):
+              The admission handoff is the scheduler's real mutation seam: `reserve` takes an executor slot and
+              `start` marks the project slot held. A revoked pass may not take either — the slot would be
+              registered against a pass that no longer exists to release it, and its successor inherits a
+              phantom claim. The throw lands inside the coordinator's own try, which unwinds the reservation
+              it already made.
+              */
+              reserve: () => {
+                authority.fence.assertSideEffectsOwned("reservation");
+                return registerPreHeldExecutorSlot(task.id, this.options.semaphore !== undefined);
+              },
               start: async () => {
+                authority.fence.assertSideEffectsOwned("dispatch");
                 projectSlotReserved = true;
                 return true;
               },
@@ -4841,7 +5012,7 @@ export class Scheduler {
             const reason = exhausted
               ? formatConcurrencyLimitReason(freshDiagnostic)
               : `queued — higher-priority lifecycle admission started: task=${admittedTaskId}`;
-            await this.store.updateTask(task.id, { status: "queued" });
+            await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, { status: "queued" }));
             await this.logDispatchQueuedReason(task.id, reason);
             /*
             FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
@@ -4881,11 +5052,23 @@ export class Scheduler {
             the reservation release path below returns this lock if moveTask
             rejects, while a successful move transfers ownership to the task.
             */
-              const lockResult = await obs("slot:symbol-lock", () => this.store.acquireSymbolLocks(
+              const lockResult = await authority.fence.performWrite("reservation", () => obs("slot:symbol-lock", () => this.store.acquireSymbolLocks(
                 missionAdmission.symbols,
                 { ownerTaskId: task.id, missionId: freshTask.missionId, featureId: missionAdmission.feature.id, agentId: "scheduler" },
                 SYMBOL_LOCK_LEASE_MS,
-              ));
+              )));
+              if (!lockResult) {
+                /*
+                RUFU-593: the fence refused the acquire, so no lock exists to return. This candidate already
+                holds the admitted executor slot, so it unwinds exactly what the contention branch below
+                unwinds — dropping the slot and the reserved scope — and stops. Writing the card is not this
+                pass's to do any more.
+                */
+                this.executeHandoffs.retire(task.id, "refused");
+                if (dropPreHeldExecutorSlot(task.id)) sem?.release();
+                releaseReservedScope();
+                return null;
+              }
               if (!lockResult.acquired) {
                 /*
                 FNXC:ConcurrencyAdmission 2026-12-05-03:31 (RUFU-879): a handoff refused here still ends here.
@@ -4903,7 +5086,7 @@ export class Scheduler {
                   const cleared = await clearObservedOverlapIfStillStale(freshTask, observedOverlapBlockedBy);
                   if (cleared) observedOverlapBlockedBy = null;
                 }
-                await this.store.updateTask(task.id, { status: "queued", blockedBy: null });
+                await authority.fence.performWrite("lifecycle", () => this.store.updateTask(task.id, { status: "queued", blockedBy: null }));
                 await this.logDispatchQueuedReason(
                   task.id,
                   `queued — symbol contention: symbol=${conflict?.symbolKey ?? "unknown"} holder=${conflict?.ownerTaskId ?? "unknown"}`,

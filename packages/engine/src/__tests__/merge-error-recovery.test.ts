@@ -366,7 +366,7 @@ describe("ProjectEngine merge error recovery", () => {
 
     const privateEngine = engine as unknown as {
       internalEnqueueMerge: (taskId: string) => void;
-      mergeRunning: boolean;
+      mergeDrainGuard: { state: { active: boolean } };
       started: boolean;
     };
 
@@ -378,13 +378,19 @@ describe("ProjectEngine merge error recovery", () => {
     */
     privateEngine.started = true;
     privateEngine.internalEnqueueMerge(TASK_ID);
-    await Promise.resolve();
-    await Promise.resolve();
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-09:40 (RUFU-593): the drain now runs inside the guarded-pass wrapper
+    (claim, body, release, re-throw, then the call site's `.catch`), so the failure needs a few more
+    microtask turns to surface than the bare `drainMergeQueue()` did. This is a settle budget, not an
+    assertion — the two claims below are unchanged: the operator sentence still fires, and the guard is
+    still released by the failed pass.
+    */
+    for (let i = 0; i < 12; i++) await Promise.resolve();
 
     expect(errorSpy).toHaveBeenCalledWith(
       expect.stringContaining("Merge queue drain failed unexpectedly"),
     );
-    expect(privateEngine.mergeRunning).toBe(false);
+    expect(privateEngine.mergeDrainGuard.state.active).toBe(false);
   });
 
   it("bounces task to in-progress when conflict retries are exhausted (under bounce cap)", async () => {
@@ -447,7 +453,16 @@ describe("ProjectEngine merge error recovery", () => {
     expect(store.moveTask).not.toHaveBeenCalled();
     expect(store.logEntry).not.toHaveBeenCalledWith(TASK_ID, expect.any(String), "MergeConflictBounce");
     expect(store.logEntry).toHaveBeenCalledWith(TASK_ID, expect.stringContaining("5 consecutive integration-tip rebuilds"), "AiMergeTipAdvanceExhausted");
-    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+    /*
+    FNXC:PumpGuardOwnership 2026-12-13-00:18 (merge of RUFU-593 with the RUFU-1100 tip-advance cases):
+    Same witness change the RUFU-593 branch made to its sibling park cases — the guarded drain now
+    legitimately arms its own pass deadline and watchdog fuse on each pass, so a census over EVERY
+    delayed timer fails on timers that have nothing to do with retries. Assert the lane's own retry
+    state instead: `mergeRetryTimer` is the field a scheduled retry writes, and no timer carries the
+    retry backoff delay. Both claims are about retry, which is what this case is about.
+    */
+    expect((engine as unknown as { mergeRetryTimer: unknown }).mergeRetryTimer).toBeNull();
+    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 5_000);
     // The stop must not classify as a git conflict: this card needs a rebase by a human, not a bounce.
     expect(store.addTaskComment).not.toHaveBeenCalledWith(TASK_ID, expect.stringContaining("Bouncing back"), "agent");
     const canMergeTask = (engine as unknown as { canMergeTask: (task: MockTask, retries: number) => boolean }).canMergeTask.bind(engine);
@@ -491,7 +506,14 @@ describe("ProjectEngine merge error recovery", () => {
     expect(error).not.toMatch(/[0-9a-f]{7,40}/);
     expect(store.moveTask).not.toHaveBeenCalled();
     expect(store.logEntry).not.toHaveBeenCalledWith(TASK_ID, expect.any(String), "MergeConflictBounce");
-    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+    /*
+    FNXC:PumpGuardOwnership 2026-12-13-00:18 (merge of RUFU-593 with the RUFU-1100 tip-advance cases):
+    Same witness change as the sibling park cases — the guarded drain arms its own deadline/watchdog
+    timers per pass, so "no delayed timer anywhere" is no longer the claim this test means. Deferred
+    means NO retry: no retry timer field, and no timer carrying the retry backoff delay.
+    */
+    expect((engine as unknown as { mergeRetryTimer: unknown }).mergeRetryTimer).toBeNull();
+    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 5_000);
     vi.useRealTimers();
   });
 
@@ -516,7 +538,16 @@ describe("ProjectEngine merge error recovery", () => {
     expect(store.updateTask).not.toHaveBeenCalledWith(TASK_ID, expect.objectContaining({ status: null }));
     expect(store.moveTask).not.toHaveBeenCalled();
     expect(store.logEntry).not.toHaveBeenCalledWith(TASK_ID, expect.any(String), "MergeConflictBounce");
-    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-09:20 (RUFU-593):
+    The witness for "no retry was scheduled" used to be a census over EVERY delayed timer in the process.
+    The drain now legitimately arms its own pass deadline and watchdog fuse on each pass, so that census
+    would fail on a timer that has nothing to do with retries. Assert the lane's own retry state instead:
+    `mergeRetryTimer` is the field a scheduled retry writes, and no timer carries the retry backoff delay.
+    Both claims are about retry, which is what this case is about; neither is weakened to pass.
+    */
+    expect((engine as unknown as { mergeRetryTimer: unknown }).mergeRetryTimer).toBeNull();
+    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 5_000);
     const canMergeTask = (engine as unknown as { canMergeTask: (task: MockTask, retries: number) => boolean }).canMergeTask.bind(engine);
     expect(canMergeTask(makeTask({ status: "failed", updatedAt: new Date(0).toISOString() }), 3)).toBe(false);
     vi.useRealTimers();
@@ -551,7 +582,14 @@ describe("ProjectEngine merge error recovery", () => {
       "MergeDeferredPendingPreMergeSteps",
     );
     expect(store.logEntry).not.toHaveBeenCalledWith(TASK_ID, expect.any(String), "MergeNonConflictFailure");
-    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), expect.any(Number));
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-09:20 (RUFU-593): same witness change as the conflict-park case
+    above — the drain arms its own deadline/watchdog timers per pass, so "no delayed timer anywhere" is no
+    longer the claim this test means. Deferred means NO retry: no retry timer field, and no timer carrying
+    the retry backoff delay.
+    */
+    expect((engine as unknown as { mergeRetryTimer: unknown }).mergeRetryTimer).toBeNull();
+    expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 5_000);
     vi.useRealTimers();
   });
 
@@ -1472,7 +1510,7 @@ describe("ProjectEngine merge error recovery", () => {
 
     const engine = createEngine(store);
     const privateEngine = engine as unknown as {
-      mergeRunning: boolean;
+      mergeDrainGuard: { state: { active: boolean } };
       activeMergeTaskId: string | null;
       mergeActive: Set<string>;
       mergeBodyInFlight: Promise<unknown> | null;
@@ -1499,7 +1537,7 @@ describe("ProjectEngine merge error recovery", () => {
       expect(disposeSession).toHaveBeenCalled();
       expect(privateEngine.activeMergeTaskId).toBeNull();
       expect(privateEngine.mergeActive.has("FN-wedged")).toBe(false);
-      expect(privateEngine.mergeRunning).toBe(false);
+      expect(privateEngine.mergeDrainGuard.state.active).toBe(false);
     });
 
     // Orphan body still in flight — next generation must wait.
@@ -1554,7 +1592,7 @@ describe("ProjectEngine merge error recovery", () => {
     });
     const privateEngine = engine as unknown as {
       activeMergeTaskId: string | null;
-      mergeRunning: boolean;
+      mergeDrainGuard: { state: { active: boolean } };
       enqueueMerge: (taskId: string) => void;
     };
 
@@ -1573,7 +1611,7 @@ describe("ProjectEngine merge error recovery", () => {
 
     await vi.waitFor(() => {
       expect(privateEngine.activeMergeTaskId).toBeNull();
-      expect(privateEngine.mergeRunning).toBe(false);
+      expect(privateEngine.mergeDrainGuard.state.active).toBe(false);
     });
 
     releasePr?.();

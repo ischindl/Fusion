@@ -266,6 +266,8 @@ import { createRunAuditor, generateSyntheticRunId } from "./util/run-audit.js";
 import { finalizeProvenAutoMergeTask, notifyUnreachablePostMergeGate, unreachablePostMergeGateReason } from "./merge/auto-merge-finalization.js";
 import { noteFinalizationPass } from "./merge/finalization-refusal-notice.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
+import { createSingleFlightGuard, type GuardHandle } from "./util/single-flight-guard.js";
+import { runGuardedPass } from "./util/pump-deadline.js";
 import { isTransientError } from "./errors/transient-error-detector.js";
 import { classifyTransientMergeError, MAX_AUTO_MERGE_TRANSIENT_RETRIES } from "./errors/transient-merge-error-classifier.js";
 import { TunnelProcessManager } from "./remote-access/tunnel-process-manager.js";
@@ -827,8 +829,16 @@ export class ProjectEngine {
   private readonly coordinatorAdmittedMergeTaskIds = new Set<string>();
   private unregisterMergeAdmissionProvider?: () => void;
   private pausedReviewTaskIds = new Set<string>();
-  private mergeRunning = false;
-  private mergeRunningSince = 0;
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  `mergeRunning` / `mergeRunningSince` were a bare boolean and a clock with no generation, and the merge
+  pump's only automatic release was the 30-minute watchdog. The merge lane already owned the hard half of
+  the problem — `createMergeWriteFence()`, `trackMergeBody()`, `awaitPriorMergeBodySettle()` and
+  `raceMergeWithAbort()` are why an aborted merge cannot keep writing — so the guard is layered on those
+  unchanged rather than replacing them: the marker becomes generation-owned, and the pass deadline pulls
+  the lane's EXISTING lever (`abortActiveMerge()`) instead of inventing a second abort path.
+  */
+  private readonly mergeDrainGuard = createSingleFlightGuard();
   private activeMergeSession: { dispose: () => void } | null = null;
   private activeMergeTaskId: string | null = null;
   /** Wall-clock when `activeMergeTaskId` was claimed; self-healing uses this when agent logs are silent. */
@@ -1055,8 +1065,9 @@ export class ProjectEngine {
   /*
   FNXC:MergeQueue 2026-08-09-22:35:
   Reconcile only after the serialized pump has claimed its generation, never at enqueue entry
-  points. The closed writer set is the current drain holder plus stale self-healing: `mergeRunning`
-  excludes sibling iterations and the abort-signal fence excludes bodies that outlived the bounded
+  points. The closed writer set is the current drain holder plus stale self-healing: `mergeDrainGuard`
+  (RUFU-593; the bare `mergeRunning` boolean before it) excludes sibling iterations and the abort-signal
+  fence excludes bodies that outlived the bounded
   settle latch. A claim alone is not enough. This choke point covers onMerge/requestInterpreterMerge
   and synchronous internalEnqueueMerge callers; pre-enqueue blockers remain self-healing's job.
   */
@@ -1079,6 +1090,17 @@ export class ProjectEngine {
    *  than hardcoding it — the FN-8004 bump broke two suites that had baked in the old `3`. */
   static readonly MAX_AUTO_MERGE_TRANSIENT_RETRIES = MAX_AUTO_MERGE_TRANSIENT_RETRIES;
   private static readonly MERGE_REQUEST_RETRY_EXHAUSTED_AGE_MS = 30 * 60 * 1000;
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  The merge pump's two bounds, kept deliberately apart. The watchdog is the historical fuse and stays at
+  30 minutes with its existing sentence, because a legitimate merge runs many minutes (rebase,
+  verification, land). The pass deadline sits 5 minutes under it: a drain past the deadline has its write
+  authority revoked and the in-flight merge aborted through the lane's own `abortActiveMerge()`, so the
+  deterministic path pre-empts the fuse instead of the fuse being the only release. Folding the two into
+  one number would either abort honest merges early or leave the pump with no deterministic exit at all.
+  */
+  private static readonly MERGE_DRAIN_WATCHDOG_MS = 1_800_000;
+  private static readonly MERGE_DRAIN_PASS_DEADLINE_MS = 1_500_000;
   /** Cap on outer in-review→in-progress bounces caused by deterministic
    *  verification failures during auto-merge. After this many failed merges
    *  for the same task, we stop bouncing it back, mark it failed, and create
@@ -2347,6 +2369,15 @@ export class ProjectEngine {
     this.capacityDeferredMerges.clear();
     this.capacityDeferredMergeTaskIds.clear();
     this.capacityDeferredMergeReasons.clear();
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-10:40 (RUFU-593):
+    The merge drain's claim must not survive the lifecycle boundary either. `reset()` aborts the active
+    handle first — consistent with everything else `stop()` already does to in-flight merges — so a drain
+    wedged on an await the abort cannot reach loses its write authority along with the guard, and the first
+    drain after a restart is not silently dropped by an owner this stop() abandoned. Same repair as the
+    triage poll and the schedule pass: the guard's `reset()` existed and no production path called it.
+    */
+    this.mergeDrainGuard.reset();
     this.stopPlannerOverseerPoll();
 
     /*
@@ -5109,16 +5140,47 @@ export class ProjectEngine {
     }, intervalMs);
   }
 
-  private async drainMergeQueue(): Promise<void> {
-    if (this.mergeRunning) {
-      /* FNXC:PumpWatchdog 2026-08-01-02:00: one hung pass leaves the guard closed forever and every later tick/wake drops SILENTLY (the triage-poll death, 00769fad7c/e51ebff381). Past the threshold, warn with the stuck duration and force the guard open; the hung pass's own finally re-clearing it later is harmless. A legitimate merge runs many minutes (rebase, verification, land), so the threshold is 30min — past it the merge is wedged (stale-merge sweeps own the TASK, this owns the PUMP flag). */
-      const stuckMs = this.mergeRunningSince > 0 ? Date.now() - this.mergeRunningSince : 0;
-      if (stuckMs < 1_800_000) return;
-      runtimeLog.warn(`merge-queue watchdog: previous drain still marked in-flight after ${Math.round(stuckMs / 1000)}s — forcing the guard open so merging resumes`);
-    }
-    this.mergeRunning = true;
-    this.mergeRunningSince = Date.now();
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  The drain now runs as a guarded pass, and its deadline is DETERMINISTIC recovery: at 25 minutes the
+  claim machinery revokes this drain's write authority and the lane's own abort lever is pulled, which
+  makes `raceMergeWithAbort` reject so the drain unwinds through its own `finally` and releases the guard.
+  The 30-minute watchdog sentence below is unchanged and stays reachable as the fuse for a drain wedged on
+  an await the abort cannot reach — it is no longer the only way out.
 
+  FNXC:PumpWatchdog 2026-08-01-02:00: one hung pass leaves the guard closed forever and every later
+  tick/wake drops SILENTLY (the triage-poll death, 00769fad7c/e51ebff381). A legitimate merge runs many
+  minutes (rebase, verification, land), so the threshold is 30min — past it the merge is wedged (stale-merge
+  sweeps own the TASK, this owns the PUMP flag).
+  */
+  private async drainMergeQueue(): Promise<void> {
+    await runGuardedPass<void>({
+      guard: this.mergeDrainGuard,
+      ownerLabel: "merge-drain",
+      deadlineMs: ProjectEngine.MERGE_DRAIN_PASS_DEADLINE_MS,
+      watchdogMs: ProjectEngine.MERGE_DRAIN_WATCHDOG_MS,
+      onFuse: ({ stuckMs }) => runtimeLog.warn(`merge-queue watchdog: previous drain still marked in-flight after ${Math.round(stuckMs / 1000)}s — forcing the guard open so merging resumes`),
+      /*
+      The merge lane's deterministic release, reused exactly as it already behaves: abort + dispose +
+      clear identity, which is the shape self-healing's reclaim path documents at `abortActiveMerge`.
+      No new abort mechanism is introduced here, and no guard state is touched — releasing the guard is
+      this drain's own exit, and only this drain.
+      */
+      onDeadline: () => {
+        const wedgedTaskId = this.activeMergeTaskId;
+        if (!wedgedTaskId) return;
+        runtimeLog.warn(
+          `merge-queue pass deadline: aborting the in-flight merge of ${wedgedTaskId} so the drain can settle and the next pass can own the lane`,
+        );
+        this.abortActiveMerge(wedgedTaskId, "merge-drain-pass-deadline");
+      },
+      warn: (message) => runtimeLog.warn(message),
+      body: (handle) => this.runMergeDrainPass(handle),
+    });
+  }
+
+  /** One merge-queue drain. `handle` carries this drain's write authority and cancellation signal. */
+  private async runMergeDrainPass(handle: GuardHandle): Promise<void> {
     try {
       this.reconcileStaleMergeActive();
       const store = this.runtime.getTaskStore();
@@ -5136,6 +5198,18 @@ export class ProjectEngine {
       const cwd = store.getRootDir?.() ?? this.config.workingDirectory;
 
       while (this.mergeQueue.length > 0 && !this.shuttingDown) {
+        /*
+        FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+        The queue-item boundary is where a cancelled drain EXITS, never where it enters another land. A
+        drain whose deadline revoked its authority has already aborted the merge it was holding; starting
+        the next task's merge from it would put two drains' work on the board at once, which is the failure
+        Design lock A exists to prevent. This is also the checkpoint that makes the deadline honest on a
+        drain parked between two merges rather than inside one.
+        */
+        if (handle.isCancelled()) {
+          runtimeLog.warn("merge drain stopping at a queue-item boundary: its pass deadline revoked this drain's authority");
+          break;
+        }
         const shadowCandidateTaskId = await this.getShadowMergeRequestCandidateId();
         const taskId = await this.pickNextMergeTaskId(store);
         if (!taskId) break;
@@ -7352,7 +7426,8 @@ export class ProjectEngine {
         }
       }
     } finally {
-      this.mergeRunning = false;
+      // RUFU-593: the guard is released by `runGuardedPass`'s own exit, generation-checked. The drain
+      // body keeps its `finally` for the lane state it owns and nothing else.
     }
   }
 

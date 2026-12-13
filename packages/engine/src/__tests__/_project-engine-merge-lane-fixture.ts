@@ -1,3 +1,5 @@
+import { createSingleFlightGuard, type SingleFlightGuard } from "../util/single-flight-guard.js";
+
 type MergeLaneState = {
   mergeQueue: string[];
   mergeActive: Set<string>;
@@ -9,8 +11,12 @@ type MergeLaneState = {
   coordinatorAdmittedMergeTaskIds: Set<string>;
   pausedReviewTaskIds: Set<string>;
   mergeSweepHoldReasons: Map<string, string>;
-  mergeRunning: boolean;
-  mergeRunningSince: number;
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): the merge pump's in-flight marker is a generation-
+  owned guard, not the old `mergeRunning`/`mergeRunningSince` pair. A prototype-only fake must seed it, or
+  the drain cannot claim at all and every merge-lane case here silently runs no pass.
+  */
+  mergeDrainGuard: SingleFlightGuard;
   activeMergeSession: { dispose(): void } | null;
   activeMergeTaskId: string | null;
   activeMergeStartedAtMs: number | null;
@@ -51,8 +57,7 @@ export function seedMergeLaneState<T extends object>(
     /* FNXC:MergeAuthority 2026-08-23-21:40: the merge-sweep hold-reason log de-duplicator. Empty is
        the production-equivalent default — a fresh engine has held nothing yet. */
     mergeSweepHoldReasons: new Map(),
-    mergeRunning: false,
-    mergeRunningSince: 0,
+    mergeDrainGuard: createSingleFlightGuard(),
     activeMergeSession: null,
     activeMergeTaskId: null,
     activeMergeStartedAtMs: null,

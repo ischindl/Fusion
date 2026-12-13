@@ -4594,6 +4594,23 @@ export class InProcessRuntime
     notePlanningContinuationDrainProgress(this.workflowContinuationDrainProgressAt);
   }
 
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  This pump is deliberately NOT migrated onto the shared `SingleFlightGuard`/`runGuardedPass` pair, and it
+  is not an exception that was missed. It already had, and still has, the three properties the other four
+  pumps were given in this change — a generation-owned release (the `finally` clears the marker only when
+  `workflowContinuationDrainGeneration` still matches the pass that claimed it), a fuse measured against
+  PROGRESS STALeness rather than elapsed-since-claim, and a named phase in its watchdog sentence. It is the
+  implementation the shared guard was written to match, which is why `pump-deadline.ts` cites it.
+
+  The one property it does not have is Design lock A: a force-open here supersedes ownership without
+  revoking the old pass's write authority, and its `defer`/`dispatch`/`cancel-orphan` adapters would each
+  need their own fence token to close that. That is a behaviour change to a pump whose release invariant,
+  deferral causes, and FN-519 phase-sequence tolerance are all pinned by tests, so it is left as named
+  follow-up work rather than folded into this change — see the RUFU-593 subsection of
+  `docs/architecture.md`.
+  */
+
   private async drainWorkflowContinuations(): Promise<void> {
     if (this.status !== "active") return;
     if (this.workflowContinuationDrainActive) {

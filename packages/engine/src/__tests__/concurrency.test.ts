@@ -31,6 +31,17 @@ import {
   takePreHeldExecutorSlot,
 } from "../concurrency/concurrency.js";
 
+/*
+FNXC:PumpGuardOwnership 2026-12-02-10:05 (RUFU-593):
+Test seam for the bounded admission wait, mirroring `mergeBodySettleTimeoutMs`. Lowering the bound AFTER
+a wedged read has started is what makes the waiter's deadline the one that expires — while the field is
+steady, the wedged body's own read bound was armed earlier and always fires first, so the waiter-side
+eviction branch Design lock B governs would otherwise be unreachable from a test.
+*/
+function withAdmissionDrainWait(coordinator: ProjectAdmissionCoordinator, ms: number): void {
+  (coordinator as unknown as { admissionDrainWaitTimeoutMs: number }).admissionDrainWaitTimeoutMs = ms;
+}
+
 describe("ScopedAgentSemaphore", () => {
   it("returns only this scope's residual slots without clobbering other scopes", async () => {
     const shared = new AgentSemaphore(3);
@@ -1265,6 +1276,71 @@ describe("ProjectAdmissionCoordinator", () => {
     expect(freshClaim).toHaveBeenCalledOnce();
   });
 
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-10:05 (RUFU-593):
+  Bound-firing companion for the serialization case above, which proves the WAIT ends when the prior
+  drain finishes. This one proves what happens when it never does — the production shape of the 113
+  force-opens, where a provider/claim read parked on an exhausted pool held every other lane's next
+  pass behind it forever. The bound must release the waiter WITHOUT letting it overtake the
+  per-project serialization it was waiting behind: the caller's own claim is still never evaluated,
+  and the abandoned body is still incapable of reserving.
+  */
+  it("releases a waiting compat claim at the bound when the prior drain never finishes, and never past the serialization", async () => {
+    const coordinator = new ProjectAdmissionCoordinator();
+    const projectId = "project-wedge-compat";
+    let drainStarted!: () => void;
+    const drainDidStart = new Promise<void>((resolve) => { drainStarted = resolve; });
+
+    // The prior drain's capacity read never settles. Its own read bound is the production 30 s, so the
+    // lowered bound below is the WAITER's — the interleaving Design lock B decides.
+    const wedged = coordinator.reserveIfAvailable({
+      projectId,
+      taskId: "FN-BLOCKER",
+      consumesWorktree: false,
+      maxConcurrent: 1,
+      claimed: async () => {
+        drainStarted();
+        return new Promise<number>(() => {});
+      },
+    });
+    await drainDidStart;
+    expect(coordinator.inspectDrainForTests(projectId)).toMatchObject({ phase: "read", abandoned: false });
+
+    withAdmissionDrainWait(coordinator, 2);
+    const freshClaim = vi.fn(() => 1);
+    const waiting = await coordinator.reserveIfAvailable({
+      projectId,
+      taskId: "FN-WAITING",
+      consumesWorktree: false,
+      maxConcurrent: 1,
+      claimed: freshClaim,
+    });
+
+    // Released — but released as a refusal, with its own claim never read.
+    expect(waiting).toBe(false);
+    expect(freshClaim).not.toHaveBeenCalled();
+    // The read-phase wedge is evicted, so the project is not serialized behind a body that can never finish.
+    expect(coordinator.inspectDrainForTests(projectId)).toBeUndefined();
+    expect(coordinator.inspectProjectStateForTests(projectId).reservedCount).toBe(0);
+
+    // The queue actually moves: the next call runs its own drain and answers honestly.
+    await expect(coordinator.reserveIfAvailable({
+      projectId,
+      taskId: "FN-NEXT",
+      consumesWorktree: false,
+      maxConcurrent: 1,
+      claimed: () => 0,
+    })).resolves.toBe(true);
+    expect(coordinator.inspectProjectStateForTests(projectId).reservedCount).toBe(1);
+    coordinator.releaseReservation("FN-NEXT");
+    // And the evicted body is disarmed: it can never take the reservation it was computing toward.
+    expect(await Promise.race([
+      wedged.then(() => "settled"),
+      Promise.resolve("held"),
+    ])).toBe("held");
+    expect(coordinator.inspectProjectStateForTests(projectId).reservedCount).toBe(0);
+  });
+
   it("admits the oldest same-project candidate atomically and partitions projects", async () => {
     const coordinator = new ProjectAdmissionCoordinator();
     const started: string[] = [];
@@ -1502,6 +1578,65 @@ describe("ProjectAdmissionCoordinator", () => {
     expect(await second).toBeUndefined();
     coordinator.releaseReservation("FN-2");
     semaphore.release();
+  });
+
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-10:05 (RUFU-593):
+  Bound-firing companion for the case above, which unblocks by RELEASING the blocked `start()`. This one
+  never releases it — the wedged-handoff shape Design lock B refuses to evict. The waiter is still
+  released at the bound (that is what lets its pump reach its own finally and drop its in-flight
+  marker), but the possibly-accepted handoff, its host slot and its reservation all stay exactly where
+  they are, and the waiting call admits nothing.
+  */
+  it("releases a waiter behind a never-returning start() without evicting the handoff or double-admitting", async () => {
+    const coordinator = new ProjectAdmissionCoordinator();
+    const projectId = "project-wedge-start-bound";
+    const semaphore = new AgentSemaphore(1);
+    const started: string[] = [];
+    let releaseStart!: () => void;
+    const startBlocked = new Promise<void>((resolve) => { releaseStart = resolve; });
+
+    const first = coordinator.admitNext({
+      projectId,
+      maxConcurrent: 1,
+      claimed: () => 0,
+      semaphore,
+      refresh: async () => [{
+        taskId: "FN-2", projectId, lane: "execute" as const, consumesWorktree: true, createdAt: "2026-01-01T00:00:00.000Z",
+        start: async () => { started.push("FN-2"); await startBlocked; },
+      }],
+    });
+    await vi.waitFor(() => expect(started).toEqual(["FN-2"]));
+    const wedged = coordinator.inspectDrainForTests(projectId);
+    expect(wedged).toMatchObject({ phase: "start", abandoned: false });
+
+    withAdmissionDrainWait(coordinator, 2);
+    const second = await coordinator.admitNext({
+      projectId,
+      maxConcurrent: 1,
+      claimed: () => started.length,
+      semaphore,
+      refresh: async () => [{
+        taskId: "FN-3", projectId, lane: "execute" as const, consumesWorktree: true, createdAt: "2026-01-02T00:00:00.000Z",
+        start: async () => { started.push("FN-3"); },
+      }],
+    });
+
+    expect(second).toBeUndefined();
+    // No double admission, no phantom release of the slot the wedged handoff is holding.
+    expect(started).toEqual(["FN-2"]);
+    expect(semaphore.activeCount).toBe(1);
+    const stillOwning = coordinator.inspectDrainForTests(projectId);
+    expect(stillOwning).toMatchObject({ phase: "start", abandoned: false });
+    expect(stillOwning?.generation).toBe(wedged?.generation);
+    expect(coordinator.inspectProjectStateForTests(projectId).reservedCount).toBe(1);
+
+    // The handoff is still live: releasing it completes normally and owns its reservation throughout.
+    releaseStart();
+    expect(await first).toBe("FN-2");
+    coordinator.releaseReservation("FN-2");
+    semaphore.release();
+    expect(coordinator.inspectProjectStateForTests(projectId).reservedCount).toBe(0);
   });
 
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 — every lane still refreshes, but the winner is

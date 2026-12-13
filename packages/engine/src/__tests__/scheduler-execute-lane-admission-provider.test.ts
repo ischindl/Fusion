@@ -458,8 +458,19 @@ describe("RUFU-879: an execute handoff taken through refresh has one owner and o
 
   it("publishes no second opinion while a pass is in flight", async () => {
     const scheduler = await runPass({ tasks: readyBoard(), settings: handoffSettings });
-    // Stand in for the window `schedule()` holds open while it is admitting candidates.
-    (scheduler as unknown as { scheduling: boolean }).scheduling = true;
+    /*
+      Stand in for the window `schedule()` holds open while it is admitting candidates. RUFU-593 replaced
+      the bare `scheduling` boolean with the owner-checked `passGuard`, so the stand-in claims the guard
+      instead of poking a field that no longer exists.
+    */
+    const passGuard = (scheduler as unknown as {
+      passGuard: {
+        claim(ownerLabel: string): { generation: number } | undefined;
+        release(handle: { generation: number }): boolean;
+      };
+    }).passGuard;
+    const inFlightHandle = passGuard.claim("test-in-flight");
+    expect(inFlightHandle).toBeDefined();
     try {
       /*
         Mid-pass, `reserveSlot` is asking the coordinator this very candidate's question right now. A
@@ -468,7 +479,7 @@ describe("RUFU-879: an execute handoff taken through refresh has one owner and o
       */
       expect(await refreshExecuteView()).toEqual([]);
     } finally {
-      (scheduler as unknown as { scheduling: boolean }).scheduling = false;
+      if (inFlightHandle) passGuard.release(inFlightHandle);
     }
     // And the view comes back the moment the pass is over: the guard withholds, it does not disable.
     expect((await refreshExecuteView()).map((candidate) => candidate.taskId)).toContain("FN-VIEW-YOUNG");

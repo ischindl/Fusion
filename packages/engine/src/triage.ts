@@ -298,6 +298,8 @@ policy is applied at the coordinator seam and never inside FN-509's `compareTask
 */
 import { resolvePlanningRecencyPolicy } from "./concurrency/planning-recency-partition.js";
 import { openCapacityAdmissionPass } from "./concurrency/capacity-admission-snapshot.js";
+import { createSingleFlightGuard, GuardSupersededError, type GuardHandle } from "./util/single-flight-guard.js";
+import { runGuardedPass } from "./util/pump-deadline.js";
 /* FNXC:TaskFollowUp 2026-09-17-16:10: FN-513 — the bounded source-task context a follow-up's planning session receives. */
 import {
   formatFollowUpContextUnavailableSection,
@@ -1047,9 +1049,25 @@ export function formatTriageTaskShowText(
 
 export class TriageProcessor {
   private running = false;
-  private polling = false;
-  /** FNXC:TriagePollWatchdog 2026-08-01-01:25: wall-clock start of the in-flight poll, for the hung-poll watchdog below. */
-  private pollingSince = 0;
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  `polling` / `pollingSince` were a bare boolean and a clock with no generation, so any caller could
+  clear a pass it did not author, and the only automatic release was the watchdog firing past
+  POLL_WATCHDOG_MS — 113 force-opens in one production day, which is the fuse working, not the defect.
+  The marker is now a SingleFlightGuard: a pass carries the generation it claimed, `release()` is
+  ignored by any handle other than the live one, and a pass older than its DEADLINE is force-opened
+  DETERMINISTICALLY — the claimer revokes the wedged pass's write authority and proceeds — while the
+  watchdog sentence stays as the fuse for a pass that is old but still marking progress.
+
+  The two reads the class used to make of `this.polling` became `pollInFlight`; nothing outside the
+  owning pass can now put the marker up or take it down.
+  */
+  private readonly pollGuard = createSingleFlightGuard();
+
+  /** Whether a poll pass currently owns the guard — the read-only half of the old `polling` flag. */
+  private get pollInFlight(): boolean {
+    return this.pollGuard.state.active;
+  }
   private pollInterval: ReturnType<typeof setInterval> | null = null;
   /** The interval (ms) of the currently active `setInterval` timer. */
   private activePollMs: number | null = null;
@@ -1350,7 +1368,7 @@ export class TriageProcessor {
         // poll() supplies its own fresh candidates to the same admission pass;
         // do not duplicate them through this durable provider or a provider
         // handoff can bypass the poll's bounded refinement scheduling.
-        if (!this.running || this.polling || settings.globalPause || settings.enginePaused) return [];
+        if (!this.running || this.pollInFlight || settings.globalPause || settings.enginePaused) return [];
         const now = Date.now();
         // FNXC:ConcurrencyAdmission 2026-08-07-10:30:
         // FN-8453/#2359 requires coordinator refresh to use the identical
@@ -1399,7 +1417,7 @@ export class TriageProcessor {
      * the next poll interval (up to 15 s). Only reacts to true→false
      * transitions — no-ops on false→false and true→true.
      *
-     * The re-entrance guard (`this.polling`) inside `poll()` safely drops
+     * The re-entrance guard (`pollGuard`, read as `pollInFlight`) inside `poll()` safely drops
      * the call if a poll-based pass is already in flight.
      */
     store.on("settings:updated", ({ settings, previous }) => {
@@ -1790,6 +1808,16 @@ export class TriageProcessor {
     this.running = false;
     this.unregisterAdmissionProvider?.();
     this.unregisterAdmissionProvider = null;
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-10:40 (RUFU-593):
+    `reset()` was dead code for every real pump until this line. A poll that never settled — the wedge this
+    task exists to remove — holds `polling` through a stop()/start() cycle: stop() cleared its timer and
+    aborted its sessions but never dropped the claim, so the first pass after a restart found an owner,
+    dropped silently, and planning admission stayed dark with the guard reading active forever. That is the
+    same damage class as the production incident, reached by the restart instead of by a wedge. `reset()`
+    aborts the abandoned handle first, so a resurrected body that finally wakes up still cannot write.
+    */
+    this.pollGuard.reset();
     if (this.pollInterval) {
       clearInterval(this.pollInterval);
       this.pollInterval = null;
@@ -3229,7 +3257,7 @@ export class TriageProcessor {
   requestImmediatePoll(): boolean {
     if (!this.running) return false;
     // A poll is mid-flight: it may already have read the task list, so remember to re-poll after.
-    if (this.polling) {
+    if (this.pollInFlight) {
       this.nudgeDuringPoll = true;
       return true;
     }
@@ -3320,8 +3348,22 @@ export class TriageProcessor {
     }
   }
 
-  /** FNXC:TriagePollWatchdog 2026-08-01-01:25: a poll marked in-flight past this long is treated as hung. */
+  /**
+   * FNXC:TriagePollWatchdog 2026-08-01-01:25: a poll whose progress has been frozen past this long is
+   * treated as hung and the guard is forced open loudly. Kept as the FUSE, not the mechanism: the
+   * deterministic release below pre-empts it whenever a pass stops marking progress at its own deadline.
+   */
   private static readonly POLL_WATCHDOG_MS = 120_000;
+
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  The pass deadline is the deterministic release: at this age the CLAIMER revokes the wedged pass's
+  write authority and proceeds, instead of waiting to burn the watchdog. It sits deliberately between
+  the two bounds that already exist: above the coordinator's 30 s bounded admission wait (a poll whose
+  legs all time out honestly is still allowed to finish), and below POLL_WATCHDOG_MS so the fence fires
+  before the fuse. A pass still marking progress is never revoked for being slow — see SingleFlightGuard.
+  */
+  private static readonly POLL_PASS_DEADLINE_MS = 75_000;
 
   /**
    * FNXC:DuplicateIntake 2026-07-26-10:40:
@@ -3331,35 +3373,72 @@ export class TriageProcessor {
    */
   private static readonly SESSION_TEXT_TAIL_CHARS = 4000;
 
+  /*
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
+  The re-entrance decision is now `runGuardedPass`'s, and it has three dispositions where the old guard
+  had two. A pass with a live owner that is still making progress drops, exactly as before, because a
+  poll genuinely in flight is normal for seconds. A pass whose PROGRESS has been frozen past
+  POLL_WATCHDOG_MS logs the historical watchdog sentence and supersedes it — the fuse. And a pass older
+  than its deadline is force-opened DETERMINISTICALLY with its write authority revoked, which is the
+  recovery that previously did not exist: the wedged promise may still never settle, and that is now
+  allowed.
+
+  FNXC:TriagePollWatchdog 2026-08-01-01:25 (live incident — planning admission silently dead):
+  The re-entrance guard made ONE hung poll a PERMANENT silent triage death: `polling` stayed true
+  forever, every 15s tick and every task:created wake dropped here without a log line, and new tasks sat
+  "Queued to plan" until an unrelated sweep rescued them (observed twice on the live board: 5m50s and
+  ~10m admission delays with capacity wide open, both ending in a batch admission the moment something
+  else poked the store). Recovering loudly is kept; what changed is that loud recovery is no longer the
+  ONLY recovery.
+  */
   private async poll(): Promise<void> {
     if (!this.running) return;
-    if (this.polling) {
+    let passRan = false;
+    try {
+      await runGuardedPass<void>({
+        guard: this.pollGuard,
+        ownerLabel: "triage-poll",
+        deadlineMs: TriageProcessor.POLL_PASS_DEADLINE_MS,
+        watchdogMs: TriageProcessor.POLL_WATCHDOG_MS,
+        onFuse: ({ stuckMs }) => planLog.warn(
+          `triage poll watchdog: previous poll still marked in-flight after ${Math.round(stuckMs / 1000)}s — forcing the guard open so planning admission resumes`,
+        ),
+        warn: (message) => planLog.warn(message),
+        body: (handle) => {
+          passRan = true;
+          return this.runPollPass(handle);
+        },
+      });
+    } finally {
       /*
-      FNXC:TriagePollWatchdog 2026-08-01-01:25 (live incident — planning admission silently dead):
-      The re-entrance guard makes ONE hung poll a PERMANENT silent triage death: `this.polling`
-      stays true forever, every 15s tick and every task:created wake drops here without a log
-      line, and new tasks sit "Queued to plan" until an unrelated sweep rescues them (observed
-      twice on the live board: 5m50s and ~10m admission delays with capacity wide open, both
-      ending in a batch admission the moment something else poked the store). A dropped poll is
-      normal for seconds — a poll is genuinely in flight — but minutes means the in-flight poll
-      hung (store call, provider probe). Recover loudly instead of dying silently: past the
-      watchdog threshold, log at WARN with the stuck duration and force the guard open so this
-      tick's poll proceeds. The hung promise, if it ever resolves, resets `polling` in its own
-      finally — hitting the guard already open is harmless (it just sets it true again).
+      FNXC:CodingIdeasWorkflow 2026-07-25-11:20:
+      Replay a nudge that arrived mid-poll. Without this, a move that lands microseconds after the
+      poll's listTasks() snapshot is swallowed by the re-entry guard and the operator waits a full
+      interval anyway — exactly the symptom the wake exists to remove. Re-entry is bounded: the flag is
+      cleared when the replay poll starts, so a nudge storm during a slow poll produces at most one extra
+      poll.
+
+      RUFU-593 moved this out of the pass body's `finally` to AFTER the guard is released: replaying inside
+      the body meant the replay's own claim saw this same pass still holding the guard, and the wake the
+      replay exists to deliver was dropped. It stays a `finally`, and `passRan` is set by the body factory
+      rather than read off the outcome, because `runGuardedPass` re-throws a failing poll: a poll that threw
+      must still deliver a pending wake, as the pre-refactor `finally` did.
       */
-      const stuckMs = this.pollingSince > 0 ? Date.now() - this.pollingSince : 0;
-      if (stuckMs < TriageProcessor.POLL_WATCHDOG_MS) return;
-      planLog.warn(
-        `triage poll watchdog: previous poll still marked in-flight after ${Math.round(stuckMs / 1000)}s — forcing the guard open so planning admission resumes`,
-      );
+      if (passRan && this.nudgeDuringPoll && this.running) {
+        this.nudgeDuringPoll = false;
+        this.requestImmediatePoll();
+      }
     }
-    this.polling = true;
-    this.pollingSince = Date.now();
+  }
+
+  /** One triage discovery/dispatch pass. `handle` carries this pass's write authority. */
+  private async runPollPass(handle: GuardHandle): Promise<void> {
     this.nudgeDuringPoll = false;
 
     try {
       const settings = await this.store.getSettings();
       this.refreshPollInterval(settings.pollIntervalMs);
+      this.pollGuard.markProgress(handle, "settings");
 
       // Global pause (hard stop): halt all triage activity
       if (settings.globalPause) {
@@ -3395,9 +3474,11 @@ export class TriageProcessor {
       // Fetch all tasks (not just triage) to count active agents across columns.
       /* FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): the engine's hottest board read, and the
          audit above names every field its five consumers touch — `log` is not among them. */
+      this.pollGuard.markProgress(handle, "board-read");
       const allTasks = await this.store.listTasks({ slim: true, includeArchived: false, derive: false, excludeLog: true });
       const now = Date.now();
 
+      this.pollGuard.markProgress(handle, "stale-planning-sweep");
       await this.sweepStalePlanningStatuses(allTasks, now);
 
       if (this.options.semaphore) {
@@ -3417,6 +3498,7 @@ export class TriageProcessor {
         this.idleSemaphoreLeakCandidateSince = result.candidateSinceMs;
       }
 
+      this.pollGuard.markProgress(handle, "discovery");
       const triageTasks = await this.discoverReadyPlanningTasks(allTasks, now);
 
       /*
@@ -3640,9 +3722,10 @@ export class TriageProcessor {
             ageMs: planningAdmissionAgeMs(task),
           });
           if (!episode) return;
-          await this.store.updateTask(task.id, {
+          // RUFU-593 Design lock A: a revoked pass may not name itself on cards it can no longer describe.
+          await handle.fence.performWrite("audit", () => this.store.updateTask(task.id, {
             sourceMetadataPatch: { [PLAN_ADMISSION_STALL_METADATA_KEY]: episode },
-          });
+          }));
         })).catch((episodeErr: unknown) => {
           planLog.warn(`Failed to record planning-admission stall episode: ${episodeErr instanceof Error ? episodeErr.message : String(episodeErr)}`);
         });
@@ -3797,7 +3880,15 @@ export class TriageProcessor {
               joined here too (`logEntry` returns `Promise<Task>`, which `allSettled` can wait for), so an
               unproven fallback write cannot commit the marker either.
               */
-              const mirrorCapacityReason = (taskId: string): Promise<unknown> => {
+              /*
+              FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593 Design lock A):
+              These History mirrors are writes to cards this pass named, so a pass whose authority was
+              revoked mid-flight must not add them: its own episode write was refused, and a mirror naming an
+              episode that never landed is the false "reported" state RUFU-365 measured (45 central rows, zero
+              mirrored lines). The fence skips the write and counts it; `allSettled` below still sees a settled
+              promise, and the marker stays unassigned because the refused rows are not proofs.
+              */
+              const mirrorCapacityReason = (taskId: string): Promise<unknown> => handle.fence.performWrite<unknown>("audit", () => {
                 const logOnce = (this.store as Partial<TaskStore>).logEntryOnce;
                 if (typeof logOnce === "function") {
                   return logOnce.call(this.store, taskId, {
@@ -3807,7 +3898,7 @@ export class TriageProcessor {
                   });
                 }
                 return this.store.logEntry(taskId, capacityReason);
-              };
+              });
               /*
               `allSettled`, not `all`: one card's refused write must not cancel its siblings' mirrors, and
               the marker belongs to the whole named set — so it waits for every one of them to be proven.
@@ -3896,6 +3987,7 @@ export class TriageProcessor {
             .runningAgentTaskIds(fresh, capacityEmptinessProof)).agentTaskIds;
           return { count: ids.length + pending, ids: [...new Set([...ids, ...this.processing])] };
         })();
+        this.pollGuard.markProgress(handle, "admission");
         await projectAdmissionCoordinator.admitNext({
           // rootDir is the stable per-project identity held by this processor.
           projectId: this.rootDir,
@@ -3927,8 +4019,20 @@ export class TriageProcessor {
               // FNXC:ConcurrencyAdmission 2026-08-05-10:00: the planner must
               // own the coordinator's real host reservation before it starts;
               // deferring to semaphore.run would reintroduce lane overtaking.
-              reserve: () => registerPreHeldExecutorSlot(task.id, this.options.semaphore !== undefined),
+              /*
+              FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593 Design lock A):
+              This is the triage pump's real mutation seam: `reserve` takes a WIP slot and `start` writes
+              `status: "planning"` and launches a planner session. A poll whose deadline revoked its authority
+              must not do either — its successor is the only pass entitled to admit, and admitting from the
+              abandoned poll would register capacity against a pass that no longer exists to release it. The
+              throw lands inside the coordinator's own try, which unwinds the reservation it already made.
+              */
+              reserve: () => {
+                handle.fence.assertSideEffectsOwned("reservation");
+                return registerPreHeldExecutorSlot(task.id, this.options.semaphore !== undefined);
+              },
               start: async () => {
+                handle.fence.assertSideEffectsOwned("dispatch");
                 admittedThisPoll.add(task.id);
                 this.coordinatorAdmittedTaskIds.add(task.id);
                 this.startAdmittedPlanning(task);
@@ -3937,21 +4041,11 @@ export class TriageProcessor {
         });
       }
     } catch (err) {
-      planLog.error("Poll error:", err);
-    } finally {
-      this.polling = false;
-      /*
-      FNXC:CodingIdeasWorkflow 2026-07-25-11:20:
-      Replay a nudge that arrived mid-poll. Without this, a move that lands microseconds after the
-      poll's listTasks() snapshot is swallowed by the `if (this.polling) return` re-entry guard and
-      the operator waits a full interval anyway — exactly the symptom the wake exists to remove.
-      Re-entry is bounded: the flag is cleared when the replay poll starts, so a nudge storm during
-      a slow poll produces at most one extra poll.
-      */
-      if (this.nudgeDuringPoll && this.running) {
-        this.nudgeDuringPoll = false;
-        this.requestImmediatePoll();
+      if (err instanceof GuardSupersededError) {
+        planLog.warn("triage poll abandoned: its pass deadline had already revoked its write authority");
+        return;
       }
+      planLog.error("Poll error:", err);
     }
   }
 

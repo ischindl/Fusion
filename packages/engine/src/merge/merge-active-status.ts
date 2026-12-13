@@ -52,7 +52,8 @@ export function isMergeActiveStatus(status: string | null | undefined): boolean 
  * Issue #3395 needs an aborted attempt and the serialized pump to clear a stamp without waiting
  * for the age-based stale heuristic: retry/orphan log writes can refresh `updatedAt`, so age can
  * never certify the stamp left by the attempt being recovered. Soundness instead comes from each
- * caller's closed writer set: `drainMergeQueue` serializes holders with `mergeRunning`, while an
+ * caller's closed writer set: `drainMergeQueue` serializes holders with `mergeDrainGuard` (a generation-
+ * owned claim since RUFU-593; it was the bare `mergeRunning` boolean before that), while an
  * aborted body is fenced from status writes by its own abort signal. A compare-on-write cannot
  * distinguish stale `merging` from a newly-written `merging`, and a single-flight claim alone is
  * insufficient because the bounded settle latch can release while an aborted body still runs.

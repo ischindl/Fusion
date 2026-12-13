@@ -29,6 +29,7 @@ import { describe, expect, it, vi } from "vitest";
 import { getTaskMergeBlocker, type Settings, type Task, type TaskStore, type WorkflowIr } from "@fusion/core";
 
 import { ProjectEngine } from "../project-engine.js";
+import { createSingleFlightGuard } from "../util/single-flight-guard.js";
 
 /** A board whose merge lane is `signoff`, sharing no lifecycle id with the default lineage. */
 const RENAMED_IR = {
@@ -262,8 +263,9 @@ describe("the other merge-lane surfaces on a renamed board", () => {
       config: { workingDirectory: "/unused" },
       mergeQueue,
       coordinatorAdmittedMergeTaskIds: new Set<string>(),
-      mergeRunning: false,
-      mergeRunningSince: 0,
+      // RUFU-593: the drain's in-flight marker is a generation-owned guard, so a synthetic `this` seeds
+      // the guard instead of the old `mergeRunning`/`mergeRunningSince` pair.
+      mergeDrainGuard: createSingleFlightGuard(),
       mergeAbortController: null,
       shuttingDown: false,
       reconcileStaleMergeActive: vi.fn(),
@@ -277,6 +279,17 @@ describe("the other merge-lane surfaces on a renamed board", () => {
       schedulePrMergeRetry: vi.fn(),
       clearActiveMergeClaim: vi.fn(),
       clearMergeActive: vi.fn(),
+      /*
+      FNXC:PumpGuardOwnership 2026-12-02-09:30 (RUFU-593): the drain is now a guarded wrapper around
+      `runMergeDrainPass`, so this synthetic lane binds the REAL drain body from the prototype and keeps every
+      stub underneath it. Binding it is what keeps this case asserting the real dequeue path reaching the real
+      blocker with the resolved lane, instead of asserting against a hand-rolled copy of the pump.
+      */
+      runMergeDrainPass: (ProjectEngine.prototype as unknown as {
+        runMergeDrainPass: (this: unknown, handle: { isCancelled(): boolean }) => Promise<void>;
+      }).runMergeDrainPass,
+      markMergeActive: vi.fn(),
+      emitMergeRequestShadowDequeueParity: vi.fn(),
     };
 
     await (ProjectEngine.prototype as unknown as {

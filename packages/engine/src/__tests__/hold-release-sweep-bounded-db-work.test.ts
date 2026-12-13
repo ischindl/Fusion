@@ -10,6 +10,7 @@ import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
 import { resetHoldReleaseInstrumentation, runHoldReleaseSweep } from "../execution/hold-release.js";
 import { schedulerLog } from "../logger.js";
 import { Scheduler } from "../scheduler.js";
+import { createSingleFlightGuard } from "../util/single-flight-guard.js";
 
 const ir = {
   version: "v2",
@@ -143,8 +144,21 @@ describe("hold-release bounded database work", () => {
     const store = storeWith([held]);
     const scheduler = new Scheduler(store);
 
-    await (scheduler as unknown as { runHoldReleaseSweepPass(tasks: Task[], settings: Record<string, unknown>): Promise<void> })
-      .runHoldReleaseSweepPass([held], {});
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): the sweep now requires the pass authority it runs
+    under, so an unfenced call site is a compile error rather than a runtime surprise. This harness stands
+    in for the schedule pass by claiming a real guard and handing over its fence.
+    */
+    const guard = createSingleFlightGuard();
+    const handle = guard.claim("test-schedule-pass");
+    await (scheduler as unknown as {
+      runHoldReleaseSweepPass(
+        tasks: Task[],
+        settings: Record<string, unknown>,
+        authority: { fence: typeof handle.fence; markProgress: (phase: never) => void },
+      ): Promise<void>;
+    })
+      .runHoldReleaseSweepPass([held], {}, { fence: handle.fence, markProgress: () => {} });
 
     expect(store.getTaskWorkflowSelectionsAsync).toHaveBeenCalledOnce();
     expect(store.getTaskWorkflowSelectionAsync).not.toHaveBeenCalled();

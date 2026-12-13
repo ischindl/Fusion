@@ -8280,7 +8280,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   FNXC:MergeQueue 2026-07-15-09:50:
   Reclaim the in-process single-flight merge owner when it is wedged with no merger agent progress. Covers:
   - status="reviewing" (AI merge review pass) that recoverStaleMergingStatus skipped because getActiveMergeTaskId still pointed at the owner
-  - status already cleared/null while activeMergeTaskId + mergeRunning still hold the pump (board shows no merging badge, nothing starts)
+  - status already cleared/null while activeMergeTaskId + the mergeDrainGuard claim still hold the pump (board shows no merging badge, nothing starts)
   - overseer logEntry noise keeping updatedAt fresh so status-age gates never fire
   Uses merger agent-log silence (preferred) or active-merge claim wall clock — never updatedAt alone.
   */

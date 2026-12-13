@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CONTINUATION_DRAIN_STALL_MS, InProcessRuntime } from "../runtimes/in-process-runtime.js";
 import { Scheduler } from "../scheduler.js";
+import { createSingleFlightGuard } from "../util/single-flight-guard.js";
 
 const runtimeLog = vi.hoisted(() => ({ log: vi.fn(), debug: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock("../logger.js", () => ({
@@ -154,8 +155,26 @@ describe("continuation-drain guard release invariant", () => {
   ])("releases Scheduler's single-flight guard after %s", async (_key, settings) => {
     const scheduler = Object.create(Scheduler.prototype) as any;
     scheduler.running = true;
-    scheduler.scheduling = false;
-    scheduler.schedulingSince = 0;
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): `Object.create` runs no field initializers, and
+    the scheduler's in-flight marker is now a guard rather than the `scheduling`/`schedulingSince` pair, so
+    a prototype-only fake seeds the guard the same way it used to seed the two fields. The assertion below
+    is the same claim — the pass released what it claimed — read off the guard.
+    */
+    scheduler.passGuard = createSingleFlightGuard();
+    /*
+    FNXC:PumpGuardOwnership 2026-12-13-00:11 (merge of RUFU-593 + RUFU-879): the pass-end belt reads
+    `executeHandoffs` from the pass's `finally`, and a prototype-only fake runs no field initializers,
+    so seed the ledger stub the pass calls. `sweepResult` stays undefined — the belt's view merge is a
+    no-op without it.
+    */
+    scheduler.executeHandoffs = { retireAll: vi.fn(() => 0) };
+    /*
+    The runtime gate is a class field, so a prototype-only fake leaves it `undefined` and `schedule()`
+    returns before it ever claims the guard — which would make this release assertion pass without a pass
+    having run. Seed it open so the case exercises the claim/exit path it names.
+    */
+    scheduler.runtimeGateOpen = true;
     scheduler.immediateSchedulePending = false;
     scheduler.idleSemaphoreLeakCandidateSince = null;
     scheduler.store = {
@@ -166,6 +185,6 @@ describe("continuation-drain guard release invariant", () => {
     scheduler.refreshPollInterval = vi.fn();
     scheduler.renewActiveMissionSymbolLocks = vi.fn(async () => undefined);
     await scheduler.schedule();
-    expect(scheduler.scheduling).toBe(false);
+    expect(scheduler.passGuard.state.active).toBe(false);
   });
 });

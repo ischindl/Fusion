@@ -92,7 +92,18 @@ advance: advancing 500 ms would let the 600 s interval be irrelevant but would a
 regression that reintroduced a timed wait. Every assertion below is unchanged.
 */
 async function settleWake(): Promise<void> {
-  for (let i = 0; i < 12; i++) await Promise.resolve();
+  /*
+  FNXC:EventDrivenDispatch 2026-09-18-00:40: the pass opens in a microtask, so a fixed microtask drain is
+  the right settle primitive — fake timers must not be advanced, because advancing them fires the poll
+  interval and every case here would pass for the wrong reason.
+
+  FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): the budget is 32 turns, not 12. `poll()` now awaits
+  the guarded-pass wrapper, which owns the claim, the body, and the release, so a real first pass costs a
+  few more microtask turns before its nudge replay lands. This is a settle BUDGET, not an assertion: the
+  cases still assert exact call counts, and no timer is advanced, so a wider drain cannot manufacture an
+  extra poll — it only stops a legitimately-deeper release path from being mistaken for a lost wake.
+  */
+  for (let i = 0; i < 32; i++) await Promise.resolve();
 }
 
 describe("TriageProcessor planning wake (immediate poll on move)", () => {
@@ -241,14 +252,22 @@ describe("TriageProcessor planning wake (immediate poll on move)", () => {
     const processor = new TriageProcessor(store, "/tmp/root");
     processor.start();
 
-    // Simulate the re-entry guard: a nudge lands mid-poll and must not be swallowed.
-    (processor as any).polling = true;
+    /*
+    FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593): the re-entry guard is a generation-owned claim
+    now, so "a poll is in flight" is expressed by owning the guard — writing a boolean was never the point,
+    and it is no longer possible. The reset first drops the pass `start()` kicked off, so this case owns the
+    guard deterministically instead of racing the microtask depth of a pass it did not author.
+    */
+    (processor as any).pollGuard.reset();
+    const held = (processor as any).pollGuard.claim("test-in-flight-poll");
+    expect(held).toBeDefined();
     expect(processor.requestImmediatePoll()).toBe(true);
     expect((processor as any).nudgeDuringPoll).toBe(true);
 
     const poll = vi.spyOn(processor as any, "poll").mockResolvedValue(undefined);
-    // Drain the finally-block replay the same way poll() does.
-    (processor as any).polling = false;
+    // Drain the post-pass replay the same way poll() does — the guard must be released first, or the
+    // replay's own claim sees this pass still holding it and the wake is dropped.
+    (processor as any).pollGuard.release(held);
     (processor as any).nudgeDuringPoll = false;
     processor.requestImmediatePoll();
     await settleWake();
