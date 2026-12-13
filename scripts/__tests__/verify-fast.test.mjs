@@ -21,6 +21,7 @@ import {
   buildBootSmokeStep,
   buildArtifactBootstrapStep,
   buildStaticCheckStep,
+  buildLifecycleCensusStep,
   buildDistAssetContractStep,
   buildArtifactTruthStep,
   buildVerifyPlan,
@@ -285,6 +286,38 @@ test("buildStaticCheckStep: invokes a canonical validator directly through Node"
 });
 
 /*
+FNXC:LifecycleCensusLocalLane 2026-12-13-00:34 (RUFU-915):
+The census step is the LOCAL discovery lane for the lifecycle-column ratchet. Its shape contract:
+strict flag only (a plain run exits 0 before reading the baseline, so an inert lane is the failure
+this card exists to remove), no mutation flag ever (only --update-baseline writes), and the shared
+static-checks parallel group so the ~7s scan overlaps the canonical validators instead of extending
+the plan serially.
+*/
+test("buildLifecycleCensusStep: strict, read-only, and shares the static-checks batch", () => {
+  const step = buildLifecycleCensusStep("/repo", NODE);
+  assert.equal(step.command, NODE);
+  assert.equal(step.args[0], "/repo/scripts/lifecycle-column-census.mjs", "the script path resolves inside the given root");
+  assert.deepEqual(step.args.slice(1), ["--strict"], "the arguments are exactly the strict flag");
+  assert.ok(!step.args.includes("--update-baseline"), "never a mutation flag: the step must not write");
+  assert.ok(!step.args.includes("--exact"), "--exact is a reviewer's end-state hardening, not the local lane");
+  assert.equal(step.parallelGroup, "static-checks");
+  assert.equal(step.klass, "changed");
+  assert.equal(step.id, "policy:lifecycle-column-census");
+  assert.equal(step.kind, "policy-check");
+});
+
+test("the census step mirrors the check:lifecycle-columns manifest command (no lane/command drift)", () => {
+  const manifest = JSON.parse(readFileSync(resolve(REPO_ROOT, "package.json"), "utf8"));
+  const command = manifest.scripts?.["check:lifecycle-columns"];
+  assert.equal(typeof command, "string", "package.json still defines check:lifecycle-columns");
+  const tokens = command.trim().split(/\s+/);
+  assert.equal(tokens[0], "node", "the manifest command runs the census through node");
+  const step = buildLifecycleCensusStep(REPO_ROOT, process.execPath);
+  assert.equal(step.args[0], resolve(REPO_ROOT, tokens[1]), "the lane names the same script the manifest names");
+  assert.deepEqual(step.args.slice(1), tokens.slice(2), "and carries exactly the manifest's flags, so lane and documented command cannot drift apart");
+});
+
+/*
 FNXC:SchemaAssetPairing 2026-11-17-16:28 (RUFU-548):
 The built-artifact migration-asset contract step runs the same `scripts/check-dist-migration-assets.mjs`
 entry point the gate test spawns. These pins hold its placement contract: it must run AFTER every
@@ -336,6 +369,7 @@ test("buildVerifyPlan: the artifact guard sits after every build and before boot
     packages: ["@fusion/engine"],
     packageMeta,
     staticCheckScripts: [],
+    policySteps: [],
     bootSmokeScriptPath: SMOKE,
     nodeBin: NODE,
     verifyBuildOutputScriptPath: "/repo/scripts/verify-build-output.mjs",
@@ -359,6 +393,7 @@ test("buildVerifyPlan: nothing built means no artifact-truth step, not an empty 
       ["@runfusion/fusion", { hasTypecheck: false, hasTsconfig: true, hasBuild: false }],
     ]),
     staticCheckScripts: [],
+    policySteps: [],
     bootSmokeScriptPath: SMOKE,
     nodeBin: NODE,
   });
@@ -372,14 +407,26 @@ test("buildVerifyPlan: nothing built means no artifact-truth step, not an empty 
 test("buildVerifyPlan: defaults to every canonical pretest validator before established non-test steps", () => {
   const plan = buildVerifyPlan({ packages: [], staticCheckRoot: "/repo", bootSmokeScriptPath: SMOKE, nodeBin: NODE });
   assert.deepEqual(PRETEST_STATIC_CHECK_SCRIPTS, PRETEST_CHECKS);
+  /*
+  FNXC:LifecycleCensusLocalLane 2026-12-13-00:34 (RUFU-915):
+  The lifecycle-column ratchet joins the default plan as ONE policy step after the canonical
+  validators and before bootstrap-artifacts, so cheap policy fails before the expensive work.
+  It is NOT a pretest validator (PRETEST_CHECKS above stays an exact mirror of `pretest`):
+  readPretestStaticCheckScripts refuses any entry that is not a plain `node scripts/check-*.mjs`
+  command, and a `--strict` census there would break verify:fast at module load.
+  */
   assert.deepEqual(stepIds(plan), [
     ...STATIC_STEP_IDS,
+    "policy:lifecycle-column-census",
     "bootstrap-artifacts",
     "build:@runfusion/fusion",
     "dist-migration-assets",
     "build-output",
     "boot-smoke",
   ]);
+  const ids = stepIds(plan);
+  assert.ok(ids.indexOf("policy:lifecycle-column-census") > ids.lastIndexOf("static-check:"), "the census step runs after every canonical static check");
+  assert.ok(ids.indexOf("policy:lifecycle-column-census") < ids.indexOf("bootstrap-artifacts"), "and before the expensive bootstrap work");
 
   for (const step of stepByKind(plan, "static-check")) {
     assert.equal(step.command, NODE);
@@ -423,7 +470,7 @@ test("documented pretest validator guard rejects missing, stale, reordered, and 
 });
 
 test("buildVerifyPlan: no packages -> CLI prerequisite build then boot smoke", () => {
-  const plan = buildVerifyPlan({ packages: [], staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
+  const plan = buildVerifyPlan({ packages: [], staticCheckScripts: [], policySteps: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
   assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "build:@runfusion/fusion", "dist-migration-assets", "build-output", "boot-smoke"]);
   assert.deepEqual(plan.eligiblePackages, []);
   assert.deepEqual(plan.requiredBootBuildPackages, ["@runfusion/fusion"]);
@@ -434,7 +481,7 @@ test("buildVerifyPlan: typecheck for all eligible, then builds, then boot smoke 
     ["@fusion/engine", { hasTypecheck: true, hasBuild: true }],
     ["@fusion/core", { hasTypecheck: true, hasBuild: true }],
   ]);
-  const plan = buildVerifyPlan({ packages: ["@fusion/engine", "@fusion/core"], packageMeta, staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
+  const plan = buildVerifyPlan({ packages: ["@fusion/engine", "@fusion/core"], packageMeta, staticCheckScripts: [], policySteps: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
   assert.deepEqual(stepIds(plan), [
     "bootstrap-artifacts",
     "typecheck:@fusion/engine",
@@ -453,7 +500,7 @@ test("buildVerifyPlan: a package without a build script gets a typecheck step bu
     ["@fusion/engine", { hasTypecheck: true, hasBuild: true }],
     ["@fusion/test-only", { hasTypecheck: false, hasTsconfig: true, hasBuild: false }],
   ]);
-  const plan = buildVerifyPlan({ packages: ["@fusion/engine", "@fusion/test-only"], packageMeta, staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
+  const plan = buildVerifyPlan({ packages: ["@fusion/engine", "@fusion/test-only"], packageMeta, staticCheckScripts: [], policySteps: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
   assert.deepEqual(stepIds(plan), [
     "bootstrap-artifacts",
     "typecheck:@fusion/engine",
@@ -474,7 +521,7 @@ test("buildVerifyPlan: skips synthetic typecheck for JavaScript alias packages w
     ["runfusion.ai", { hasTypecheck: false, hasTsconfig: false, hasBuild: false }],
     ["@runfusion/fusion", { hasTypecheck: true, hasTsconfig: true, hasBuild: true }],
   ]);
-  const plan = buildVerifyPlan({ packages: ["runfusion.ai", "@runfusion/fusion"], packageMeta, staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
+  const plan = buildVerifyPlan({ packages: ["runfusion.ai", "@runfusion/fusion"], packageMeta, staticCheckScripts: [], policySteps: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
   assert.deepEqual(stepIds(plan), [
     "bootstrap-artifacts",
     "typecheck:@runfusion/fusion",
@@ -495,6 +542,7 @@ test("buildVerifyPlan: desktop/mobile are excluded from scoped steps but boot sm
     packages: ["@fusion/engine", "@fusion/desktop", "@fusion/mobile"],
     packageMeta,
     staticCheckScripts: [],
+    policySteps: [],
     bootSmokeScriptPath: SMOKE,
     nodeBin: NODE,
   });
@@ -539,12 +587,71 @@ test("the planned artifact-truth step really spawns, and returns the guard's ver
   }
 });
 
+/*
+FNXC:LifecycleCensusLocalLane 2026-12-13-00:40 (RUFU-915) - SYMPTOM VERIFICATION:
+The original symptom is a ratchet that only fails on CI, so the author learns it from a red PR they
+did not cause. The assertion it is gone: the SAME localization stops the run locally with a nonzero
+exit the moment a tree carries one guard more than its baseline, and passes again once the guard is
+removed - with no CI involved. Driven through the census's own fixture seams (FUSION_CENSUS_FILE_ROOT
++ FUSION_CENSUS_FILE_LIST, which must be set together, plus FUSION_CENSUS_BASELINE_PATH), never the
+repo's real baseline. The no-write guard is part of the contract: a failing strict run reports the
+rise and must not touch the baseline bytes.
+*/
+test("the census step fails a risen tree locally and passes a clean one, end to end", async () => {
+  const fixture = mkdtempSync(join(tmpdir(), "verify-fast-census-"));
+  const baselinePath = join(fixture, "baseline.json");
+  const cleanSource = "export const probe = 1;\n";
+  const risenSource = 'export const probe = 1;\nexport function g(task) { return task.column === "done"; }\n';
+  const seededBaseline = JSON.stringify({ generatedFrom: "fixture", byFile: {}, deliberateByFile: {}, queryByFile: {} }, null, 2) + "\n";
+  writeFileSync(baselinePath, seededBaseline);
+  writeFileSync(join(fixture, "a.ts"), cleanSource);
+
+  const step = buildLifecycleCensusStep(REPO_ROOT, process.execPath);
+  const saved = {
+    FUSION_CENSUS_FILE_ROOT: process.env.FUSION_CENSUS_FILE_ROOT,
+    FUSION_CENSUS_FILE_LIST: process.env.FUSION_CENSUS_FILE_LIST,
+    FUSION_CENSUS_BASELINE_PATH: process.env.FUSION_CENSUS_BASELINE_PATH,
+  };
+  const restoreEnv = (key) => {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  };
+  try {
+    process.env.FUSION_CENSUS_FILE_ROOT = fixture;
+    process.env.FUSION_CENSUS_FILE_LIST = "a.ts";
+    process.env.FUSION_CENSUS_BASELINE_PATH = baselinePath;
+
+    // (b) the identical fixture WITHOUT the guard passes through the real runner.
+    await runVerifyPlan([step], { run: runStep, serial: true });
+
+    // (a) one guard more than the fixture baseline rejects with a nonzero exit.
+    writeFileSync(join(fixture, "a.ts"), risenSource);
+    const failure = await runStep(step, { log: () => {}, errLog: () => {} }).then(() => null, (error) => error);
+    assert.ok(failure, "a risen tree fails the plan's census step");
+    assert.notEqual(failure.exitCode, 0, "the failure carries the census's own nonzero exit code");
+    assert.match(failure.message, /FAILED: lifecycle-column ratchet/);
+
+    // No-write guard: the failing strict run reported the rise and left the baseline bytes alone.
+    assert.equal(readFileSync(baselinePath, "utf8"), seededBaseline, "a failing strict run never writes the baseline");
+
+    // Removing the guard returns the lane to exit 0.
+    writeFileSync(join(fixture, "a.ts"), cleanSource);
+    await runStep(step, { log: () => {}, errLog: () => {} });
+  } finally {
+    restoreEnv("FUSION_CENSUS_FILE_ROOT");
+    restoreEnv("FUSION_CENSUS_FILE_LIST");
+    restoreEnv("FUSION_CENSUS_BASELINE_PATH");
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("static-check phase rejects a malformed changeset before bootstrap and accepts empty state", async () => {
   const fixture = mkdtempSync(join(tmpdir(), "verify-fast-changeset-"));
   const plan = buildVerifyPlan({
     packages: [],
     staticCheckScripts: ["scripts/check-changeset-format.mjs"],
     staticCheckRoot: REPO_ROOT,
+    policySteps: [],
     bootSmokeScriptPath: SMOKE,
     artifactBootstrapScriptPath: BOOTSTRAP,
   });
@@ -586,7 +693,7 @@ test("buildVerifyPlan: scopes to exactly the packages resolveAffectedPackages se
   assert.deepEqual(affected, ["@fusion/engine"]); // docs/ change does not add a package
 
   const packageMeta = new Map([["@fusion/engine", { hasTypecheck: true, hasBuild: true }]]);
-  const plan = buildVerifyPlan({ packages: affected, packageMeta, staticCheckScripts: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
+  const plan = buildVerifyPlan({ packages: affected, packageMeta, staticCheckScripts: [], policySteps: [], bootSmokeScriptPath: SMOKE, nodeBin: NODE });
   assert.deepEqual(stepIds(plan), ["bootstrap-artifacts", "typecheck:@fusion/engine", "build:@fusion/engine", "build:@runfusion/fusion", "dist-migration-assets", "build-output", "boot-smoke"]);
 });
 
@@ -609,6 +716,7 @@ test("batchVerifySteps groups consecutive parallel steps and isolates serial one
     ]),
     staticCheckScripts: ["scripts/check-a.mjs", "scripts/check-b.mjs"],
     staticCheckRoot: REPO_ROOT,
+    policySteps: [],
     bootSmokeScriptPath: SMOKE,
     artifactBootstrapScriptPath: BOOTSTRAP,
   });
@@ -649,6 +757,7 @@ test("runVerifyPlan overlaps a group but keeps serial steps as barriers", async 
     ]),
     staticCheckScripts: ["scripts/check-a.mjs", "scripts/check-b.mjs", "scripts/check-c.mjs"],
     staticCheckRoot: REPO_ROOT,
+    policySteps: [],
     bootSmokeScriptPath: SMOKE,
     artifactBootstrapScriptPath: BOOTSTRAP,
   });

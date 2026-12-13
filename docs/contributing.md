@@ -270,6 +270,8 @@ Any card that edits a workspace `package.json` — adding, removing, or re-range
 <!-- FNXC:LockfileDriftGate 2026-09-22-20:08: RUFU-266 records the three-mirror lockstep: the static-gate inventory test, the verify:fast pretest mirror, and the docs/testing.md validator list are exact-order/deepEqual pinned mirrors, so a chain edit that lands without them leaves a pinned guard red for the next card. -->
 Validator-chain membership is pinned by three mirrors that must move in the same commit as the root `package.json` chain edit: `EXPECTED_GATE_CHECKS` in `scripts/__tests__/run-static-gate-checks.test.mjs`, `PRETEST_CHECKS` in `scripts/__tests__/verify-fast.test.mjs`, and the `<!-- pretest-validators:start -->` block in `docs/testing.md`. Adding, removing, or reordering a validator in `pretest` / `pretest:full` / `test:gate:static` without updating all three in that same commit leaves a pinned guard red for the next card, and `verify-fast.mjs` additionally throws on any chain entry that is not a plain `node scripts/check-*.mjs` command.
 
+That last constraint also decides where a non-validator policy check can live locally: a policy check whose command is not a plain `node scripts/check-<name>.mjs` invocation (for example the lifecycle-column ratchet, whose command carries `--strict`) can never enter the canonical `pretest` composition, because `readPretestStaticCheckScripts` refuses it and would break `verify:fast` at module load. Such a check belongs in `verify:fast`'s injectable policy-step lane instead (RUFU-915 wired the strict lifecycle-column census there), with CI keeping its own invocations.
+
 ### Test isolation contract (required)
 
 Fusion tests must run against disposable test data, never live local state:

@@ -287,9 +287,50 @@ export function buildStaticCheckStep(checkScript, root = repoRoot, nodeBin = pro
   };
 }
 
+const lifecycleCensusScriptPath = path.join(scriptDir, "lifecycle-column-census.mjs");
+
+/*
+FNXC:LifecycleCensusLocalLane 2026-12-13-00:34 (RUFU-915):
+The lifecycle-column ratchet is a BLOCKING policy check in CI (the `Lifecycle-column ratchet` step of
+the Lint job in pr-checks.yml and the `lifecycle-ratchet-drift` job of full-suite.yml) and was
+reachable in NO locally-run lane: `grep -n lifecycle-columns package.json` shows it only in
+`check:lifecycle-columns` / `census:lifecycle-columns`, neither of which `pretest` invokes, so an
+author could not learn their edit raised a guard count until the PR was red. RUFU-195 accumulated
+27 days of exactly that ownerless debt. This step moves the moment of discovery to the author's own
+machine: it is one of the cheap policy steps of `verify:fast`, the recommended test-free
+verification command.
+
+Cost is MEASURED, not estimated: ~7.4 s wall clock over 3094 scanned files (2026-12-13, this
+worktree), and it joins the `static-checks` parallel group, so it overlaps the canonical validators
+instead of adding serially to the plan.
+
+Read-only by contract: a plain `--strict` run never writes (only `--update-baseline` writes, and
+this step's arguments must NEVER carry a mutation flag - pinned by the manifest-lockstep and
+shape tests). Deliberately NOT in `pretest` / `pretest:full` / the merge gate: `pretest` runs
+before every test entrypoint (a marathon addition there is the failure this card refuses), and
+`readPretestStaticCheckScripts` refuses any entry that is not a plain `node scripts/check-*.mjs`
+command, so a `--strict` census there would break `verify:fast` at module load. CI remains the
+blocker; this lane only localizes discovery.
+*/
+export function buildLifecycleCensusStep(root = repoRoot, nodeBin = process.execPath) {
+  return {
+    id: "policy:lifecycle-column-census",
+    kind: "policy-check",
+    pkg: null,
+    label: "lifecycle-column ratchet (strict census, read-only)",
+    command: nodeBin,
+    args: [path.join(root, "scripts/lifecycle-column-census.mjs"), "--strict"],
+    klass: "changed",
+    /* Same batch as the canonical validators: read-only, no shared writable state, so the ~7 s
+       scan overlaps them instead of extending the plan serially. */
+    parallelGroup: "static-checks",
+    parallelLimit: STATIC_CHECK_PARALLEL_LIMIT,
+  };
+}
+
 /**
  * Pure planner: turn canonical static checks and the affected package set into
- * an ordered step list. Static checks → bootstrap missing/stale dist artifacts
+ * an ordered step list. Static checks → policy checks → bootstrap missing/stale dist artifacts
  * → typecheck (all eligible) → build (eligible with a build script) → required
  * boot-smoke build prerequisites → built-artifact migration-asset contract → boot smoke.
  * With no eligible packages this
@@ -306,13 +347,17 @@ export function buildStaticCheckStep(checkScript, root = repoRoot, nodeBin = pro
  * @param {string} [opts.distAssetCheckScriptPath]
  * @param {string} [opts.verifyBuildOutputScriptPath]
  * @param {string} [opts.nodeBin]
+ * @param {object[]} [opts.policySteps] read-only policy steps after the canonical validators;
+ *   defaults to the lifecycle-column ratchet. A caller that isolates itself passes `[]`.
  * @returns {{ eligiblePackages: string[], excludedPackages: string[], requiredBootBuildPackages: string[], steps: object[] }}
  */
-export function buildVerifyPlan({ packages = [], packageMeta = new Map(), staticCheckScripts = PRETEST_STATIC_CHECK_SCRIPTS, staticCheckRoot = repoRoot, bootSmokeScriptPath: smokeScriptPath, artifactBootstrapScriptPath: bootstrapScriptPath = artifactBootstrapScriptPath, distAssetCheckScriptPath: distAssetCheckPath = distAssetCheckScriptPath, verifyBuildOutputScriptPath: verifyBuildOutputPath = verifyBuildOutputScriptPath, nodeBin = process.execPath } = {}) {
+export function buildVerifyPlan({ packages = [], packageMeta = new Map(), staticCheckScripts = PRETEST_STATIC_CHECK_SCRIPTS, staticCheckRoot = repoRoot, bootSmokeScriptPath: smokeScriptPath, artifactBootstrapScriptPath: bootstrapScriptPath = artifactBootstrapScriptPath, distAssetCheckScriptPath: distAssetCheckPath = distAssetCheckScriptPath, verifyBuildOutputScriptPath: verifyBuildOutputPath = verifyBuildOutputScriptPath, nodeBin = process.execPath, policySteps = [buildLifecycleCensusStep(staticCheckRoot, nodeBin)] } = {}) {
   const eligiblePackages = packages.filter((pkg) => !VERIFY_EXCLUDED_PACKAGES.has(pkg));
   const excludedPackages = packages.filter((pkg) => VERIFY_EXCLUDED_PACKAGES.has(pkg));
 
   const steps = staticCheckScripts.map((checkScript) => buildStaticCheckStep(checkScript, staticCheckRoot, nodeBin));
+  /* Cheap policy steps run before bootstrap: a malformed tree fails before the expensive work. */
+  steps.push(...policySteps);
   steps.push(buildArtifactBootstrapStep(bootstrapScriptPath, nodeBin));
   for (const pkg of eligiblePackages) {
     const meta = packageMeta.get(pkg) ?? {};

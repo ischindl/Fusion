@@ -24,6 +24,7 @@ The record rides `sourceMetadata` at KEY level, the same vehicle as the other ad
 change, and a key-level patch cannot disturb the sibling episodes that share the blob.
 */
 
+import { isCompleteColumnRole, isReviewColumnRole } from "../column-roles.js";
 import type { GateReleaseDecision, GateReleaseReasonCode } from "./pre-merge-approval.js";
 
 /** Where the record lives on the card. Key-level writes only. */
@@ -189,10 +190,17 @@ function declineIsAboutCurrentRow(task: DeclineSubject, decline: MergeLaneDeclin
  * the refusal's subject, not its cure: the gate still holds the row the door refused. This is the predicate
  * that makes "the card went green by another route" readable as what happened, which the log-only refusal
  * could never express.
+ *
+ * FNXC:LifecycleColumnCensus 2026-12-12-22:52 (RUFU-915):
+ * The done/in-review pair moved from inline column literals to the role predicates, which with no
+ * resolved trait flags degrade to EXACTLY those legacy ids — same answer, byte-identical behavior for
+ * this minimal subject. The strict column ratchet refuses to carry the literals as backlog, and the
+ * role predicates are the sanctioned resolution (RUFU-546's conversion pattern), not a marker.
  */
 export function declineContradictsRecordedGreen(task: DeclineSubject & { column?: string }): boolean {
   const state = mergeLaneDeclineState(task);
-  return Boolean(state?.open && (task.column === "done" || task.column === "in-review"));
+  return Boolean(state?.open
+    && (isCompleteColumnRole(undefined, task.column ?? "") || isReviewColumnRole(undefined, task.column ?? "")));
 }
 
 /**

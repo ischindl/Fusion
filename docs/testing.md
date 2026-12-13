@@ -235,7 +235,7 @@ pnpm test              # gate suite + changed-only affected tests (bounded; neve
 pnpm test:gate         # the merge gate: curated engine-core suite + CI-shape test
 pnpm smoke:boot        # boot smoke: CLI --help + init marker + real serve /api/health + explicit-port refusal
 pnpm smoke:pipeline    # opt-in, non-blocking real Git/PostgreSQL Coding pipeline smoke
-pnpm verify:fast       # TEST-FREE: static check:* gates + bootstrap + scoped typecheck/build + CLI build + dist migration-asset contract + built-artifact check + boot smoke
+pnpm verify:fast       # TEST-FREE: static check:* gates + lifecycle-column ratchet policy step + bootstrap + scoped typecheck/build + CLI build + dist migration-asset contract + built-artifact check + boot smoke
 pnpm test:full         # full workspace suite — explicit opt-in only
 pnpm lint              # lint all packages
 pnpm build             # build workspace packages (excludes desktop/mobile; skips a package only when its git-backed content hash matches the cache AND every required dist output exists)
@@ -307,6 +307,9 @@ FNXC:TestInfrastructure 2026-10-31-22:53 (RUFU-330 merge): RUFU-330 restored thi
 <!-- FNXC:ToolResultAuthority 2026-12-09-01:05 (RUFU-885): appends the tool-result authority drift ratchet, the 25th validator of the canonical pretest chain and the 30th of `test:gate:static`. The zero-authority tool-result rule has exactly one owner module; RUFU-885 measured that the droid prompt-assembly layer can only carry it as a byte-identical copy - a bare package specifier fails in emitted mode under plain Node (ERR_MODULE_NOT_FOUND), and giving the canonical package a build flips it to build-responsible with 13 of 14 required outputs permanently missing. The ratchet keeps that one-carrier sanction honest in the blocking chains: the moment the two files differ, the rule exists twice and can disagree, and no test lane outside the pi-claude-cli package can see it. -->
 - `check-tool-result-authority-drift`
 <!-- pretest-validators:end -->
+
+<!-- FNXC:LifecycleCensusLocalLane 2026-12-13-00:34 (RUFU-915): the lifecycle-column ratchet joins verify:fast as ONE read-only policy step AFTER the canonical validators above and BEFORE bootstrap-artifacts. It is deliberately NOT an entry in the anchor block: that block mirrors root `pretest` in exact order (pinned by the docs-mirror guard in scripts/__tests__/verify-fast.test.mjs), and readPretestStaticCheckScripts refuses any pretest entry that is not a plain `node scripts/check-<name>.mjs` command - a `--strict` census there would break verify:fast at module load. Measured cost 7.4 s over 3094 scanned files, overlapping the static-checks parallel batch; the step carries `--strict` only and never a mutation flag. CI keeps both of its existing invocations (PR Checks Lint step, full-suite lifecycle-ratchet-drift job). -->
+After the canonical validators, `verify:fast` runs one additional read-only policy step: the strict lifecycle-column census (`node scripts/lifecycle-column-census.mjs --strict`). It localizes the ratchet's discovery on the author's machine - a new lifecycle-column comparison fails this lane before bootstrap, with no CI involved - and it is pinned by a manifest-lockstep test so the lane and the `check:lifecycle-columns` command cannot drift apart.
 
 `scripts/check-tracked-merge-artifacts.mjs` is the blocking guard against tracked merge leftovers: any
 tracked path ending in `.orig` or `.rej` (case-insensitive) hard-fails with the `git rm <path>` remedy
@@ -914,7 +917,9 @@ without continue-on-error, so the introducing merge records drift while PR Check
 The strict ratchet runs in the `Lint` job of `PR Checks` on `pull_request` and in the independent
 `lifecycle-ratchet-drift` job of `.github/workflows/full-suite.yml` on pushes to `main`. Both invoke
 `pnpm check:lifecycle-columns`; the Full Suite step must not use `continue-on-error`, while the workflow
-itself remains a non-blocking post-merge observer rather than a required PR check. `pnpm lint` does **not**
+itself remains a non-blocking post-merge observer rather than a required PR check. Locally it runs as
+the strict policy step of `pnpm verify:fast` (RUFU-915): a risen column guard fails that lane on the
+author's machine instead of first turning an innocent PR's Lint step red. `pnpm lint` does **not**
 run this census. Resolve every rise by converting it to a live workflow-resolved check or adding a
 declaration-leading `DELIBERATE-LITERAL` marker with its reason, then re-record the baseline with
 `--strict --update-baseline` in the same change.

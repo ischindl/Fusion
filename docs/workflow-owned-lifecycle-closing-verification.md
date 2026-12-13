@@ -16,6 +16,12 @@ pnpm --filter @fusion/engine exec vitest run \
 node scripts/lifecycle-column-census.mjs
 ```
 
+<!-- FNXC:LifecycleCensusLocalLane 2026-12-13-00:34 (RUFU-915): since RUFU-915 the strict census also
+runs inside `pnpm verify:fast` as a read-only policy step, so the explicit census line above is
+redundant for discovery (a rise fails verify:fast itself) but harmless and kept: this runbook records
+the report-only numbers, which the strict step does not print. Recorded pass history below is
+untouched. -->
+
 ## Recorded passes
 
 ### 2026-07-30, `origin/main` @ `a6138abeff` (latest)

@@ -24,7 +24,7 @@ primitive releases a card's OWN retained checkout and must not smuggle an owners
 import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { Settings, Task } from "@fusion/core";
-import { WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
+import { isTerminalColumnRole, isWipColumnRole, WEDGE_RENOTIFY_COOLDOWN_MS } from "@fusion/core";
 import { activeSessionRegistry, executingTaskLock } from "../agents/active-session-registry.js";
 import { resolveExternalExecutionCheckoutRoute } from "../execution/external-execution-checkout.js";
 import type { EngineRunContext } from "../util/run-audit.js";
@@ -122,20 +122,31 @@ function isTerminalOrHeld(task: Task): boolean {
   /*
   FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
   Backstop re-read at the removal seam. The resolved terminal/WIP lane membership is the SWEEP's job
-  (role-resolved, conservative); this conservative literal check catches the states that need no
-  vocabulary: done/archived placement, deletion, pause, failure. `columnTerminalKind` /
+  (role-resolved, conservative); this conservative check catches the states that need no vocabulary:
+  done/archived placement, deletion, pause, failure. `columnTerminalKind` /
   `columnCountsTowardWip` are enriched-shape fields this raw row does not carry.
+
+  FNXC:LifecycleColumnCensus 2026-12-12-22:52 (RUFU-915):
+  The done/archived pair moved from inline column literals to `isTerminalColumnRole(undefined, ...)`.
+  With no resolved trait flags the helper degrades to EXACTLY the same legacy ids (done, archived),
+  so this safety backstop is byte-identical in behavior; the conversion only removes the census's
+  column-guard count, which the strict ratchet (CI + `pnpm verify:fast`) refuses to carry as backlog.
+  A trait-aware caller can pass the column's resolved flags without changing this seam's contract.
   */
-  return task.column === "done"
-    || task.column === "archived"
+  return isTerminalColumnRole(undefined, task.column)
     || Boolean(task.deletedAt)
     || task.paused === true
     || task.userPaused === true
     || task.status === "failed";
 }
 
+/*
+FNXC:LifecycleColumnCensus 2026-12-12-22:52 (RUFU-915):
+`isWipColumnRole(undefined, ...)` degrades to the legacy `in-progress` id — the same answer the
+inline literal gave — so the WIP-lane refusal is unchanged; the literal's census count is gone.
+*/
 function isWipLane(task: Task): boolean {
-  return task.column === "in-progress";
+  return isWipColumnRole(undefined, task.column);
 }
 
 /**
