@@ -2995,6 +2995,13 @@ export { OVERLAP_DELIVERY_UNAVAILABLE_ERROR, hasConcreteOverlapDelivery, isRecov
 // FNXC:OverlapTerminalLane 2026-12-03-16:05 (RUFU-1232): one terminal-lane vocabulary for the release predicate and the execution gate; mirrored in BOTH core barrels because the engine-core gate project aliases @fusion/core to index.gate.ts.
 export { TERMINAL_LANE_FALLBACK, isTerminalLaneColumn, resolveTerminalLaneColumns, type TerminalLaneContext } from "./tasks/overlap-terminal-lane.js";
 export type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict, FileScopeLeaseClassification, FileScopeLeaseKind } from "./tasks/file-scope-lease.js";
+/*
+FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): mirrored in BOTH core barrels (see index.ts) — the
+engine-core gate project aliases @fusion/core to this barrel, so an omission here TypeErrors in the merge
+gate. Append-only shared traffic: symbol lines only.
+*/
+export { evaluateSpeculativeLeaseRelease } from "./tasks/file-scope-lease.js";
+export type { SpeculativeLeaseReleaseRefusalClause } from "./tasks/file-scope-lease.js";
 
 // ── Mission Hierarchy Types ────────────────────────────────────────────
 

@@ -1183,7 +1183,14 @@ describe("TaskDetailModal", () => {
       previousOverlapBlockedBy: "FN-OVER",
       currentOverlapBlockedBy: "FN-OVER",
       reason: "scopes-still-overlap",
-      message: "Task FN-T still overlaps FN-OVER; preserve or land dirty work before clearing",
+      /*
+      FNXC:OverlapReleaseClause 2026-12-13-09:30 (RUFU-1118):
+      The refusal message now names the machine-readable clause; the UI renders it verbatim in the
+      warning toast, so the fixture carries the real refusal shape instead of the retired
+      catch-all sentence.
+      */
+      releaseRefusalClause: "not-paused",
+      message: "Task FN-T still overlaps FN-OVER; speculative lease release refused (not-paused: the holder is no longer paused)",
       task: makeTask({ id: "FN-T", column: "todo", overlapBlockedBy: "FN-OVER", status: "queued" }),
     });
 
@@ -1203,7 +1210,7 @@ describe("TaskDetailModal", () => {
 
     await waitFor(() => {
       expect(addToast).toHaveBeenCalledWith(
-        "Task FN-T still overlaps FN-OVER; preserve or land dirty work before clearing",
+        "Task FN-T still overlaps FN-OVER; speculative lease release refused (not-paused: the holder is no longer paused)",
         "warning",
       );
     });

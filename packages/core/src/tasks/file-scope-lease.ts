@@ -68,10 +68,14 @@ a PR-landed card out. The decline still stands on its remaining grounds: releasi
 drops a claim while the checkout is still retained, and checkout clearing (or a proven `empty` verdict) is
 this fork's release event, so the retention behaviour is the fail-closed side either way.
 */
-export function taskHoldsUnmergedCheckout(
-  task: Pick<Task, "worktree" | "workspaceWorktrees">,
-  checkoutEmptiness?: CheckoutEmptinessProofMap,
-): boolean {
+/*
+FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+The retained-checkout key projection is extracted so the speculative-release evaluator and
+`taskHoldsUnmergedCheckout` read ONE definition of "which checkouts does this row retain": the singular
+`worktree` is key `""`, every `workspaceWorktrees` entry with a non-blank `worktreePath` is its own repo
+key. Behavior of the predicate below is unchanged; the key list is now nameable for set comparison.
+*/
+export function retainedCheckoutKeys(task: Pick<Task, "worktree" | "workspaceWorktrees">): string[] {
   const retainedKeys: string[] = [];
   if (typeof task.worktree === "string" && task.worktree.trim()) retainedKeys.push("");
   for (const [repoKey, entry] of Object.entries(task.workspaceWorktrees ?? {})) {
@@ -79,6 +83,14 @@ export function taskHoldsUnmergedCheckout(
       retainedKeys.push(repoKey);
     }
   }
+  return retainedKeys;
+}
+
+export function taskHoldsUnmergedCheckout(
+  task: Pick<Task, "worktree" | "workspaceWorktrees">,
+  checkoutEmptiness?: CheckoutEmptinessProofMap,
+): boolean {
+  const retainedKeys = retainedCheckoutKeys(task);
   if (retainedKeys.length === 0) return false;
   if (!checkoutEmptiness) return true;
 
@@ -89,6 +101,156 @@ export function taskHoldsUnmergedCheckout(
   unmerged work and keeps its lease. Downgrade requires EVERY retained entry to be proven `empty`.
   */
   return retainedKeys.some((key) => checkoutEmptiness.get(key) !== "empty");
+}
+
+/*
+FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+
+THE INVARIANT: the speculative-release pre-check (dryRun) and the real mutation answer ONE predicate, and
+every refusal names the single clause that stopped it. The repair surface used to answer the question twice
+from two different row shapes with two different inputs and report the disagreement as a race
+("changed while its speculative claim was being released") — a sentence that fired deterministically on a
+quiescent row (a paused holder with a proven-clean checkout could NEVER be released because the locked-row
+retention check ran without the emptiness proof). This evaluator is pure: no git, no store reads, no column
+literals. Clause precedence is the mutation's own guard order, so a row failing several clauses at once
+always reports the same one.
+*/
+export type SpeculativeLeaseReleaseRefusalClause =
+  /** The locked row's lineage no longer matches the inspected holder's (`lineageId`). */
+  | "lineage-changed"
+  /** The holder is no longer paused (`paused`/`userPaused` both absent). */
+  | "not-paused"
+  /** An agent still holds the checkout (`checkedOutBy`). */
+  | "agent-checked-out"
+  /** A session file is still recorded on the holder (`sessionFile`). */
+  | "live-session"
+  /** The row's retained checkouts no longer match what the bounded inspection saw (`worktree`/`workspaceWorktrees`). */
+  | "checkout-retention-changed"
+  /** Retained checkouts exist but the proof map does not prove every key `empty` (dirty, ahead, failed, or missing proof). */
+  | "checkout-not-proven-empty"
+  /** A pre-existing `fileScopeLeaseRelease` receipt names a different lineage, scope, checkout identity, or epoch. */
+  | "release-receipt-fence";
+
+/**
+ * What the bounded OUTSIDE-transaction git inspection concluded about the holder's retained checkouts.
+ * `"no-checkout"` — no retained path at all; `"clean-checkout"` — every retained key proven `empty`;
+ * `"not-proven-empty"` — retained paths exist but the proof failed (dirt, commits ahead, failed/timed-out
+ * git, or an unresolvable base). The receipt basis only ever carries the first two; the third is the
+ * refusal input that maps to `checkout-not-proven-empty`.
+ */
+export type InspectedCheckoutIdentity = "no-checkout" | "clean-checkout" | "not-proven-empty";
+
+/**
+ * The basis the release receipt would carry — or, for a pre-existing receipt, the basis it must match.
+ * Shape is byte-identical to the durable `FileScopeLeaseReleaseReceipt` identity fields; `undefined`
+ * (holder without lineage / without an epoch) mismatches a receipt that carries a value, deliberately.
+ */
+export interface SpeculativeLeaseReleaseBasis {
+  holderLineageId?: string;
+  scopeFingerprint: string;
+  checkoutIdentity: "no-checkout" | "clean-checkout";
+  checkoutEpoch?: number;
+}
+
+export interface SpeculativeLeaseReleaseEvaluationInput {
+  /** The row being evaluated: the outer-read blocker for the pre-check, the locked row for the mutation. */
+  holder: Pick<Task, "lineageId" | "paused" | "userPaused" | "checkedOutBy" | "sessionFile" | "worktree" | "workspaceWorktrees" | "fileScopeLeaseRelease">;
+  /** Lineage recorded by the outer inspection; `undefined` when the inspected holder carries none. */
+  inspectedLineageId: string | undefined;
+  /** Identity established by the bounded outside-transaction inspection (see {@link InspectedCheckoutIdentity}). */
+  inspectedCheckoutIdentity: InspectedCheckoutIdentity;
+  /** The release basis compared against any pre-existing receipt (fence) and carried on a new one. */
+  releaseBasis: SpeculativeLeaseReleaseBasis;
+  /**
+   * Per-repository emptiness proof keyed like {@link CheckoutEmptinessProofMap} (`""` = singular checkout).
+   * Required to answer `"clean-checkout"`; a missing key or `unknown` verdict is never `empty`.
+   */
+  checkoutEmptiness?: CheckoutEmptinessProofMap;
+}
+
+export type SpeculativeLeaseReleaseEvaluation =
+  | { releasable: true }
+  | { releasable: false; clause: SpeculativeLeaseReleaseRefusalClause };
+
+/*
+FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+One short operator-facing sentence per clause. The refusal message is the HTTP 409 body on the dashboard
+route (which folds a non-dryRun refusal into `ApiError(409, result.message)` verbatim), so the clause must
+reach the body through the message string, not through a route change.
+*/
+export const SPECULATIVE_LEASE_RELEASE_REFUSAL_CLAUSE_DETAIL: Readonly<Record<SpeculativeLeaseReleaseRefusalClause, string>> = {
+  "lineage-changed": "the holder's lineage changed since the claim was inspected",
+  "not-paused": "the holder is no longer paused",
+  "agent-checked-out": "an agent still holds the holder's checkout",
+  "live-session": "a live session is still recorded on the holder",
+  "checkout-retention-changed": "the holder's retained checkouts changed since the claim was inspected",
+  "checkout-not-proven-empty": "the holder's retained checkouts are not proven empty (dirty, ahead of base, or the proof could not be obtained)",
+  "release-receipt-fence": "an earlier release receipt names a different lineage, file scope, checkout identity, or checkout epoch",
+};
+
+/**
+ * The single speculative-lease-release predicate. Returns `{ releasable: true }` or the ONE clause that
+ * withholds the release, in the mutation's own guard order (lineage, pause, agent, session, retention,
+ * receipt fence). Retention is encoded through the EXISTING `taskHoldsUnmergedCheckout(holder, proofMap)`
+ * second parameter — a retained key absent from the proof map or holding `unknown` is never `empty`.
+ */
+export function evaluateSpeculativeLeaseRelease(
+  input: SpeculativeLeaseReleaseEvaluationInput,
+): SpeculativeLeaseReleaseEvaluation {
+  const { holder, inspectedLineageId, inspectedCheckoutIdentity, releaseBasis, checkoutEmptiness } = input;
+
+  if (holder.lineageId !== inspectedLineageId) return { releasable: false, clause: "lineage-changed" };
+  if (!(holder.paused || holder.userPaused)) return { releasable: false, clause: "not-paused" };
+  if (holder.checkedOutBy) return { releasable: false, clause: "agent-checked-out" };
+  if (holder.sessionFile) return { releasable: false, clause: "live-session" };
+
+  const retainedKeys = retainedCheckoutKeys(holder);
+  if (inspectedCheckoutIdentity === "no-checkout") {
+    /*
+    The inspection saw no retained checkout. A locked row that now retains one gained it after the
+    inspection — row-shape drift, not a proof failure.
+    */
+    if (retainedKeys.length > 0) return { releasable: false, clause: "checkout-retention-changed" };
+  } else if (inspectedCheckoutIdentity === "not-proven-empty") {
+    /*
+    Retained paths were inspected and the proof failed. A row that lost every inspected path shaped
+    differently (row drift); a row that still retains something names the proof failure itself.
+    */
+    if (retainedKeys.length === 0) return { releasable: false, clause: "checkout-retention-changed" };
+    return { releasable: false, clause: "checkout-not-proven-empty" };
+  } else {
+    /*
+    clean-checkout: every retained key was proven empty at inspection time. The locked row must retain
+    exactly the inspected key set (fail-closed: a missing proof map or an un-inspected key is drift), and
+    the EXISTING per-repo rule must still prove every key `empty`.
+    */
+    if (retainedKeys.length === 0) return { releasable: false, clause: "checkout-retention-changed" };
+    const inspectedKeys = new Set(checkoutEmptiness?.keys() ?? []);
+    if (retainedKeys.length !== inspectedKeys.size || retainedKeys.some((key) => !inspectedKeys.has(key))) {
+      return { releasable: false, clause: "checkout-retention-changed" };
+    }
+    if (taskHoldsUnmergedCheckout(holder, checkoutEmptiness)) {
+      return { releasable: false, clause: "checkout-not-proven-empty" };
+    }
+  }
+
+  /*
+  FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+  The durable receipt fence. A pre-existing receipt must name the SAME lineage, scope fingerprint, checkout
+  identity, and epoch this attempt would carry; `undefined` (holder without lineage/epoch) mismatching a
+  receipt that carries a value is a fence refusal, never a silent pass. dryRun evaluates this fence too —
+  skipping it there is exactly how the pre-check and the mutation used to disagree.
+  */
+  const prior = holder.fileScopeLeaseRelease;
+  if (prior
+    && (prior.holderLineageId !== releaseBasis.holderLineageId
+      || prior.scopeFingerprint !== releaseBasis.scopeFingerprint
+      || prior.checkoutIdentity !== releaseBasis.checkoutIdentity
+      || prior.checkoutEpoch !== releaseBasis.checkoutEpoch)) {
+    return { releasable: false, clause: "release-receipt-fence" };
+  }
+
+  return { releasable: true };
 }
 
 function normalizeWorkspaceScopePath(value: string): string {

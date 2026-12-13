@@ -56,6 +56,14 @@ const MULTI_LEASE_IR = {
     { id: "signoff-secondary", name: "Sign-off secondary", traits: [{ trait: "merge" }] },
     { id: "shipped-primary", name: "Shipped primary", traits: [{ trait: "complete" }] },
     { id: "shipped-secondary", name: "Shipped secondary", traits: [{ trait: "complete" }] },
+    /*
+    FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+    The archived column was in this fixture at FN-9442 (dbfddd2e55) and merge f2db502381 dropped it
+    while keeping the `it.each` arm that names `vault`, so the "prerequisite reaches a terminal column"
+    case measured an UNDECLARED column instead. Restored: `isTerminalColumnRole` counts archived as
+    finished, which is exactly what that arm proves.
+    */
+    { id: "vault", name: "Vault", traits: [{ trait: "archived" }] },
   ],
 };
 
@@ -116,10 +124,10 @@ function harness(
     findCurrentOverlapBlockerForRepair: TaskStore.prototype["findCurrentOverlapBlockerForRepair" as keyof TaskStore],
   };
 
-  const run = () =>
+  const run = (options: Record<string, unknown> = {}) =>
     (TaskStore.prototype as unknown as {
-      repairOverlapBlocker: (this: unknown, id: string, o?: unknown) => Promise<{ reason?: string; repaired?: boolean; message?: string; currentOverlapBlockedBy?: string | null }>;
-    }).repairOverlapBlocker.call(self, subject.id, {});
+      repairOverlapBlocker: (this: unknown, id: string, o?: unknown) => Promise<{ reason?: string; repaired?: boolean; message?: string; currentOverlapBlockedBy?: string | null; releaseRefusalClause?: string; releaseReceiptCommitted?: boolean }>;
+    }).repairOverlapBlocker.call(self, subject.id, options);
 
   return { run, updates, irReads: () => irReads };
 }
@@ -232,7 +240,15 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
   it.each(["current", "reroute"])("ignores dependency-blocked dormant holders during %s repair", async (surface) => {
     const subject = card("FN-9", "backlog", { overlapBlockedBy: surface === "current" ? "FN-1" : "FN-old", status: "queued" });
     const holder = card("FN-1", "backlog", { worktree: "/wt/preserved", dependencies: ["FN-3"], priority: "urgent" });
-    const prerequisite = card("FN-3", "backlog", { priority: "low" });
+    /*
+    FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+    FN-509 replaced the priority tiebreak with ONE arrival-ordered queue, so a prerequisite that shares
+    the subject's `createdAt` now ranks AHEAD of it by id suffix alone and would become a legitimate
+    reroute target — the fixture's old "low priority cannot pass" guarantee no longer exists. The
+    prerequisite is dated AFTER the subject so this case states its actual subject (the dependency-
+    blocked holder downgrade) instead of an ordering accident.
+    */
+    const prerequisite = card("FN-3", "backlog", { priority: "low", createdAt: "2026-01-02T00:00:00.000Z" });
     const before = structuredClone(holder);
     const { run, updates } = harness([subject, holder, prerequisite, card("FN-old", "shipped")], RENAMED_IR, subject);
     await expect(run()).resolves.toMatchObject({ reason: "repaired", repaired: true });
@@ -244,13 +260,22 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
     const subject = card("FN-9", "backlog", { overlapBlockedBy: "FN-1" });
     const holder = card("FN-1", "backlog", { worktree: "/wt/preserved", dependencies: ["FN-3"] });
     const { run } = harness([subject, holder, card("FN-3", column)], MULTI_LEASE_IR, subject);
-    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", repaired: false });
+    /*
+    FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+    The refusal now names its clause: the senior dormant holder reaches the release arm and is withheld
+    by `not-paused` — the scopes still overlap and the lease is still held, which is exactly what
+    `scopes-still-overlap` has always meant.
+    */
+    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", repaired: false, releaseRefusalClause: "not-paused" });
   });
 
   it("does not reroute to a queued holder without a checkout while its prerequisite is unmet", async () => {
     const subject = card("FN-9", "backlog", { overlapBlockedBy: "FN-old" });
     const holder = card("FN-1", "backlog", { dependencies: ["FN-3"], priority: "urgent" });
-    const { run } = harness([subject, holder, card("FN-3", "backlog", { priority: "low" }), card("FN-old", "shipped")], RENAMED_IR, subject);
+    /* FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the prerequisite is dated after the
+       subject so the queue order cannot make it a reroute target; the subject under test is the
+       dependency-blocked downgrade, not an ordering accident. */
+    const { run } = harness([subject, holder, card("FN-3", "backlog", { priority: "low", createdAt: "2026-01-02T00:00:00.000Z" }), card("FN-old", "shipped")], RENAMED_IR, subject);
     await expect(run()).resolves.toMatchObject({ reason: "repaired", repaired: true });
   });
 
@@ -264,14 +289,18 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
     const subject = card("FN-9", "backlog", { overlapBlockedBy: "FN-1" });
     const holder = card("FN-1", column, { worktree: "/wt/preserved", dependencies: ["FN-3"] });
     const { run } = harness([subject, holder, card("FN-3", "backlog")], RENAMED_IR, subject);
-    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", repaired: false });
+    // FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the active holder reaches the release
+    // arm and is withheld by `not-paused` — an in-flight WIP claim is never speculatively released.
+    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", repaired: false, releaseRefusalClause: "not-paused" });
   });
 
   it("keeps a ready dormant holder eligible when a referenced prerequisite is absent", async () => {
     const subject = card("FN-9", "backlog", { overlapBlockedBy: "FN-1" });
     const holder = card("FN-1", "backlog", { worktree: "/wt/preserved", dependencies: ["FN-missing"] });
     const { run } = harness([subject, holder], RENAMED_IR, subject);
-    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", repaired: false });
+    // FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): absent prerequisite is NOT unmet work,
+    // so the holder stays a claim and the release arm answers `not-paused`.
+    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", repaired: false, releaseRefusalClause: "not-paused" });
   });
 
   it("merges a second follower into a matching durable release receipt", async () => {
@@ -341,6 +370,13 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
     const subject = card("FN-1", "backlog", { overlapBlockedBy: "FN-2", status: "queued" });
     const holder = card("FN-2", "backlog", {
       paused: true, priority: "urgent", worktree: "/wt/fn-2", baseCommitSha: "base", lineageId: "lineage-2",
+      /*
+      FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+      FN-509 made the queue strictly arrival-ordered, so a holder sharing the subject's epoch `createdAt`
+      never ranks ahead of it and the release arm never runs — the fixture's old "urgent outranks" setup
+      no longer holds a claim. A senior holder date is what makes this case reach the release arm at all.
+      */
+      createdAt: "1969-07-20T20:17:00.000Z",
     });
     const scopes = { [subject.id]: ["src/shared.ts", "docs/shared.md"], [holder.id]: ["src/shared.ts", "docs/shared.md"] };
     const { run, updates } = harness([subject, holder], RENAMED_IR, subject, scopes);
@@ -353,6 +389,91 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
         scopeFingerprint: fileScopeLeaseScopeFingerprint(scopes[holder.id]),
       }),
     }));
+  });
+
+  /*
+  FNXC:OverlapReleaseClause 2026-12-13-09:20 (RUFU-1118):
+  THE SYMPTOM-VERIFICATION CASE. The reported defect was a self-contradicting repair surface:
+  `{dryRun:true}` answered `released-speculative-lease` while the identical real call returned HTTP 409
+  "changed while its speculative claim was being released" three times on a quiescent row. The pair must
+  now answer ONE predicate: a dryRun that says the lease can be released is never followed by a refusal,
+  and a refusal always names its clause. No release-arm result may ever report `overlap-blocker-changed`
+  or contain the `changed while` sentence again — that reason stays reserved for the follower-marker
+  compare-and-set arm above.
+  */
+  describe("pair agreement: dryRun and the mutation answer one predicate", () => {
+    function quiescentHolder(overrides: Record<string, unknown> = {}): Task {
+      return card("FN-2", "backlog", {
+        paused: true, priority: "urgent", worktree: "/wt/fn-2", baseCommitSha: "base", lineageId: "lineage-2",
+        createdAt: "1969-07-20T20:17:00.000Z",
+        ...overrides,
+      }) as Task;
+    }
+    const scopes = { "FN-1": ["src/shared.ts", "docs/shared.md"], "FN-2": ["src/shared.ts", "docs/shared.md"] };
+
+    it("never disagrees on a quiescent row: the releasable pair releases, or both refuse with one named clause", async () => {
+      const subject = card("FN-1", "backlog", { overlapBlockedBy: "FN-2", status: "queued" });
+      const holder = quiescentHolder();
+      const { run, updates } = harness([subject, holder], RENAMED_IR, subject, scopes);
+
+      const pre = await run({ dryRun: true });
+      const first = await run();
+      const second = await run();
+
+      for (const result of [pre, first, second]) {
+        expect(result.reason).not.toBe("overlap-blocker-changed");
+        expect(result.message ?? "").not.toContain("changed while");
+      }
+
+      if (pre.reason === "scopes-still-overlap") {
+        // A dryRun refusal must be mirrored by the mutation, with the SAME clause.
+        expect(pre.releaseRefusalClause).toBeTruthy();
+        expect(first).toMatchObject({ reason: "scopes-still-overlap", releaseRefusalClause: pre.releaseRefusalClause, repaired: false });
+        expect(second).toMatchObject({ reason: "scopes-still-overlap", releaseRefusalClause: pre.releaseRefusalClause, repaired: false });
+        expect(first.message).toContain(String(pre.releaseRefusalClause));
+      } else {
+        // A dryRun that says the lease can be released must be followed by a real release.
+        expect(pre.reason).toBe("released-speculative-lease");
+        expect(first).toMatchObject({ repaired: true, reason: "released-speculative-lease", releaseReceiptCommitted: true });
+        /*
+        The first call's release path also cleared the follower's marker, so the second call
+        legitimately answers `no-overlap-blocker` (there is nothing left to repair). What must never
+        happen is a refusal naming a race: the second call is either repaired or honestly has no
+        blocker left — never `overlap-blocker-changed`.
+        */
+        expect(["repaired", "released-speculative-lease", "no-overlap-blocker"]).toContain(second.reason);
+        expect(second.repaired || second.reason === "no-overlap-blocker").toBe(true);
+        expect(updates).toContainEqual(expect.objectContaining({ overlapBlockedBy: null }));
+      }
+    });
+
+    it("agrees on the receipt-fence refusal the dryRun used to skip", async () => {
+      /*
+      The second reproduction the measured evidence implies: the SAME quiescent fixture carrying a
+      pre-existing `fileScopeLeaseRelease` receipt whose scopeFingerprint differs. Before the fix the
+      dryRun never evaluated the fence at all, so it promised a release the mutation then refused with
+      the catch-all race sentence. Both calls must now refuse with `release-receipt-fence`.
+      */
+      const subject = card("FN-1", "backlog", { overlapBlockedBy: "FN-2", status: "queued" });
+      const holder = quiescentHolder({
+        fileScopeLeaseRelease: {
+          holderId: "FN-2", holderLineageId: "lineage-2",
+          scopeFingerprint: createHash("sha256").update("some-other-scope").digest("hex"),
+          releasedFollowerIds: [], checkoutIdentity: "no-checkout",
+          inspectedAt: "2026-10-12T16:07:00.000Z", revision: 1,
+        },
+      });
+      const { run } = harness([subject, holder], RENAMED_IR, subject, scopes);
+
+      const pre = await run({ dryRun: true });
+      const mutation = await run();
+
+      expect(pre).toMatchObject({ reason: "scopes-still-overlap", repaired: false, releaseRefusalClause: "release-receipt-fence" });
+      expect(mutation).toMatchObject({ reason: "scopes-still-overlap", repaired: false, releaseRefusalClause: "release-receipt-fence" });
+      expect(pre.message).toContain("release-receipt-fence");
+      expect(mutation.message).toContain("release-receipt-fence");
+      expect(mutation.reason).not.toBe("overlap-blocker-changed");
+    });
   });
 
   it("does not reroute a released follower back behind its valid durable receipt holder", async () => {
@@ -414,6 +535,8 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
     const result = await run();
 
     expect(result.reason).toBe("scopes-still-overlap");
+    // FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the withheld release names its clause.
+    expect(result.releaseRefusalClause).toBe("not-paused");
   });
 
   /*
@@ -438,7 +561,7 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
       subject,
     );
 
-    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap" });
+    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", releaseRefusalClause: "not-paused" });
   });
 
   it("matches a workspace blocker's unprefixed scope against the candidate's qualified repository path", async () => {
@@ -456,7 +579,7 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
       { "FN-1": ["repo-a/src/shared.ts"], "FN-2": ["src/shared.ts"] },
     );
 
-    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap" });
+    await expect(run()).resolves.toMatchObject({ reason: "scopes-still-overlap", releaseRefusalClause: "not-paused" });
   });
 
   /*
@@ -599,6 +722,9 @@ describe("repairOverlapBlocker resolves the board's own lanes", () => {
     const result = await run();
 
     expect(result.reason).toBe("scopes-still-overlap");
+    // FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the genuine collision still refuses, now
+    // naming its clause like every other withheld release.
+    expect(result.releaseRefusalClause).toBe("not-paused");
     expect(result.currentOverlapBlockedBy).toBe("FN-2");
     expect(updates).toHaveLength(0);
   });

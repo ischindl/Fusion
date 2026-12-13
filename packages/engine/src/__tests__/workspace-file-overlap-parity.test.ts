@@ -167,16 +167,38 @@ async function repairWorkspaceOverlap(
   tasks: Task[],
   scopes: Record<string, string[]>,
   subject: Task,
-): Promise<{ reason?: string; repaired?: boolean }> {
+  /*
+  FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+  The speculative-release proof inspects each retained checkout with bounded git calls OUTSIDE the
+  transaction, so the harness fakes `runGitCommand` per path (clean/dirty status + rev-list count) and
+  resolves `updateTaskAtomic` against the task its id names — the release arm mutates the HOLDER, not
+  the subject, and the old subject-only fake could never observe a committed receipt.
+  */
+  gitByPath: Record<string, { status: string; revList: string }> = {},
+): Promise<{ reason?: string; repaired?: boolean; releaseRefusalClause?: string; releaseReceiptCommitted?: boolean }> {
   const selection = { workflowId: REPAIR_WORKFLOW.id, stepIds: [] as string[] };
   const self = {
     getTask: vi.fn(async (id: string) => tasks.find((entry) => entry.id === id) ?? null),
     listTasks: vi.fn(async () => tasks),
     getSettings: vi.fn(async () => ({ overlapIgnorePaths: [] })),
     parseFileScopeFromPrompt: vi.fn(async (taskId: string) => scopes[taskId] ?? []),
-    updateTaskAtomic: vi.fn(async (_id: string, mutate: (live: Task) => unknown) => {
-      const patch = await mutate(subject);
-      return { ...subject, ...(patch as object) };
+    runGitCommand: vi.fn(async (command: string) => {
+      for (const [path, verdict] of Object.entries(gitByPath)) {
+        if (command.includes(`'${path}'`)) {
+          const isRevList = command.includes("rev-list");
+          return {
+            exitCode: 0, timedOut: false, bufferExceeded: false,
+            stdout: isRevList ? verdict.revList : verdict.status, stderr: "", signal: null,
+          };
+        }
+      }
+      return { exitCode: 0, timedOut: false, bufferExceeded: false, stdout: "", stderr: "", signal: null };
+    }),
+    updateTaskAtomic: vi.fn(async (id: string, mutate: (live: Task) => unknown) => {
+      const current = tasks.find((entry) => entry.id === id) ?? subject;
+      const patch = await mutate(current);
+      if (patch) Object.assign(current, patch);
+      return { ...current, ...(patch as object) };
     }),
     getTaskWorkflowSelection: () => selection,
     getTaskWorkflowSelectionAsync: async () => selection,
@@ -190,7 +212,7 @@ async function repairWorkspaceOverlap(
     CoreTaskStore.prototype["findCurrentOverlapBlockerForRepair" as keyof CoreTaskStore];
 
   return (CoreTaskStore.prototype as unknown as {
-    repairOverlapBlocker: (this: unknown, id: string, options?: unknown) => Promise<{ reason?: string; repaired?: boolean }>;
+    repairOverlapBlocker: (this: unknown, id: string, options?: unknown) => Promise<{ reason?: string; repaired?: boolean; releaseRefusalClause?: string; releaseReceiptCommitted?: boolean }>;
   }).repairOverlapBlocker.call(self, subject.id, {});
 }
 
@@ -353,6 +375,67 @@ describe("workspace overlap consumer parity", () => {
   });
 
   /*
+  FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+  The speculative-release proof is PER REPOSITORY, never all-or-nothing against the singular base: a
+  two-repository paused holder whose repo-a checkout is clean-and-behind but whose repo-b checkout is
+  one commit ahead still owns unmerged work and must refuse, naming `checkout-not-proven-empty` — the
+  old `inspections.every(Boolean)` collapse measured every path against the singular base and could not
+  tell that shape from a uniform failure. Both repositories proven `empty` releases the claim.
+  */
+  describe("speculative release proof per repository (RUFU-1118)", () => {
+    function proofFixture(repoB: { status: string; revList: string }) {
+      const holder = overlapTask("FN-WORKSPACE-PROOF-HOLDER", {
+        column: "todo",
+        paused: true,
+        lineageId: "lineage-holder",
+        workspaceWorktrees: {
+          "repo-a": { worktreePath: "/worktrees/holder/repo-a", branch: "fusion/fn-workspace-proof-holder", baseCommitSha: "base-a" },
+          "repo-b": { worktreePath: "/worktrees/holder/repo-b", branch: "fusion/fn-workspace-proof-holder", baseCommitSha: "base-b" },
+        },
+      });
+      const candidate = overlapTask("FN-WORKSPACE-PROOF-CANDIDATE", {
+        column: "todo",
+        status: "queued",
+        overlapBlockedBy: holder.id,
+        createdAt: "2026-01-02T00:00:00.000Z",
+      });
+      const scopes = {
+        [holder.id]: ["src/shared.ts"],
+        [candidate.id]: ["repo-a/src/shared.ts"],
+      };
+      return {
+        holder,
+        candidate,
+        scopes,
+        gitByPath: {
+          "/worktrees/holder/repo-a": { status: "", revList: "0\n" },
+          "/worktrees/holder/repo-b": repoB,
+        },
+      };
+    }
+
+    it("refuses a two-repository holder with one repository ahead and names checkout-not-proven-empty", async () => {
+      const { holder, candidate, scopes, gitByPath } = proofFixture({ status: "", revList: "3\n" });
+
+      await expect(repairWorkspaceOverlap([candidate, holder], scopes, candidate, gitByPath)).resolves.toMatchObject({
+        repaired: false,
+        reason: "scopes-still-overlap",
+        releaseRefusalClause: "checkout-not-proven-empty",
+      });
+    });
+
+    it("releases the same holder when both repositories are proven empty", async () => {
+      const { holder, candidate, scopes, gitByPath } = proofFixture({ status: "", revList: "0\n" });
+
+      await expect(repairWorkspaceOverlap([candidate, holder], scopes, candidate, gitByPath)).resolves.toMatchObject({
+        repaired: true,
+        reason: "released-speculative-lease",
+        releaseReceiptCommitted: true,
+      });
+    });
+  });
+
+  /*
   FNXC:WorkspaceFileOverlap 2026-11-21-10:26 (RUFU-832):
   Every holder in this parity group sat in the review lane, and the review lane releases its
   file-scope claim now — a review holder would make each of these cases pass with the normalizer never
@@ -415,10 +498,16 @@ describe("workspace overlap consumer parity", () => {
       overlapBlockedBy: holder.id,
     });
 
+    /*
+    FNXC:OverlapReleaseClause 2026-12-13-09:32 (RUFU-1118):
+    The withheld release now names its clause: this holder sits in WIP unpaused, so the release arm
+    refuses with `not-paused` while `scopes-still-overlap` keeps its original meaning (the scopes do
+    still overlap and the lease is still held).
+    */
     await expect(repairWorkspaceOverlap([candidate, holder], {
       [holder.id]: ["src/shared.ts"],
       [candidate.id]: ["repo-a/src/shared.ts"],
-    }, candidate)).resolves.toMatchObject({ reason: "scopes-still-overlap" });
+    }, candidate)).resolves.toMatchObject({ reason: "scopes-still-overlap", releaseRefusalClause: "not-paused" });
   });
 
   it("normalizes the gridlock holder and candidate scopes for the same workspace pair", async () => {

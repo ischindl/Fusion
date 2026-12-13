@@ -23,7 +23,13 @@ import {
     fileScopeLeaseScopeFingerprint,
   normalizeOverlapScopeForTask,
   taskHoldsUnmergedCheckout,
+  evaluateSpeculativeLeaseRelease,
+  retainedCheckoutKeys,
+  SPECULATIVE_LEASE_RELEASE_REFUSAL_CLAUSE_DETAIL,
+  type CheckoutEmptinessVerdict,
   type FileScopeLeaseKind,
+  type InspectedCheckoutIdentity,
+  type SpeculativeLeaseReleaseRefusalClause,
 } from "./tasks/file-scope-lease.js";
 import { compareTasksByQueueOrder } from "./tasks/task-queue-order.js";
 import { boostTaskImpl } from "./task-store/task-queue-order-ops.js";
@@ -75,6 +81,15 @@ export interface RepairOverlapBlockerResult {
   previousOverlapBlockedBy?: string;
   currentOverlapBlockedBy?: string;
   reason: OverlapBlockerRepairReason;
+  /*
+  FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+  The ONE clause that withheld a speculative release, from the closed union in
+  `tasks/file-scope-lease.ts`. Populated on every release-arm refusal so the operator (and the HTTP 409
+  body, which carries `message`) learns WHICH condition stopped the release instead of a catch-all race
+  sentence. Only the follower-marker compare-and-set arm (`overlap-blocker-changed`) may omit it: that
+  arm reports a real marker change, not a withheld release.
+  */
+  releaseRefusalClause?: SpeculativeLeaseReleaseRefusalClause;
   message: string;
   task?: Task;
   releaseReceiptCommitted?: boolean;
@@ -764,7 +779,19 @@ function repairLeaseLanesForWorkflow(
   return {
     wip: new Set(columnsWithFlag(ir, "countsTowardWip")),
     review: new Set(resolveReviewColumns(ir)),
-    terminal: new Set(columnsWithFlag(ir, "complete")),
+    /*
+    FNXC:OverlapReleaseClause 2026-12-13-09:10 (RUFU-1118):
+    The terminal set must agree with the shared lifecycle vocabulary, or the repair's two dependency
+    paths answer differently for the same card. The unresolvable-workflow fallback in
+    `hasUnmetSchedulingDependencies` uses `isTerminalColumnRole`, which counts `archived` as finished
+    (restored with task archiving, RUFU-564), and `resolveTaskCompleteColumns`
+    (workflows/workflow-lifecycle-traits.ts) builds terminal the same way. FN-295 (d3204c1eeb) removed
+    the archived term here while task archiving was being removed; the term was never restored when
+    archiving came back, so a resolved board treated an archived prerequisite as unmet while the
+    literal fallback treated it as met. Restored for parity — a prerequisite in an archived column is
+    finished, and a dormant holder waiting on it is not dependency-blocked.
+    */
+    terminal: new Set([...columnsWithFlag(ir, "complete"), ...columnsWithFlag(ir, "archived")]),
   };
 }
 
@@ -4408,6 +4435,17 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
         waivedForTaskIds: repairReceiptWaivesFollower(blocker, task.id, blockerScope) ? [task.id] : [],
       });
       if (blockerHoldsLease && repairScopesOverlap(taskScope, blockerScope)) {
+        /*
+        FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+        ONE pure predicate (`evaluateSpeculativeLeaseRelease`) answers this pre-check AND the mutation
+        below, so a quiescent row yields the same verdict twice and a check that says "this can be
+        released safely" is never followed by a refusal. The bounded git inspection stays OUTSIDE the
+        transaction; inside `updateTaskAtomic` the same evaluator re-runs against the locked row and its
+        refusal clause leaves through the closure (the file's `committedReceipt` pattern). Every withheld
+        release keeps `reason:"scopes-still-overlap"` (the scopes DO still overlap and the lease IS still
+        held) and names its clause in `releaseRefusalClause` and in the message — the message is the HTTP
+        409 body. `overlap-blocker-changed` stays reserved for the follower-marker compare-and-set arm.
+        */
         const pausedWithoutSession = Boolean(blocker.paused || blocker.userPaused)
           && !blocker.checkedOutBy
           && !blocker.sessionFile;
@@ -4415,33 +4453,56 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
           ...(blocker.worktree ? [blocker.worktree] : []),
           ...Object.values(blocker.workspaceWorktrees ?? {}).flatMap((entry) => entry?.worktreePath ? [entry.worktreePath] : []),
         ];
+        /*
+        The inspection identity is the proof's answer, not the old boolean collapse: retained paths whose
+        every inspection passed are `clean-checkout`; retained paths any inspection failed are
+        `not-proven-empty` (clause `checkout-not-proven-empty`, never the old catch-all); a holder with
+        no retained path is `no-checkout`. Git I/O is skipped when a pre-clause already withholds — the
+        evaluator answers the clause before it ever reads the proof.
+
+        FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+        The proof is PER REPOSITORY, never all-or-nothing against the singular base: each retained key is
+        inspected against ITS OWN base — the singular checkout uses `blocker.baseCommitSha`, every
+        `workspaceWorktrees` entry uses its own `baseCommitSha`, falling back to the singular base only
+        when the entry carries none. This replaces the old `inspections.every(Boolean)` collapse that
+        measured every path against the singular base, which made a two-repository holder with differing
+        per-repository bases indistinguishable from a one-repository failure. A failed, timed-out, or
+        missing verdict stays `unknown` (dirt and commits-ahead are `occupied`) and refuses — never
+        `empty`. The durable receipt shape is untouched: `checkoutIdentity` on the basis stays
+        `"no-checkout" | "clean-checkout"`; only its computation gained the per-repo proof.
+        */
+        let inspectedIdentity: InspectedCheckoutIdentity = "no-checkout";
         let checkoutIdentity: "no-checkout" | "clean-checkout" = "no-checkout";
-        if (pausedWithoutSession && checkoutPaths.length > 0) {
-          const inspections = await Promise.all(checkoutPaths.map(async (path) => {
-            const status = await this.runGitCommand(`git -C ${quoteGitPath(path)} status --porcelain --untracked-files=all`, 5_000);
-            if (status.exitCode !== 0 || status.timedOut || status.bufferExceeded || status.stdout.trim()) return false;
-            if (!blocker.baseCommitSha) return false;
-            const commits = await this.runGitCommand(`git -C ${quoteGitPath(path)} rev-list --count ${blocker.baseCommitSha}..HEAD`, 5_000);
-            return commits.exitCode === 0 && !commits.timedOut && !commits.bufferExceeded && commits.stdout.trim() === "0";
+        const checkoutEmptiness = new Map<string, CheckoutEmptinessVerdict>();
+        if (checkoutPaths.length > 0 && pausedWithoutSession) {
+          /*
+          The target projection mirrors `retainedCheckoutKeys` exactly (blank-trim rules included) so the
+          proof map's key set and the evaluator's retained-key set cannot drift apart on a releasable row.
+          */
+          const inspectionTargets: Array<{ key: string; path: string; base: string | undefined }> = [];
+          for (const key of retainedCheckoutKeys(blocker)) {
+            if (key === "") {
+              inspectionTargets.push({ key, path: (blocker.worktree as string).trim(), base: blocker.baseCommitSha });
+            } else {
+              const entry = blocker.workspaceWorktrees?.[key];
+              if (entry) inspectionTargets.push({ key, path: entry.worktreePath.trim(), base: entry.baseCommitSha ?? blocker.baseCommitSha });
+            }
+          }
+          const verdicts = await Promise.all(inspectionTargets.map(async (target): Promise<CheckoutEmptinessVerdict> => {
+            const status = await this.runGitCommand(`git -C ${quoteGitPath(target.path)} status --porcelain --untracked-files=all`, 5_000);
+            if (status.exitCode !== 0 || status.timedOut || status.bufferExceeded || status.stdout.trim()) return "occupied";
+            if (!target.base) return "unknown";
+            const commits = await this.runGitCommand(`git -C ${quoteGitPath(target.path)} rev-list --count ${target.base}..HEAD`, 5_000);
+            if (commits.exitCode !== 0 || commits.timedOut || commits.bufferExceeded) return "unknown";
+            return commits.stdout.trim() === "0" ? "empty" : "occupied";
           }));
-          if (inspections.every(Boolean)) checkoutIdentity = "clean-checkout";
-        }
-        const safelyInspectable = checkoutPaths.length === 0 || checkoutIdentity === "clean-checkout";
-        if (!pausedWithoutSession || !safelyInspectable) {
-          return {
-            taskId: id,
-            dryRun,
-            repaired: false,
-            statusCleared: false,
-            previousOverlapBlockedBy,
-            currentOverlapBlockedBy: previousOverlapBlockedBy,
-            reason: "scopes-still-overlap",
-            message: `Task ${id} still overlaps ${previousOverlapBlockedBy}; pause it and preserve or land dirty, committed, active, or uninspectable checkout work before clearing`,
-            task,
-          };
-        }
-        if (dryRun) {
-          return { taskId: id, dryRun, repaired: false, statusCleared: false, previousOverlapBlockedBy, reason: "released-speculative-lease", message: `Task ${previousOverlapBlockedBy} has a paused claim with no implementation work that would be safely released`, task };
+          for (const [index, target] of inspectionTargets.entries()) {
+            checkoutEmptiness.set(target.key, verdicts[index]!);
+          }
+          inspectedIdentity = verdicts.every((verdict) => verdict === "empty") ? "clean-checkout" : "not-proven-empty";
+          checkoutIdentity = inspectedIdentity === "clean-checkout" ? "clean-checkout" : "no-checkout";
+        } else if (checkoutPaths.length > 0) {
+          inspectedIdentity = "not-proven-empty";
         }
         const releaseBasis = {
           holderId: blocker.id,
@@ -4450,13 +4511,57 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
           checkoutIdentity,
           ...(blocker.checkoutLeaseEpoch !== undefined ? { checkoutEpoch: blocker.checkoutLeaseEpoch } : {}),
         };
+        const releaseRefusalMessage = (clause: SpeculativeLeaseReleaseRefusalClause): string =>
+          `Task ${id} still overlaps ${previousOverlapBlockedBy}; speculative lease release refused (${clause}: ${SPECULATIVE_LEASE_RELEASE_REFUSAL_CLAUSE_DETAIL[clause]})`;
+        /*
+        dryRun evaluates the SAME predicate INCLUDING the durable receipt fence it used to skip — that
+        skip is how the pre-check and the mutation used to disagree on a quiescent row.
+        */
+        const preflight = evaluateSpeculativeLeaseRelease({
+          holder: blocker,
+          inspectedLineageId: blocker.lineageId,
+          inspectedCheckoutIdentity: inspectedIdentity,
+          releaseBasis,
+          checkoutEmptiness,
+        });
+        if (!preflight.releasable) {
+          return {
+            taskId: id,
+            dryRun,
+            repaired: false,
+            statusCleared: false,
+            previousOverlapBlockedBy,
+            currentOverlapBlockedBy: previousOverlapBlockedBy,
+            reason: "scopes-still-overlap",
+            releaseRefusalClause: preflight.clause,
+            message: releaseRefusalMessage(preflight.clause),
+            task,
+          };
+        }
+        if (dryRun) {
+          return { taskId: id, dryRun, repaired: false, statusCleared: false, previousOverlapBlockedBy, reason: "released-speculative-lease", message: `Task ${previousOverlapBlockedBy} has a paused claim with no implementation work that would be safely released`, task };
+        }
         let committedReceipt: Task["fileScopeLeaseRelease"];
         let releaseAttemptAddedFollower = false;
+        /*
+        The locked row re-answers the SAME predicate. A refusal is the write signal (`null`) AND the
+        clause that leaves through this closure — the catch-all "changed while" sentence is gone from
+        this arm.
+        */
+        let lockedRowRefusalClause: SpeculativeLeaseReleaseRefusalClause | undefined;
         const releasedHolder = await this.updateTaskAtomic(blocker.id, (current) => {
-          if (current.lineageId !== blocker.lineageId || !(current.paused || current.userPaused) || current.checkedOutBy || current.sessionFile) return null;
-          if (checkoutIdentity === "no-checkout" ? taskHoldsUnmergedCheckout(current) : !taskHoldsUnmergedCheckout(current)) return null;
+          const lockedEvaluation = evaluateSpeculativeLeaseRelease({
+            holder: current,
+            inspectedLineageId: blocker.lineageId,
+            inspectedCheckoutIdentity: inspectedIdentity,
+            releaseBasis,
+            checkoutEmptiness,
+          });
+          if (!lockedEvaluation.releasable) {
+            lockedRowRefusalClause = lockedEvaluation.clause;
+            return null;
+          }
           const prior = current.fileScopeLeaseRelease;
-          if (prior && (prior.holderLineageId !== releaseBasis.holderLineageId || prior.scopeFingerprint !== releaseBasis.scopeFingerprint || prior.checkoutIdentity !== releaseBasis.checkoutIdentity || prior.checkoutEpoch !== releaseBasis.checkoutEpoch)) return null;
           releaseAttemptAddedFollower = !prior?.releasedFollowerIds.includes(task.id);
           committedReceipt = {
             ...releaseBasis,
@@ -4467,7 +4572,25 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
           return { fileScopeLeaseRelease: committedReceipt };
         });
         if (!releasedHolder || !committedReceipt || !releasedHolder.fileScopeLeaseRelease?.releasedFollowerIds.includes(task.id)) {
-          return { taskId: id, dryRun, repaired: false, statusCleared: false, previousOverlapBlockedBy, reason: "overlap-blocker-changed", message: `Task ${previousOverlapBlockedBy} changed while its speculative claim was being released`, task };
+          /*
+          FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+          The evaluator refused the locked row (clause captured above), or — defensively, unreachable by
+          construction because a committed patch always carries the receipt — the write did not land. The
+          refusal names the clause; it never claims a race that did not happen.
+          */
+          return {
+            taskId: id,
+            dryRun,
+            repaired: false,
+            statusCleared: false,
+            previousOverlapBlockedBy,
+            reason: "scopes-still-overlap",
+            releaseRefusalClause: lockedRowRefusalClause,
+            message: lockedRowRefusalClause
+              ? releaseRefusalMessage(lockedRowRefusalClause)
+              : `Task ${previousOverlapBlockedBy} speculative lease release was withheld while re-verifying the holder row`,
+            task,
+          };
         }
         releaseReceiptCommitted = true;
         /*
@@ -4516,7 +4639,7 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
     };
     const unresolvedDeps = (task.dependencies ?? []).filter(isUnresolvedDependency);
 
-    const currentOverlapBlocker = await this.findCurrentOverlapBlockerForRepair(task, taskScope, tasks, getScope, previousOverlapBlockedBy, repairLanesFor);
+    const currentOverlapBlocker = await this.findCurrentOverlapBlockerForRepair(task, taskScope, tasks, getScope, previousOverlapBlockedBy, repairLanesFor, hasUnmetSchedulingDependencies);
     const statusCleared = unresolvedDeps.length === 0 && !currentOverlapBlocker && task.status === "queued";
 
     /*
@@ -4642,6 +4765,16 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
     /* The CALLER's resolver, so this search shares the repair's single IR cache rather than opening a
        second one — and so both halves of the repair resolve a given card's lane membership identically. */
     resolveLanes: (taskId: string) => Promise<RepairTaskLifecycleLanes>,
+    /*
+    FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118, restoration of FN-9442 dbfddd2e55):
+    The blocker loop and THIS candidate loop ask the same cards the same scheduling question — a card
+    whose own prerequisite is unmet cannot keep a follower out, and merge f2db502381 lost this parameter
+    while keeping its tests, which is why four cases in `store-overlap-repair-lanes-resolved.test.ts`
+    have been red on main since. Restored byte-for-byte in semantics: non-active candidates with unmet
+    scheduling dependencies downgrade to `none` and are additionally excluded from the queued-reroute
+    pool, so a repair never reroutes a follower behind a card that cannot itself run.
+    */
+    hasUnmetSchedulingDependencies: (candidate: Task) => Promise<boolean>,
   ): Promise<string | null> {
     /*
     FNXC:OverlapScheduling 2026-08-29-06:04:
@@ -4656,10 +4789,22 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
     );
     const candidateLanesByTaskId = new Map<string, LifecycleColumns | undefined>();
     const candidateLeaseKinds = new Map<string, FileScopeLeaseKind>();
+    const dependencyBlockedCandidates = new Set<string>();
     for (const candidate of candidatePool) {
       const lanes = await resolveLanes(candidate.id);
       candidateLanesByTaskId.set(candidate.id, lanes.lifecycle);
-      candidateLeaseKinds.set(candidate.id, classifyRepairFileScopeLease(candidate, lanes.lease));
+      let kind = classifyRepairFileScopeLease(candidate, lanes.lease);
+      /*
+      FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118, restoration of FN-9442 dbfddd2e55):
+      A dormant holder waiting on its own unmet prerequisite holds nothing the follower can wait for;
+      an ACTIVE holder keeps its claim regardless (the `kind !== "active"` guard), because WIP work in
+      flight is not suspended by an unmet dependency the way a waiting card's reservation is.
+      */
+      if (kind !== "active" && await hasUnmetSchedulingDependencies(candidate)) {
+        dependencyBlockedCandidates.add(candidate.id);
+        kind = "none";
+      }
+      candidateLeaseKinds.set(candidate.id, kind);
     }
     const activeCandidates: Task[] = [];
     const dormantCandidates: Task[] = [];
@@ -4682,6 +4827,12 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
     }
 
     const queuedCandidates = candidatePool
+      /*
+      FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118, restoration of FN-9442 dbfddd2e55):
+      A queued candidate downgraded above for its own unmet prerequisite is never a reroute target —
+      rerouting a follower behind it would park the pair behind a card that cannot itself run.
+      */
+      .filter((candidate) => !dependencyBlockedCandidates.has(candidate.id))
       .filter((candidate) => {
         const lanes = candidateLanesByTaskId.get(candidate.id);
         /* DELIBERATE-LITERAL — the unresolvable-workflow default, reviewed 2026-07-31-01:10. */

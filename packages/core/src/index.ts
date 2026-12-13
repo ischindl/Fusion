@@ -3602,6 +3602,13 @@ export {
 export type { CreateFollowUpTaskOptions, FollowUpRefusalReason } from "./task-store/follow-up-ops.js";
 
 export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
+/*
+FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the speculative-release clause evaluator and its
+closed clause union join the shared barrels so the engine-core gate project and every consumer resolve the
+ONE predicate the dryRun pre-check and the mutation share. Append-only shared traffic: symbol lines only.
+*/
+export { evaluateSpeculativeLeaseRelease } from "./tasks/file-scope-lease.js";
+export type { SpeculativeLeaseReleaseRefusalClause } from "./tasks/file-scope-lease.js";
 export type { CheckoutEmptinessProofMap, CheckoutEmptinessVerdict, FileScopeLeaseClassification, FileScopeLeaseKind } from "./tasks/file-scope-lease.js";
 
 // ── Mission Hierarchy Types ────────────────────────────────────────────

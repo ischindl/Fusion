@@ -522,6 +522,12 @@ export interface RepairOverlapBlockerResult {
   previousOverlapBlockedBy?: string;
   currentOverlapBlockedBy?: string;
   reason: string;
+  /*
+  FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
+  Mirrors the core field: the ONE clause that withheld a speculative release. The HTTP 409 body carries
+  the same clause through `message`; this field is the machine-readable form.
+  */
+  releaseRefusalClause?: string;
   message: string;
   task?: Task;
   releaseReceiptCommitted?: boolean;
