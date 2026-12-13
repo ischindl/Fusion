@@ -328,6 +328,10 @@ vi.mock("../../hooks/useViewportMode", () => ({
   isShortViewport: () => false,
   getViewportMode: () => mockUseViewportMode(),
   isMobileViewport: () => mockUseViewportMode() === "mobile",
+  /* FNXC:ViewportMode 2026-12-13-23:35: the App shell calls isMobileShellMode
+     (mobile OR tablet owns the floating nav pill); every mock factory of this module must
+     export it or the suite dies at import with "No export is defined on the mock". */
+  isMobileShellMode: (mode?: string) => mode === "mobile" || mode === "tablet",
   isTabletTouchViewport: (mode?: string) => mode === "tablet",
   useViewportMode: (..._args: unknown[]) => mockUseViewportMode(..._args),
 }));

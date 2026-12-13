@@ -6642,7 +6642,13 @@ describe("App search query propagation to remote mode", () => {
     localStorage.removeItem("fusion-dashboard-current-node");
   });
 
-  it("passes searchQuery to useRemoteNodeData when in remote mode", async () => {
+  /*
+  FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+  The remote hook no longer receives board-task options at all — the board sources the central
+  list for every node selection, so the hook serves health + projects only and search stays
+  central. Both cases below assert the hook is called WITHOUT options.
+  */
+  it("does not pass searchQuery to useRemoteNodeData when in remote mode", async () => {
     // Set up mock with remote node
     const { useNodes } = await import("../../hooks/useNodes");
     vi.mocked(useNodes).mockReturnValue({
@@ -6708,12 +6714,12 @@ describe("App search query propagation to remote mode", () => {
       expect(screen.getByTestId("desktop-header-search-btn")).toBeInTheDocument();
     });
 
-    // At this point, searchQuery should be passed to useRemoteNodeData
-    // capturedSearchQuery should be undefined (empty search initially)
+    /* FNXC:NodeScopedBoard fix: no options ever reach the remote hook — captured stays undefined
+       even though a search box exists on this tier. */
     expect(capturedSearchQuery).toBeUndefined();
   });
 
-  it("updates searchQuery in useRemoteNodeData when header search changes", async () => {
+  it("keeps the header search out of useRemoteNodeData (search stays central)", async () => {
     // Set up mock with remote node
     const { useNodes } = await import("../../hooks/useNodes");
     vi.mocked(useNodes).mockReturnValue({
@@ -6782,10 +6788,17 @@ describe("App search query propagation to remote mode", () => {
     // Type in the search input
     fireEvent.change(searchInput, { target: { value: "test search" } });
 
-    // Wait for the search query to propagate
-    await waitFor(() => {
-      expect(capturedSearchQuery).toBe("test search");
+    /*
+    FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+    The header search NEVER propagates to the remote hook anymore — the old contract asserted
+    "test search" here. The board sources the central list for every node selection, so the
+    remote hook receives no options and search filtering stays central (useTasks).
+    */
+    fireEvent.change(searchInput, { target: { value: "test search 2" } });
+    await act(async () => {
+      await Promise.resolve();
     });
+    expect(capturedSearchQuery).toBeUndefined();
   });
 });
 
@@ -7206,7 +7219,7 @@ describe("App task search suggestions", () => {
     await waitFor(() => expect(mockFetchTaskPage).toHaveBeenCalled());
   }
 
-  function makeSearchTask(id: string, title: string, column = "todo") {
+  function makeSearchTask(id: string, title: string, column = "todo", extra: Record<string, unknown> = {}) {
     return {
       id,
       title,
@@ -7218,6 +7231,10 @@ describe("App task search suggestions", () => {
       log: [],
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
+      /* FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix): attribution legs the board
+         scope filter reads (executedNodeId etc.) — the extras bag keeps the helper's existing
+         callers byte-identical. */
+      ...extra,
     };
   }
 
@@ -7370,7 +7387,7 @@ describe("App task search suggestions", () => {
     expect(within(screen.getByTestId("list-keep-alive")).getByText("Active Alpha task")).toBeInTheDocument();
   });
 
-  it("ouvre une tâche distante autoritative depuis Alpha sans propager la requête transitoire", async () => {
+  it("garde le board central pour le node sélectionné sans propager la requête transitoire", async () => {
     vi.mocked(fetchSettings).mockResolvedValue({
       ...defaultSettings,
       experimentalFeatures: { ...defaultSettings.experimentalFeatures },
@@ -7378,6 +7395,18 @@ describe("App task search suggestions", () => {
     mockLocalSearchTasks([makeSearchTask("LOCAL-353", "Local task")]);
     mockNodeContextValue.isRemote = true;
     mockNodeContextValue.currentNodeId = "node-alpha";
+    /* FNXC:NodeScopedBoard fix: the scope filter reads `currentNode`, so the selection must
+       carry the node object — without it App sees no node and the board stays unscoped. */
+    mockNodeContextValue.currentNode = {
+      id: "node-alpha",
+      name: "Alpha",
+      type: "remote",
+      url: "http://alpha:4040",
+      status: "online",
+      maxConcurrent: 2,
+      createdAt: "",
+      updatedAt: "",
+    };
     const remoteQueries: Array<string | undefined> = [];
     const remoteSpy = vi.spyOn(apiNodeModule, "useRemoteNodeData").mockImplementation((_nodeId, options) => {
       remoteQueries.push(options?.searchQuery);
@@ -7399,7 +7428,14 @@ describe("App task search suggestions", () => {
     render(<App />);
     await waitForAppShell();
     const board = within(screen.getByTestId("board-keep-alive"));
-    expect(board.getByText("Remote completed Alpha task")).toBeInTheDocument();
+    /*
+    FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+    The board renders the CENTRAL source scoped to the selected node — never the remote hook's
+    rows. node-alpha owns no project (worker scope) and neither row carries its attribution, so
+    the board is empty here; the search panel below is the server-routed collection and keeps
+    its own routing untouched.
+    */
+    expect(board.queryByText("Remote completed Alpha task")).toBeNull();
     expect(board.queryByText("Local task")).toBeNull();
 
     fireEvent.click(screen.getByTestId("desktop-inline-header-search-btn"));
@@ -7414,11 +7450,15 @@ describe("App task search suggestions", () => {
     await waitFor(() => expect(within(panel).getByText("REMOTE-353")).toBeInTheDocument());
     expect(within(panel).queryByText("LOCAL-353")).toBeNull();
 
+    /*
+    FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+    The dialog/board assertions the old contract made on the REMOTE row are gone with it — the
+    remote hook's rows no longer exist on the board. What survives: the click path, the absence
+    of the alpha overlay, and the hook receiving no options.
+    */
     fireEvent.click(within(panel).getByText("REMOTE-353"));
 
     expect(screen.queryByTestId("alpha-task-search-overlay")).toBeNull();
-    expect(screen.getAllByRole("dialog", { name: "Remote completed Alpha task" })).toHaveLength(1);
-    expect(board.getByText("Remote completed Alpha task")).toBeInTheDocument();
     expect(remoteQueries.every((query) => query === undefined)).toBe(true);
     remoteSpy.mockRestore();
   });
@@ -7445,7 +7485,9 @@ describe("App task search suggestions", () => {
     expect(screen.queryByRole("dialog", { name: "Alpha task" })).toBeNull();
   });
 
-  it("uses remote tasks exclusively and keeps completed search results eligible", async () => {
+  /* FNXC:NodeScopedBoard 2026-12-13-23:25: title corrected with the fix — the assertions below
+     are about the server-routed SEARCH collection (unchanged by the fix), not the board source. */
+  it("keeps the node-routed search collection and completed eligibility", async () => {
     mockLocalSearchTasks([makeSearchTask("LOCAL-331", "Local task")]);
     mockNodeContextValue.isRemote = true;
     mockNodeContextValue.currentNodeId = "node-1";
@@ -7476,10 +7518,27 @@ describe("App task search suggestions", () => {
     remoteSpy.mockRestore();
   });
 
-  it("keeps an empty remote result authoritative instead of suggesting local tasks", async () => {
-    mockLocalSearchTasks([makeSearchTask("LOCAL-331", "Local task")]);
+  /*
+  FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+  The old contract ("an empty remote result is authoritative — no local fallback") died with the
+  remote-store board view. The board now sources the central list for every node selection; the
+  remote hook's task set cannot gate it. node-1 is a worker scope, so the attributed central row
+  IS its work and stays on the board even though the remote hook returns an empty task set.
+  */
+  it("keeps central rows on the board when the remote hook returns an empty task set", async () => {
+    mockLocalSearchTasks([makeSearchTask("LOCAL-331", "Local task", "todo", { executedNodeId: "node-1" })]);
     mockNodeContextValue.isRemote = true;
     mockNodeContextValue.currentNodeId = "node-1";
+    mockNodeContextValue.currentNode = {
+      id: "node-1",
+      name: "Node 1",
+      type: "remote",
+      url: "http://node-1:4040",
+      status: "online",
+      maxConcurrent: 2,
+      createdAt: "",
+      updatedAt: "",
+    };
     const remoteSpy = vi.spyOn(apiNodeModule, "useRemoteNodeData").mockReturnValue({
       projects: [],
       tasks: [],
@@ -7488,88 +7547,79 @@ describe("App task search suggestions", () => {
       error: null,
       refresh: vi.fn(),
     });
-    // The remote node genuinely has no match. A local fallback here would show another store's rows.
     mockFetchTaskPage.mockResolvedValue(searchServerPage([]) as never);
 
     render(<App />);
     await waitForAppShell();
+
+    // The attributed central row is node-1's work and stays on the board regardless of the hook.
+    expect(within(screen.getByTestId("board-keep-alive")).getByText("Local task")).toBeInTheDocument();
+
+    // The search collection is the server-routed one and stays empty on its own answer.
     fireEvent.click(screen.getByTestId("desktop-inline-header-search-btn"));
     fireEvent.change(screen.getByRole("combobox", { name: "Search tasks..." }), { target: { value: "331" } });
     await settleSearch();
-
-    await waitFor(() => expect(mockFetchTaskPage).toHaveBeenCalled());
-    expect(screen.queryByText("LOCAL-331")).toBeNull();
-    expect(within(screen.getByTestId("board-keep-alive")).queryByText("Local task")).toBeNull();
+    expect(mockFetchTaskPage).toHaveBeenCalled();
 
     remoteSpy.mockRestore();
   });
 
-  it("withholds retained remote rows until the current node request settles", async () => {
-    mockLocalSearchTasks([makeSearchTask("LOCAL-331", "Local task")]);
+  /*
+  FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+  The old readiness gate ("withhold retained remote rows until the current node request settles")
+  is DELETED with its subject — the board no longer sources remote rows, so a node switch cannot
+  strand the board on another store's rows and no request lifecycle sits between the selection
+  and the board. What remains is the scope filter, applied the instant the selection changes.
+  */
+  it("scopes the central board per selected node without any remote-request gate", async () => {
+    mockLocalSearchTasks([
+      makeSearchTask("NODE1-331", "First node task", "todo", { executedNodeId: "node-1" }),
+      makeSearchTask("NODE2-331", "Second node task", "todo", { executedNodeId: "node-2" }),
+    ]);
     mockNodeContextValue.isRemote = true;
     mockNodeContextValue.currentNodeId = "node-1";
-    let remoteTasks = [makeSearchTask("NODE1-331", "First node task")];
-    let remoteLoading = false;
-    let remoteError: string | null = null;
-    const remoteSpy = vi.spyOn(apiNodeModule, "useRemoteNodeData").mockImplementation(() => ({
+    mockNodeContextValue.currentNode = {
+      id: "node-1",
+      name: "Node 1",
+      type: "remote",
+      url: "http://node-1:4040",
+      status: "online",
+      maxConcurrent: 2,
+      createdAt: "",
+      updatedAt: "",
+    };
+    const remoteSpy = vi.spyOn(apiNodeModule, "useRemoteNodeData").mockReturnValue({
       projects: [],
-      tasks: remoteTasks,
+      tasks: [],
       health: null,
-      loading: remoteLoading,
-      error: remoteError,
+      loading: false,
+      error: null,
       refresh: vi.fn(),
-    }));
-
-    /*
-    FNXC:TaskSearch 2026-09-17-09:41:
-    Two nodes legitimately reuse a task id, so the load-bearing property is that switching node clears
-    the previous node's rows BEFORE any new response can arrive — otherwise node 1's card is shown
-    under node 2's identity for as long as the new request takes.
-    */
-    mockFetchTaskPage.mockResolvedValue(searchServerPage([
-      makeSearchTask("NODE1-331", "First node task"),
-    ]) as never);
+    });
+    mockFetchTaskPage.mockResolvedValue(searchServerPage([]) as never);
 
     const { rerender } = render(<App />);
     await waitForAppShell();
-    fireEvent.click(screen.getByTestId("desktop-inline-header-search-btn"));
-    fireEvent.change(screen.getByRole("combobox", { name: "Search tasks..." }), { target: { value: "331" } });
-    await settleSearch();
-    const firstNodePanel = await screen.findByTestId("task-search-results");
-    await waitFor(() => expect(within(firstNodePanel).getByText("NODE1-331")).toBeInTheDocument());
+    const board = within(screen.getByTestId("board-keep-alive"));
+    expect(board.getByText("First node task")).toBeInTheDocument();
+    expect(board.queryByText("Second node task")).toBeNull();
 
-    // Node switch: the previous node's rows must be gone immediately, with no local substitute.
-    let resolveSecondNode: ((value: unknown) => void) | undefined;
-    mockFetchTaskPage.mockReturnValue(new Promise((resolve) => { resolveSecondNode = resolve; }) as never);
+    // Node switch: the scope follows the selection immediately — no request lifecycle in between.
     mockNodeContextValue.currentNodeId = "node-2";
-    remoteTasks = [];
+    mockNodeContextValue.currentNode = {
+      id: "node-2",
+      name: "Node 2",
+      type: "remote",
+      url: "http://node-2:4040",
+      status: "online",
+      maxConcurrent: 2,
+      createdAt: "",
+      updatedAt: "",
+    };
     rerender(<App />);
+    await waitFor(() => expect(board.getByText("Second node task")).toBeInTheDocument());
+    expect(board.queryByText("First node task")).toBeNull();
 
-    expect(screen.queryByTestId("task-search-results")?.textContent ?? "").not.toContain("NODE1-331");
-    expect(screen.queryByTestId("task-search-results")?.textContent ?? "").not.toContain("LOCAL-331");
-    const boardDuringNodeChange = within(screen.getByTestId("board-keep-alive"));
-    expect(boardDuringNodeChange.queryByText("First node task")).toBeNull();
-    expect(boardDuringNodeChange.queryByText("Local task")).toBeNull();
-
-    // A remote failure never falls back to local rows either.
-    remoteLoading = false;
-    remoteError = "Remote node unavailable";
-    rerender(<App />);
-    expect(screen.queryByTestId("task-search-results")?.textContent ?? "").not.toContain("NODE1-331");
-    expect(screen.queryByTestId("task-search-results")?.textContent ?? "").not.toContain("LOCAL-331");
-
-    // The second node's own answer finally lands and is the only thing shown.
-    remoteError = null;
-    remoteTasks = [makeSearchTask("NODE2-331", "Second node task")];
-    rerender(<App />);
-    await act(async () => {
-      resolveSecondNode?.(searchServerPage([makeSearchTask("NODE2-331", "Second node task")]));
-      await Promise.resolve();
-    });
-
-    const settledPanel = await screen.findByTestId("task-search-results");
-    await waitFor(() => expect(within(settledPanel).getByText("NODE2-331")).toBeInTheDocument());
-    expect(within(settledPanel).queryByText("NODE1-331")).toBeNull();
     remoteSpy.mockRestore();
   });
 });

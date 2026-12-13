@@ -604,8 +604,21 @@ function AppInner() {
     [currentProject?.id],
   );
 
-  // Remote node data and events when in remote mode (pass searchQuery for server-side filtering)
-  const remoteData = useRemoteNodeData(currentNodeId, { projectId: currentProject?.id, searchQuery: searchQuery || undefined });
+  /*
+  FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+  Operator report 2026-12-13: selecting a node HID the Done column. Root cause measured: the
+  remote node's /tasks view never carries completed rows (they live behind the central
+  completed-tasks pagination), and on a loaded shared-DB node that fetch hangs (measured: rufu
+  /api/tasks > 60 s under a catch-up burst, proxy 504) — so EVERY node selection lost Done and
+  could blank the board. The board is now ALWAYS sourced from the central task list, which the
+  completed-tasks pagination feeds; the node selector is a pure SCOPE filter over those rows
+  (see boardScopeTasks below). The remote hook keeps serving health + projects only — its task
+  fetch is no longer requested (projectId/searchQuery omitted), so a loaded node can no longer
+  stall the board. Trade-off stated honestly: a node with a GENUINELY separate store would no
+  longer show its own rows here; this fleet shares one registry (RUFU-1429 fold), so the central
+  list IS every node's list.
+  */
+  const remoteData = useRemoteNodeData(currentNodeId);
   useRemoteNodeEvents(currentNodeId);
 
   // Use remote data when in remote mode, local data otherwise
@@ -857,15 +870,16 @@ function AppInner() {
   that stamp on the literal `{triage, todo}` pair, which matches nothing on a renamed board, so the
   planning border and pulsing badge never appeared while the planner was working the card.
 
-  REMOTE NODES GET NO FLAGS, deliberately: their rows belong to another store, so local
-  board-workflow metadata must never be applied to their ids — the same rule the footer index below
-  already follows. They keep the legacy fallback.
+  REMOTE ROWS ARE CENTRAL ROWS since the NodeScopedBoard fix 2026-12-13: the board is sourced
+  from the central list for every node selection, so the local board-workflow metadata applies
+  to the rows on screen exactly as it does on the base view — the old "remote rows belong to
+  another store" suppression keyed on isRemote would now strip traits from rows that ARE local.
   */
   const { boardWorkflows: footerBoardWorkflows } = useBoardWorkflows({ projectId: currentProject?.id });
   const resolveTaskWorkflowId = useCallback((task: Task) => {
-    if (isRemote || !footerBoardWorkflows) return undefined;
+    if (!footerBoardWorkflows) return undefined;
     return footerBoardWorkflows.taskWorkflowIds[task.id] ?? footerBoardWorkflows.defaultWorkflowId;
-  }, [footerBoardWorkflows, isRemote]);
+  }, [footerBoardWorkflows]);
 
   const resolveTaskColumnFlagsForActivity = useCallback((task: Task) => {
     if (!footerBoardWorkflows) return undefined;
@@ -884,35 +898,15 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
       resolveWorkflowId: resolveTaskWorkflowId,
     }
   );
-  const remoteTaskRequestIdentity = isRemote
-    ? `${currentNodeId ?? ""}\u0000${currentProject?.id ?? ""}`
-    : null;
-  const remoteTaskSourceRef = useRef<{
-    identity: string | null;
-    readiness: "ready" | "awaiting-load" | "loading";
-  }>({
-    identity: remoteTaskRequestIdentity,
-    readiness: "ready",
-  });
-  const remoteTaskSource = remoteTaskSourceRef.current;
-  if (remoteTaskSource.identity !== remoteTaskRequestIdentity) {
-    remoteTaskSource.identity = remoteTaskRequestIdentity;
-    remoteTaskSource.readiness = isRemote ? "awaiting-load" : "ready";
-  }
-  if (isRemote && remoteData.loading) {
-    remoteTaskSource.readiness = "loading";
-  } else if (isRemote && !remoteData.error && remoteTaskSource.readiness === "loading") {
-    remoteTaskSource.readiness = "ready";
-  }
   /*
-  FNXC:TaskSearchSource 2026-09-10-01:08:
-  Remote task rows are authoritative even when the result is empty. A node or project change must first cross the remote hook's loading cycle, so rows retained from the preceding source can never leak into Board, List, the dock, or task-number suggestions.
+  FNXC:NodeScopedBoard 2026-12-13-23:25 (RUFU-1461 fix):
+  The old remote-task readiness gate (identity/ref/readiness + "remote rows are authoritative
+  even when empty") is DELETED with its subject: the board no longer sources rows from the
+  remote node at all (see the useRemoteNodeData comment above), so there is no remote row set
+  whose readiness could leak stale rows into Board, List, the dock, or suggestions. The central
+  list is the single source for every node selection; the node selector scopes it.
   */
-  const boardSourceTasks = !isRemote
-    ? tasks
-    : remoteTaskSource.readiness === "ready" && !remoteData.error
-      ? remoteData.tasks
-      : [];
+  const boardSourceTasks = tasks;
   /*
   FNXC:NodeScopedBoard 2026-12-13-21:47 (RUFU-1461):
   Operator directive 2026-12-13: selecting a WORKER node scopes the board to that node's
@@ -929,11 +923,11 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
   const footerTasks = boardScopeTasks;
   const footerColumnFlagsByTaskId = useMemo(() => {
     const index = new Map<string, ExecutorColumnFlags>();
-    // FNXC:ConcurrencyIndicators 2026-08-04-10:00: remote tasks belong to a
-    // different store, so local board-workflow metadata must never be applied to
-    // their ids. Until the remote node supplies its own traits, use only the
-    // documented literal fallback rather than fabricate custom lifecycle state.
-    if (isRemote || !footerBoardWorkflows) return index;
+    // FNXC:NodeScopedBoard 2026-12-13-23:25: the board rows are central rows for EVERY node
+    // selection (the remote-store view is deleted), so the local traits apply to all of them —
+    // the old isRemote suppression keyed on "rows belong to another store", a premise that no
+    // longer exists on this surface.
+    if (!footerBoardWorkflows) return index;
     const workflowsById = new Map(footerBoardWorkflows.workflows.map((workflow) => [workflow.id, workflow]));
     // Build traits for the exact local rows supplied to the footer.
     for (const task of footerTasks) {
@@ -942,7 +936,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
       if (flags) index.set(task.id, flags);
     }
     return index;
-  }, [footerBoardWorkflows, footerTasks, isRemote]);
+  }, [footerBoardWorkflows, footerTasks]);
   /*
   FNXC:ConcurrencyIndicators 2026-08-03-12:00:
   FN-8453 threads board workflow traits into the footer so custom intake,
