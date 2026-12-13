@@ -342,8 +342,12 @@ describe("artifact retraction wiring (no PostgreSQL backend required)", () => {
     FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): bumped for 0102, the
     `central.nodes.max_planning_concurrency` per-node planning-cap parameter. Nothing about 0097 above
     changes.
+
+    FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): bumped for 0103, the
+    `tasks.executed_node_id` + `tasks.planned_node_id` execution-attribution columns. Nothing about
+    0097 above changes.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0102");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0103");
   });
 
   it("maps every column the migration adds, in BOTH row mappers, so a tombstone can never read as live", () => {

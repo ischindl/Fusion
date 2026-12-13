@@ -346,6 +346,9 @@ export function rowToTask(row: TaskRow): Task {
     nodeId: row.nodeId || undefined,
     effectiveNodeId: row.effectiveNodeId || undefined,
     effectiveNodeSource: (row.effectiveNodeSource as Task["effectiveNodeSource"]) || undefined,
+    /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): execution attribution columns. */
+    executedNodeId: row.executedNodeId || undefined,
+    plannedNodeId: row.plannedNodeId || undefined,
     sourceType: (row.sourceType as SourceType) || undefined,
     sourceAgentId: row.sourceAgentId || undefined,
     sourceRunId: row.sourceRunId || undefined,

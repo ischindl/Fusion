@@ -301,8 +301,11 @@ describe("schema-applier: immutable migration identities", () => {
 
     FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): bumped to 0102 with the ceiling — the
     `central.nodes.max_planning_concurrency` per-node planning-cap parameter plus its CHECK.
+
+    FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): bumped to 0103 with the ceiling — the
+    `tasks.executed_node_id` + `tasks.planned_node_id` execution-attribution columns.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0102");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0103");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so

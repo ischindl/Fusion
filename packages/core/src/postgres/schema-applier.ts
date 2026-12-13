@@ -171,7 +171,13 @@ not "highest upstream number", and a number naming two migrations remains the on
  * never reused. Both ceiling-equality assertions move with it in this same change
  * (postgres/schema-applier.test.ts, artifact-retraction.test.ts); rufu-585-list-page-plan.test.ts
  * asserts a floor, so it needed no edit. */
-export const SCHEMA_BASELINE_VERSION = "0102";
+export const SCHEMA_BASELINE_VERSION = "0103";
+/* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): the ceiling follows the highest bundled
+ * file again (0103, the `tasks.executed_node_id` + `tasks.planned_node_id` execution-attribution
+ * columns). Slot 0103 was free: `main`'s head was 0102 (RUFU-1446) when this was authored, and slot
+ * numbers are never reused. Both ceiling-equality assertions move with it in this same change
+ * (postgres/schema-applier.test.ts, artifact-retraction.test.ts); rufu-585-list-page-plan.test.ts
+ * asserts a floor, so it needed no edit. */
 /* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the ceiling follows the highest bundled file
  * again (0101, the `agents.builtin_role` ownership column plus its partial unique index). Slot 0101 was
  * free: `main`'s head was 0100 (RUFU-1222) when this was authored, and slot numbers are never reused.
@@ -539,6 +545,18 @@ deployment changes behaviour until an operator sets the parameter.
 */
 export const NODE_PLANNING_CAPACITY_VERSION = "0102";
 
+/*
+FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+`tasks.executed_node_id` + `tasks.planned_node_id` record WHICH engine node actually took a task,
+so the node-scoped work view (RUFU-1446) can answer "the real state on this node" instead of only
+"the tasks pinned to this node". Measured 2026-12-13: 3 of ~1120 RunFusion cards carried a pin;
+the 787 done cards carried none, because pinning is a routing input and no execution record ever
+existed. Explicit registration: an unwired `.sql` in `migrations/` silently never runs
+(`migration-wiring-integrity.test.ts`). Additive and live-only: both columns are nullable, no
+backfill runs, and a deployment that never stamps keeps its pre-existing view.
+*/
+export const NODE_EXECUTION_ATTRIBUTION_VERSION = "0103";
+
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
 /** FNXC:MemoryFocus 2026-08-21-06:10: explicit registration prevents the per-conversation memory-focus migration from being skipped. Renumbered to 0060, then 0061, then 0065: the upstream FN-066..FN-101 batch (2026-08-21) owns 0061-0064 (activity-log index, splitting removal, AI-merge review, repository scope). */
@@ -898,6 +916,9 @@ const AGENT_BUILTIN_OWNERSHIP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0101_rufu_7
 /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): explicit registration; see NODE_PLANNING_CAPACITY_VERSION. */
 const NODE_PLANNING_CAPACITY_MIGRATION_PATH = join(MIGRATIONS_DIR, "0102_rufu_1446_node_max_planning_concurrency.sql");
 
+/* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): explicit registration; see NODE_EXECUTION_ATTRIBUTION_VERSION. */
+const NODE_EXECUTION_ATTRIBUTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0103_rufu_1458_node_execution_attribution.sql");
+
 /**
  * Ensure the migration bookkeeping table exists. Lives in the public schema so
  * it survives across the three application schemas and is queryable without
@@ -1068,6 +1089,7 @@ export async function applySchemaBaseline(
     const reviewerRunAttributionAlreadyApplied = applied.includes(REVIEWER_RUN_ATTRIBUTION_VERSION);
     const agentBuiltinOwnershipAlreadyApplied = applied.includes(AGENT_BUILTIN_OWNERSHIP_VERSION);
     const nodePlanningCapacityAlreadyApplied = applied.includes(NODE_PLANNING_CAPACITY_VERSION);
+    const nodeExecutionAttributionAlreadyApplied = applied.includes(NODE_EXECUTION_ATTRIBUTION_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2707,6 +2729,35 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(NODE_PLANNING_CAPACITY_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${NODE_PLANNING_CAPACITY_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+
+    /*
+    FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+    the two execution-attribution columns re-apply until BOTH exist; the relation-absent branch
+    matches the 0100/0101/0102 neighbours (a database with no `project.tasks` answers "nothing to
+    drift" rather than handing `ALTER TABLE` a 42P01). Re-applying over existing columns is a
+    no-op: both statements are guarded (`IF NOT EXISTS`).
+    */
+    const nodeExecutionAttributionExists = ((await tx.execute(sql`
+      SELECT (
+        to_regclass('project.tasks') IS NULL
+        OR (
+          EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'project' AND table_name = 'tasks' AND column_name = 'executed_node_id'
+          )
+          AND EXISTS (
+            SELECT 1 FROM information_schema.columns
+             WHERE table_schema = 'project' AND table_name = 'tasks' AND column_name = 'planned_node_id'
+          )
+        )
+      ) AS present
+    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
+    if (!nodeExecutionAttributionAlreadyApplied || !nodeExecutionAttributionExists) {
+      const migrationSql = await readFile(NODE_EXECUTION_ATTRIBUTION_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${NODE_EXECUTION_ATTRIBUTION_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };

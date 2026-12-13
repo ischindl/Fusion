@@ -822,6 +822,23 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         task.effectiveNodeSource = updates.effectiveNodeSource as Task["effectiveNodeSource"];
       }
       /*
+      FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+      execution attribution is a one-way RECORD: each field wins verbatim when supplied and is
+      NEVER cleared by route invalidation (the effective-route invalidation above must not erase
+      the fact of who executed a card — that record outlives the routing decision and is what the
+      node-scoped work view reads). null is accepted for explicit clearing by an operator surface.
+      */
+      if (updates.executedNodeId === null) {
+        task.executedNodeId = undefined;
+      } else if (updates.executedNodeId !== undefined) {
+        task.executedNodeId = updates.executedNodeId;
+      }
+      if (updates.plannedNodeId === null) {
+        task.plannedNodeId = undefined;
+      } else if (updates.plannedNodeId !== undefined) {
+        task.plannedNodeId = updates.plannedNodeId;
+      }
+      /*
       FNXC:NodeRouting 2026-08-09-05:08:
       A non-checked-out node override change expires its dispatch-time snapshot after explicit route fields
       are assigned. Each supplied field wins verbatim, while an unsupplied companion is cleared so a partial

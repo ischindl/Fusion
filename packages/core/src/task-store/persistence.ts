@@ -201,6 +201,9 @@ export interface TaskRow {
   nodeId: string | null;
   effectiveNodeId: string | null;
   effectiveNodeSource: string | null;
+  /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): execution attribution columns. */
+  executedNodeId: string | null;
+  plannedNodeId: string | null;
   sourceType: string | null;
   sourceAgentId: string | null;
   sourceRunId: string | null;
@@ -493,6 +496,9 @@ export const TASK_COLUMN_DESCRIPTORS: TaskColumnDescriptor[] = [
   defineTaskColumn("nodeId", (task) => task.nodeId ?? null),
   defineTaskColumn("effectiveNodeId", (task) => task.effectiveNodeId ?? null),
   defineTaskColumn("effectiveNodeSource", (task) => task.effectiveNodeSource ?? null),
+  /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): execution attribution columns. */
+  defineTaskColumn("executedNodeId", (task) => task.executedNodeId ?? null),
+  defineTaskColumn("plannedNodeId", (task) => task.plannedNodeId ?? null),
   defineTaskColumn("sourceType", (task) => task.sourceType ?? null),
   defineTaskColumn("sourceAgentId", (task) => task.sourceAgentId ?? null),
   defineTaskColumn("sourceRunId", (task) => task.sourceRunId ?? null),

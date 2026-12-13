@@ -315,6 +315,14 @@ export const tasks = projectSchema.table("tasks", {
   nodeId: text("node_id"),
   effectiveNodeId: text("effective_node_id"),
   effectiveNodeSource: text("effective_node_source"),
+  /*
+  FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+  which node ACTUALLY took the task (executed) / claimed its planning (planned), stamped by the
+  engine at its admission seams. Distinct from the routing pair above: those say where the task
+  is meant to run, these say where it ran — the record the node-scoped work view reads.
+  */
+  executedNodeId: text("executed_node_id"),
+  plannedNodeId: text("planned_node_id"),
   sourceType: text("source_type"),
   sourceAgentId: text("source_agent_id"),
   sourceRunId: text("source_run_id"),

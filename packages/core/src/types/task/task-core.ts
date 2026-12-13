@@ -3156,6 +3156,18 @@ export interface Task {
   effectiveNodeId?: string;
   /** How the effectiveNodeId was determined. Set by the scheduler at dispatch time. */
   effectiveNodeSource?: "task-override" | "project-default" | "local";
+  /*
+  FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458):
+  execution ATTRIBUTION, not routing. `executedNodeId` is the central.nodes id of the engine that
+  dispatched this task through its hold→WIP admission seam; `plannedNodeId` is the engine that
+  published its status:"planning" claim. Both survive into the done column — they are the only
+  durable record of WHICH node did the work, and the node-scoped work view (GET /api/nodes/:id/work)
+  is built on them. Live-only: no backfill exists, so pre-migration cards carry none.
+  */
+  /** Central.nodes id of the engine that executed this task (set at dispatch). */
+  executedNodeId?: string;
+  /** Central.nodes id of the engine that claimed planning for this task. */
+  plannedNodeId?: string;
   /** Provenance: how this task was created. */
   sourceType?: SourceType;
   sourceAgentId?: string;
