@@ -472,3 +472,41 @@ describe("RUFU-300 — the shapes the shipped IR cannot express", () => {
     expect(placement).toMatchObject({ nodeId: "parse", source: "after-released-gate" });
   });
 });
+
+/*
+FNXC:ResumePlacement 2026-12-13-19:57 (RUFU-1120, incident-shape assertion only):
+The RUFU-556 intake shape at the placement surface: a card standing in `in-review` whose IR pin names
+`code-review-remediation` in the WIP column. The `pin-behind-column` classification recorded here is
+the CONSEQUENCE of the stranded lane, never its cause - the rerouted card (bounced into the pinned
+column by the sanctioned `code-review-revise-remediation` crossing) reports no mismatch at all.
+Placement AUTHORITY for the lane-vs-pin family is owned by RUFU-1157; this case only pins the
+incident shape's classification so a future refactor of the mismatch classifier cannot silently
+re-open the family. No placement behavior changes here.
+*/
+describe("RUFU-1120 — the incident shape at the placement surface (assertion only)", () => {
+  it("a review-lane card pinned at the WIP remediation node classifies pin-behind-column", () => {
+    const stranded = task({
+      column: "in-review",
+      workflowIrPin: computeWorkflowIrPin(codingIr, "code-review-remediation").irHash,
+      workflowIrPinNodeId: "code-review-remediation",
+      workflowIrPinColumnId: "in-progress",
+      workflowStepResults: [row("code-review", { status: "failed", verdict: "REVISE" })],
+    });
+    expect(resolveResumePlacement({ ir: codingIr, task: stranded }).mismatch).toMatchObject({
+      kind: "pin-behind-column",
+      columnId: "in-review",
+      pinNodeId: "code-review-remediation",
+      pinColumnId: "in-progress",
+    });
+  });
+
+  it("the rerouted card in the pinned column reports no mismatch", () => {
+    const bounced = task({
+      column: "in-progress",
+      workflowIrPin: computeWorkflowIrPin(codingIr, "code-review-remediation").irHash,
+      workflowIrPinNodeId: "code-review-remediation",
+      workflowIrPinColumnId: "in-progress",
+    });
+    expect(resolveResumePlacement({ ir: codingIr, task: bounced }).mismatch).toBeUndefined();
+  });
+});
