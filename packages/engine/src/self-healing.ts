@@ -23082,7 +23082,22 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         // workspaceWorktrees), so the old `Boolean(t.worktree)` gate skipped a zero-landed
         // mergeable workspace task FOREVER. Admit `isWorkspaceTask(t)` so a workspace task whose
         // merge enqueue was dropped is re-enqueued via enqueueMerge → idempotent landWorkspaceTask.
-        (Boolean(t.worktree) || isWorkspaceTask(t)) &&
+        /*
+        FNXC:MergeRecoveryBranchAdmission 2026-12-13-10:47 (RUFU-1456):
+        The SAME stale heuristic, one shape later. A single-repo card whose task worktree was
+        reclaimed (merge-episode cleanup after a tip-advance-rebuild abort, or an orphan-worktree
+        sweep) has worktree===null with a live branch ref, and this filter excluded it from
+        re-enqueue FOREVER: measured 2026-12-13T10:45Z on the live board, RUFU-979 / RUFU-997 /
+        RUFU-1043 sat 6–8 h in in-review with APPROVE-bound gates, merge_retries=0 and no live
+        continuation, while the stall watchdog named them every pass ("nothing is scheduled to
+        advance it") and no arm could re-admit them. The merge build lane is branch-driven —
+        task.worktree is read in merger-ai.ts only at finalize cleanup, null-safe — and the
+        manual "merge now" path (onMerge → canMergeTask) never required a worktree, so the
+        branch string IS sufficient admission evidence: the merge lane rebuilds its clean room
+        from the branch ref. A card whose branch is gone fails visibly in the merge lane and
+        burns its bounded retry budget, which is an honest outcome; the eternal silent wedge was not.
+        */
+        (Boolean(t.worktree) || isWorkspaceTask(t) || Boolean(t.branch?.trim())) &&
         t.mergeDetails?.mergeConfirmed !== true &&
         t.mergeDetails?.noOpMerge !== true &&
         !hasTerminalInvalidDoneTransition(t) &&

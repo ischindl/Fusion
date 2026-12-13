@@ -241,6 +241,39 @@ describe("review-verdict advance / deferral boundary through merge recovery (RUF
   });
 
   /*
+  FNXC:MergeRecoveryBranchAdmission 2026-12-13-10:47 (RUFU-1456):
+  The worktree gate was the same stale heuristic KTD-1 removed for workspace tasks: a single-repo
+  card whose task worktree was reclaimed (merge-episode cleanup after a tip-advance-rebuild abort)
+  kept worktree===null with a live branch ref and was excluded from re-enqueue FOREVER, while the
+  stall watchdog named it every pass with no arm able to re-admit it. Measured 2026-12-13T10:45Z on
+  the live board: RUFU-979 / RUFU-997 / RUFU-1043, 6–8 h stalled in in-review with APPROVE-bound
+  gates, merge_retries=0, branches present. The merge build lane is branch-driven (task.worktree is
+  read in merger-ai.ts only at finalize cleanup, null-safe) and the manual "merge now" path never
+  required a worktree, so the branch string is sufficient admission evidence.
+  */
+  it("re-admits a worktree-null card whose branch is live — the merge lane is branch-driven", async () => {
+    captureFingerprint(CURRENT_FP);
+    const task = reviewTask({ worktree: null, branch: "fusion/rufu-1456-case" });
+    const { manager, enqueueMerge } = runSweep(task);
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(enqueueMerge).toHaveBeenCalledTimes(1);
+    expect(enqueueMerge).toHaveBeenCalledWith(task.id);
+    expect(doorInputs(task)).toBeUndefined();
+  });
+
+  it("still refuses a card with neither worktree nor branch — no merge input means no re-enqueue", async () => {
+    captureFingerprint(CURRENT_FP);
+    const task = reviewTask({ worktree: null, branch: "   " });
+    const { manager, enqueueMerge } = runSweep(task);
+
+    await manager.recoverMergeableReviewTasks();
+
+    expect(enqueueMerge).not.toHaveBeenCalled();
+  });
+
+  /*
   FNXC:OrphanGateRowScope 2026-12-01-00:33 (RUFU-1261):
   This case was written as "declines the card the door refuses on the failed-pre-merge family, and
   advances it once that row is gone" and had been RED on `main` since `338be54517` (RUFU-1071,
