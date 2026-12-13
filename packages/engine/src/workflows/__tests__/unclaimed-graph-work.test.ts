@@ -174,12 +174,81 @@ describe("evaluateUnclaimedGraphWork — refusals that name an owner", () => {
       ...overrides,
     });
 
-    it("names the hold/release sweep only when the card stands on a hold-trait lane", () => {
+    /*
+    FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+    REWRITTEN from the contract this card removes. The pinned expectation here (hold lane + `queued` +
+    runnable planning wait -> `owned-elsewhere` / `hold-release-sweep`) asserted the reported RUFU-1044
+    pairing: the release sweep's only row read is the capacity gate, which reads `waitReason ===
+    "capacity"` and refuses release otherwise, so it can never serve this row. The wait REASON now
+    decides: with no row- or card-side queue-wait evidence the card falls through to the row ladder,
+    and under the harness's default drain (due page reached, pump measured behind) the honest verdict
+    is `due-unclaimed` / redrive - the exact shape the ceiling machinery was built for.
+    */
+    it("falls through to the row ladder for a hold-trait queued card whose wait is a live planning wait with no evidence", () => {
       const decision = evaluateUnclaimedGraphWork(input({
         task: card({ column: "hold", status: "queued" }),
-        items: [row({ state: "runnable", waitReason: "planning" })],
+        items: [row({ state: "runnable", waitReason: "planning", sourceColumn: "hold" })],
+      }));
+      expect(decision.owner).not.toBe("hold-release-sweep");
+      expect(decision).toMatchObject({ code: "due-unclaimed", action: "redrive", owner: "this-pass" });
+      expect(unclaimedWorkMeansStarved(decision)).toBe(true);
+    });
+
+    it("still names the hold/release sweep for a queued card whose deciding row is a capacity wait", () => {
+      // The one wait the release sweep's `readyAtCapacityBoundary` gate actually reads.
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued" }),
+        items: [row({ state: "runnable", waitReason: "capacity", sourceColumn: "hold" })],
       }));
       expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "hold-release-sweep" });
+    });
+
+    it("names the queue-release pass for a queued planning wait explained by a live card column", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued", overlapBlockedBy: "RUFU-524" }),
+        items: [row({ state: "runnable", waitReason: "planning", sourceColumn: "hold" })],
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "queue-release-sweep" });
+      expect(decision.owner).not.toBe("hold-release-sweep");
+    });
+
+    it("names the wake seams when the row's file-scope mirror matches the card's current blocker", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued", overlapBlockedBy: "RUFU-524" }),
+        items: [row({
+          state: "held",
+          waitReason: "planning",
+          sourceColumn: "hold",
+          blockedReason: `file-scope:RUFU-524`,
+        })],
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "wake-seams" });
+    });
+
+    it("names the reclaim sweep for a file-scope mirror the card no longer carries", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued", overlapBlockedBy: undefined }),
+        items: [row({
+          state: "held",
+          waitReason: "planning",
+          sourceColumn: "hold",
+          blockedReason: `file-scope:RUFU-524`,
+        })],
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "stranded-continuation-reclaim" });
+    });
+
+    it("names the reclaim sweep for a dependency mirror, which has no dedicated releaser", () => {
+      const decision = evaluateUnclaimedGraphWork(input({
+        task: card({ column: "hold", status: "queued", blockedBy: "RUFU-524" }),
+        items: [row({
+          state: "held",
+          waitReason: "planning",
+          sourceColumn: "hold",
+          blockedReason: `dependency:RUFU-524`,
+        })],
+      }));
+      expect(decision).toMatchObject({ code: "owned-elsewhere", owner: "stranded-continuation-reclaim" });
     });
 
     it("names the queue-release pass, not the hold/release sweep, for a WIP card waiting on file scope", () => {
@@ -258,9 +327,24 @@ describe("evaluateUnclaimedGraphWork — refusals that name an owner", () => {
     });
   });
 
-  it("refuses a lane that neither plans nor executes", () => {
+  /*
+  FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+  The default fixture row IS a runnable planning wait, so this case now answers `operator`: the
+  hold/release sweep crosses hold -> WIP only and the drain refuses terminal lanes, so nothing
+  automatic dispatches a planning row from a lane that neither plans nor executes. The capacity and
+  no-row variants keep the previous `hold-release-sweep` answer.
+  */
+  it("refuses a lane that neither plans nor executes, naming the operator for a live planning wait", () => {
     const decision = evaluateUnclaimedGraphWork(input({ task: card({ column: "in-review" }) }));
-    expect(decision).toMatchObject({ code: "not-planning-lane", action: "none", owner: "hold-release-sweep" });
+    expect(decision).toMatchObject({ code: "not-planning-lane", action: "none", owner: "operator" });
+  });
+
+  it.each(["capacity", undefined] as const)("keeps the hold/release sweep for not-planning-lane when the row is a %s wait", (waitReason) => {
+    const decision = evaluateUnclaimedGraphWork(input({
+      task: card({ column: "in-review" }),
+      items: waitReason === undefined ? [] : [row({ state: "runnable", waitReason, sourceColumn: "in-review" })],
+    }));
+    expect(decision).toMatchObject({ code: "not-planning-lane", owner: "hold-release-sweep" });
   });
 
   it("refuses a card younger than the staleness floor and says when to look again", () => {

@@ -6,6 +6,21 @@ import {
   settlePlanningContinuationDispatch,
 } from "../runtimes/in-process-runtime.js";
 import { planningContinuationDispatchLeaseOwner } from "../agents/planning-execution-liveness.js";
+/*
+FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+The drift pin lives HERE because this file already pins both writers of the vocabulary: the settle
+seam (which computes `waitingReason` from the two blocker columns and writes it into the row's
+`blockedReason`) and the release seam (which matches the same string back). The classifier consumes
+the reclaim module's exported prefixes; nothing asserted before that the two vocabularies are equal,
+and the reclaim module's own comment claimed owner-routing tests caught drift - those tests only ever
+used the constant, never compared it to what the writers emit. The block below proves equality AND
+that the classifier answers correctly on the exact strings the writers produce.
+*/
+import {
+  DEPENDENCY_HOLD_REASON_PREFIX,
+  FILE_SCOPE_HOLD_REASON_PREFIX,
+} from "../workflows/stranded-continuation-reclaim.js";
+import { planningWaitQueueOwner } from "../workflows/unclaimed-graph-work.js";
 
 /*
 FNXC:OverlapWaitSynchronization 2026-09-17-01:25:
@@ -301,5 +316,64 @@ describe("releaseFileScopeWaitingContinuations", () => {
     expect(released).toEqual([]);
     expect(store.listWorkflowWorkItemsForTask).not.toHaveBeenCalled();
     expect(rows.get("item-dependency-wait")).toMatchObject({ state: "held" });
+  });
+});
+
+/*
+FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+Row-verifiable owner claim: the unclaimed-graph-work classifier must consume the SAME wait vocabulary
+the settle seam writes and the release seam matches. A renamed writer constant that leaves the
+classifier reading bytes nobody writes is the silent "always answers no wait" drift class this pin
+exists to refuse.
+*/
+describe("planningWaitQueueOwner vocabulary drift pin", () => {
+  it("the classifier's consumed prefixes equal the strings the writers emit", () => {
+    expect(FILE_SCOPE_HOLD_REASON_PREFIX).toBe(FILE_SCOPE_CONTINUATION_WAIT_PREFIX);
+    expect(DEPENDENCY_HOLD_REASON_PREFIX).toBe("dependency:");
+  });
+
+  it("consumes the exact file-scope mirror settlePlanningContinuationDispatch writes", async () => {
+    const row = runningItem("item-1");
+    const { rows, transitionWorkflowWorkItem } = createItemStore([row]);
+    const store = {
+      getTask: vi.fn(async () => task("FN-WAITING", { status: "queued", overlapBlockedBy: "FN-A" })),
+      transitionWorkflowWorkItem,
+    } as unknown as TaskStore;
+    await settlePlanningContinuationDispatch({
+      store,
+      taskId: "FN-WAITING",
+      itemId: "item-1",
+      leaseOwner: planningContinuationDispatchLeaseOwner(row),
+    });
+    const written = rows.get("item-1")?.blockedReason;
+    expect(written).toBe(`${FILE_SCOPE_CONTINUATION_WAIT_PREFIX}FN-A`);
+    // Mirror names the card's CURRENT blocker: the wake-seams chain owns the release.
+    expect(planningWaitQueueOwner({ overlapBlockedBy: "FN-A" }, { blockedReason: written })).toBe("wake-seams");
+    // Mirror names a blocker the card no longer carries: stale mirror, reclaim sweep owns it.
+    expect(planningWaitQueueOwner({ overlapBlockedBy: undefined }, { blockedReason: written })).toBe("stranded-continuation-reclaim");
+  });
+
+  it("consumes the exact dependency mirror settlePlanningContinuationDispatch writes", async () => {
+    const row = runningItem("item-1");
+    const { rows, transitionWorkflowWorkItem } = createItemStore([row]);
+    const store = {
+      getTask: vi.fn(async () => task("FN-WAITING", { status: "queued", overlapBlockedBy: undefined, blockedBy: "FN-DEP" })),
+      transitionWorkflowWorkItem,
+    } as unknown as TaskStore;
+    await settlePlanningContinuationDispatch({
+      store,
+      taskId: "FN-WAITING",
+      itemId: "item-1",
+      leaseOwner: planningContinuationDispatchLeaseOwner(row),
+    });
+    const written = rows.get("item-1")?.blockedReason;
+    expect(written).toBe(`${DEPENDENCY_HOLD_REASON_PREFIX}FN-DEP`);
+    expect(planningWaitQueueOwner({ blockedBy: "FN-DEP" }, { blockedReason: written })).toBe("stranded-continuation-reclaim");
+  });
+
+  it("names the queue-release sweep for a live card column with no row mirror, and nothing otherwise", () => {
+    expect(planningWaitQueueOwner({ overlapBlockedBy: "FN-A" }, { blockedReason: null })).toBe("queue-release-sweep");
+    expect(planningWaitQueueOwner({ blockedBy: "FN-DEP" }, undefined)).toBe("queue-release-sweep");
+    expect(planningWaitQueueOwner({ overlapBlockedBy: undefined, blockedBy: undefined }, { blockedReason: null })).toBeUndefined();
   });
 });

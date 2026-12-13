@@ -73,6 +73,18 @@ import {
   PLANNING_FENCE_PARK_ERROR_PREFIX,
   PLANNING_RESEED_CYCLE_EXHAUSTED_PREFIX,
 } from "../refusal-park-tokens.js";
+/*
+FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+The row-side wait vocabulary is IMPORTED from the module that already owns it, never restated as a
+literal copy. `stranded-continuation-reclaim.ts` imports only `@fusion/core`, so importing its two
+prefix constants keeps this decision seam pure (no runtime, no scheduler, no cycle) while guaranteeing
+the classifier reads the SAME strings `settlePlanningContinuationDispatch` writes into a row's
+`blockedReason` - the drift pin in `file-scope-continuation-wait.test.ts` proves the equality.
+*/
+import {
+  DEPENDENCY_HOLD_REASON_PREFIX,
+  FILE_SCOPE_HOLD_REASON_PREFIX,
+} from "./stranded-continuation-reclaim.js";
 
 /*
 FNXC:UnclaimedGraphWork 2026-11-17-01:05 (RUFU-1050):
@@ -97,6 +109,18 @@ export interface UnclaimedGraphWorkItem {
    */
   nodeInstanceId?: string | null;
   waitReason: string | null;
+  /**
+   * The row-side wait mirror `settlePlanningContinuationDispatch` writes on a `queued` park:
+   * `file-scope:<blockerId>` or `dependency:<taskId>`, NULL otherwise. Structural and optional like
+   * every other field here: the store row type carries it, `readItems` passes rows through by
+   * reference, and a reader that ever strips it would silently answer "no wait" forever - the pin in
+   * `file-scope-continuation-wait.test.ts` is what keeps that from happening unnoticed.
+   *
+   * FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+   * Widened for the same reason `blockedBy`/`overlapBlockedBy` are on the task input: the deciding
+   * row's OWN mirror is row-verifiable evidence of which seam will release a planning wait.
+   */
+  blockedReason?: string | null;
   sourceColumn: string | null;
   createdAt: string;
   updatedAt: string;
@@ -420,10 +444,58 @@ through from burning the re-arm ladder while a predecessor still legitimately ho
 Measured on the four triggering cards: every one carries `overlap_blocked_by` (RUFU-524 / RUFU-563, both
 `in-review`) and 10-11 `task:overlap-acquisition-parked` rows in 24 h, so the wait is live, not stale.
 */
-function queueWaitOwner(input: UnclaimedGraphWorkInput): UnclaimedGraphWorkOwner | undefined {
-  const overlap = typeof input.task.overlapBlockedBy === "string" ? input.task.overlapBlockedBy.trim() : "";
-  const dependency = typeof input.task.blockedBy === "string" ? input.task.blockedBy.trim() : "";
+function blockerColumnsQueueWaitOwner(columns: Pick<UnclaimedGraphWorkInput["task"], "blockedBy" | "overlapBlockedBy">): UnclaimedGraphWorkOwner | undefined {
+  const overlap = typeof columns.overlapBlockedBy === "string" ? columns.overlapBlockedBy.trim() : "";
+  const dependency = typeof columns.blockedBy === "string" ? columns.blockedBy.trim() : "";
   return overlap.length > 0 || dependency.length > 0 ? "queue-release-sweep" : undefined;
+}
+
+function queueWaitOwner(input: UnclaimedGraphWorkInput): UnclaimedGraphWorkOwner | undefined {
+  return blockerColumnsQueueWaitOwner(input.task);
+}
+
+/*
+FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+Does the card or its deciding row carry a queue wait that a NAMED seam will actually release? This is
+the evidence rule `settlePlanningContinuationDispatch` itself applies (it computes `waitingReason`
+from exactly `overlapBlockedBy` / `blockedBy` under `status === "queued"`), read back off the row it
+wrote. The owner is only ever a seam that provably consumes the evidence this rule points at:
+
+- Row mirror `file-scope:<id>` naming the card's CURRENT `overlapBlockedBy` -> `wake-seams`.
+  `releaseFileScopeWaitingContinuations` is the only seam that releases this row, and it fires the
+  moment the task-level blocker clear commits (it skips while either blocker column is still set),
+  with `queue-release-sweep` clearing the column ahead of it. The mirror wins over the bare card
+  column here on purpose: it names the seam that releases THIS ROW directly, and it is the only
+  ordering under which the mirror's two states (current vs stale) are both answerable - a
+  card-column-first rule would make the stale-mirror case unreachable, because an empty column can
+  never match a mirror id.
+- Row mirror `file-scope:<id>` naming a blocker the card no longer carries ->
+  `stranded-continuation-reclaim` (a stale mirror: the release seam's fence will never see a matching
+  release, and only the reclaim sweep's durable re-check owns the row).
+- Row mirror `dependency:<id>` -> `stranded-continuation-reclaim` (no dedicated releaser exists; the
+  RUFU-642 note at the settle seam states the dependency park is re-driven only through the
+dependency phase, which that sweep's durable re-check covers).
+- No row mirror, live `overlapBlockedBy` or `blockedBy` on the card -> `queue-release-sweep`
+  (`reconcileReleasedOverlapWaits` reads and clears exactly those two columns).
+- Nothing -> `undefined`: the fall-through is the honest "no seam explains this wait" answer, and
+  the caller (Step 2's `queued` arm) must fall through to the row ladder rather than name anyone.
+
+Predecessors: RUFU-1050 (the classifier exists and its drain hand-off), RUFU-1069 (an aged,
+unleased, un-armed row is by construction a row no drain arm examined), RUFU-1177 (lane reachability
+is necessary but a status word or a lane is never sufficient evidence).
+*/
+export function planningWaitQueueOwner(
+  task: Pick<UnclaimedGraphWorkInput["task"], "blockedBy" | "overlapBlockedBy">,
+  item: Pick<UnclaimedGraphWorkItem, "blockedReason"> | undefined,
+): UnclaimedGraphWorkOwner | undefined {
+  const reason = typeof item?.blockedReason === "string" ? item.blockedReason.trim() : "";
+  if (reason.startsWith(FILE_SCOPE_HOLD_REASON_PREFIX)) {
+    const mirrorId = reason.slice(FILE_SCOPE_HOLD_REASON_PREFIX.length).trim();
+    const currentBlocker = typeof task.overlapBlockedBy === "string" ? task.overlapBlockedBy.trim() : "";
+    return mirrorId.length > 0 && mirrorId === currentBlocker ? "wake-seams" : "stranded-continuation-reclaim";
+  }
+  if (reason.startsWith(DEPENDENCY_HOLD_REASON_PREFIX)) return "stranded-continuation-reclaim";
+  return blockerColumnsQueueWaitOwner(task);
 }
 
 /**
@@ -523,7 +595,34 @@ export function evaluateUnclaimedGraphWork(input: UnclaimedGraphWorkInput): Uncl
     return decide("live-session", { ...base, owner: "live-session", retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });
   }
   const statusOwner = input.task.status ? OTHER_OWNER_STATUSES.get(input.task.status) : undefined;
+  /*
+  FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+  The wait REASON, not the lane and not the card's status word, decides whether `hold-release-sweep`
+  may be named for a `queued` card. The release sweep's only row read is the `readyAtCapacityBoundary`
+  gate, which reads `waitReason === "capacity"` and REFUSES release when the answer is false, so it
+  can never act on a live planning wait - and the pinned ledger case that paired a hold-trait lane
+  with `queued` + a runnable planning wait was exactly the RUFU-1044 pairing (22 h unserved).
+  Admission is "a non-terminal row carrying a planning wait": the mirror rows
+  `settlePlanningContinuationDispatch` writes are `held`, so restricting to the drain's runnable /
+  retrying states would make the mirror-evidence arm unreachable for exactly the rows it exists to
+  serve; excluding terminal states is what keeps the vestigial `waitReason` stamps (the measured
+  2,530 failed/planning rows) out of this arm. Evidence found -> `owned-elsewhere` with the seam that
+  provably reads it; no evidence -> FALL THROUGH to the row ladder (RUFU-1177's fall-through), which
+  reaches slot-held / lease-held / deferred-repeating / behind-drain-window / due-unclaimed or the
+  drain hand-off. Capacity waits, non-planning active rows, and absent rows keep RUFU-1177's behavior
+  byte-identical.
+  */
+  const carriesPlanningWaitRow = item !== undefined
+    && !TERMINAL_STATES_WITHOUT_AN_OWNER.has(item.state)
+    && item.waitReason === "planning";
   if (statusOwner) {
+    if (statusOwner === "hold-release-sweep" && carriesPlanningWaitRow) {
+      const evidenceOwner = planningWaitQueueOwner(input.task, item);
+      if (evidenceOwner) {
+        return decide("owned-elsewhere", { ...base, owner: evidenceOwner, retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });
+      }
+      // No seam explains this wait: fall through and classify the row instead of waving the card off.
+    } else {
     /*
     FNXC:UnclaimedWorkOwnerReachability 2026-11-24-11:21 (RUFU-1177):
     A refusal may not name an owner that cannot reach the card. `hold-release-sweep` is the only entry in
@@ -544,11 +643,21 @@ export function evaluateUnclaimedGraphWork(input: UnclaimedGraphWorkInput): Uncl
     if (ownerIsReachable || waitOwner) {
       return decide("owned-elsewhere", { ...base, owner: ownerIsReachable ? statusOwner : waitOwner!, retryAfterMs: UNCLAIMED_GRAPH_WORK_STALENESS_MS });
     }
+    }
   }
   const inPlanningLane = input.planningColumns.has(input.task.column);
   const inWipLane = input.wipColumns.has(input.task.column);
   if (!inPlanningLane && !inWipLane) {
-    return decide("not-planning-lane", { ...base, owner: "hold-release-sweep" });
+    /*
+    FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+    `not-planning-lane` used to name `hold-release-sweep` for ANY card in a lane that neither plans nor
+    executes. That sweep crosses hold -> WIP only and the drain refuses terminal lanes, so nothing
+    automatic dispatches a planning row from such a lane - for a live planning wait the only actor left
+    is a human moving the card back, so the owner is `operator`. Non-planning rows keep the previous
+    answer byte-identically. The code stays inside UNCLAIMED_GRAPH_WORK_SILENT_WITHHELD_CODES: no new
+    announcement class appears.
+    */
+    return decide("not-planning-lane", { ...base, owner: carriesPlanningWaitRow ? "operator" : "hold-release-sweep" });
   }
   if (!item) {
     // A card with no work item at all is not this class — e.g. an operator Boost creates no row.

@@ -3379,8 +3379,19 @@ The pair restores the two facts a refusal has to carry: what was refused, and wh
 `owner` token is where the second fact lives, and it must name an actor that can actually reach the row —
 RUFU-1177 added `queue-release-sweep` for a card whose `queued` state a blocker column explains, because the
 previous answer named the hold/release sweep from any lane, and that sweep `continue`s past every card whose
-column lacks the `hold` trait. A refusal that names an unreachable owner is worse than no owner: it is a
-durable record that closes the question. Its
+column lacks the `hold` trait. RUFU-1075 closed the same claim's second half: even a card standing on a
+hold lane was answered `hold-release-sweep` from the status word alone when its deciding row carried a
+non-terminal `waitReason: "planning"`, and the sweep's only row read (`readyAtCapacityBoundary`) releases
+exclusively on a `capacity` wait, so the named owner provably could not act (170 rows, oldest 16 days,
+RUFU-1044 at 22 h). The row's own verifiable evidence now decides — a matching file-scope mirror names
+`wake-seams`, a mismatched mirror or a `dependency:` mirror names `stranded-continuation-reclaim`, a live
+card blocker column names `queue-release-sweep`, and no evidence falls through to the row ladder, whose
+repair verbs (`redrive` + drain kick, or the spent-ceiling `name-terminal` that names the operator on the
+card) are the durable outcome. No metadata key, event name, or code value changed; the acted rows simply no
+longer carry `owner: "hold-release-sweep"` for a row the release sweep cannot read, and the invariant is
+recorded in [`docs/architecture.md`](architecture.md) § Unclaimed graph work invariant as "a status word
+never overrides the row's own ownership". A refusal that names an unreachable owner is worse than no owner:
+it is a durable record that closes the question. Its
 event name is deliberately absent from the curated delivery-pipeline catalogue, exactly like its acted half,
 and is documented here as prose so `run-audit-catalogue.test.ts` stays in lock-step.
 

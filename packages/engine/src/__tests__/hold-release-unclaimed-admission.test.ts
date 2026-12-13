@@ -269,6 +269,43 @@ describe("promoteHeldTask — the admission sentence for an unclaimed planning w
 
     expect((result.detail ?? "").endsWith(PRE_FIX_SENTENCE)).toBe(true);
   });
+
+  /*
+  FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+  The reported release surface (RUFU-1044): a `queued` card on the planning lane whose deciding row is
+  a runnable planning wait with no queue wait anywhere. Before this card the classifier answered
+  `owned-elsewhere` / `hold-release-sweep` from the status word alone, the decision was not starved,
+  and this sentence printed the pre-fix "will run" promise while the release sweep's only row read (the
+  capacity gate) could never act on the row. The status word no longer overrides the row, so the
+  fixture reaches `due-unclaimed` and the refusal names the cause and the next actor instead.
+  */
+  it("drops the run promise for a queued card whose planning wait no seam will release", async () => {
+    notePlanningContinuationDrainProgress(NOW - 5 * 60_000);
+    const { store } = await makeFixture(card({ status: "queued" }), [item()], ["WI-1"]);
+
+    const result = await promoteHeldTask(store, "RUFU-1050");
+
+    expect(result.released).toBe(false);
+    const detail = result.detail ?? "";
+    expect(detail).not.toContain("and will run");
+    expect(detail).not.toContain(PRE_FIX_SENTENCE);
+    expect(detail).toContain("nothing will dispatch it");
+    // Names the code's cause and the next actor, in that order.
+    expect(detail).toContain("continuation drain has not consumed it");
+    expect(detail).toContain("the next actor is");
+    expect(detail).not.toContain("hold/release sweep");
+  });
+
+  it("keeps the run promise for a queued card whose drain genuinely just ran", async () => {
+    // The healthy half of the same status: the row IS claimable and the pump demonstrably ran, so the
+    // pre-fix sentence stays true and must survive byte-for-byte.
+    notePlanningContinuationDrainProgress(NOW);
+    const { store } = await makeFixture(card({ status: "queued" }), [item()], ["WI-1"]);
+
+    const result = await promoteHeldTask(store, "RUFU-1050");
+
+    expect((result.detail ?? "").endsWith(PRE_FIX_SENTENCE)).toBe(true);
+  });
 });
 
 describe("unclaimedPlanningWaitDetail — one sentence per starved code", () => {

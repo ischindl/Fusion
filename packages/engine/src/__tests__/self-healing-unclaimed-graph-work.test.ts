@@ -496,6 +496,112 @@ describe("reconcileUnclaimedGraphWork — the repairs", () => {
     });
   });
 
+  /*
+  FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+  The sweep half of the reported defect (RUFU-1044): a card with `status: "queued"` and a runnable
+  `waitReason: "planning"` row was answered `owned-elsewhere` / `hold-release-sweep` - a sweep whose
+  only row read is the capacity gate, which refuses release for anything but a `capacity` wait. The
+  card sat 22 h unserved and 170 siblings lay in the identical state. Every case below runs the
+  reported shape end to end through the pass, and none of them may pass by the pass writing `column`,
+  `status`, `error`, or a pause.
+  */
+  describe("a queued card whose deciding row is a live planning wait", () => {
+    it("redrives the card's own planning row and kicks the drain instead of naming the release sweep", async () => {
+      const h = harness({ taskOverrides: { status: "queued" } });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      expect(outcome.redriven).toBe(1);
+      expect(h.redriveKicks).toBe(1);
+      const [row] = repairRows(h.auditRows);
+      const metadata = row?.metadata as Record<string, unknown>;
+      expect(metadata?.owner).not.toBe("hold-release-sweep");
+      expect(metadata?.code).toBe("due-unclaimed");
+      // Lifecycle containment (FN-207/FN-217, RUFU-1050): the owning pass hands off; it never admits.
+      for (const write of h.taskWrites) {
+        expect(write).not.toHaveProperty("column");
+        expect(write).not.toHaveProperty("status");
+        expect(write).not.toHaveProperty("error");
+        expect(write).not.toHaveProperty("paused");
+      }
+    });
+
+    it("names the operator once the redrive budget is spent on this exact shape", async () => {
+      // The ceiling is proved through the persisted episode's own arithmetic (the ledger's episode shape),
+      // never through a loop of passes against the fake store's clock.
+      const h = harness({ taskOverrides: { status: "queued" } });
+      h.task.sourceMetadata = {
+        [UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY]: {
+          code: "due-unclaimed", firstAt: iso(3 * 60 * 60_000),
+          signature: "unclaimed-graph-work|due-unclaimed|WI-1|runnable|plan-review",
+          redriveCount: 3,
+        },
+      };
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      expect(outcome.redriven).toBe(0);
+      expect(h.transitions).toHaveLength(0);
+      expect(outcome.named).toBe(1);
+      const [row] = passRows(h.auditRows);
+      const metadata = row?.metadata as Record<string, unknown>;
+      expect(metadata?.action).toBe("name-terminal");
+      expect(metadata?.owner).toBe("operator");
+      expect(metadata?.code).toBe("due-unclaimed");
+      // The spent ceiling must be readable ON the card, naming the human - never silence, never a promise.
+      expect(h.historyLines.join("\n")).toMatch(/an operator/);
+      expect(h.historyLines.join("\n")).not.toMatch(/will run/);
+    });
+
+    it("names the queue-release pass when a live card column explains the wait", async () => {
+      const h = harness({
+        taskOverrides: { status: "queued", overlapBlockedBy: "RUFU-524" },
+      });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      expect(outcome.withheld).toBe(1);
+      const [row] = withheldRows(h.auditRows);
+      const metadata = row?.metadata as Record<string, unknown>;
+      expect(metadata?.owner).toBe("queue-release-sweep");
+      expect(metadata?.owner).not.toBe("hold-release-sweep");
+      expect(h.transitions).toHaveLength(0);
+      expect(repairWrites(h.taskWrites)).toHaveLength(0);
+    });
+
+    it("names the wake seams when the row's file-scope mirror matches the card's current blocker", async () => {
+      // A RUNNABLE row carrying the mirror: the sweep's pre-filter admits runnable/retrying planning
+      // waits only, and a held mirror row is owned by the wake seams / reclaim sweep before this pass
+      // ever classifies it. The classifier still answers from what it is given, on this surface too.
+      const h = harness({
+        taskOverrides: { status: "queued", overlapBlockedBy: "RUFU-524" },
+        items: [planningRow({ blockedReason: "file-scope:RUFU-524" })],
+      });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      expect(outcome.withheld).toBe(1);
+      const [row] = withheldRows(h.auditRows);
+      expect((row?.metadata as Record<string, unknown>)?.owner).toBe("wake-seams");
+      expect(h.transitions).toHaveLength(0);
+    });
+
+    it("records the drain window when the FIFO page refuses the queued card's own row", async () => {
+      const h = harness({ taskOverrides: { status: "queued" }, dueIds: [] });
+
+      const outcome = await h.manager.reconcileUnclaimedGraphWork();
+
+      expect(outcome.withheld).toBe(1);
+      expect(h.transitions).toHaveLength(0);
+      const [row] = withheldRows(h.auditRows);
+      const metadata = row?.metadata as Record<string, unknown>;
+      expect(metadata?.code).toBe("behind-drain-window");
+      expect(metadata?.owner).toBe("drain-window");
+      expect(metadata?.owner).not.toBe("hold-release-sweep");
+      expect(h.historyLines.join("\n")).toMatch(/\[unclaimed-graph-work\]/);
+    });
+  });
+
   it("signals needs-replan for a terminal planning-lane row that has a durable spec", async () => {
     const h = harness({ items: [terminalRow({ nodeId: "plan-review" })] });
 

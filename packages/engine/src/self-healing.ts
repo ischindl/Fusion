@@ -17959,6 +17959,15 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       if (!item || typeof this.store.transitionWorkflowWorkItem !== "function") {
         return { bucket: null, verdict: "authority-refused", authorityVerdict: "transition-seam-missing" };
       }
+      /*
+      FNXC:PlanningWaitOwnerReachability 2026-12-13-09:30 (RUFU-1075):
+      For the reported shape (a runnable row with neither a stale `retryAfter` nor a lease) this CAS
+      stamps null over null and the stored row is byte-identical afterwards - the KICK below is the
+      durable half of the repair, not a convenience: without it the repair waits a full poll interval,
+      and for a queued planning-wait card that interval was measured in hours (RUFU-1044: 22 h). So the
+      pass that changed nothing on disk must still either kick or reach the terminal outcome via its
+      budget; it must never burn the ceiling silently.
+      */
       try {
         const settled = await this.store.transitionWorkflowWorkItem(item.id, item.state, {
           expectedState: item.state,
