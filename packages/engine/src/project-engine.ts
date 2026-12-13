@@ -190,6 +190,14 @@ spellings of the same narrated refusal.
 */
 import { strandedBudgetExhaustedHistoryLine } from "./scheduling/review-continuation-stranding.js";
 import { surfaceUnrunGateDeferral } from "./merge/unrun-gate-deferral-escalation.js";
+/*
+FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
+the merge lane's slave-scope deferral vocabulary. The drain arm below recognizes the typed error and
+DEFERS it (no status, no error, no mergeRetries — the RUFU-276 arm's contract verbatim); the merge
+sweep early-returns on the predicate so a slave never enqueues a merge it will only defer.
+*/
+import { MergeDeferredToOwnerNodeError } from "./merge/merge-node-deferral.js";
+import { canMergeLocallyOnThisNode } from "./node-task-scope.js";
 import { WorkspaceEnvironmentError } from "./merge/workspace-integration-target.js";
 import {
   formatAdmissionCapacityQueuedReason,
@@ -392,6 +400,12 @@ project root so EACH project with the stale setting warns once — a single modu
 boolean would suppress the warning for all other projects after the first emission.
 */
 const deterministicMergerModeDeprecationWarnedProjects = new Set<string>();
+
+/*
+FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): once-per-project ledger for the merge-sweep
+slave-hold log line, so a held lane announces itself once per process instead of every ~15s poll.
+*/
+const mergeSlaveSweepHeldProjectsLogged = new Set<string>();
 
 /**
  * Test-only: clears the per-project deprecation-warning ledger so a test can assert
@@ -4444,6 +4458,26 @@ export class ProjectEngine {
   }
 
   private async enqueueEligibleInReviewTasks(tasks: readonly Task[], settings: Pick<Settings, "autoMerge" | "maxAutoMergeRetries">): Promise<number> {    const maxAutoMergeRetries = resolveMaxAutoMergeRetries(settings);
+    /*
+    FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
+    A positively-known slave never ENQUEUES a merge — the chokepoint guards in `runAiMerge` /
+    `landWorkspaceTask` would only defer it, so enqueuing first is pointless enqueue/defer churn.
+    The early return stops the sweep BEFORE the chokepoint (the only path that does); the owner
+    engine's sweep is unchanged and re-admits deferred cards through `classifyMergeSweepAdmission`.
+    ONE visible log line per project per process (the
+    `deterministicMergerModeDeprecationWarnedProjects` once-per-key pattern) so a silently-held
+    lane never contradicts the codebase's own anti-silence rule.
+    */
+    if (!canMergeLocallyOnThisNode()) {
+      const sweepHoldKey = this.options.projectId ?? this.config.workingDirectory;
+      if (!mergeSlaveSweepHeldProjectsLogged.has(sweepHoldKey)) {
+        mergeSlaveSweepHeldProjectsLogged.add(sweepHoldKey);
+        runtimeLog.log(
+          `[merge-sweep] project ${sweepHoldKey}: slave scope installed — merge sweep held; the project owner's engine owns merges for this project (RUFU-1452)`,
+        );
+      }
+      return 0;
+    }
     const enforcePrRetryBackoff = (this.options.getMergeStrategy?.(settings as Settings) ?? "direct") === "pull-request";
     // FNXC:PostgresCutover 2026-07-10: allowInReviewMergeProcessing awaits the
     // async getBranchGroup read on the PG branch, so eligibility resolves per
@@ -6740,6 +6774,29 @@ export class ProjectEngine {
           */
           if (err instanceof PreMergeStepsNotRunError) {
             await surfaceUnrunGateDeferral(store, taskId);
+            if (hasManualResolver) {
+              this.rejectMergeResolvers(taskId, err);
+            }
+            continue;
+          }
+
+          /*
+          FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
+          A positively-known slave never lands a merge (divergent-main class, measured 2026-12-12 on
+          WH-01/RUFU-1392: the slave merged against its own /workspace checkout). This is a WAIT,
+          never a failure: no status write, no `error`, no `mergeRetries` burn, no terminal park —
+          the card stays review-lane and status-null, the shape the OWNER engine's periodic merge
+          sweep (`classifyMergeSweepAdmission`) re-admits against the owner's integration checkout.
+          The History line is bounded per (card, window) so a repeated deferral cannot spam it, and
+          a resolver request is rejected with the typed error so the graph rejection router
+          classifies it through the existing wait arm (no `AUTO_MERGE_RETRY_REJECTED:` park).
+          */
+          if (err instanceof MergeDeferredToOwnerNodeError) {
+            await logDiagnosticOnce(store, taskId, {
+              action: `Merge deferred to owning node: ${taskId} — this engine runs with an installed slave scope; the project owner's engine merges this card against its integration checkout.`,
+              outcome: "MergeDeferredToOwnerNode",
+              dedupeKey: `merge-node-deferral:${taskId}`,
+            }).catch(() => false);
             if (hasManualResolver) {
               this.rejectMergeResolvers(taskId, err);
             }

@@ -11,6 +11,15 @@ import {
   IntegrationLandClaimBusyError,
 } from "./integration-land-claim.js";
 import { commitIdentityArgs, resolveCommitIdentity } from "../git-identity.js";
+/*
+FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
+the merge lane's slave-scope guard. Measured 2026-12-12 on WH-01: a card pinned to a slave node and
+reaching auto-merge-eligible review was merged against the NODE checkout (/workspace), not the
+project owner's integration checkout — the divergent-main class. The assert below is the chokepoint;
+`landWorkspaceTask` carries the same guard at its own head because the workspace path bypasses
+`runAiMerge` entirely.
+*/
+import { assertMergeAllowedOnThisNode } from "./merge-node-deferral.js";
 /**
  * Standalone AI merge path (FN-5633).
  *
@@ -2242,6 +2251,14 @@ export async function runAiMerge(
   // direct importer calls runAiMerge without the door-level guard. Throws the named
   // WorkspaceTaskMergeError; the door guards remain as fast-fail defense-in-depth.
   assertNotWorkspaceTaskMerge(task);
+  /*
+  FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): slave-scope chokepoint. A positively-known
+  slave defers EVERY merge (including a card routed to itself — the measured RUFU-1392 shape) to
+  the project owner's engine, whose periodic merge sweep re-admits the card against the owner's
+  integration checkout. Throws MergeDeferredToOwnerNodeError before any git work; the drain arm
+  treats it as a wait (no status, no error, no mergeRetries).
+  */
+  assertMergeAllowedOnThisNode(task);
   const branch = resolveTaskWorkingBranch(task);
 
   /*
@@ -3669,6 +3686,13 @@ export async function landWorkspaceTask(
 ): Promise<WorkspaceMergeResult> {
   const taskId = task.id;
   assertMergeGenerationOwned(options.signal, taskId);
+  /*
+  FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452): the workspace path bypasses `runAiMerge`
+  entirely, so it carries its OWN guard at the entry — beside the generation assert, before any
+  sub-repo land. No third guard inside `landOneRepo`: its two callers are both guarded here and at
+  the `runAiMerge` chokepoint, and a duplicate would double-narrate the same deferral.
+  */
+  assertMergeAllowedOnThisNode(task);
   const settings = await store.getSettings();
   const publishToRemote = isPushAfterMergeEnabled(settings, { lane: "workspace" });
   const audit = createRunAuditor(store, {
