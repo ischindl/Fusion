@@ -354,7 +354,7 @@ export const registerNodeRoutes: ApiRouteRegistrar = (ctx) => {
       }> = [];
       for (const project of responsible) {
         let tasks: Array<{ id: string; title: string; column: string; status: string | null }> = [];
-        let columnCounts: Record<string, number> = {};
+        const columnCounts: Record<string, number> = {};
         let tasksTruncated = false;
         let tasksError = false;
         try {
