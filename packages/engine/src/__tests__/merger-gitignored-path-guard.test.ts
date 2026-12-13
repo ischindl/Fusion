@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { execSync } from "node:child_process";
+import { join, resolve } from "node:path";
+import { execSync, execFileSync } from "node:child_process";
 import { commitOrAmendMergeWithFixes, filterStagedGitignoredPaths } from "../merger.js";
 import { mergerLog } from "../logger.js";
 import { DEFAULT_SETTINGS } from "@fusion/core";
@@ -11,11 +11,11 @@ function git(dir: string, cmd: string): string {
   return execSync(cmd, { cwd: dir, stdio: "pipe" }).toString().trim();
 }
 
-function initRepo(dir: string): void {
+function initRepo(dir: string, ignoreContent = ".fusion/\nnode_modules/\n"): void {
   git(dir, "git init -b main");
   git(dir, 'git config user.email "test@example.com"');
   git(dir, 'git config user.name "Test"');
-  writeFileSync(join(dir, ".gitignore"), ".fusion/\nnode_modules/\n");
+  writeFileSync(join(dir, ".gitignore"), ignoreContent);
   writeFileSync(join(dir, "README.md"), "seed\n");
   git(dir, "git add .gitignore README.md");
   git(dir, 'git commit -m "chore: init"');
@@ -31,12 +31,145 @@ afterEach(() => {
   }
 });
 
-function mkRepo(): string {
+function mkRepo(ignoreContent?: string): string {
   const dir = mkdtempSync(join(tmpdir(), "fusion-test-gitignored-"));
   created.add(dir);
-  initRepo(dir);
+  initRepo(dir, ignoreContent);
   return dir;
 }
+
+/*
+ * FNXC:GitignoreGuard 2026-12-13-21:50:
+ * These cases pin both halves of the RUFU-1179 invariant: a staged path that exists in HEAD is never
+ * dropped by the gitignore guard even when it matches an ignore rule, while a newly force-added ignored
+ * path is still dropped. A plain `git add` on a tracked path is enough (no -f needed for a tracked file),
+ * but the FIRST commit of an ignore-matching path requires `git add -f` because it is untracked-and-ignored.
+ */
+function commitSnapBaseline(dir: string): void {
+  writeFileSync(join(dir, "baseline.snap"), "old baseline\n");
+  git(dir, "git add -f -- baseline.snap");
+  git(dir, 'git commit -m "chore: tracked baseline"');
+}
+
+describe("filterStagedGitignoredPaths tracked-path protection", () => {
+  it("keeps a staged modification to a tracked path that matches an ignore rule", async () => {
+    const dir = mkRepo("*.snap\n");
+    commitSnapBaseline(dir);
+    const warnSpy = vi.spyOn(mergerLog, "warn").mockImplementation(() => undefined);
+
+    writeFileSync(join(dir, "baseline.snap"), "new baseline\n");
+    git(dir, "git add baseline.snap");
+
+    const result = await filterStagedGitignoredPaths(dir, "RUFU-1179");
+    expect(result).toEqual({ unstaged: [], remainingStaged: 1 });
+    expect(git(dir, "git diff --cached --name-only").trim()).toBe("baseline.snap");
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('keeping tracked path "baseline.snap"'));
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('refusing to stage gitignored path "baseline.snap"'));
+  });
+
+  it("still unstages a newly force-added ignored path", async () => {
+    const dir = mkRepo("*.snap\n");
+    commitSnapBaseline(dir);
+
+    writeFileSync(join(dir, "added.snap"), "new\n");
+    git(dir, "git add -f -- added.snap");
+
+    const result = await filterStagedGitignoredPaths(dir, "RUFU-1179");
+    expect(result.unstaged).toEqual(["added.snap"]);
+    expect(result.remainingStaged).toBe(0);
+  });
+
+  it("keeps a staged deletion of a tracked path that matches an ignore rule", async () => {
+    const dir = mkRepo("*.snap\n");
+    commitSnapBaseline(dir);
+    const warnSpy = vi.spyOn(mergerLog, "warn").mockImplementation(() => undefined);
+
+    git(dir, "git rm -- baseline.snap");
+
+    const result = await filterStagedGitignoredPaths(dir, "RUFU-1179");
+    expect(result).toEqual({ unstaged: [], remainingStaged: 1 });
+    // The deletion is still staged: baseline.snap is gone from the worktree but the staged tree records it.
+    expect(git(dir, "git diff --cached --name-only").trim()).toBe("baseline.snap");
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('keeping tracked path "baseline.snap"'));
+  });
+
+  it("mixed index: drops the force-added path and keeps the tracked modification", async () => {
+    const dir = mkRepo("*.snap\n");
+    commitSnapBaseline(dir);
+    vi.spyOn(mergerLog, "warn").mockImplementation(() => undefined);
+
+    writeFileSync(join(dir, "baseline.snap"), "new baseline\n");
+    git(dir, "git add baseline.snap");
+    writeFileSync(join(dir, "added.snap"), "new\n");
+    git(dir, "git add -f -- added.snap");
+
+    const result = await filterStagedGitignoredPaths(dir, "RUFU-1179");
+    expect(result.unstaged).toEqual(["added.snap"]);
+    expect(result.remainingStaged).toBe(1);
+    expect(git(dir, "git diff --cached --name-only").trim()).toBe("baseline.snap");
+  });
+
+  it("keeps a tracked ignored-pattern modification in the squash commit", async () => {
+    const dir = mkRepo("*.snap\n");
+    commitSnapBaseline(dir);
+    const preAttemptHeadSha = git(dir, "git rev-parse HEAD");
+
+    git(dir, "git checkout -b feat/snap-update");
+    writeFileSync(join(dir, "baseline.snap"), "new baseline\n");
+    git(dir, "git add baseline.snap");
+    git(dir, 'git commit -m "feat: update baseline"');
+    git(dir, "git checkout main");
+    git(dir, "git merge --squash feat/snap-update");
+
+    const result = await commitOrAmendMergeWithFixes(
+      dir,
+      "RUFU-1179",
+      "feat/snap-update",
+      "feat(RUFU-1179): test",
+      true,
+      preAttemptHeadSha,
+      "",
+      "1 file changed",
+      { ...DEFAULT_SETTINGS, mergeIntegrationWorktree: "cwd-main" as const, commitAuthorEnabled: false },
+      undefined,
+      null,
+      null,
+      null,
+      new Set(),
+    );
+
+    expect(result).toEqual({ ok: true, reason: "committed" });
+    expect(git(dir, "git show --name-only HEAD")).toContain("baseline.snap");
+    expect(git(dir, "git show HEAD -- baseline.snap")).toContain("new baseline");
+  });
+});
+
+describe("repo .gitignore snapshot-baseline negation (AC2)", () => {
+  it("does not report the committed engine snapshot baseline as an ignore-rule match", () => {
+    // vitest chdirs per worker, so the repo root is derived from this file's own location.
+    const repoRoot = resolve(__dirname, "../../../..");
+    const baselinePath = "packages/engine/src/__tests__/__snapshots__/agent-heartbeat-procedures.test.ts.snap";
+
+    // The guard's exact invocation form: WITHOUT -v, ignored paths are listed; a path negated by a later
+    // rule is not ignored and check-ignore exits 1 with empty stdout. With -v git would print the matching
+    // negation rule itself (prefixed !), which is a decision line, not an ignored path.
+    let ignored: { status: number | null; stdout: string } = { status: null, stdout: "" };
+    try {
+      const stdout = execFileSync("git", ["check-ignore", "--no-index", "--", baselinePath], { cwd: repoRoot, stdio: "pipe" }).toString();
+      ignored = { status: 0, stdout };
+    } catch (err) {
+      const e = err as { status?: number | null; stdout?: Buffer };
+      ignored = { status: e.status ?? null, stdout: (e.stdout ?? Buffer.from("")).toString() };
+    }
+    expect(ignored.status).toBe(1);
+    expect(ignored.stdout.trim()).toBe("");
+    expect(git(repoRoot, `git ls-files --error-unmatch -- ${baselinePath}`).trim()).toBe(baselinePath);
+
+    // A .snap OUTSIDE the negated directory must still be reported, so the negation stayed scoped (D1).
+    const otherSnap = "some/other/x.snap";
+    expect(execFileSync("git", ["check-ignore", "--no-index", "--", otherSnap], { cwd: repoRoot, stdio: "pipe" }).toString().trim()).toBe(otherSnap);
+  });
+});
 
 describe("filterStagedGitignoredPaths", () => {
   it("unstages forced .fusion task artifacts", async () => {

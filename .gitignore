@@ -30,6 +30,9 @@ packages/dashboard/app/locales/
 *.deb
 *.rpm
 *.snap
+# FNXC:RepoHygiene 2026-12-13-21:48:
+# *.snap above is a Desktop-packaging rule. Gitignore governs untracked paths only and never untracks a committed file, but `git check-ignore --no-index` in filterStagedGitignoredPaths (merger.ts) cannot see that difference: it used to report the tracked test baseline packages/engine/src/__tests__/__snapshots__/agent-heartbeat-procedures.test.ts.snap as ignorable and unstage its modification out of squash commits (RUFU-1179). This scoped negation makes check-ignore answer exit 1 for that baseline directory. Negations stay scoped to tracked baseline directories on purpose: a global !**/__snapshots__/*.snap would make every freshly generated vitest snapshot an untracked-and-committable file, a new drift surface. Generality belongs to the guard, not to this rule.
+!packages/engine/src/__tests__/__snapshots__/*.snap
 *.blockmap
 latest*.yml
 builder-debug.yml

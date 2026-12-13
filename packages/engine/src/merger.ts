@@ -3619,8 +3619,44 @@ export async function filterStagedGitignoredPaths(
       }
     }
 
+    /*
+     * FNXC:GitignoreGuard 2026-12-13-21:49:
+     * The guard answers ONE question with TWO different git queries, and conflating them is the RUFU-1179 defect:
+     * `git check-ignore --no-index` answers "does an ignore rule match this path shape?" (a question about
+     * untracked paths), while "is it safe to drop this staged path?" is a question about the index and the
+     * landing base. For a path committed at HEAD and merely modified, the two disagree, and `git reset HEAD --`
+     * silently discarded the card's delivered work from the squash commit.
+     *
+     * Invariant: the guard may only drop a path ABSENT from the landing base (a newly force-added ignored
+     * addition - the `.fusion/` artifacts this guard exists for, FN-4309); a path that exists in HEAD (status
+     * M, D, or T against it) is never unstaged, because dropping a modification or deletion of a committed
+     * file is silent work loss, not hygiene. The .gitignore negation for the engine snapshot baseline
+     * (RUFU-1179 Step 2) is defense in depth for that one path, not the mechanism.
+     *
+     * Fail closed (D4): if the protected-set query throws, fall back to the previous unstage-all behavior -
+     * a guard that cannot prove a path is tracked must not newly commit it.
+     */
+    let protectedPaths: Set<string> | null = null;
+    try {
+      const { stdout: trackedOut } = await execFileAsync("git", ["diff", "--cached", "--name-only", "-z", "--diff-filter=MDT"], {
+        cwd: rootDir,
+        encoding: "buffer",
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      protectedPaths = new Set(splitNulDelimited(trackedOut));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      mergerLog.warn(`${taskId}: failed to compute tracked-path protection set; falling back to unstaging all ignored paths: ${msg}`);
+    }
+
     const unstaged: string[] = [];
     for (const path of ignoredPaths) {
+      if (protectedPaths?.has(path)) {
+        mergerLog.warn(
+          `${taskId}: keeping tracked path "${path}" despite gitignore match (tracked at HEAD; gitignore governs untracked paths only)`,
+        );
+        continue;
+      }
       mergerLog.warn(
         `${taskId}: refusing to stage gitignored path "${path}" — unstaging (agents must not bypass .gitignore via \`git add -f\`)`,
       );
