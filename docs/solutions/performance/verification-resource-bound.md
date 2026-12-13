@@ -104,6 +104,22 @@ The applied rung is reported in the verification result text (`resource bound: C
 hostile-sink-safe history. See [run-audit.md](../../run-audit.md) → *Verification resource bound
 events*.
 
+Since RUFU-968 the same result line also carries the MEASURED consumption beside the declared
+limit when the transient scope's cgroup was readable at the child's close:
+`… (systemd scope) | measured: cpu=12.4s avg=58% peak=412MiB`. The reader
+(`packages/engine/src/execution/verification-scope-usage.ts`) reads `<procRoot>/<pid>/cgroup`,
+accepts only the cgroup v2 unified line, and refuses the root path and any non-`.scope` leaf unit
+— a shared user slice's `usage_usec` is everyone's, not this run's. `memory.peak` is preferred;
+`memory.current` is an explicit fallback, never a fabricated peak.
+
+The unmeasured-degradation rule: when the scope cgroup is unreadable, already gone at close (the
+normal race when the payload exits first), the host has no systemd user manager, or the platform is
+non-Linux, the numbers are ABSENT and the line stays byte-identical to the declared-only form. An
+unmeasured run is never an error, never warns, and changes no note text. The measurement-window
+trap and the negative-pgid supervision contract below are untouched by the readback: reading the
+cgroup is one synchronous file-read burst at exit, off the dispatch critical path, and nothing the
+reader does can signal, protect, or delay the measured process.
+
 ## Explicitly not included
 
 **Out-of-process isolation is not included.** Verification still runs as a child of the

@@ -31,9 +31,11 @@ import { withVerificationSlot } from "../concurrency/verification-concurrency.js
 import {
   applyVerificationResourceBound,
   describeAppliedVerificationResourceBound,
+  getVerificationScopeUsageReader,
   type AppliedVerificationResourceBound,
   type VerificationResourceBoundConfig,
   type VerificationResourceBoundLane,
+  type VerificationScopeUsageSample,
 } from "./verification-resource-bound.js";
 import type { RunAuditSinkHost } from "../util/emit-bounded-run-audit.js";
 import { guardBoundWriteTarget } from "../task-write-target.js";
@@ -923,6 +925,25 @@ async function runVerificationCommandUnlocked(
       const exitCode = code ?? null;
       const durationMs = Date.now() - startMs;
       bound?.reportCompletion(durationMs);
+      /*
+      FNXC:VerificationScopeUsage 2026-12-12-18:00:
+      RUFU-968 lane A. ONE readback at the close path — the only point where the transient scope's
+      cgroup may still be readable — through the module seam, off the dispatch/verification hot
+      path, inside a try/catch that reduces any throw to "not measured". No timer, no poll, no
+      retry, no second read; the sandbox pass-through and spawn-error paths stay declared-only.
+      */
+      let measuredSample: VerificationScopeUsageSample | undefined;
+      if (bound && bound.rung === "scope") {
+        try {
+          const sample = getVerificationScopeUsageReader()(supervised.pid ?? child.pid);
+          if (sample) measuredSample = { ...sample, durationMs };
+        } catch {
+          measuredSample = undefined;
+        }
+      }
+      const closeNote = bound
+        ? describeAppliedVerificationResourceBound(bound, measuredSample)
+        : undefined;
       const zeroExit = exitCode === 0;
       const success = expectFailure ? true : zeroExit;
 
@@ -951,7 +972,7 @@ async function runVerificationCommandUnlocked(
         command,
         cwd,
         warnings,
-        ...(resourceBoundNote ? { resourceBoundNote } : {}),
+        ...(closeNote ? { resourceBoundNote: closeNote } : {}),
       });
     });
 

@@ -577,6 +577,139 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
     expect(probeSpy).not.toHaveBeenCalled();
   });
 
+  /*
+  FNXC:VerificationScopeUsage 2026-12-12-18:00:
+  RUFU-968 lane A — the measured scope numbers ride the close path through the module seam. An
+  injected reader keeps every case off the real /proc; the unmeasured arms must keep the note
+  byte-identical to the declared-only line (absent, never zero).
+  */
+  it("tool lane: an injected reader sample renders measured numbers beside the declared bound", async () => {
+    const fake = makeFakeSupervisedChild();
+    let spawned = 0;
+    const bound = await freshBoundModule({
+      superviseSpawn: () => {
+        spawned += 1;
+        return fake.supervised;
+      },
+    });
+    bound.setVerificationResourceCapabilitiesForTests(SCOPE_CAPS);
+    bound.setVerificationResourceProbeRunnerForTests(async () => true);
+    const readerSpy = vi.fn(() => ({ cpuUsageUsec: 6_000_000, peakMemoryBytes: 432_013_312 }));
+    bound.setVerificationResourceScopeUsageReaderForTests(readerSpy);
+    const tool = await import("../run-verification-tool.js");
+
+    const promise = tool.runVerificationCommand({
+      command: "pnpm test",
+      cwd: process.cwd(),
+      timeoutMs: 60_000,
+      onHeartbeat: vi.fn(),
+      bypassVerificationSlot: true,
+      resourceBound: TOOL_BOUND_CONFIG,
+      resourceLane: "tool",
+      taskId: "RUFU-212",
+    });
+
+    await vi.waitFor(() => expect(spawned).toBe(1), { timeout: 2_000 });
+    // The reader has not been consulted yet: the readback is the close path, not the spawn.
+    expect(readerSpy).not.toHaveBeenCalled();
+    fake.child.emit("close", 0, null);
+    const result = await promise;
+    expect(readerSpy).toHaveBeenCalledTimes(1);
+    expect(readerSpy).toHaveBeenCalledWith(fake.supervised.pid);
+    expect(result.resourceBoundNote).toMatch(
+      /^resource bound: CPUQuota=600% weight=10 MemoryMax=512M \(systemd scope\) \| measured: cpu=6\.0s avg=\d+% peak=412MiB$/,
+    );
+  });
+
+  it("tool lane: a reader returning nothing keeps the declared-only note byte-identical", async () => {
+    const fake = makeFakeSupervisedChild();
+    let spawned = 0;
+    const bound = await freshBoundModule({
+      superviseSpawn: () => {
+        spawned += 1;
+        return fake.supervised;
+      },
+    });
+    bound.setVerificationResourceCapabilitiesForTests(SCOPE_CAPS);
+    bound.setVerificationResourceProbeRunnerForTests(async () => true);
+    const readerSpy = vi.fn(() => undefined);
+    bound.setVerificationResourceScopeUsageReaderForTests(readerSpy);
+    const tool = await import("../run-verification-tool.js");
+
+    const promise = tool.runVerificationCommand({
+      command: "pnpm test",
+      cwd: process.cwd(),
+      timeoutMs: 60_000,
+      onHeartbeat: vi.fn(),
+      bypassVerificationSlot: true,
+      resourceBound: TOOL_BOUND_CONFIG,
+      resourceLane: "tool",
+      taskId: "RUFU-212",
+    });
+
+    await vi.waitFor(() => expect(spawned).toBe(1), { timeout: 2_000 });
+    fake.child.emit("close", 0, null);
+    const result = await promise;
+    expect(readerSpy).toHaveBeenCalledTimes(1);
+    expect(result.resourceBoundNote).toBe("resource bound: CPUQuota=600% weight=10 MemoryMax=512M (systemd scope)");
+  });
+
+  it("tool lane: a throwing reader degrades to the declared-only note without failing the run", async () => {
+    const fake = makeFakeSupervisedChild();
+    let spawned = 0;
+    const bound = await freshBoundModule({
+      superviseSpawn: () => {
+        spawned += 1;
+        return fake.supervised;
+      },
+    });
+    bound.setVerificationResourceCapabilitiesForTests(SCOPE_CAPS);
+    bound.setVerificationResourceProbeRunnerForTests(async () => true);
+    bound.setVerificationResourceScopeUsageReaderForTests(() => {
+      throw new Error("cgroup read exploded");
+    });
+    const tool = await import("../run-verification-tool.js");
+
+    const promise = tool.runVerificationCommand({
+      command: "pnpm test",
+      cwd: process.cwd(),
+      timeoutMs: 60_000,
+      onHeartbeat: vi.fn(),
+      bypassVerificationSlot: true,
+      resourceBound: TOOL_BOUND_CONFIG,
+      resourceLane: "tool",
+      taskId: "RUFU-212",
+    });
+
+    await vi.waitFor(() => expect(spawned).toBe(1), { timeout: 2_000 });
+    fake.child.emit("close", 0, null);
+    const result = await promise;
+    expect(result.success).toBe(true);
+    expect(result.resourceBoundNote).toBe("resource bound: CPUQuota=600% weight=10 MemoryMax=512M (systemd scope)");
+  });
+
+  it("describe: derived average equals the declared quota and never exceeds it on one line", () => {
+    // Fixture: quota 600% (six cores) with 6 s of CPU over 1 s wall-clock = avg 600%.
+    const applied = {
+      command: "wrapped",
+      rung: "scope" as const,
+      profile: { cpuQuotaPercent: 600 },
+      applied: true,
+      reportCompletion: () => undefined,
+    };
+    const line = describeAppliedVerificationResourceBound(applied, {
+      cpuUsageUsec: 6_000_000,
+      durationMs: 1_000,
+    });
+    expect(line).toBe("resource bound: CPUQuota=600% (systemd scope) | measured: cpu=6.0s avg=600%");
+    const avgMatch = line!.match(/avg=(\d+)%/);
+    const quotaMatch = line!.match(/CPUQuota=(\d+)%/);
+    expect(avgMatch).not.toBeNull();
+    expect(quotaMatch).not.toBeNull();
+    expect(Number(avgMatch![1])).toBeLessThanOrEqual(Number(quotaMatch![1]));
+    expect(Number(avgMatch![1])).toBe(Number(quotaMatch![1]));
+  });
+
   it("tool lane (native supervisor path): timeout escalation SIGTERM→SIGKILL hits the WRAPPED supervised child", async () => {
     const fake = makeFakeSupervisedChild();
     const spawnCalls: number[] = [];

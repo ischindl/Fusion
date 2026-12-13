@@ -104,11 +104,81 @@ interface RegistryEntry {
   child: ChildProcess;
   pid: number | undefined;
   pgid: number | null;
+  /**
+   * FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+   * Closed-vocabulary classification computed once at registration from the spawn command. The
+   * kind is the ONLY spawn-derived string that may ever reach a metric label: command text,
+   * arguments, paths, and pids must never do so, because the label set is rendered on the
+   * unauthenticated /metrics endpoint.
+   */
+  kind: SupervisedProcessKind;
   killGraceMs: number;
   waitExit: Promise<SupervisedExit>;
   lifetimeTimer: NodeJS.Timeout | null;
   settled: boolean;
   closeResult: SupervisedExit | null;
+}
+
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+The CLOSED kind vocabulary for supervised-child classification. A closed set is mandatory: this
+string becomes a Prometheus label value on the unauthenticated /metrics endpoint, so an open set
+(or the raw command) would leak command text into an unauthenticated body.
+*/
+export type SupervisedProcessKind =
+  | "git"
+  | "node"
+  | "package-manager"
+  | "shell"
+  | "systemd-run"
+  | "test-runner"
+  | "other";
+
+/**
+ * Classify a spawn command into the closed kind vocabulary.
+ *
+ * The rule: skip a leading `exec` token (the resource-bound wrapper replaces the spawn shell with
+ * `exec systemd-run ...`, so the wrapper's own payload must not decide the kind), take the
+ * basename of the first remaining token, and map it through the closed set. Everything unknown is
+ * `other` — never the command text itself.
+ */
+export function classifySupervisedCommand(command: string): SupervisedProcessKind {
+  const tokens = command.trim().split(/\s+/).filter((token) => token.length > 0);
+  let index = 0;
+  if (tokens[index] === "exec") {
+    index += 1;
+  }
+  const first = tokens[index];
+  if (!first) return "other";
+  const slash = first.lastIndexOf("/");
+  const base = slash >= 0 ? first.slice(slash + 1) : first;
+  switch (base) {
+    case "git":
+      return "git";
+    case "node":
+      return "node";
+    case "pnpm":
+    case "npm":
+    case "yarn":
+    case "bun":
+    case "npx":
+    case "corepack":
+      return "package-manager";
+    case "sh":
+    case "bash":
+    case "zsh":
+    case "dash":
+    case "fish":
+      return "shell";
+    case "systemd-run":
+      return "systemd-run";
+    case "vitest":
+    case "jest":
+    case "mocha":
+      return "test-runner";
+    default:
+      return "other";
+  }
 }
 
 const registry = new Map<number, RegistryEntry>();
@@ -340,6 +410,7 @@ export function superviseSpawn(
     child,
     pid: child.pid,
     pgid: processGroup && typeof child.pid === "number" ? child.pid : null,
+    kind: classifySupervisedCommand(command),
     killGraceMs,
     waitExit,
     lifetimeTimer: null,
@@ -421,7 +492,38 @@ export function releaseSupervisedChild(pid: number | undefined): boolean {
 export const ProcessSupervisor = {
   superviseSpawn,
   releaseSupervisedChild,
+  listSupervisedProcesses,
 } as const;
+
+/**
+ * FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+ * Census source for the dashboard's child-usage families: a synchronous, O(size) snapshot of the
+ * LIVE supervised registry, one flat row per child (pid, pgid, closed-vocabulary kind), exposing
+ * no ChildProcess reference and never throwing. The registry IS the authoritative live set —
+ * `deregister` deletes the entry on close, so a listed pid is alive-and-supervised and a child
+ * that exited between reads is simply absent; this is a liveness listing, NOT an accounting of
+ * exited children. Precedent for a core-owned registry read consumed cross-package: the RUFU-871
+ * `retention-host-sources.ts` contract (read is synchronous and caller-degrades). The caller owns
+ * all degradation: an empty array means "nothing supervised right now", never a measurement of
+ * zero consumption.
+ */
+export function listSupervisedProcesses(): Array<{
+  pid: number;
+  pgid: number | null;
+  kind: SupervisedProcessKind;
+}> {
+  const rows: Array<{ pid: number; pgid: number | null; kind: SupervisedProcessKind }> = [];
+  try {
+    for (const entry of registry.values()) {
+      if (typeof entry.pid !== "number") continue;
+      rows.push({ pid: entry.pid, pgid: entry.pgid, kind: entry.kind });
+    }
+  } catch {
+    // Never throws: a registry read fault degrades to an empty listing (honest absence).
+    return [];
+  }
+  return rows;
+}
 
 export function __getProcessSupervisorStateForTests(): {
   registrySize: number;

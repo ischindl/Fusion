@@ -10,6 +10,7 @@ import {
 } from "../../__tests__/prometheus-text-parse.js";
 import {
   createMetricsSampler,
+  createRequestLatencyMiddleware,
   createRuntimeSampler,
   type MetricsSampler,
   type RuntimeSampler,
@@ -365,5 +366,153 @@ describe("pool occupancy gauges (RUFU-483)", () => {
     expect(body).not.toContain("fusion_postgres_pool_max{");
     expect(body).not.toContain("fusion_postgres_pool_backends{");
     expect(() => assertExpositionText(body)).not.toThrow();
+  });
+});
+
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+Lane B acceptance at the orchestrator level. These legs live HERE rather than in the routes
+endpoint suite because server.ts arms the sampler timers only inside its patched listen wrapper,
+and the routes suite drives /metrics through the in-memory harness without ever listening — a
+census tick can only fire where the orchestrator is built with injectable runtime deps. The legs
+prove: a scrape after one census tick serves the new families through the independent parser with
+the closed label vocabulary only; render() performs no on-demand probe; the census never runs when
+nothing is supervised; the latency surface keeps recording with the census enabled; and a failing
+probe changes no rendered family (only the failure counter grows).
+*/
+describe("supervised-child census acceptance (RUFU-968 lane B)", () => {
+  const CLOSED_KIND_VOCABULARY = new Set([
+    "git",
+    "node",
+    "package-manager",
+    "shell",
+    "systemd-run",
+    "test-runner",
+    "other",
+  ]);
+  const USAGE_FAMILY_NAMES = [
+    "fusion_system_child_cpu_seconds",
+    "fusion_system_child_rss_bytes",
+    "fusion_system_child_cpu_seconds_peak",
+  ];
+
+  function censusOrchestrator(options: {
+    rows?: Array<{ pid: number; pgid: number | null; kind: "node" | "git" }>;
+    probe?: (pids: number[]) => Promise<{ ok: boolean; rows: Array<{ pid: number; cpuSeconds: number; rssBytes: number }>; reason?: string }>;
+  } = {}) {
+    const rows = options.rows ?? [{ pid: 901, pgid: 901, kind: "node" as const }];
+    const probe = options.probe ?? (async () => ({
+      ok: true,
+      rows: [{ pid: 901, cpuSeconds: 2.5, rssBytes: 4096 }],
+    }));
+    const probeSpy = vi.fn(probe);
+    const sampler = createMetricsSampler({
+      runtime: {
+        ...inertRuntime(),
+        readSupervisedProcesses: () => rows,
+        childUsageProbe: probeSpy,
+      },
+    });
+    return { sampler, probeSpy };
+  }
+
+  it("serves the census families through the independent parser after one census tick, with closed label vocabulary only", async () => {
+    const { sampler, probeSpy } = censusOrchestrator({
+      rows: [
+        { pid: 901, pgid: 901, kind: "node" },
+        { pid: 902, pgid: 902, kind: "git" },
+      ],
+      probe: async () => ({
+        ok: true,
+        rows: [
+          { pid: 901, cpuSeconds: 2.5, rssBytes: 4096 },
+          { pid: 902, cpuSeconds: 1.25, rssBytes: 2048 },
+        ],
+      }),
+    });
+    await sampler.runtime.sampleChildCensus();
+    expect(probeSpy).toHaveBeenCalledWith([901, 902]);
+
+    const parsed = renderAndParse(sampler);
+    const count = requireFamily(parsed, "fusion_system_supervised_child_processes");
+    expect(count.samples[0]!.labels[0]!.name).toBe("kind");
+    for (const sample of count.samples) {
+      expect(CLOSED_KIND_VOCABULARY.has(sample.labels[0]!.value)).toBe(true);
+    }
+    for (const name of USAGE_FAMILY_NAMES) {
+      const family = requireFamily(parsed, name);
+      for (const sample of family.samples) {
+        // The endpoint is unauthenticated: numbers and the fixed vocabulary are the whole payload.
+        // No pid, path, or command text may ride a label value.
+        expect(sample.labels[0]!.name).toBe("kind");
+        expect(CLOSED_KIND_VOCABULARY.has(sample.labels[0]!.value)).toBe(true);
+        expect(Number.isFinite(sample.value)).toBe(true);
+      }
+    }
+    // The peak family carries one sample per observed kind; every value is finite and non-negative.
+    for (const sample of requireFamily(parsed, "fusion_system_child_cpu_seconds_peak").samples) {
+      expect(Number.isFinite(sample.value)).toBe(true);
+      expect(sample.value).toBeGreaterThanOrEqual(0);
+    }
+  });
+
+  it("render() performs no on-demand probe: the census probe call count is unchanged across renders", async () => {
+    const { sampler, probeSpy } = censusOrchestrator();
+    await sampler.runtime.sampleChildCensus();
+    const callsAfterCensus = probeSpy.mock.calls.length;
+    for (let i = 0; i < 5; i += 1) {
+      renderAndParse(sampler);
+    }
+    expect(probeSpy.mock.calls.length).toBe(callsAfterCensus);
+  });
+
+  it("never runs the census probe when nothing is supervised", async () => {
+    const { sampler, probeSpy } = censusOrchestrator({ rows: [] });
+    await sampler.runtime.sampleChildCensus();
+    expect(probeSpy).not.toHaveBeenCalled();
+    const parsed = renderAndParse(sampler);
+    expect(parsed.families.some((family) => family.name === "fusion_system_supervised_child_processes")).toBe(false);
+    for (const name of USAGE_FAMILY_NAMES) {
+      expect(parsed.families.some((family) => family.name === name)).toBe(false);
+    }
+  });
+
+  it("keeps the request-latency surface recording through createRequestLatencyMiddleware with the census enabled", async () => {
+    const { sampler } = censusOrchestrator();
+    await sampler.runtime.sampleChildCensus();
+    const middleware = createRequestLatencyMiddleware(sampler.runtime.latency);
+    const res = { once: (_event: string, cb: () => void) => { cb(); } };
+    middleware(null, res, () => {});
+    expect(sampler.runtime.latency.requestCount).toBe(1);
+    const parsed = renderAndParse(sampler);
+    expect(sampleValueOf(requireFamily(parsed, "fusion_system_request_count_total"))).toBe(1);
+  });
+
+  it("degrades a failing probe to honest absence: no usage family, stable family count, only the failure counter grows", async () => {
+    const { sampler, probeSpy } = censusOrchestrator({
+      probe: async () => ({ ok: false, rows: [], reason: "probe-error" }),
+    });
+    await sampler.runtime.sampleChildCensus();
+    expect(probeSpy).toHaveBeenCalledTimes(1);
+
+    // The registry-derived count family appears on the first census tick (the registry is
+    // populated); the PROBE-derived usage families must never appear while the probe fails.
+    const afterFirst = renderAndParse(sampler);
+    for (const name of USAGE_FAMILY_NAMES) {
+      expect(afterFirst.families.some((family) => family.name === name)).toBe(false);
+    }
+    expect(sampleValueOf(requireFamily(afterFirst, "fusion_system_child_usage_probe_failures_total"))).toBe(1);
+
+    // A second failing tick grows the counter but changes NOTHING else: the family set and its
+    // per-family sample counts are identical (the degraded host renders the same body).
+    await sampler.runtime.sampleChildCensus();
+    const afterSecond = renderAndParse(sampler);
+    expect(afterSecond.families.length).toBe(afterFirst.families.length);
+    const shapeFirst = afterFirst.families.map((family) => [family.name, family.samples.length]);
+    const shapeSecond = afterSecond.families.map((family) => [family.name, family.samples.length]);
+    expect(shapeSecond).toEqual(shapeFirst);
+    expect(sampleValueOf(requireFamily(afterSecond, "fusion_system_child_usage_probe_failures_total"))).toBe(2);
+    // The served body still parses as well-formed exposition text on a degraded host.
+    expect(() => assertExpositionText(sampler.render())).not.toThrow();
   });
 });

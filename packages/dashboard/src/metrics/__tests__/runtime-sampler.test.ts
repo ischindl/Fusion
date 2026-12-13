@@ -8,8 +8,12 @@ import {
   createRuntimeSampler,
   createRequestLatencyMiddleware,
   defaultPsProbe,
+  defaultChildUsageProbe,
+  parsePsCpuTimeToSeconds,
+  parsePsUsageLine,
+  MAX_CHILD_CENSUS_PIDS,
 } from "../runtime-sampler.js";
-import type { PsProbe, PsProbeResult } from "../runtime-sampler.js";
+import type { PsProbe, PsProbeResult, ChildUsageProbeResult, SupervisedProcessRow } from "../runtime-sampler.js";
 import { get } from "../../test-request.js";
 
 /**
@@ -646,5 +650,244 @@ describe("host memory gauges (injected probe)", () => {
     for (const name of HOST_FAMILIES) {
       expect(families.find((f) => f.name === name)).toBeUndefined();
     }
+  });
+});
+
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+Lane B — the supervised-child census. Every dependency is injected (registry reader + usage probe),
+so no test spawns a real child or runs a real `ps`. The honest-absence contract is the subject:
+absent families mean unmeasured, never zero; the probe never runs when nothing is supervised; and
+the render path performs zero probe calls.
+*/
+describe("supervised-child census (RUFU-968 lane B)", () => {
+  // The three PROBE-derived families (omitted until a successful probe produces them). The count
+  // family is registry-derived and asserted separately in each case.
+  const USAGE_FAMILIES = [
+    "fusion_system_child_cpu_seconds",
+    "fusion_system_child_rss_bytes",
+    "fusion_system_child_cpu_seconds_peak",
+  ];
+
+  function censusSampler(options: {
+    rows?: SupervisedProcessRow[];
+    probe?: (pids: number[]) => Promise<ChildUsageProbeResult>;
+    tick?: { childMs?: number };
+  }) {
+    const rows = options.rows ?? [];
+    const readSupervisedProcesses = vi.fn(() => rows);
+    const probe = options.probe ?? vi.fn(async () => ({ ok: true, rows: [] as ChildUsageProbeResult["rows"] }));
+    const sampler = createRuntimeSampler({
+      readSupervisedProcesses,
+      childUsageProbe: probe,
+      tick: { latencyMs: 1_000_000, processMs: 1_000_000, gitMs: 1_000_000, ...options.tick },
+    });
+    return { sampler, readSupervisedProcesses, probe };
+  }
+
+  it("never invokes the probe when the registry is empty, and renders no census family", async () => {
+    const { sampler, probe } = censusSampler({ rows: [] });
+    await sampler.sampleChildCensus();
+    expect(probe).not.toHaveBeenCalled();
+    const families = sampler.buildSnapshot(Date.now());
+    // The count family is registry-derived: an empty registry means it is absent, a DIFFERENT
+    // claim from the usage families' "never probed yet" absence (both are stated in the docs).
+    expect(families.find((f) => f.name === "fusion_system_supervised_child_processes")).toBeUndefined();
+    for (const name of USAGE_FAMILIES) {
+      expect(families.find((f) => f.name === name)).toBeUndefined();
+    }
+    // The failure counter is a cumulative measurement and always renders.
+    expect(families.find((f) => f.name === "fusion_system_child_usage_probe_failures_total")?.samples[0]?.value).toBe(0);
+  });
+
+  it("aggregates two same-kind pids into one sample line and keeps kinds separate", async () => {
+    const rows: SupervisedProcessRow[] = [
+      { pid: 101, pgid: 101, kind: "node" },
+      { pid: 102, pgid: 102, kind: "node" },
+      { pid: 201, pgid: 201, kind: "git" },
+    ];
+    const probe = vi.fn(async () => ({
+      ok: true,
+      rows: [
+        { pid: 101, cpuSeconds: 3, rssBytes: 1024 },
+        { pid: 102, cpuSeconds: 4, rssBytes: 2048 },
+        { pid: 201, cpuSeconds: 1.5, rssBytes: 512 },
+      ],
+    }));
+    const { sampler } = censusSampler({ rows, probe });
+    await sampler.sampleChildCensus();
+    expect(probe).toHaveBeenCalledWith([101, 102, 201]);
+
+    const families = sampler.buildSnapshot(Date.now());
+    const count = families.find((f) => f.name === "fusion_system_supervised_child_processes")!;
+    expect(count.labels).toEqual(["kind"]);
+    expect(count.samples.find((s) => s.labelValues![0] === "node")!.value).toBe(2);
+    expect(count.samples.find((s) => s.labelValues![0] === "git")!.value).toBe(1);
+    const cpu = families.find((f) => f.name === "fusion_system_child_cpu_seconds")!;
+    expect(cpu.samples.find((s) => s.labelValues![0] === "node")!.value).toBe(7);
+    expect(cpu.samples.find((s) => s.labelValues![0] === "git")!.value).toBe(1.5);
+    const rss = families.find((f) => f.name === "fusion_system_child_rss_bytes")!;
+    expect(rss.samples.find((s) => s.labelValues![0] === "node")!.value).toBe(3072);
+  });
+
+  it("leaves usage families absent and grows the failure counter on ok:false or a throwing probe", async () => {
+    const rows: SupervisedProcessRow[] = [{ pid: 301, pgid: 301, kind: "shell" }];
+    const failing = censusSampler({ rows, probe: async () => ({ ok: false, rows: [], reason: "probe-error" }) });
+    await failing.sampler.sampleChildCensus();
+    await failing.sampler.sampleChildCensus();
+    const families = failing.sampler.buildSnapshot(Date.now());
+    for (const name of USAGE_FAMILIES) {
+      expect(families.find((f) => f.name === name)).toBeUndefined();
+    }
+    expect(families.find((f) => f.name === "fusion_system_child_usage_probe_failures_total")?.samples[0]?.value).toBe(2);
+    // The count family is registry-derived, so it renders even while usage stays unmeasured.
+    expect(families.find((f) => f.name === "fusion_system_supervised_child_processes")?.samples[0]?.value).toBe(1);
+
+    const throwing = censusSampler({
+      rows,
+      probe: async () => {
+        throw new Error("ps exploded");
+      },
+    });
+    await throwing.sampler.sampleChildCensus();
+    const threwFamilies = throwing.sampler.buildSnapshot(Date.now());
+    expect(threwFamilies.find((f) => f.name === "fusion_system_child_usage_probe_failures_total")?.samples[0]?.value).toBe(1);
+    expect(threwFamilies.find((f) => f.name === "fusion_system_child_cpu_seconds")).toBeUndefined();
+  });
+
+  it("retains the peak across a pid disappearing from a later sample", async () => {
+    const both: SupervisedProcessRow[] = [
+      { pid: 401, pgid: 401, kind: "node" },
+      { pid: 402, pgid: 402, kind: "node" },
+    ];
+    let firstSample = true;
+    const probe = vi.fn(async () => {
+      if (firstSample) {
+        firstSample = false;
+        return { ok: true, rows: [{ pid: 401, cpuSeconds: 10, rssBytes: 100 }, { pid: 402, cpuSeconds: 5, rssBytes: 100 }] };
+      }
+      // 402 exited between samples; only 401 remains in the probe answer.
+      return { ok: true, rows: [{ pid: 401, cpuSeconds: 11, rssBytes: 100 }] };
+    });
+    const { sampler } = censusSampler({ rows: both, probe });
+    await sampler.sampleChildCensus();
+    await sampler.sampleChildCensus();
+
+    const families = sampler.buildSnapshot(Date.now());
+    const peak = families.find((f) => f.name === "fusion_system_child_cpu_seconds_peak")!;
+    // Peak retained the first sample's 15 even though the live total fell to 11.
+    expect(peak.samples.find((s) => s.labelValues![0] === "node")!.value).toBe(15);
+    const cpu = families.find((f) => f.name === "fusion_system_child_cpu_seconds")!;
+    expect(cpu.samples.find((s) => s.labelValues![0] === "node")!.value).toBe(11);
+  });
+
+  it("buildSnapshot performs no probe call across renders", async () => {
+    const rows: SupervisedProcessRow[] = [{ pid: 501, pgid: 501, kind: "node" }];
+    const probe = vi.fn(async () => ({ ok: true, rows: [{ pid: 501, cpuSeconds: 2, rssBytes: 10 }] }));
+    const { sampler } = censusSampler({ rows, probe });
+    await sampler.sampleChildCensus();
+    const callsAfterSample = probe.mock.calls.length;
+    for (let i = 0; i < 5; i += 1) {
+      sampler.buildSnapshot(Date.now());
+    }
+    expect(probe.mock.calls.length).toBe(callsAfterSample);
+  });
+
+  it("skips a census tick while a probe is in flight instead of queueing it", async () => {
+    vi.useFakeTimers();
+    try {
+      const rows: SupervisedProcessRow[] = [{ pid: 601, pgid: 601, kind: "node" }];
+      let resolveProbe: (r: ChildUsageProbeResult) => void = () => {};
+      const pending = new Promise<ChildUsageProbeResult>((res) => {
+        resolveProbe = res;
+      });
+      const probe = vi.fn(() => pending);
+      const { sampler } = censusSampler({ rows, probe, tick: { childMs: 5_000 } });
+      sampler.start();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(probe).toHaveBeenCalledTimes(1);
+
+      // Second window fires while the first probe is still awaiting -> SKIPPED, not queued.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(probe).toHaveBeenCalledTimes(1);
+
+      resolveProbe({ ok: true, rows: [{ pid: 601, cpuSeconds: 1, rssBytes: 1 }] });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Guard cleared -> the next window fires exactly once.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(probe).toHaveBeenCalledTimes(2);
+
+      sampler.stopTimers();
+      expect(sampler.started).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("unrefs its timer and clears it in stopTimers", () => {
+    vi.useFakeTimers();
+    try {
+      const setIntervalSpy = vi.fn(
+        (fn: () => void, ms: number) => {
+          const timer = setInterval(fn, ms);
+          timer.unref();
+          return timer;
+        },
+      );
+      const sampler = createRuntimeSampler({
+        readSupervisedProcesses: () => [],
+        childUsageProbe: async () => ({ ok: true, rows: [] }),
+        timers: {
+          setInterval: (fn, ms) => {
+            const timer = setIntervalSpy(fn, ms) as unknown as ReturnType<typeof setInterval>;
+            timer.unref?.();
+            return timer as unknown as { unref?: () => void };
+          },
+          clearInterval: (t) => clearInterval(t as unknown as ReturnType<typeof setInterval>),
+        },
+        tick: { latencyMs: 1_000_000, processMs: 1_000_000, gitMs: 1_000_000, childMs: 5_000 },
+      });
+      sampler.start();
+      expect(setIntervalSpy).toHaveBeenCalled();
+      sampler.stopTimers();
+      expect(sampler.started).toBe(false);
+      // After stopTimers no further census tick fires.
+      const before = setIntervalSpy.mock.calls.length;
+      vi.advanceTimersByTime(60_000);
+      expect(setIntervalSpy.mock.calls.length).toBe(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("parses ps time/rss rows and drops unparseable lines", () => {
+    expect(parsePsCpuTimeToSeconds("00:12.34")).toBeCloseTo(12.34);
+    expect(parsePsCpuTimeToSeconds("01:02.5")).toBe(62.5);
+    expect(parsePsCpuTimeToSeconds("1:02:03")).toBe(3723);
+    expect(parsePsCpuTimeToSeconds("2-03:04:05")).toBe(2 * 86_400 + 3 * 3_600 + 4 * 60 + 5);
+    expect(parsePsCpuTimeToSeconds("garbage")).toBeUndefined();
+
+    expect(parsePsUsageLine("  1234 00:12.34  45678")).toEqual({ pid: 1234, cpuSeconds: 12.34, rssBytes: 45_678 * 1024 });
+    expect(parsePsUsageLine("not-a-row")).toBeUndefined();
+    expect(parsePsUsageLine("-5 00:01 100")).toBeUndefined();
+  });
+
+  it("defaultChildUsageProbe short-circuits on win32 and caps the pid list", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const result = await defaultChildUsageProbe([1, 2, 3]);
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe("non-posix");
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    // The cap is applied inside the probe's own bounded list; the census also slices before calling.
+    expect(MAX_CHILD_CENSUS_PIDS).toBe(64);
+    const empty = await defaultChildUsageProbe([]);
+    expect(empty.ok).toBe(false);
+    expect(empty.reason).toBe("no-pids");
   });
 });

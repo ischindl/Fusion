@@ -6,6 +6,8 @@ import {
   __getProcessSupervisorStateForTests,
   __resetProcessSupervisorForTests,
   __terminateSupervisedChildrenForTests,
+  classifySupervisedCommand,
+  listSupervisedProcesses,
   releaseSupervisedChild,
   superviseSpawn,
 } from "../process/process-supervisor.js";
@@ -201,5 +203,99 @@ describe("process-supervisor", () => {
 
     expect(child.pgid).toBeNull();
     await expect(child.waitExit()).resolves.toEqual({ code: 0, signal: null });
+  });
+
+  /*
+  FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+  The census read and the closed kind classifier. These cases prove the supervision contract did
+  NOT move: the new registry field and reader change no pgid value, the negative-pgid group kill
+  still reaches a detached child (the existing cascade cases above own that), release still drops
+  the entry without signalling, and a closed entry disappears from the reader.
+  */
+  describe("listSupervisedProcesses census source", () => {
+    it("classifies commands through the closed vocabulary with named fixtures", () => {
+      expect(classifySupervisedCommand("git status --porcelain")).toBe("git");
+      expect(classifySupervisedCommand("/usr/bin/git pull")).toBe("git");
+      expect(classifySupervisedCommand("node script.js")).toBe("node");
+      expect(classifySupervisedCommand("pnpm test")).toBe("package-manager");
+      expect(classifySupervisedCommand("npm install")).toBe("package-manager");
+      expect(classifySupervisedCommand("yarn build")).toBe("package-manager");
+      expect(classifySupervisedCommand("sh -c 'echo hi'")).toBe("shell");
+      expect(classifySupervisedCommand("bash run.sh")).toBe("shell");
+      expect(classifySupervisedCommand("vitest run src/x.test.ts")).toBe("test-runner");
+      expect(classifySupervisedCommand("jest")).toBe("test-runner");
+      // The real bounded verification wrapper: the `exec` token is skipped and the WRAPPER's own
+      // command decides the kind — never the wrapped payload's name, never `other`.
+      expect(
+        classifySupervisedCommand(
+          "exec systemd-run --user --scope -p CPUQuota=600% -p CPUWeight=10 -p IOWeight=10 -p MemoryMax=512M sh -c 'pnpm test'",
+        ),
+      ).toBe("systemd-run");
+      // Unknown and empty inputs degrade to `other` — never command text.
+      expect(classifySupervisedCommand("make build")).toBe("other");
+      expect(classifySupervisedCommand("")).toBe("other");
+      expect(classifySupervisedCommand("   ")).toBe("other");
+    });
+
+    it("lists live entries with pid, pgid, and kind, agreeing with the test-state registry size", async () => {
+      const child = superviseSpawn(process.execPath, [fixturePath, "keepalive"], {
+        stdio: "ignore",
+        killGraceMs: 100,
+        maxLifetimeMs: Number.POSITIVE_INFINITY,
+      });
+      const pid = child.pid;
+      expect(typeof pid).toBe("number");
+      await waitFor(() => isAlive(pid as number));
+
+      const rows = listSupervisedProcesses();
+      expect(rows).toHaveLength(__getProcessSupervisorStateForTests().registrySize);
+      const row = rows.find((candidate) => candidate.pid === pid);
+      expect(row).toBeDefined();
+      // The pgid the registry records is the pgid the reader reports — unchanged by this card.
+      expect(row!.pgid).toBe(child.pgid);
+      if (process.platform !== "win32") {
+        expect(row!.pgid).toBe(pid);
+      }
+      expect(row!.kind).toBe("node");
+
+      process.kill(-(pid as number), "SIGKILL");
+      await child.waitExit();
+      await waitFor(() => !listSupervisedProcesses().some((candidate) => candidate.pid === pid));
+    });
+
+    it("drops the entry once the child closed naturally", async () => {
+      const child = superviseSpawn(process.execPath, [fixturePath, "exit-immediately"], {
+        stdio: "ignore",
+      });
+      const pid = child.pid;
+      expect(typeof pid).toBe("number");
+      await expect(child.waitExit()).resolves.toEqual({ code: 0, signal: null });
+      await waitFor(() => __getProcessSupervisorStateForTests().registrySize === 0);
+      expect(listSupervisedProcesses().some((candidate) => candidate.pid === pid)).toBe(false);
+      expect(listSupervisedProcesses()).toHaveLength(__getProcessSupervisorStateForTests().registrySize);
+    });
+
+    it("releaseSupervisedChild drops the reader entry without signalling the child", async () => {
+      if (process.platform === "win32") {
+        return;
+      }
+      const child = superviseSpawn(process.execPath, [fixturePath, "keepalive"], {
+        stdio: "ignore",
+        killGraceMs: 100,
+        maxLifetimeMs: Number.POSITIVE_INFINITY,
+      });
+      const pid = child.pid;
+      expect(typeof pid).toBe("number");
+      await waitFor(() => isAlive(pid as number));
+
+      expect(releaseSupervisedChild(pid)).toBe(true);
+      expect(listSupervisedProcesses().some((candidate) => candidate.pid === pid)).toBe(false);
+      // Released means untouched: the child is still alive, exactly the existing release contract.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(isAlive(pid as number)).toBe(true);
+
+      process.kill(-(pid as number), "SIGKILL");
+      await waitFor(() => !isAlive(pid as number));
+    });
   });
 });

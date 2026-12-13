@@ -34,6 +34,24 @@ import { exec } from "node:child_process";
 import type { RunAuditEventInput } from "@fusion/core";
 import { emitBoundedRunAudit, type RunAuditSinkHost } from "../util/emit-bounded-run-audit.js";
 import { quoteShellArg } from "../executor/shell-quote.js";
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00:
+RUFU-968 lane A. The measured consumption of a bounded run's transient scope rides through this
+module's seam so the tool's close path never touches /proc directly and no test ever does either.
+*/
+import {
+  formatVerificationScopeUsageSuffix,
+  readVerificationScopeUsage,
+  type VerificationScopeUsageReader,
+  type VerificationScopeUsageSample,
+} from "./verification-scope-usage.js";
+
+// Re-exported so the tool lane (and tests) reach the sample/reader types through this module's
+// seam rather than importing the reader module directly.
+export type {
+  VerificationScopeUsageReader,
+  VerificationScopeUsageSample,
+} from "./verification-scope-usage.js";
 
 /** The three operator-tunable numbers (merged, project-over-global already resolved upstream). */
 export interface VerificationResourceBoundConfig {
@@ -295,6 +313,28 @@ export function setVerificationResourceCapabilitiesForTests(
 export function resetVerificationResourceProbeForTests(): void {
   capabilitiesPromise = null;
   coreCountCache = null;
+  scopeUsageReader = readVerificationScopeUsage;
+}
+
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00:
+RUFU-968 lane A. The scope-usage reader seam mirrors the capability and probe-runner seams above:
+production reads the real /proc + cgroup at the supervised child's close path; tests swap the
+reader so no test touches a real /proc and none needs to wait. The reader is synchronous and
+try/catch-total by contract — a broken host degrades to honest absence, never to a failure.
+*/
+let scopeUsageReader: VerificationScopeUsageReader = readVerificationScopeUsage;
+
+/** Resolve the current scope-usage reader (the seam the tool's close path reads through). */
+export function getVerificationScopeUsageReader(): VerificationScopeUsageReader {
+  return scopeUsageReader;
+}
+
+/** Deterministic test injection — null restores the real filesystem reader. */
+export function setVerificationResourceScopeUsageReaderForTests(
+  reader: VerificationScopeUsageReader | null,
+): void {
+  scopeUsageReader = reader ?? readVerificationScopeUsage;
 }
 
 // ── Core count (read only inside the resolver's default derivation) ───────────
@@ -488,9 +528,16 @@ export async function applyVerificationResourceBound(
 /**
  * Short operator-facing line for verification results — the task/operator can SEE the bound
  * without opening a database, per the task's visibility requirement.
+ *
+ * FNXC:VerificationScopeUsage 2026-12-12-18:00:
+ * RUFU-968 lane A. The optional `measured` sample appends the measured consumption beside the
+ * declared limit (`| measured: cpu=... avg=... peak=...`). When it is absent or carries no
+ * usable field the returned string is byte-identical to the declared-only line — an unmeasured
+ * run must never read differently from today's text, and never as zero.
  */
 export function describeAppliedVerificationResourceBound(
   applied: AppliedVerificationResourceBound,
+  measured?: VerificationScopeUsageSample,
 ): string | undefined {
   if (!applied.applied) return undefined;
   const parts: string[] = [];
@@ -504,5 +551,7 @@ export function describeAppliedVerificationResourceBound(
     parts.push(`MemoryMax=${applied.profile.memoryMaxMb}M`);
   }
   const scopeNote = applied.rung === "scope" ? " (systemd scope)" : " (nice/ionice)";
-  return `resource bound: ${parts.join(" ")}${scopeNote}`;
+  const base = `resource bound: ${parts.join(" ")}${scopeNote}`;
+  const suffix = formatVerificationScopeUsageSuffix(measured);
+  return suffix !== undefined ? `${base} | ${suffix}` : base;
 }

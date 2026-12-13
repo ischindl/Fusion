@@ -89,7 +89,7 @@ child-exit record uses), so the /metrics gauges and the crash record can never d
 was measured. The sampler imports the reader; it never re-derives a heap figure and never renders an
 unmeasured host field as 0.
 */
-import { readHostMemoryProbe, type HostMemoryProbeReading } from "@fusion/core";
+import { readHostMemoryProbe, listSupervisedProcesses, type HostMemoryProbeReading, type SupervisedProcessKind } from "@fusion/core";
 
 /**
  * The live CommonJS exports object of `node:child_process`. Monkey-patching
@@ -219,6 +219,42 @@ export interface PsProbeResult {
  */
 export type PsProbe = (pid: number) => Promise<PsProbeResult>;
 
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+Lane B census types. The census is a per-pid usage probe over the SUPERVISED registry only —
+agent-lane children launch on node-pty through CliSessionManager and are deliberately out of
+scope. The probe is ONE asynchronous `ps` invocation for the whole capped pid list, never one call
+per pid, never a recursive tree walk, and never execSync.
+*/
+
+/** One live supervised child as the core registry reader reports it. */
+export interface SupervisedProcessRow {
+  pid: number;
+  pgid: number | null;
+  kind: SupervisedProcessKind;
+}
+
+/** One parsed `ps -o pid=,time=,rss=` row: CPU seconds and resident bytes for one pid. */
+export interface ChildUsageRow {
+  pid: number;
+  cpuSeconds: number;
+  rssBytes: number;
+}
+
+/** Stubbed census probe result: exit code, parsed rows, and a short failure reason. */
+export interface ChildUsageProbeResult {
+  ok: boolean;
+  rows: ChildUsageRow[];
+  /** When `ok` is false, set to a short reason like "ENOENT" | "non-posix" | "no-pids". */
+  reason?: string;
+}
+
+/** Injectable per-pid usage probe. Production runs one bounded `ps` for the whole pid set. */
+export type ChildUsageProbe = (pids: number[]) => Promise<ChildUsageProbeResult>;
+
+/** Cap on the pid list of ONE census `ps` invocation (mirrors the supervisor's spawn ceiling). */
+export const MAX_CHILD_CENSUS_PIDS = 64;
+
 /** A fake-timer-friendly interval surface. */
 export interface TimerLike {
   unref?: () => void;
@@ -245,6 +281,13 @@ export interface RuntimeSampler {
 
   /** Sample process CPU/memory + git-subprocess gauges now. */
   sampleProcessAndGit(): Promise<void>;
+
+  /**
+   * FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+   * Run one supervised-child census now: read the registry, skip the probe entirely when nothing
+   * is supervised, and retain the aggregated result for the next synchronous render.
+   */
+  sampleChildCensus(): Promise<void>;
 
   /** Start interval timers (unref'd so they never keep the process alive). */
   start(): void;
@@ -285,8 +328,8 @@ export interface RuntimeSamplerInit {
   latencyBucketsMs?: number[];
   /** Ring cap for recent request durations (defaults to {@link REQUEST_LATENCY_RING_CAP}). */
   ringCap?: number;
-  /** Tick cadences in ms (defaults: latency 5s / process 5s / git 15s). */
-  tick?: { latencyMs?: number; processMs?: number; gitMs?: number };
+  /** Tick cadences in ms (defaults: latency 5s / process 5s / git 15s / child census 15s). */
+  tick?: { latencyMs?: number; processMs?: number; gitMs?: number; childMs?: number };
   /**
    * FNXC:LoopDelayMetrics 2026-11-11-02:55: event-loop delay histogram (defaults to
    * `monitorEventLoopDelay({ resolution: 10 })`). Pass `null` to opt out. Injectable because the
@@ -307,6 +350,15 @@ export interface RuntimeSamplerInit {
    * a fake that answers whatever shape the host would.
    */
   readHostMemoryProbe?: () => HostMemoryProbeReading;
+  /**
+   * FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+   * Injectable supervised-registry reader (defaults to core's `listSupervisedProcesses()`, imported
+   * the way `readHostMemoryProbe` is) and the per-pid usage probe (defaults to the bounded `ps`
+   * census). Tests drive every degradation arm — empty registry, probe failure, throwing probe —
+   * by injecting fakes; nothing here ever spawns a real child.
+   */
+  readSupervisedProcesses?: () => SupervisedProcessRow[];
+  childUsageProbe?: ChildUsageProbe;
 }
 
 /**
@@ -411,6 +463,70 @@ export function defaultPsProbe(pid: number): Promise<PsProbeResult> {
   });
 }
 
+/*
+FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+The census probe. ONE asynchronous `ps -o pid=,time=,rss= -p <comma list>` per tick for the WHOLE
+bounded pid set — never one call per pid, never a recursive process-tree walk, never execSync
+(engine-no-blocking-shellout discipline; this module is dashboard-side, but the same rule is
+mirrored). `time=` is the `[[DD-]hh:]mm:ss[.ss]` form; `rss=` is KiB. A row that does not parse is
+DROPPED, never zeroed — an unmeasured quantity is absent, never 0.
+*/
+
+/** Parse a ps `time=` token (`[[DD-]hh:]mm:ss[.ss]`) into seconds. */
+export function parsePsCpuTimeToSeconds(value: string): number | undefined {
+  const match = value.match(/^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/);
+  if (!match) return undefined;
+  const days = match[1] !== undefined ? Number(match[1]) : 0;
+  const hours = match[2] !== undefined ? Number(match[2]) : 0;
+  const minutes = Number(match[3]);
+  const seconds = Number(match[4]);
+  if (!Number.isFinite(days) || !Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) {
+    return undefined;
+  }
+  return days * 86_400 + hours * 3_600 + minutes * 60 + seconds;
+}
+
+/** Parse one `ps -o pid=,time=,rss=` line; unparseable lines are dropped, not zeroed. */
+export function parsePsUsageLine(line: string): ChildUsageRow | undefined {
+  const tokens = line.trim().split(/\s+/).filter((token) => token.length > 0);
+  if (tokens.length < 3) return undefined;
+  const pid = Number(tokens[0]);
+  const cpuSeconds = parsePsCpuTimeToSeconds(tokens[tokens.length - 2]);
+  const rssKib = Number(tokens[tokens.length - 1]);
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  if (cpuSeconds === undefined || cpuSeconds < 0) return undefined;
+  if (!Number.isFinite(rssKib) || rssKib < 0) return undefined;
+  return { pid, cpuSeconds, rssBytes: rssKib * 1024 };
+}
+
+/** The production census probe: one bounded async `ps` for the whole capped pid list. */
+export function defaultChildUsageProbe(pids: number[]): Promise<ChildUsageProbeResult> {
+  const platform = typeof process !== "undefined" ? process.platform : "posix";
+  if (platform === "win32") {
+    return Promise.resolve({ ok: false, rows: [], reason: "non-posix" });
+  }
+  const bounded = pids
+    .filter((pid) => Number.isInteger(pid) && pid > 0)
+    .slice(0, MAX_CHILD_CENSUS_PIDS);
+  if (bounded.length === 0) {
+    return Promise.resolve({ ok: false, rows: [], reason: "no-pids" });
+  }
+  return new Promise((resolve) => {
+    exec(`ps -o pid=,time=,rss= -p ${bounded.join(",")}`, { timeout: 2000, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+      if (error) {
+        resolve({ ok: false, rows: [], reason: "probe-error" });
+        return;
+      }
+      const rows: ChildUsageRow[] = [];
+      for (const line of stdout.split("\n")) {
+        const parsed = parsePsUsageLine(line);
+        if (parsed) rows.push(parsed);
+      }
+      resolve({ ok: true, rows });
+    });
+  });
+}
+
 /** Default process surface adapter for the production `process`. */
 function defaultProcessLike(): ProcessLike {
   return {
@@ -464,6 +580,7 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
     latencyMs: init.tick?.latencyMs ?? 5000,
     processMs: init.tick?.processMs ?? 5000,
     gitMs: init.tick?.gitMs ?? 15_000,
+    childMs: init.tick?.childMs ?? 15_000,
   };
   const timers = init.timers ?? defaultTimers();
 
@@ -501,6 +618,32 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
   */
   const hostMemProbe = init.readHostMemoryProbe ?? readHostMemoryProbe;
   let lastHostMem: HostMemoryProbeReading | null = null;
+
+  /*
+  FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+  The child-census pre-read aggregates. The /metrics handler renders SYNCHRONOUSLY from these and
+  performs zero awaited I/O (the RUFU-081 contract); the census itself runs only on its own tick.
+  Aggregation semantics:
+  - live counts are re-read from the registry EVERY census tick (the registry is the authoritative
+    live set: deregister deletes on close, so a listed pid is alive-and-supervised);
+  - live cpu/rss are retained from the last SUCCESSFUL probe sample; a failed probe leaves them
+    untouched and only grows the failure counter;
+  - the peak cpu seconds per kind is a retained high-water mark across successful samples and
+    survives a child exiting;
+  - an empty registry skips the probe ENTIRELY and clears the live usage aggregates (the peak
+    survives); the usage families are omitted until a successful probe has produced them — absent
+    means unmeasured, never zero.
+  */
+  const readSupervisedProcesses = init.readSupervisedProcesses ?? listSupervisedProcesses;
+  const childUsageProbe = init.childUsageProbe ?? defaultChildUsageProbe;
+  const childCensus = {
+    liveCountByKind: {} as Record<string, number>,
+    liveCpuSecondsByKind: {} as Record<string, number>,
+    liveRssBytesByKind: {} as Record<string, number>,
+    peakCpuSecondsByKind: {} as Record<string, number>,
+    probeFailureCount: 0,
+    hasSuccessfulSample: false,
+  };
 
   // ── Interval timer slots ────────────────────────────────────────────────
   const timersMap = new Map<string, TimerLike>();
@@ -579,6 +722,64 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
     }
   }
 
+  // ── Supervised-child census ─────────────────────────────────────────────
+  async function sampleChildCensus(): Promise<void> {
+    let rows: SupervisedProcessRow[] = [];
+    try {
+      rows = readSupervisedProcesses();
+    } catch {
+      rows = [];
+    }
+    // The count aggregate is the LIVE registry truth, re-read every tick.
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      counts[row.kind] = (counts[row.kind] ?? 0) + 1;
+    }
+    childCensus.liveCountByKind = counts;
+    if (rows.length === 0) {
+      // Nothing supervised: the probe is never invoked, and the live usage aggregates clear so a
+      // stale reading can never outlive its processes. The peak survives by design.
+      childCensus.liveCpuSecondsByKind = {};
+      childCensus.liveRssBytesByKind = {};
+      return;
+    }
+    const pids = rows
+      .map((row) => row.pid)
+      .filter((pid) => Number.isInteger(pid) && pid > 0)
+      .slice(0, MAX_CHILD_CENSUS_PIDS);
+    let result: ChildUsageProbeResult;
+    try {
+      result = await childUsageProbe(pids);
+    } catch {
+      result = { ok: false, rows: [], reason: "probe-error" };
+    }
+    if (!result.ok) {
+      // Honest degradation: the last good aggregates stay, and only the failure counter grows.
+      childCensus.probeFailureCount += 1;
+      return;
+    }
+    const kindByPid = new Map<number, SupervisedProcessKind>();
+    for (const row of rows) {
+      kindByPid.set(row.pid, row.kind);
+    }
+    const cpu: Record<string, number> = {};
+    const rss: Record<string, number> = {};
+    for (const row of result.rows) {
+      const kind = kindByPid.get(row.pid);
+      // A pid that exited between the registry read and the probe answer is dropped, never zeroed.
+      if (kind === undefined) continue;
+      cpu[kind] = (cpu[kind] ?? 0) + row.cpuSeconds;
+      rss[kind] = (rss[kind] ?? 0) + row.rssBytes;
+    }
+    childCensus.liveCpuSecondsByKind = cpu;
+    childCensus.liveRssBytesByKind = rss;
+    for (const [kind, seconds] of Object.entries(cpu)) {
+      const retained = childCensus.peakCpuSecondsByKind[kind] ?? 0;
+      childCensus.peakCpuSecondsByKind[kind] = Math.max(retained, seconds);
+    }
+    childCensus.hasSuccessfulSample = true;
+  }
+
   // ── Interval timers ─────────────────────────────────────────────────────
   function start(): void {
     if (started) return;
@@ -619,6 +820,12 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
     });
     arm("process", "process-git", tick.processMs, sampleProcessAndGit);
     arm("git", "process-git", tick.gitMs, sampleProcessAndGit);
+    /*
+    FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+    The census owns its OWN guard key so it can never overlap itself or a `ps --ppid` scan, and it
+    never runs at all when nothing is supervised (the empty-registry early return above).
+    */
+    arm("child-census", "child-census", tick.childMs, sampleChildCensus);
   }
 
   function stopTimers(): void {
@@ -834,6 +1041,77 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
       samples: [{ value: lastGitCount }],
     });
 
+    /*
+    FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+    RUFU-968 lane B: the supervised-child census families. Two DIFFERENT absences, documented as
+    such in docs/diagnostics.md: the count family is registry-derived and its absence means the
+    registry is momentarily empty, while the usage families are probe-derived and are OMITTED until
+    a successful probe has produced them — absent means unmeasured, never zero. The label set is
+    the CLOSED core kind vocabulary only: no pid, path, or command text ever reaches this body.
+    The failure counter is a cumulative measurement (0 = no probe failure observed) and always
+    renders, mirroring the spawn-total scalar precedent above.
+    */
+    const censusCountSamples = Object.entries(childCensus.liveCountByKind).map(([kind, count]) => ({
+      labelValues: [kind],
+      value: count,
+    }));
+    if (censusCountSamples.length > 0) {
+      families.push({
+        name: "fusion_system_supervised_child_processes",
+        help: "Live supervised child processes by kind (superviseSpawn registry; absent when nothing is supervised)",
+        type: "gauge",
+        labels: [SPAWN_KIND_LABEL],
+        samples: censusCountSamples,
+      });
+    }
+    if (childCensus.hasSuccessfulSample) {
+      const cpuSamples = Object.entries(childCensus.liveCpuSecondsByKind).map(([kind, seconds]) => ({
+        labelValues: [kind],
+        value: seconds,
+      }));
+      if (cpuSamples.length > 0) {
+        families.push({
+          name: "fusion_system_child_cpu_seconds",
+          help: "CPU seconds consumed by live supervised children, aggregated by kind (last successful census probe)",
+          type: "gauge",
+          labels: [SPAWN_KIND_LABEL],
+          samples: cpuSamples,
+        });
+      }
+      const rssSamples = Object.entries(childCensus.liveRssBytesByKind).map(([kind, bytes]) => ({
+        labelValues: [kind],
+        value: bytes,
+      }));
+      if (rssSamples.length > 0) {
+        families.push({
+          name: "fusion_system_child_rss_bytes",
+          help: "Resident memory bytes held by live supervised children, aggregated by kind (last successful census probe)",
+          type: "gauge",
+          labels: [SPAWN_KIND_LABEL],
+          samples: rssSamples,
+        });
+      }
+      const peakSamples = Object.entries(childCensus.peakCpuSecondsByKind).map(([kind, seconds]) => ({
+        labelValues: [kind],
+        value: seconds,
+      }));
+      if (peakSamples.length > 0) {
+        families.push({
+          name: "fusion_system_child_cpu_seconds_peak",
+          help: "Retained high-water mark of per-kind live CPU seconds across successful census probes; survives a child exiting",
+          type: "gauge",
+          labels: [SPAWN_KIND_LABEL],
+          samples: peakSamples,
+        });
+      }
+    }
+    families.push({
+      name: "fusion_system_child_usage_probe_failures_total",
+      help: "Cumulative supervised-child census probe failures (a failed probe changes no usage reading)",
+      type: "counter",
+      samples: [{ value: childCensus.probeFailureCount }],
+    });
+
     return families;
   }
 
@@ -850,6 +1128,7 @@ export function createRuntimeSampler(init: RuntimeSamplerInit = {}): RuntimeSamp
     removeSpawnHook,
     recordRequest: (ms: number) => recordRequest(latencyState, ms, ringCap),
     sampleProcessAndGit,
+    sampleChildCensus,
     start,
     stopTimers,
     buildSnapshot,

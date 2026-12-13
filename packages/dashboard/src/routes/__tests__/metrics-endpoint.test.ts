@@ -232,5 +232,19 @@ describe("GET /metrics (RUFU-082 acceptance)", () => {
     // The labeled per-kind spawn family is absent when nothing spawned (the
     // serializer omits an empty-samples labeled family), which is well-formed.
     expect(indexFamilies(parsed).has("fusion_system_child_process_spawn_total_by_kind")).toBe(false);
+
+    /*
+    FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+    A fresh-process scrape proves the supervised-child census families are ABSENT, not zero:
+    absent means "not measured", while a rendered 0 would be indistinguishable from a measured
+    zero. The cumulative probe-failure counter is the exception — it is a measurement of failures
+    (0 = none observed) and always renders, mirroring the spawn-total scalar above.
+    */
+    const censusIndex = indexFamilies(parsed);
+    expect(censusIndex.has("fusion_system_supervised_child_processes")).toBe(false);
+    expect(censusIndex.has("fusion_system_child_cpu_seconds")).toBe(false);
+    expect(censusIndex.has("fusion_system_child_rss_bytes")).toBe(false);
+    expect(censusIndex.has("fusion_system_child_cpu_seconds_peak")).toBe(false);
+    expect(requireFamily(parsed, "fusion_system_child_usage_probe_failures_total").samples[0].value).toBe(0);
   });
 });

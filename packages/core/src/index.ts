@@ -2467,6 +2467,12 @@ export {
   type ShutdownBudgetSource,
 } from "./process/shutdown-budget.js";
 /*
+FNXC:VerificationScopeUsage 2026-12-12-18:00 (RUFU-968):
+The census read and the closed kind classifier are exported next to the supervision seam on
+purpose: the dashboard metrics census consumes the registry through the core index only.
+*/
+export { listSupervisedProcesses, classifySupervisedCommand, type SupervisedProcessKind } from "./process/process-supervisor.js";
+/*
 FNXC:NonInteractiveGit 2026-09-11-22:40 (RUFU-210):
 The shared non-interactive git floor exported next to `superviseSpawn` on purpose: both engine
 env seams and the runtime plugins' agent-spawn seams import it from here, so every autonomous
