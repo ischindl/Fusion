@@ -667,6 +667,38 @@ The fix partitions the single deadline instead of enlarging it:
 
 Evidence: `hold-release-sweep-prefetch-budget.test.ts` drives a 1 200-task board on a charged clock and pins the invariant the field passes broke — a pass whose reading phase fits its allowance never ends with `examined=0` while armed candidates stand in the queue — plus the four scenarios (slow read inside the allowance, healthy read, read past the allowance truncating with disclosure, and the reconciliation identity on both line shapes).
 
+## Hold-release per-task held reason (RUFU-758)
+
+The sections above measure what the hold/release sweep **costs**; this section answers the question the operator reads off a card that is stuck short of work-in-progress: what does its held reason actually say?
+
+The sweep records one held reason per refused candidate, and the end-of-pass publication loop feeds that SAME value to `trackHeld` (the held-since clock, which restarts on a reason change) and to `publishWipAdmissionHold`. The reason is therefore not a log ornament but the identity of the gate: the reason the sweep records and the gate published onto the card (its episode `code`, stall chip, History line, and bounded run-audit row) cannot diverge, because there is one derived value and one writer. That single-value invariant is what RUFU-758 fixed, not a coincidence of two log lines.
+
+**The reason is a precedence chain, not a single identity** (`packages/engine/src/execution/hold-release.ts`):
+
+1. A named reservation refusal gate (`releaseResult.refusal`), rendered `reservation-gate-refused:<gateId>` by `wipRefusalHeldReason` - the RUFU-1059 layer, which wins because it can also carry the gate's holders. An unparseable suffix degrades to "no gate", never to an `unknown` code.
+2. The reason-bearing code the release primitive returned, verbatim (`releaseResult.rejection`) - for example `unplanned-for-execution` (published as `awaiting-planning`), or the plan-premise family `plan-premise-stale` / `plan-premise-invalid` / `plan-premise-unavailable` / `plan-premise-exhausted` and `source-changed` (all published as `plan-premise-unmet`).
+3. `move-rejected-or-no-slot`, only as the fallback for a refusal that carried neither.
+
+**`move-rejected-or-no-slot` is narrowed.** It is now the gate for a codeless refusal, and exactly three shapes produce one: `reserveSlot` returned null; the in-transaction `capacity-exhausted` transition (`TransitionRejectionError`, the lost in-txn race); or the plain not-moved case where the live row under the move lock had paused, left the source column, was blocked on approval, or failed its reservation's admission validation. The capacity-shaped label no longer means "every hold". `capacity-exhausted-or-no-slot` is a `WipAdmissionRejection` member that `issueRelease` never returns - the sibling surfaces (`admitTaskToWip`, `promoteHeldTask`, `releaseHeldTaskByEvent`) synthesize it as their own answer to a caller that demanded a reason, and they are not the sweep. A card refused codelessly reads `WIP_ADMISSION_MOVE_REFUSED_STALL_REASON` ("a slot was found but the move was refused"); a plan-premise refusal reads `WIP_ADMISSION_PLAN_PREMISE_STALL_REASON`.
+
+**Where the total vocabulary lives.** The total mapping is `RELEASE_REFUSAL_TO_PARK_CODE` in `packages/engine/src/execution/wip-admission-park.ts`, declared as `Readonly<Record<WipAdmissionRejection, TaskWipAdmissionStallCode>>` - total by construction, so a new refusal literal without a gate is a typecheck failure, not a card that silently publishes nothing. The operator-facing reference is the `stallCode` key table in `docs/run-audit.md`; cite it as the reference, not as an exhaustive enumeration. The sweep's own arms add reading aids to that vocabulary: `downstream-full`, `no-downstream-capacity-column`, `awaiting-approval`, the parameterized `awaiting-planning:<reason>` form, and the `reservation-gate-refused:<gate>` prefix form. Some arms publish nothing on purpose: `timer-not-elapsed`, and the `manual` / `external-event` human waits - they are not capacity waits, so parking them as though a pool refused them would mislabel the wait. Every OTHER park gate does get a card History line (`announceWipAdmissionPark`): readiness refusals (`awaiting-planning`, `awaiting-approval`) carry a class-specific line that names the measured arm instead of the capacity line with its pool numbers stripped, because a readiness card has no binding pool to quote (RUFU-1110).
+
+**What the label does NOT mean.** The sweep's summary line prints `held=N` as a count only; a per-reason breakdown on the log line was deliberately left out of RUFU-758's scope. No hold is capacity-shaped by default, and `plan-premise-unmet` does not outrank the capacity gates: it sits at deliberate parity (rank 4) with `downstream-full` and `column-capacity`, because the sharpen-only ladder plus the shared one-signature clock make any strict ordering dishonest in one direction or the other (see the FNXC:WipAdmissionHeldReason note in `packages/core/src/tasks/wip-admission-park.ts`).
+
+For cost readings see the sections above (`## Hold-release per-reservation cost (RUFU-698)`, `## Hold-release pass readability, post-loop bound, and one board read (RUFU-1207)`). For the park-episode semantics this reason feeds, see the "Withheld hold->WIP crossing invariant" section in `docs/architecture.md`, the `wip-admission-throttled` bullet in `docs/task-management.md`, and the playbook `docs/solutions/reliability/failed-parks-held-column-wip-slots.md`.
+
+<!--
+FNXC:WipAdmissionHeldReason 2026-12-13-02:51 (RUFU-1134):
+This note is the RUFU-758 `Must Update` document that never landed: RUFU-758 changed the meaning of the
+sweep's per-task held reason and named five documents, four of them plus the playbook article were updated
+and this guide was left out. A diagnostics guide that omits the meaning of a label is what sends operators
+to the wrong knob - the pre-RUFU-758 world read `move-rejected-or-no-slot` as "every hold", so an operator
+adjusted a WIP limit that was never binding. The section states the shipped precedence chain (RUFU-1059
+named gate, then `releaseResult.rejection`, then the codeless fallback), the three codeless shapes behind
+the narrowed fallback, and the total-by-construction vocabulary mapping, and defers enumeration to the
+documents that own it.
+-->
+
 ## `/metrics` observability endpoint (RUFU-081)
 
 The dashboard HTTP server exposes **`GET /metrics`** — a plain-text Prometheus exposition endpoint (`text/plain; version=0.0.4; charset=utf-8`) serving the system / runtime / Fusion-domain measurements that earlier CPU and UI-responsiveness diagnoses had to collect by hand (`curl /api/health` for event-loop latency, `ps` for child-process cadence, `psql` for query rate, RAM-usage sampling for RSS). A `curl /metrics` returns the same numbers a Prometheus/Grafana scrape would consume; no OTLP collector or `prom-client` dependency is involved — the module serializes Prometheus text in-process.
