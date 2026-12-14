@@ -2024,6 +2024,18 @@ export type DatabaseMutationType =
   | "task:completed-blocked-parked"
   /** Metadata: { taskId, priorColumn, priorStatus, source } */
   | "task:completed-blocked-advanced"
+  /*
+  FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442):
+  The detached verification owner (`execution/detached-verification-runner.ts`, registered as the
+  `reconcile-stale-verification-requests` sweep). `task:detached-verification-run` records one claimed
+  and run request, `task:detached-verification-rejected` one terminal rejection (no usable checkout,
+  missing task row, or a dead runner's stale reclaim). Metadata is ids/fixed enums only
+  (`taskId`, `requestId`, `outcome` passed|failed / `reason`); the command text, stdout, stderr, and
+  paths never enter the row. Deliberately OUTSIDE the curated delivery-pipeline catalogue; prose
+  documented in docs/run-audit.md.
+  */
+  | "task:detached-verification-run"
+  | "task:detached-verification-rejected"
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: historical compatibility only. FN-509 retired the starved
      refinement priority nudge with the priority system, so no live engine path emits this event;
      the union member is kept so persisted rows remain readable. */

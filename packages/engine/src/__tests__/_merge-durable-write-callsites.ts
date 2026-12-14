@@ -153,6 +153,13 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   mutateScript: { kind: "writer", reason: "persists script-catalog mutations with settings-version attribution" },
   publishTaskOverlapDeliveries: { kind: "writer", reason: "persists delivery snapshots on open overlap-wait episodes" },
   claimTaskVerificationRequest: { kind: "writer", reason: "persists or mutates TaskStore state" },
+  /*
+  FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442):
+  The detached-runner sweep's candidate read: a project-scoped, status-filtered, age-bounded enumeration
+  over `project.task_verification_requests` with no mutation. Added at the method's own creation so the
+  inventory gate sees a classified method instead of an unclassified one.
+  */
+  listTaskVerificationRequestsByStatus: { kind: "non-writer", reason: "enumerates aged verification-request rows by status without mutation" },
   claimTaskWedgeNotificationEpisode: { kind: "writer", reason: "persists or mutates TaskStore state" },
   cleanupBranchForTask: { kind: "writer", reason: "persists or mutates TaskStore state" },
   cleanupNoOpTaskMovedActivityRowsOnce: { kind: "writer", reason: "persists or mutates TaskStore state" },
