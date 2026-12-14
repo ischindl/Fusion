@@ -195,6 +195,8 @@ function createMockStore(overrides: Partial<TaskStore> = {}): TaskStore {
     getTask: vi.fn(),
     listTasks: vi.fn().mockResolvedValue([]),
     listCurrentTasksPage: vi.fn().mockResolvedValue({ tasks: [], total: 0, hasMore: false, nextCursor: null }),
+    // FNXC:NodeScopedBoardPushdown 2026-12-14-12:40: the lane (queue) page arm shares /tasks/page.
+    listTaskQueuePage: vi.fn().mockResolvedValue({ tasks: [], total: 0, hasMore: false, nextCursor: null }),
     searchTasks: vi.fn().mockResolvedValue([]),
     findRecentTasksByContentFingerprint: vi.fn().mockResolvedValue([]),
     createTask: vi.fn(),
@@ -481,6 +483,43 @@ describe("GET /tasks", () => {
 
     expect(res.status).toBe(200);
     expect(store.listCurrentTasksPage).toHaveBeenCalledWith({ limit: 8, query });
+  });
+
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-12:40:
+  The worker-node scope must reach the store as nodeScope on BOTH page arms, and an empty nodeId must
+  be refused rather than silently read as unscoped (an empty string would otherwise widen every
+  scoped caller's board back to the whole project).
+  */
+  it("forwards nodeId as nodeScope to the plain page arm", async () => {
+    (store.listCurrentTasksPage as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      tasks: [], total: 0, hasMore: false, nextCursor: null,
+    });
+
+    const res = await GET(buildApp(), "/api/tasks/page?limit=100&nodeId=node_abc");
+
+    expect(res.status).toBe(200);
+    expect(store.listCurrentTasksPage).toHaveBeenCalledWith({ limit: 100, nodeScope: "node_abc" });
+  });
+
+  it("forwards nodeId as nodeScope to the lane (queue) page arm", async () => {
+    (store.listTaskQueuePage as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      tasks: [], total: 0, hasMore: false, nextCursor: null,
+    });
+
+    const res = await GET(buildApp(), "/api/tasks/page?columns=todo&order=queue&limit=50&nodeId=node_abc");
+
+    expect(res.status).toBe(200);
+    expect(store.listTaskQueuePage).toHaveBeenCalledWith({
+      columns: ["todo"], limit: 50, order: "queue", nodeScope: "node_abc",
+    });
+  });
+
+  it("refuses an empty nodeId instead of reading it as unscoped", async () => {
+    const res = await GET(buildApp(), "/api/tasks/page?nodeId=%20");
+
+    expect(res.status).toBe(400);
+    expect(store.listCurrentTasksPage).not.toHaveBeenCalled();
   });
 
   it("returns tasks for search query with limit", async () => {
