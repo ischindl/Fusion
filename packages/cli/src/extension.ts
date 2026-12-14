@@ -2727,12 +2727,38 @@ export default function kbExtension(pi: ExtensionAPI) {
       let task: Task;
       try {
         task = await store.getTask(params.id);
-      } catch {
-        return {
-          content: [{ type: "text", text: `Task ${params.id} not found` }],
-          isError: true,
-          details: { error: "Task not found" },
-        };
+      } catch (error) {
+        /*
+        FNXC:TaskLookupAbsence 2026-12-14-03:09 (RUFU-1195):
+        The "not found" answer here was reachable from a BINDING-LESS catch: any thrown error - a
+        permission denial, a statement timeout, a lost connection alike - was rendered as `Task <id> not
+        found`, so a database failure reached the calling agent as proof the card is absent (the STAS-251
+        masked-absence class; fn_task_retry and fn_feature_link_task carried the identical shape).
+
+        Measured store contract, recorded here as required (packages/core/src/task-store/reads.ts):
+        `getTaskImpl` THROWS a typed `TaskNotFoundError` after both the live-row miss and the archive-
+        snapshot miss (:633) and NEVER returns null for a missing row - unlike its sibling
+        `getTaskRowImpl`, whose JSDoc states the contrast (the row-only reads return null; `getTask`
+        throws). The typed miss is therefore only knowable from the thrown error, and the handler-local
+        answer must be gated on `fusionCore.isTaskNotFoundError`, which is structural (instanceof OR
+        `name === "TaskNotFoundError"` OR `code === "TASK_NOT_FOUND"`, errors.ts:82) so it survives a
+        duplicated `@fusion/core` module instance and serialization boundaries.
+
+        One decision, taken once and identically at all three lookup sites (this handler, fn_task_retry,
+        fn_feature_link_task): typed-miss gate plus RETHROW. No distinct `TASK_LOOKUP_FAILED` result was
+        added because `wrapExtensionToolExecute` is the SINGLE render authority for every `fn_*` tool and
+        already renders a rethrown error cause-first via `summarizeErrorForOperator` (RUFU-947); a second
+        hand-built failure shape would fork that render. Every error that is not a typed task miss
+        rethrows, so it names itself cause-first instead of claiming absence.
+        */
+        if (fusionCore.isTaskNotFoundError(error)) {
+          return {
+            content: [{ type: "text", text: `Task ${params.id} not found` }],
+            isError: true,
+            details: { error: "Task not found" },
+          };
+        }
+        throw error;
       }
 
       // Build update payload
@@ -3692,12 +3718,18 @@ export default function kbExtension(pi: ExtensionAPI) {
       let task;
       try {
         task = await store.getTask(params.id);
-      } catch {
-        return {
-          content: [{ type: "text", text: `Task ${params.id} not found` }],
-          isError: true,
-          details: { error: "Task not found" },
-        };
+      } catch (error) {
+        // FNXC:TaskLookupAbsence (RUFU-1195): same one-decision gate as fn_task_update - the typed
+        // TaskNotFoundError keeps the byte-identical miss answer; every other error rethrows to
+        // wrapExtensionToolExecute, which renders it cause-first (see the FNXC block there).
+        if (fusionCore.isTaskNotFoundError(error)) {
+          return {
+            content: [{ type: "text", text: `Task ${params.id} not found` }],
+            isError: true,
+            details: { error: "Task not found" },
+          };
+        }
+        throw error;
       }
 
       /*
@@ -6779,12 +6811,18 @@ export default function kbExtension(pi: ExtensionAPI) {
       // Check if task exists
       try {
         await store.getTask(params.taskId);
-      } catch {
-        return {
-          content: [{ type: "text", text: `Task ${params.taskId} not found` }],
-          isError: true,
-          details: { error: "Task not found" },
-        };
+      } catch (error) {
+        // FNXC:TaskLookupAbsence (RUFU-1195): same one-decision gate as fn_task_update - the typed
+        // TaskNotFoundError keeps the byte-identical miss answer; every other error rethrows to
+        // wrapExtensionToolExecute, which renders it cause-first (see the FNXC block there).
+        if (fusionCore.isTaskNotFoundError(error)) {
+          return {
+            content: [{ type: "text", text: `Task ${params.taskId} not found` }],
+            isError: true,
+            details: { error: "Task not found" },
+          };
+        }
+        throw error;
       }
 
       try {
