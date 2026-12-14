@@ -425,6 +425,45 @@ export function reviewFailureOutsideReviewLaneShouldScheduleFix(input: {
 }
 
 /**
+ * FNXC:PlanReviewOutsideReviewProducer 2026-12-14-10:15 (RUFU-1448):
+ * Door 3's delivery proof is a REVIEW-ROLE-entry concept: it asks "did this card deliver work
+ * before a review-role crossing", and it degrades open (`ownCommitsAhead === null` -> allowed)
+ * for a pre-execution card with no recorded checkout — the honest answer, but one that left a
+ * plan-review `REVISE` row standing outside the review lane with NO automatic producer: the run
+ * fell to the `producer-not-reached` park and manual `fn_task_retry` was the only recovery
+ * (measured twice 2026-12-12: STAS-540, STAS-544). A Plan Review failure on a pre-execution
+ * card is a different class — the card has not crossed into review — and its correct producer is
+ * `requestPreMergeOptionalStepFix`'s plan-replan branch, which is already bounded by the
+ * revision-round ledgers (RUFU-954 unbilled rounds, `plan-review-replan-cap`, the absolute cap)
+ * and authors its own visible disposition at cap exhaustion. This predicate gates that arm
+ * BEFORE Door 3, so the proof contract stays byte-identical for every other gate class. Every
+ * clause is an exemption that keeps today's path untouched when it holds:
+ *
+ * - `outsideReviewLane` — the review lane has its own producer leg;
+ * - `planReviewGate` — only the plan-review gate identity routes here; a failed Code Review or
+ *   other pre-merge row keeps Door 3's degrade-open contract unchanged;
+ * - `reviseVerdict` — a verdict-less row is the re-seed lane's shape, and a provider/transport
+ *   failure is not a plan defect (the producer's own guards refuse both as well);
+ * - `paused` — an operator holds a paused card;
+ * - `roundProven` — a remediation round is already published for THIS failing gate, so
+ *   scheduling again would duplicate the wave.
+ */
+export function planReviewReviseOutsideReviewLaneShouldScheduleFix(input: {
+  outsideReviewLane: boolean;
+  planReviewGate: boolean;
+  reviseVerdict: boolean;
+  paused: boolean;
+  roundProven: boolean;
+}): boolean {
+  if (!input.outsideReviewLane) return false;
+  if (!input.planReviewGate) return false;
+  if (!input.reviseVerdict) return false;
+  if (input.paused) return false;
+  if (input.roundProven) return false;
+  return true;
+}
+
+/**
  * Decide which guard produced the fall-through. Precedence is by causal depth, not by recency: a
  * pause means an operator already holds the card, so it outranks every automatic explanation and is
  * the one shape this seam must not overwrite with a terminal badge; the verdict-less leg owns the
@@ -2214,6 +2253,44 @@ export async function handleGraphFailure(
             if (scheduled) return;
           }
           /*
+          FNXC:PlanReviewOutsideReviewProducer 2026-12-14-10:15 (RUFU-1448):
+          The plan-review-REVISE-outside-review-lane arm, placed BEFORE Door 3 on purpose: the
+          delivery proof degrades open for a pre-execution card (no checkout to measure), so it
+          can never schedule this class, and without this arm the run ends at the
+          `producer-not-reached` park with manual retry as the only recovery. The producer call
+          is the SAME one the review-lane leg uses; its `isPlanReview` branch owns every bound
+          (REVISE-only, non-plan-defect refusal, the two revision ledgers, the unchanged-artifact
+          exemption, the cap parks), so this arm adds no new disposition of its own. A decline
+          falls through to the park below with `remediationProducerInvoked` already set — the
+          honest `producer-declined` cause — and `planReviewArmDeclined` keeps Door 3 from
+          re-invoking the same producer for the same row a second time.
+          */
+          let planReviewArmDeclined = false;
+          if (planReviewReviseOutsideReviewLaneShouldScheduleFix({
+            outsideReviewLane: live.column !== failureLanes.review,
+            planReviewGate: failedPreMergeStep.workflowStepId === "plan-review"
+              || failedPreMergeStep.workflowStepName === "Plan Review",
+            reviseVerdict: failedPreMergeStep.verdict === "REVISE",
+            paused: live.paused === true,
+            roundProven: remediationRoundProven,
+          })) {
+            const scheduledPlanReview: boolean = await (async () => {
+              remediationProducerInvoked = true;
+              return deps.requestPreMergeOptionalStepFix(task.id, live, {
+                nodeId: failedPreMergeStep.workflowStepId,
+                stepName: failedPreMergeStep.workflowStepName || failedPreMergeStep.workflowStepId,
+                feedback: failedPreMergeStep.output ?? "(no feedback captured)",
+                phase: failedPreMergeStep.phase ?? "pre-merge",
+                status: failedPreMergeStep.status,
+                verdict: failedPreMergeStep.verdict,
+                reviewKind: failedPreMergeStep.reviewKind,
+                findings: failedPreMergeStep.findings,
+              });
+            })();
+            if (scheduledPlanReview) return;
+            planReviewArmDeclined = true;
+          }
+          /*
           FNXC:ReviewEntryDeliveryProof 2026-12-07-21:52 (RUFU-516, Door 3):
           The outside-review arm. The review-lane producer leg above is clamped to the review column,
           so a card standing elsewhere with an AUTHORED failed gate row never reached a producer: the
@@ -2232,6 +2309,12 @@ export async function handleGraphFailure(
             && live.column !== failureLanes.review
             && !live.paused
             && !remediationRoundProven
+            /*
+            FNXC:PlanReviewOutsideReviewProducer 2026-12-14-10:15 (RUFU-1448):
+            A declined plan-review arm already asked this producer about this row; measuring a
+            delivery proof that can no longer influence a schedule is waste, not contract.
+            */
+            && !planReviewArmDeclined
             && typeof failedPreMergeStep.verdict === "string"
             && failedPreMergeStep.verdict.length > 0
           ) {
@@ -2242,13 +2325,22 @@ export async function handleGraphFailure(
               outsideReviewProof = undefined;
             }
           }
-          if (reviewFailureOutsideReviewLaneShouldScheduleFix({
-            outsideReviewLane: live.column !== failureLanes.review,
-            authoredVerdict: typeof failedPreMergeStep.verdict === "string" && failedPreMergeStep.verdict.length > 0,
-            paused: live.paused === true,
-            roundProven: remediationRoundProven,
-            proof: outsideReviewProof,
-          })) {
+          if (
+            /*
+            FNXC:PlanReviewOutsideReviewProducer 2026-12-14-10:15 (RUFU-1448):
+            A declined plan-review arm above already asked this exact producer about this exact
+            row; Door 3 must not ask it twice. For every other gate class the flag is false and
+            this predicate runs byte-identically.
+            */
+            !planReviewArmDeclined
+            && reviewFailureOutsideReviewLaneShouldScheduleFix({
+              outsideReviewLane: live.column !== failureLanes.review,
+              authoredVerdict: typeof failedPreMergeStep.verdict === "string" && failedPreMergeStep.verdict.length > 0,
+              paused: live.paused === true,
+              roundProven: remediationRoundProven,
+              proof: outsideReviewProof,
+            })
+          ) {
             const refusalCode: ReviewEntryDeliveryProofRefusalCode =
               outsideReviewProof && !outsideReviewProof.allowed ? outsideReviewProof.code : "no-commits-no-claim";
             const refusalText = reviewEntryDeliveryRefusalText({ gate: "graph-failure", code: refusalCode });
