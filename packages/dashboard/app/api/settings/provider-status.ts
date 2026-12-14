@@ -656,10 +656,20 @@ FNXC:CustomProviderHttpTimeout 2026-08-25-01:15: the per-model HTTP timeout
 (timeoutSeconds, 0 = disabled) rides the same carry-through. Without it the display path
 (fetchCustomProviders) strips the value, the row editor renders an empty timeout field, and
 the next save silently deletes the stored value — the "timeout is not saving" symptom.
+*
+* FNXC:CustomProviderVisionCarry 2026-12-14-00:45:
+* The per-model vision opt-in (supportsImages, the RUFU-123 sibling field) missed this
+* carry-through when it was added: bca1ed6979 widened CustomProviderModelInput and the
+* server route but not modelWindowFields, so fetchCustomProviders and the updateCustomProvider
+* PUT body both stripped it. Operator symptom on dsai1/deepseek-v4: ticking "Accepts images",
+* saving, and the checkbox was gone after reload while the runtime kept registering the model
+* text-only. Exactly the timeoutSeconds class from 2026-08-25: a per-model field that the mirror
+* does not carry is silently deleted by the next save. Only an explicit `true` is emitted,
+* matching the component normalize and mergeRefreshedCustomProviderModels.
 */
 function modelWindowFields(
-  model: { contextWindow?: number; maxTokens?: number; thinkingFormat?: string; reasoning?: boolean; timeoutSeconds?: number },
-): { contextWindow?: number; maxTokens?: number; thinkingFormat?: CustomProviderThinkingFormat; reasoning?: boolean; timeoutSeconds?: number } {
+  model: { contextWindow?: number; maxTokens?: number; thinkingFormat?: string; reasoning?: boolean; timeoutSeconds?: number; supportsImages?: boolean },
+): { contextWindow?: number; maxTokens?: number; thinkingFormat?: CustomProviderThinkingFormat; reasoning?: boolean; timeoutSeconds?: number; supportsImages?: boolean } {
   const contextWindow = typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) && model.contextWindow > 0 ? model.contextWindow : undefined;
   const maxTokens = typeof model.maxTokens === "number" && Number.isFinite(model.maxTokens) && model.maxTokens > 0 ? model.maxTokens : undefined;
   /*
@@ -677,12 +687,16 @@ function modelWindowFields(
   guard accepts >= 0. The route's validateModels remains the authority on the wire contract.
   */
   const timeoutSeconds = typeof model.timeoutSeconds === "number" && Number.isFinite(model.timeoutSeconds) && model.timeoutSeconds >= 0 ? model.timeoutSeconds : undefined;
+  // FNXC:CustomProviderVisionCarry 2026-12-14-00:45: only an explicit true is carried, matching
+  // the merge seam's "carried only when the explicit true" rule; false/absent stay absent.
+  const supportsImages = model.supportsImages === true ? true : undefined;
   return {
     ...(contextWindow !== undefined ? { contextWindow } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(thinkingFormat !== undefined ? { thinkingFormat } : {}),
     ...(reasoning !== undefined ? { reasoning } : {}),
     ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
+    ...(supportsImages !== undefined ? { supportsImages } : {}),
   };
 }
 
@@ -711,8 +725,13 @@ export interface CustomProvider {
    * per-model timeoutSeconds (HTTP idle/first-byte timeout in seconds; 0 = off) mirrors core's
    * model entry so fetchCustomProviders round-trips it and the row editor pre-fills it instead
    * of rendering an empty field whose next save would delete the stored value.
+   *
+   * FNXC:CustomProviderVisionCarry 2026-12-14-00:45:
+   * per-model supportsImages (vision opt-in) mirrors core's widened model entry so
+   * fetchCustomProviders round-trips it and the row editor's checkbox reflects the stored
+   * value instead of rendering unchecked while the stored provider still declares vision.
    */
-  models?: { id: string; name: string; contextWindow?: number; maxTokens?: number; thinkingFormat?: CustomProviderThinkingFormat; reasoning?: boolean; timeoutSeconds?: number }[];
+  models?: { id: string; name: string; contextWindow?: number; maxTokens?: number; thinkingFormat?: CustomProviderThinkingFormat; reasoning?: boolean; timeoutSeconds?: number; supportsImages?: boolean }[];
 }
 
 export async function fetchCustomProviders(): Promise<CustomProviderConfig[] & { providers: CustomProviderConfig[] }> {

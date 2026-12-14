@@ -196,3 +196,102 @@ describe("custom provider API mirror — per-model HTTP timeout (timeoutSeconds)
     expect(body.models).toEqual([{ id: "qwen", name: "qwen", timeoutSeconds: 3600 }]);
   });
 });
+
+/*
+FNXC:CustomProviderVisionCarry 2026-12-14-00:45:
+Operator report on dsai1/deepseek-v4: ticking "Accepts images" and saving did not persist —
+the checkbox was gone after reload and the runtime kept the model text-only. Root cause: the
+app API mirror (provider-status) never carried supportsImages through modelWindowFields, the
+same per-field carry class as timeoutSeconds (2026-08-25). These tests pin the carry-through on
+all three wire paths (fetch display, POST create body, PUT update body) and the explicit-true-only
+rule: an absent or false flag stays absent so pre-change rows round-trip byte-identical.
+*/
+describe("custom provider API mirror — per-model vision opt-in (supportsImages)", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearAuthToken();
+  });
+
+  it("fetchCustomProviders carries per-model supportsImages into the legacy config", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse([
+      {
+        id: "cp-1",
+        name: "dsai1",
+        apiType: "openai-compatible",
+        baseUrl: "https://litellm.example.com/v1",
+        models: [
+          { id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true },
+          { id: "text-only", name: "Text Only" },
+        ],
+      },
+    ]));
+
+    const result = await fetchCustomProviders();
+    expect(result[0]?.models).toEqual([
+      { id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true },
+      { id: "text-only", name: "Text Only" },
+    ]);
+  });
+
+  it("addCustomProvider posts per-model supportsImages", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse({
+      id: "cp-1",
+      name: "dsai1",
+      apiType: "openai-compatible",
+      baseUrl: "https://litellm.example.com/v1",
+      models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+    }));
+
+    await addCustomProvider({
+      name: "dsai1",
+      apiType: "openai-compatible",
+      baseUrl: "https://litellm.example.com/v1",
+      models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+    });
+
+    const body = JSON.parse(String((globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]?.body));
+    expect(body.models).toEqual([{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }]);
+  });
+
+  it("updateCustomProvider carries per-model supportsImages through the PUT body", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse({
+      id: "cp-1",
+      name: "dsai1",
+      apiType: "openai-compatible",
+      baseUrl: "https://litellm.example.com/v1",
+      models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+    }));
+
+    await updateCustomProvider("cp-1", {
+      name: "dsai1",
+      baseUrl: "https://litellm.example.com/v1",
+      api: "openai-completions",
+      models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+    });
+
+    const body = JSON.parse(String((globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]?.body));
+    expect(body.models).toEqual([{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }]);
+  });
+
+  it("omits supportsImages when absent or false so pre-change rows stay byte-identical", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse({
+      id: "cp-1",
+      name: "dsai1",
+      apiType: "openai-compatible",
+      baseUrl: "https://litellm.example.com/v1",
+      models: [{ id: "text-only", name: "Text Only" }],
+    }));
+
+    await updateCustomProvider("cp-1", {
+      name: "dsai1",
+      baseUrl: "https://litellm.example.com/v1",
+      api: "openai-completions",
+      models: [{ id: "text-only", name: "Text Only", supportsImages: false }],
+    });
+
+    const body = JSON.parse(String((globalThis.fetch as unknown as ReturnType<typeof vi.fn>).mock.calls[0]?.[1]?.body));
+    expect(body.models[0]).not.toHaveProperty("supportsImages");
+  });
+});
