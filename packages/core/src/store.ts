@@ -2479,7 +2479,7 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   async listTasks(options?: ListTasksOptions): Promise<Task[]> {
     return listTasksImpl(this, options);
   }
-  async listCurrentTasksPage(options?: { limit?: number; cursor?: string; query?: string; columns?: readonly string[] }): Promise<TaskListPage> {
+  async listCurrentTasksPage(options?: { limit?: number; cursor?: string; query?: string; columns?: readonly string[]; nodeScope?: string }): Promise<TaskListPage> {
     return listCurrentTasksPageImpl(this, options);
   }
 

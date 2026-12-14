@@ -660,6 +660,16 @@ export interface UseTasksOptions {
    * Server-side full-text search across title, ID, description, and comments.
    */
   searchQuery?: string;
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  When provided, the board page fetch is restricted SERVER-SIDE to this node's responsible set
+  (pinned OR scheduler-routed OR executed OR planned). It exists because the worker-node board filter
+  used to run client-side over a 100-row creation-ascending page: a node whose cards were all created
+  after the page window rendered an empty board while its engine processed them (wh-01, measured
+  2026-12-14). Membership is a row-set question answered in SQL; the client filter in
+  nodeBoardScope.ts stays as the second line of defense.
+  */
+  nodeScope?: string;
   /**
    * When false, disables SSE live-update subscription to free browser
    * HTTP/1.1 connection slots for other operations (e.g., mission detail fetches).
@@ -671,6 +681,14 @@ export interface UseTasksOptions {
 
 export function useTasks(options?: UseTasksOptions) {
   const projectId = options?.projectId;
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  Read into a ref as well so the refresh guard and the pagination path can compare freshness without
+  adding a stale closure over the option.
+  */
+  const nodeScope = options?.nodeScope;
+  const nodeScopeRef = useRef(nodeScope);
+  nodeScopeRef.current = nodeScope;
   const resolveColumnFlags = options?.resolveColumnFlags;
   const resolveColumnFlagsRef = useRef(resolveColumnFlags);
   resolveColumnFlagsRef.current = resolveColumnFlags;
@@ -989,6 +1007,12 @@ export function useTasks(options?: UseTasksOptions) {
     }, PAGINATION_REQUEST_TIMEOUT_MS);
     const requestLiveMutationVersion = liveMutationVersionRef.current;
     const requestProjectId = projectId; // Capture the projectId for this request
+    /*
+    FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+    Capture the node scope beside the project id: a response fetched under one scope must never paint
+    another scope's board (node selector switched mid-flight).
+    */
+    const requestNodeScope = nodeScopeRef.current;
     const query = options?.searchQueryOverride ?? searchQueryRef.current;
     try {
       /*
@@ -997,12 +1021,12 @@ export function useTasks(options?: UseTasksOptions) {
       archive read that errors leaves the live board exactly as it was.
       */
       const [currentPageOrSearch, completedPage] = await Promise.all([
-        api.fetchTaskPage(requestProjectId, { limit: 100, query: query || undefined, signal: refreshController.signal }),
+        api.fetchTaskPage(requestProjectId, { limit: 100, query: query || undefined, signal: refreshController.signal, ...(requestNodeScope ? { nodeScope: requestNodeScope } : {}) }),
         query ? Promise.resolve(undefined) : api.fetchCompletedTasks(requestProjectId, 50, undefined, { signal: refreshController.signal }),
       ]);
       const fetchedTasks = currentPageOrSearch.tasks;
-      // Reject if the project/search scope changed or a newer request superseded this response.
-      if (fetchVersionRef.current !== requestVersion || projectId !== requestProjectId || (searchQueryRef.current ?? "") !== (query ?? "")) {
+      // Reject if the project/search/node-scope changed or a newer request superseded this response.
+      if (fetchVersionRef.current !== requestVersion || projectId !== requestProjectId || nodeScopeRef.current !== requestNodeScope || (searchQueryRef.current ?? "") !== (query ?? "")) {
         return;
       }
       const fetchedAt = Date.now();
@@ -1108,7 +1132,14 @@ export function useTasks(options?: UseTasksOptions) {
         }
       }
       tasksProjectIdRef.current = requestProjectId;
-      if (requestProjectId) {
+      /*
+      FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+      A scoped snapshot must never hydrate from the per-project SWR cache: the cache key names the
+      PROJECT, not the node scope, so a worker-node subset written under it would be served as the
+      project's whole board on the next mount. Scoped reads skip the cache write; the unscoped read
+      keeps writing exactly what it writes today.
+      */
+      if (requestProjectId && !requestNodeScope) {
         writeTaskCacheSnapshot(`${SWR_CACHE_KEYS.TASKS_PREFIX}${requestProjectId}`, tasksForCache);
       }
       setIsStale(false);
@@ -1332,6 +1363,12 @@ export function useTasks(options?: UseTasksOptions) {
     setCurrentTasksPaginationError(null);
     const requestVersion = fetchVersionRef.current;
     const requestProjectId = projectId;
+    /*
+    FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+    Pagination continues the SAME scope the head page was cut for: the captured node scope rides the
+    request and the freshness guard, so a cursor can never splice one node's rows into another's page.
+    */
+    const requestNodeScope = nodeScopeRef.current;
     const requestQuery = searchQueryRef.current;
     const requestSearchIncarnation = searchIncarnationRef.current;
     const timeout = window.setTimeout(() => {
@@ -1339,10 +1376,11 @@ export function useTasks(options?: UseTasksOptions) {
       owner.controller.abort();
     }, PAGINATION_REQUEST_TIMEOUT_MS);
     try {
-      const page = await api.fetchTaskPage(requestProjectId, { limit: 100, cursor, query: requestQuery || undefined, signal: owner.controller.signal });
+      const page = await api.fetchTaskPage(requestProjectId, { limit: 100, cursor, query: requestQuery || undefined, signal: owner.controller.signal, ...(requestNodeScope ? { nodeScope: requestNodeScope } : {}) });
       if (
         fetchVersionRef.current !== requestVersion
         || projectId !== requestProjectId
+        || nodeScopeRef.current !== requestNodeScope
         || searchQueryRef.current !== requestQuery
         || searchIncarnationRef.current !== requestSearchIncarnation
       ) return;
@@ -1449,6 +1487,20 @@ export function useTasks(options?: UseTasksOptions) {
     }, 300);
     return () => clearTimeout(timer);
   }, [searchQuery]); // intentionally NOT including refreshTasks in deps
+
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  Switching the node selector is a context switch like a project switch: the scoped page replaces the
+  visible row set, so a scope change must re-fetch immediately (the refresh guard rejects the previous
+  scope's in-flight response by comparing nodeScopeRef against the captured request scope). The
+  refresh replaces `tasks` wholesale from the fetched page, so no foreign-scope row survives it.
+  */
+  const prevNodeScopeRef = useRef(nodeScope);
+  useEffect(() => {
+    if (prevNodeScopeRef.current === nodeScope) return;
+    prevNodeScopeRef.current = nodeScope;
+    void refreshTasksRef.current?.({ clearOnError: true });
+  }, [nodeScope]);
 
   useEffect(() => {
     if (!projectId) {

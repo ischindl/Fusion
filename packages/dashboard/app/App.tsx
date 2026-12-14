@@ -889,6 +889,18 @@ function AppInner() {
       ?.columns.find((column) => column.id === task.column)?.flags;
   }, [footerBoardWorkflows, resolveTaskWorkflowId]);
 
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  boardScopeNodeId is declared HERE (moved from below the useTasks call) because the fetch itself now
+  needs it: the worker-node scope must restrict the SERVER's row set, not only the rendered rows.
+  Base node / no selection = null (unscoped). Same isBaseHostNode decision as the prop-path filter,
+  so the fetch scope and the render filter can never disagree about whether this selection is scoped.
+  */
+  const boardScopeNodeId = useMemo(() => {
+    if (!currentNode || isBaseHostNode(currentNode, projects)) return null;
+    return currentNode.id;
+  }, [currentNode, projects]);
+
 const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask, pauseTask, unpauseTask, archiveTask, unarchiveTask, archivedTasks, archivedHasMore, archivedLoadingMore, loadArchivedPage, loadMoreArchived, deleteTask, mergeTask, retryTask, bypassReview, resumeWorkflowStep, resetTask, updateTask, duplicateTask, revertTask, restoreTaskRevert, loadMoreCurrentTasks, retryCurrentTasksPagination, currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, loadMoreCompletedTasks, retryCompletedTasksPagination, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, ingestCreatedTasks, lastFetchTimeMs } = useTasks(
     {
       ...(currentProject ? { projectId: currentProject.id } : {}),
@@ -896,6 +908,15 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
       sseEnabled: taskSseEnabled,
       resolveColumnFlags: resolveTaskColumnFlagsForActivity,
       resolveWorkflowId: resolveTaskWorkflowId,
+      /*
+      FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+      The worker-node scope rides the FETCH, not just the render filter: RUFU-1461 filtered a
+      100-row creation-ascending page client-side, so a worker node whose cards were all created
+      after the page window showed an EMPTY board while its engine processed them (wh-01, measured
+      2026-12-14). The server now answers membership in SQL; boardScopeNodeId must therefore be
+      computed BEFORE this hook. Base node / no selection = null = unscoped fetch, byte-identical.
+      */
+      nodeScope: boardScopeNodeId ?? undefined,
     }
   );
   /*
@@ -926,10 +947,6 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
   just the filtered prop. Base node / no selection = null (unscoped). Same isBaseHostNode decision
   as the prop path, so the two ingresses can never disagree about whether this selection is scoped.
   */
-  const boardScopeNodeId = useMemo(() => {
-    if (!currentNode || isBaseHostNode(currentNode, projects)) return null;
-    return currentNode.id;
-  }, [currentNode, projects]);
   const footerTasks = boardScopeTasks;
   const footerColumnFlagsByTaskId = useMemo(() => {
     const index = new Map<string, ExecutorColumnFlags>();

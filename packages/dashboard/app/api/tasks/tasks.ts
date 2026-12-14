@@ -93,12 +93,21 @@ export function fetchTaskPage(
     signal?: AbortSignal;
     nodeId?: string;
     localNodeId?: string;
+    /*
+    FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+    `nodeScope` is the SQL-side node filter (wire param `nodeId`), NOT the proxy selector `nodeId`
+    above: this option asks THIS project's store for one node's responsible set, while `nodeId`
+    reroutes the whole request to another node's server. A caller that needs both is asking a
+    question this endpoint deliberately does not answer.
+    */
+    nodeScope?: string;
   },
 ): Promise<TaskListPageResponse> {
   const search = new URLSearchParams();
   if (options?.limit !== undefined) search.set("limit", String(options.limit));
   if (options?.cursor) search.set("cursor", options.cursor);
   if (options?.query) search.set("q", options.query);
+  if (options?.nodeScope) search.set("nodeId", options.nodeScope);
   /*
   FNXC:BoardLanePagination 2026-09-10-19:26:
   Each Board column fetches its own lane with a small page instead of pulling the whole board.
@@ -140,6 +149,13 @@ export function fetchTaskQueuePage(
     limit?: number;
     cursor?: string;
     signal?: AbortSignal;
+    /*
+    FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+    The lane head gets the SAME server-side node filter as the whole-board page: filtering the head
+    client-side can only remove rows, never add the node's cards that queue order ranked beyond the
+    page — the exact shape that rendered a worker node's board empty (wh-01, measured 2026-12-14).
+    */
+    nodeScope?: string;
   },
 ): Promise<TaskListPageResponse> {
   const search = new URLSearchParams();
@@ -148,6 +164,7 @@ export function fetchTaskQueuePage(
   if (options?.reviewScope) search.set("reviewScope", "1");
   if (options?.limit !== undefined) search.set("limit", String(options.limit));
   if (options?.cursor) search.set("cursor", options.cursor);
+  if (options?.nodeScope) search.set("nodeId", options.nodeScope);
   return api<TaskListPageResponse>(withProjectId(`/tasks/page?${search.toString()}`, projectId), { signal: options?.signal });
 }
 

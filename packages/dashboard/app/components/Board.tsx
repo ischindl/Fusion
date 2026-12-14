@@ -543,7 +543,17 @@ function BoardContent({ tasks: providedTasks, scopedNodeId, projectId, maxConcur
     () => buildBoardLaneScopes(workflowMode && selectedWorkflow ? selectedWorkflow.columns : undefined),
     [selectedWorkflow, workflowMode],
   );
-  const { tasks: queueHeadTasks } = useTaskQueuePages(projectId, queueHeadScopes, { enabled: active, limit: 50 });
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  The lane heads now carry the SAME server-side node filter as the `tasks` prop, so a worker node's
+  head rows are ITS rows from the start; scopeQueueHeadAdditions below stays as the second line of
+  defense (same predicate, idempotent on already-scoped rows).
+  */
+  const { tasks: queueHeadTasks } = useTaskQueuePages(projectId, queueHeadScopes, {
+    enabled: active,
+    limit: 50,
+    ...(scopedNodeId ? { nodeScope: scopedNodeId } : {}),
+  });
   const tasks = useMemo(() => {
     if (queueHeadTasks.length === 0) return providedTasks;
     const known = new Set(providedTasks.map((task) => task.id));

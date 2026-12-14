@@ -992,6 +992,17 @@ export interface ReadLiveTaskRowsOptions {
   */
   boardFeed?: { includeTokenUsage: boolean };
   includeDeleted?: boolean;
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  The node-scoped board filter (RUFU-1461) ran CLIENT-side over a paginated slice, so a worker node
+  whose cards were all created after the 100-row creation-ascending page window showed an EMPTY board
+  while its engine actively processed them (measured on wh-01: three attributed cards, all created
+  after 2026-12-07, page covered only cards up to 2026-11-18). Membership must be decided in SQL:
+  `nodeScope` restricts the row set to the node's responsible set — pinned (node_id / scheduler-resolved
+  effective_node_id) OR engine-stamped (executed_node_id / planned_node_id) — the same vocabulary
+  `GET /api/nodes/:id/work` uses. Absent means unscoped, byte-identical to today.
+  */
+  nodeScope?: string;
   column?: string;
   columns?: readonly string[];
   excludeColumn?: string;
@@ -1036,6 +1047,25 @@ export interface ReadLiveTaskRowsOptions {
   its cost bound.
   */
   attentionReviewScope?: boolean;
+}
+
+/*
+FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+ONE builder for the node responsible-set predicate, shared by readLiveTaskRows and countLiveTasks —
+a page and its total built from two spellings of the predicate is the drift the RUFU-1461 operator
+report (empty worker-node board over an actively-working node) exists to end. Mirrors the client-side
+vocabulary in packages/dashboard/app/utils/nodeBoardScope.ts: taskScopedToNode, checkout deliberately
+absent.
+*/
+export function buildNodeScopePredicate(nodeScope: string | undefined) {
+  return nodeScope
+    ? or(
+        eq(schema.project.tasks.nodeId, nodeScope),
+        eq(schema.project.tasks.effectiveNodeId, nodeScope),
+        eq(schema.project.tasks.executedNodeId, nodeScope),
+        eq(schema.project.tasks.plannedNodeId, nodeScope),
+      )
+    : undefined;
 }
 
 export async function readLiveTaskRows(
@@ -1161,9 +1191,19 @@ export async function readLiveTaskRows(
         { reviewScope: options.attentionReviewScope === true },
       )
     : undefined;
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  The responsible-set predicate, ONE definition shared by the row read and the count below. The four
+  columns are the whole vocabulary — a node "processes" a card when the operator pinned it there
+  (node_id), the scheduler routed it there (effective_node_id), or this node's engine actually planned
+  or executed it (executed_node_id / planned_node_id, RUFU-1458 stamps). checkout_node_id is
+  deliberately absent: a transient lease is not responsibility (same decision as the client filter in
+  nodeBoardScope.ts, which stays as the second line of defense).
+  */
+  const nodeScopePredicate = buildNodeScopePredicate(options?.nodeScope);
   const liveFilter = options?.includeDeleted
-    ? and(projectScope, columnScope, cursorScope, queueCursorScope, attentionCursorScope)
-    : and(ACTIVE_TASK_FILTER, projectScope, columnScope, cursorScope, queueCursorScope, attentionCursorScope);
+    ? and(projectScope, columnScope, nodeScopePredicate, cursorScope, queueCursorScope, attentionCursorScope)
+    : and(ACTIVE_TASK_FILTER, projectScope, columnScope, nodeScopePredicate, cursorScope, queueCursorScope, attentionCursorScope);
   const paginate = options?.limit !== undefined || (options?.offset ?? 0) > 0;
   /*
   FNXC:DonePagination 2026-09-04-10:36:
@@ -1254,6 +1294,13 @@ export async function countLiveTasks(
     columns?: readonly string[];
     excludeColumns?: readonly string[];
     sourceTypes?: readonly string[];
+    /*
+    FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+    A scoped board's lane total must count the SAME row set the page shows, so the count accepts the
+    responsible-set predicate too. Same four columns, same ONE builder as readLiveTaskRows below —
+    a page whose total disagrees with its membership is the defect this pushdown exists to remove.
+    */
+    nodeScope?: string;
   },
 ): Promise<number> {
   if (options?.columns?.length === 0) return 0;
@@ -1265,13 +1312,14 @@ export async function countLiveTasks(
   const sourceTypeScope = options?.sourceTypes?.length
     ? inArray(schema.project.tasks.sourceType, [...options.sourceTypes])
     : undefined;
+  const nodeScopePredicate = buildNodeScopePredicate(options?.nodeScope);
   // FNXC:MultiProjectIsolation 2026-07-10: scope live counts to the bound project.
   // FNXC:TaskListReadProjectScope 2026-11-07-03:55 (RUFU-871 slice 2): the count scans the
   // same shared table, so an unbound shared-PostgreSQL layer must not answer it either.
   const rows = await layer.db
     .select({ count: sql<number>`count(*)::int` })
     .from(schema.project.tasks)
-    .where(and(ACTIVE_TASK_FILTER, taskListProjectScope(layer, "countLiveTasks"), columnScope, sourceTypeScope));
+    .where(and(ACTIVE_TASK_FILTER, taskListProjectScope(layer, "countLiveTasks"), columnScope, nodeScopePredicate, sourceTypeScope));
   return rows[0]?.count ?? 0;
 }
 

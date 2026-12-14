@@ -205,7 +205,7 @@ function hasFreshAgentLogActivitySinceTaskUpdate(
 }
 
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
-import {countLiveTasks, readCompletedTaskPage, readTaskRow, readTaskPresenceRows, readLiveTaskRows, readTaskRowByProposalClaimId, readTaskRowsBySourceLineage, normalizeTaskListReadFields, TASK_SLIM_PROJECTION, type TaskListReadField, type TaskPresenceRow} from "./async/async-persistence.js";
+import {countLiveTasks, readCompletedTaskPage, readTaskRow, readTaskPresenceRows, readLiveTaskRows, buildNodeScopePredicate, readTaskRowByProposalClaimId, readTaskRowsBySourceLineage, normalizeTaskListReadFields, TASK_SLIM_PROJECTION, type TaskListReadField, type TaskPresenceRow} from "./async/async-persistence.js";
 import {buildTaskSearchPredicate, isLiteralOnlySearchQuery, liveSearchPredicate, searchTasksTsvector, searchTasksLike} from "./async/async-search.js";
 import {
   getArchivedTask,
@@ -889,6 +889,13 @@ export interface ListTasksOptions {
   /** Restrict to one or several custom-capable column ids. */
   column?: ColumnId;
   columns?: readonly ColumnId[];
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  Restrict the row set to one node's responsible set (pinned OR scheduler-routed OR executed OR
+  planned — see buildNodeScopePredicate in async/async-persistence.ts). Absent = unscoped. Part of the
+  read shape key so a scoped read can never join an unscoped memo/in-flight entry.
+  */
+  nodeScope?: string;
   /** Exclude one or several custom-capable column ids. */
   excludeColumns?: readonly ColumnId[];
   /** Select the SQL page by creation or latest completion-lane entry. */
@@ -1169,6 +1176,8 @@ export function listReadShapeKey(options?: ListTasksOptions): string {
     options?.column ?? "*",
     options?.columns?.join(",") ?? "*",
     options?.excludeColumns?.join(",") ?? "*",
+    // FNXC:NodeScopedBoardPushdown 2026-12-14-11:40: a scoped read must never join an unscoped memo/in-flight entry.
+    options?.nodeScope ? `node:${options.nodeScope}` : "node:*",
     options?.sort ?? "created-asc",
     // FNXC:ListTasksDeriveOptOut 2026-09-08-20:58 (RUFU-201): a derived snapshot must never
     // serve an opted-out caller, nor a raw one the board. `derive` is part of the result shape.
@@ -1618,6 +1627,7 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
       excludeColumn: implicitArchiveExclusion && !resolvedArchiveExclusion ? "archived" : undefined,
       implicitExcludeColumns: resolvedArchiveExclusion ? [...resolvedArchiveExclusion] : undefined,
       excludeColumns: options?.excludeColumns,
+      nodeScope: options?.nodeScope,
       sort: options?.sort,
       afterCreatedAt: options?.afterCreatedAt,
       afterId: options?.afterId,
@@ -1956,13 +1966,15 @@ interface TaskListCursor {
   query?: string;
   /** Canonical lane scope this page was cut for, so a cursor cannot cross columns. */
   lanes?: string;
+  /** FNXC:NodeScopedBoardPushdown 2026-12-14-11:40: the node scope this page was cut for. */
+  nodeScope?: string;
 }
 
 function decodeTaskListCursor(value: string): TaskListCursor {
   let parsed: unknown;
   try { parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8")); }
   catch { throw new TypeError("Invalid task list cursor"); }
-  const cursor = parsed as { createdAt?: unknown; id?: unknown; query?: unknown; lanes?: unknown } | null;
+  const cursor = parsed as { createdAt?: unknown; id?: unknown; query?: unknown; lanes?: unknown; nodeScope?: unknown } | null;
   if (!cursor || typeof cursor.createdAt !== "string" || Number.isNaN(Date.parse(cursor.createdAt)) || typeof cursor.id !== "string" || !cursor.id) {
     throw new TypeError("Invalid task list cursor");
   }
@@ -1972,11 +1984,15 @@ function decodeTaskListCursor(value: string): TaskListCursor {
   if (cursor.lanes !== undefined && typeof cursor.lanes !== "string") {
     throw new TypeError("Invalid task list cursor");
   }
+  if (cursor.nodeScope !== undefined && typeof cursor.nodeScope !== "string") {
+    throw new TypeError("Invalid task list cursor");
+  }
   return {
     createdAt: cursor.createdAt,
     id: cursor.id,
     ...(typeof cursor.query === "string" ? { query: cursor.query } : {}),
     ...(typeof cursor.lanes === "string" && cursor.lanes ? { lanes: cursor.lanes } : {}),
+    ...(typeof cursor.nodeScope === "string" && cursor.nodeScope ? { nodeScope: cursor.nodeScope } : {}),
   };
 }
 
@@ -2140,11 +2156,17 @@ export function compactBoardFeedRow(task: Task, options?: { includeTokenUsage?: 
   if (options?.includeTokenUsage === false) task.tokenUsage = undefined;
 }
 
-export async function listCurrentTasksPageImpl(store: TaskStore, options: { limit?: number; cursor?: string; query?: string; columns?: readonly string[] } = {}): Promise<TaskListPage> {
+export async function listCurrentTasksPageImpl(store: TaskStore, options: { limit?: number; cursor?: string; query?: string; columns?: readonly string[]; nodeScope?: string } = {}): Promise<TaskListPage> {
   const limit = Math.min(200, Math.max(1, Math.trunc(options.limit ?? 100) || 100));
   const cursor = options.cursor ? decodeTaskListCursor(options.cursor) : undefined;
   const query = options.query?.trim();
   if (cursor && (cursor.query ?? undefined) !== (query || undefined)) throw new TypeError("Invalid task list cursor");
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  A cursor minted for one node scope must not resume another scope's page — the same guard `query`
+  and `lanes` already carry. An older cursor with no nodeScope replays only against an unscoped page.
+  */
+  if (cursor && (cursor.nodeScope ?? undefined) !== (options.nodeScope || undefined)) throw new TypeError("Invalid task list cursor");
   /*
   FNXC:BoardLanePagination 2026-09-10-19:26:
   Search spans lanes, so a searched page carries no lane scope and a lane-scoped cursor is refused
@@ -2212,13 +2234,22 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
     exclusion — but two resolutions would pay two reads for one answer and could disagree mid-page.
     */
     const searchArchivedLanes = await resolveArchivedLanes(store);
+    /*
+    FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+    The searched arm gets the SAME node predicate as the board arm — searching "RUFU-1442" under a
+    worker-node selection must find it exactly when the operator pinned it there, and never find it
+    when it belongs to another node's responsible set.
+    */
+    const searchNodeScope = buildNodeScopePredicate(options.nodeScope);
     const searchPredicate = and(
       membershipPredicate,
+      searchNodeScope,
       liveSearchPredicate(false, layer.projectId, searchArchivedLanes),
       buildTaskSearchPageCursorPredicate(cursor),
     );
     const totalPredicate = and(
       membershipPredicate,
+      searchNodeScope,
       liveSearchPredicate(false, layer.projectId, searchArchivedLanes),
     );
     const [countRows, pageRows] = await Promise.all([
@@ -2238,7 +2269,7 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
       total: countRows[0]?.count ?? 0,
       hasMore,
       nextCursor: hasMore && last
-        ? Buffer.from(JSON.stringify({ query, createdAt: last.createdAt, id: last.id }), "utf8").toString("base64url")
+        ? Buffer.from(JSON.stringify({ query, createdAt: last.createdAt, id: last.id, ...(options.nodeScope ? { nodeScope: options.nodeScope } : {}) }), "utf8").toString("base64url")
         : null,
     };
   }
@@ -2254,9 +2285,10 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
     ? { columns: laneColumns }
     : { excludeColumns: [...await resolveProjectColumnsForRoles(store, ["complete"])] as ColumnId[] };
   const [total, rows] = await Promise.all([
-    countLiveTasks(layer, columnScope),
+    countLiveTasks(layer, { ...columnScope, nodeScope: options.nodeScope }),
     store.listTasks({
       ...columnScope,
+      nodeScope: options.nodeScope,
       includeArchived: false,
       slim: true,
       /*
@@ -2284,7 +2316,7 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
     total,
     hasMore,
     nextCursor: hasMore && last
-      ? Buffer.from(JSON.stringify({ createdAt: last.createdAt, id: last.id, ...(laneScope ? { lanes: laneScope } : {}) }), "utf8").toString("base64url")
+      ? Buffer.from(JSON.stringify({ createdAt: last.createdAt, id: last.id, ...(laneScope ? { lanes: laneScope } : {}), ...(options.nodeScope ? { nodeScope: options.nodeScope } : {}) }), "utf8").toString("base64url")
       : null,
   };
 }
@@ -2336,6 +2368,15 @@ export interface TaskQueuePageOptions {
   and no jsonb scan, while the one or two review lanes that can show a failed gate pay one.
   */
   reviewScope?: boolean;
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  Restrict the lane head to one node's responsible set in SQL. The lane head is the board's SECOND
+  task ingress: filtering its payload client-side (RUFU-1461's scopeQueueHeadAdditions) can only ever
+  REMOVE rows, never ADD the node's cards that queue-order ranked beyond the page — which is exactly
+  how a worker node with few, recently-created cards rendered an empty board. Encoded into the scope
+  signature so a cursor can never cross node scopes.
+  */
+  nodeScope?: string;
 }
 
 type TaskQueueCursorPayload = {
@@ -2350,8 +2391,8 @@ type TaskQueueCursorPayload = {
   id: string;
 };
 
-function taskQueueScopeSignature(columns: readonly string[], reviewScope: boolean): string {
-  return [...new Set(columns)].sort().join("\u0000") + (reviewScope ? "\u0001review" : "");
+function taskQueueScopeSignature(columns: readonly string[], reviewScope: boolean, nodeScope?: string): string {
+  return [...new Set(columns)].sort().join("\u0000") + (reviewScope ? "\u0001review" : "") + (nodeScope ? `\u0002node:${nodeScope}` : "");
 }
 
 function decodeTaskQueueCursor(cursor: string, projectId: string, order: TaskQueuePageOrder, scope: string): TaskQueueCursorPayload {
@@ -2396,6 +2437,11 @@ export async function listTaskQueuePageImpl(store: TaskStore, options: TaskQueue
   */
   const gateClaimed = order === "attention" && options.reviewScope === true;
   /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  The scope signature carries the node scope, so decodeTaskQueueCursor's existing scope mismatch
+  check refuses a cross-scope replay for free — no second comparison to keep in step.
+  */
+  /*
   Resolved at most once per page, and only for a lane that CLAIMED the gate: the vocabulary walk reads
   every workflow definition in the project, so asking for it on the 200-card `todo` lane — which can
   never be granted the gate — would add a per-request read to the lane that must stay cheapest.
@@ -2404,13 +2450,14 @@ export async function listTaskQueuePageImpl(store: TaskStore, options: TaskQueue
     ? await resolveProjectColumnsForRoles(store, ATTENTION_REVIEW_ROLES)
     : null;
   const reviewScope = reviewColumns !== null && columns.every((column) => reviewColumns.has(column));
-  const scope = taskQueueScopeSignature(columns, reviewScope);
+  const scope = taskQueueScopeSignature(columns, reviewScope, options.nodeScope);
   const cursor = options.cursor ? decodeTaskQueueCursor(options.cursor, layer.projectId ?? "", order, scope) : undefined;
 
   const [total, rows] = await Promise.all([
-    countLiveTasks(layer, { columns }),
+    countLiveTasks(layer, { columns, nodeScope: options.nodeScope }),
     store.listTasks({
       columns: columns as ColumnId[],
+      nodeScope: options.nodeScope,
       includeArchived: false,
       slim: true,
       // FNXC:TaskLogProjections 2026-10-10-20:01 (RUFU-615): same settlement as the board page above —

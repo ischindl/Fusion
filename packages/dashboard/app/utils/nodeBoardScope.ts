@@ -91,6 +91,15 @@ scope entirely, so a worker node selection still rendered every lane's head rows
 operator's board 2026-12-14: wh-01 showed the full board). This is the scope decision applied to
 THOSE additions, sharing the same responsible-set vocabulary as the prop path — one predicate, two
 ingress points, no drift. `null`/undefined scopedNodeId = unscoped (base node or no selection).
+
+FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+Both filters in this file are now the SECOND line of defense. A client-side filter can only remove
+rows from a page the server already paginated, so it can never ADD a worker node's cards that
+creation-order (whole-board page) or queue-order (lane head) ranked beyond the fetch window — the
+shape that rendered wh-01's board EMPTY over an actively-working node (measured 2026-12-14). The
+server now answers membership in SQL (`nodeId` param on GET /tasks/page, pushed down through
+listCurrentTasksPage/listTaskQueuePage into the row-set predicate); these predicates stay applied
+because they are idempotent on already-scoped rows and keep the base-node identity path correct.
 */
 export function scopeQueueHeadAdditions(
   additions: readonly Task[],

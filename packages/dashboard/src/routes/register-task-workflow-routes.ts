@@ -2043,6 +2043,19 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       const reviewScopeClaim = req.query.reviewScope === "1";
       if (columns.length > 0 && query) throw badRequest("columns cannot be combined with q");
       /*
+      FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+      `nodeId=<node-id>` restricts the page to that node's responsible set IN SQL (pinned OR
+      scheduler-routed OR executed OR planned). It exists because RUFU-1461's node-scoped board
+      filtered a paginated slice client-side: on a board whose 100-row creation-ascending page window
+      ended before the worker node's cards were created, selecting the worker showed ZERO cards while
+      its engine actively processed them (measured on wh-01, 2026-12-14). Membership is a row-set
+      question, so it is answered by the row set. The param is an opaque id — it is bound as a SQL
+      parameter by Drizzle, never interpolated.
+      */
+      const nodeScopeParam = typeof req.query.nodeId === "string" ? req.query.nodeId.trim() : undefined;
+      if (req.query.nodeId !== undefined && !nodeScopeParam) throw badRequest("nodeId must be a non-empty string");
+      const nodeScope = nodeScopeParam || undefined;
+      /*
       FNXC:ForkedProductLine 2026-12-02-14:07 (RUFU-564):
       Resolve this board's archived lanes ONCE per response, before either page arm stamps. The stamp is
       synchronous per row (it must stay that way — it runs on every projected row), so the vocabulary is
@@ -2060,10 +2073,11 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
             ...(cursor ? { cursor } : {}),
             ...(orderParam ? { order: orderParam } : {}),
             ...(reviewScopeClaim ? { reviewScope: true } : {}),
+            ...(nodeScope ? { nodeScope } : {}),
           }), archivedLanes));
           return;
         }
-        res.json(withLifecycleOnPage(await scopedStore.listCurrentTasksPage({ limit, cursor, ...(query ? { query } : {}) }), archivedLanes));
+        res.json(withLifecycleOnPage(await scopedStore.listCurrentTasksPage({ limit, cursor, ...(query ? { query } : {}), ...(nodeScope ? { nodeScope } : {}) }), archivedLanes));
       } catch (error) {
         if (error instanceof TypeError && (error.message === "Invalid task list cursor" || error.message === "Invalid task queue cursor")) throw badRequest(error.message);
         throw error;

@@ -46,6 +46,12 @@ export interface UseTaskQueuePagesOptions {
   enabled?: boolean;
   /** Bump to re-request every lane head (for example after a Boost is confirmed). */
   refreshToken?: number;
+  /*
+  FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
+  Server-side node filter for every lane head (the wire `nodeId` param on /tasks/page). Part of the
+  fetch signature so a scope switch re-requests instead of serving the previous scope's heads.
+  */
+  nodeScope?: string;
 }
 
 export interface UseTaskQueuePagesResult {
@@ -88,6 +94,7 @@ export function useTaskQueuePages(
   const limit = options?.limit ?? 50;
   const enabled = options?.enabled !== false;
   const refreshToken = options?.refreshToken ?? 0;
+  const nodeScope = options?.nodeScope;
   const [tasks, setTasks] = useState<Task[]>(EMPTY_TASKS);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +130,7 @@ export function useTaskQueuePages(
               ...(scope.reviewScope === undefined ? {} : { reviewScope: scope.reviewScope }),
               limit,
               signal: controller.signal,
+              ...(nodeScope ? { nodeScope } : {}),
             });
             return page.tasks ?? [];
           } catch {
@@ -147,7 +155,7 @@ export function useTaskQueuePages(
     return () => {
       controller.abort();
     };
-  }, [enabled, limit, projectId, signature, refreshToken, manualToken]);
+  }, [enabled, limit, projectId, signature, refreshToken, manualToken, nodeScope]);
 
   return useMemo(() => ({ tasks, loading, error, refresh }), [tasks, loading, error, refresh]);
 }
