@@ -51,8 +51,14 @@ const qualityAppFoundationUiTests = [
   /*
   FNXC:DashboardBrowserSmokeProbeSeam 2026-11-23-14:29:
   RUFU-1084: this shard carries the browser-free half of the drawer-probe invariant. The browser lane
-  that measures real drawer geometry self-skips to exit 0 when no Chromium exists, so without this
-  registration the portal-blindness contract would have no CI-visible proof at all.
+  that measures real drawer geometry self-skips to exit 0 when no Chromium exists, so this
+  registration is what makes the portal-blindness contract visible in CI at all - in the non-blocking
+  Full Suite shard on push to `main` (`pnpm test:ci:shard`, dashboard lane distribution), never in
+  the blocking PR gate. Without this registration the contract would be visible nowhere in CI, only
+  locally.
+  RUFU-1191 (2026-12-13): the reach was originally stated as a blanket "no CI-visible proof at all",
+  which read as a blocking guarantee; the blocking PR gate proves nothing about this shard beyond
+  its typecheck (`pnpm check:dashboard-test-check-budget`), so the lane is named here instead.
   */
   "app/__tests__/browser-layout-smoke-drawer-portal.test.tsx",
   "app/__tests__/browser-layout-smoke-fixture.test.ts",

@@ -1193,17 +1193,37 @@ RUFU-1084 records three durable facts about the browser smoke lane that no code 
 1. CI DECISION: the lane stays LOCAL-ONLY. `grep -rn "browser-smoke" .github/workflows/` returns zero hits, re-measured
    on 2026-11-23 while RUFU-515's footer-menu gates sat unexecuted for 1009 days. It needs a Chromium binary, and the
    blocking PR gate already carries lint, typecheck, build, boot smoke and `pnpm test:gate`. The jsdom shards that DO
-   run in CI now hold the static half of this coverage (see 2), so a layout contract can be guarded without a browser.
+   run in CI - only in the non-blocking Full Suite shard on push to `main`, never on a pull request (see 2) - hold the
+   static half of this coverage, so a layout contract can be guarded without a browser.
 2. A lane page script is a STRING handed to CDP, so lint, typecheck, build and the gate all stay green while the text
    itself cannot parse. Every page script the lane evaluates is therefore exported as a `create*ProbeSource()` seam
    (`createAlphaDrawerProbeSource`, `createTaskDetailActionsMenuProbeSource`) and
    `app/__tests__/browser-layout-smoke-drawer-portal.test.tsx` compiles each emitted string with `node:vm`. That shard
-   is in `qualityAppFoundationUiTests`, so this class fails in CI on every PR.
+   is in `qualityAppFoundationUiTests`, so this class executes in CI - but only in the non-blocking Full Suite shard on
+   push to `main` (`.github/workflows/full-suite.yml`, `pnpm test:ci:shard`, dashboard lane distribution
+   `dashboard-lane`, quality lane `app:foundation-ui`); a red run there is information, not a merge stopper. The
+   blocking PR gate proves nothing about this shard beyond its typecheck: `pnpm test:gate` contains no
+   `@fusion/dashboard` project, and the gate's only dashboard test-file contact is the `Dashboard test-file typecheck`
+   step `pnpm check:dashboard-test-check-budget`, which compiles the same program and refuses any per-file rise over
+   the committed baseline - a typecheck, never a test run. A pull request cannot fail on this class; a push to `main`
+   can.
 3. GATE INDEPENDENCE: `assertSmokeResult` throws and `runSmokeChecks` has no catch, so an abort cancels every gate
    written after it. Order is the only independence the lane has, which is why the Task Detail footer Actions gates
    collect and assert BEFORE the Alpha drawer loop (the collector is a const arrow, so definition and loop move
    together). A gate that cannot run must not be able to hide the gates behind it: measure a lane by its printed
    `ok:` lines, never by its exit code alone.
+
+FNXC:DashboardBrowserSmokeGateReach 2026-12-13-21:52:
+RUFU-1191 corrects the claim strength this block stated on 2026-11-23: the replacement for the old "blocks every PR"
+wording repeated the same error by claiming the jsdom shard "fails in CI on every PR". Measured truth recorded here:
+the blocking PR workflow (.github/workflows/pr-checks.yml) triggers on `pull_request` and its only test invocation is
+`pnpm test:gate`, whose composition (root package.json) has no `@fusion/dashboard` project at all. The shard executes
+only in the non-blocking Full Suite workflow (.github/workflows/full-suite.yml, `push` to `main`,
+`pnpm test:ci:shard`), which is advisory by design and must never be added to required checks. The gate's only
+dashboard test-file contact is the `Dashboard test-file typecheck` step `pnpm check:dashboard-test-check-budget`
+(RUFU-825 replaced the raw `tsc --noEmit -p tsconfig.test-check.json` invocation with this budget-guarded step); it
+is a typecheck that enforces no per-file rise, never a test run. Invariant: measure a CI claim by which lane actually
+runs the work - the same discipline item 3 teaches for the browser lane's printed `ok:` lines.
 -->
 The browser lane is local-only by decision, not by omission, and it prints an `ok:` line per gate it actually evaluates. When a run exits non-zero, read which lines printed: four `ok:` lines plus one abort is not the same fact as four gates passing, and for 1009 days the lane's exit code was read as though it were.
 
