@@ -1390,6 +1390,13 @@ interface TaskWorkflowRouteDeps {
     reconcileLandedReviewTask: (taskId: string, options: { source: "self-healing" | "manual"; requireAutoMergeEligible?: boolean }) => Promise<LandedReviewReconcileResult>;
     getActiveMergeTaskId: () => string | null;
     getStaleMergingStatusMinAgeMs: () => number;
+    /*
+    FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:54 (RUFU-1466 AC4):
+    Optional because older managers (and test fakes) predate the hook; the dashboard's in-place
+    review-evidence arm calls it through optional chaining, so a manager without it keeps the
+    pre-existing behavior and the engine sweep remains the drain of record.
+    */
+    recoverStatusNoneIdleReviewTaskById?: (taskId: string) => Promise<boolean>;
   } | undefined;
 }
 
@@ -4718,6 +4725,16 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           req.params.id,
           `Retry requested from dashboard (review-evidence preserved: ${preservedIds.join(", ")} gate approval(s) kept; card stayed in ${task.column}; no move, no gate rows discarded, steps and worktree intact)`,
         );
+        /*
+        FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:54 (RUFU-1466 AC4):
+        The in-place arm above keeps the card in review but schedules nothing — for the status-none
+        idle class with a missing worktree that is the whole wedge (measured: eight cards, root
+        RUFU-847). Fire the engine's single-card re-arm hook so the restore + merge re-enqueue does
+        not wait for the next maintenance pass. Optional-chained: a manager without the hook keeps
+        the pre-existing behavior and the sweep drains the card anyway. Fire-and-forget — the retry
+        response must not depend on recovery telemetry.
+        */
+        void selfHealingManager?.recoverStatusNoneIdleReviewTaskById?.(task.id);
         res.json(updated ?? await scopedStore.getTask(req.params.id));
         return;
       }

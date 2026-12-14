@@ -1653,6 +1653,25 @@ export class ProjectEngine {
           if (!this.shuttingDown) this.internalEnqueueMerge(task.id);
         });
       }
+      /*
+      FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:54 (RUFU-1466 AC4):
+      An engine-backed reset of a status-none idle review card re-arms it IMMEDIATELY instead of
+      waiting for the next maintenance pass: the reset above clears status/error and keeps the card in
+      review, but nothing in this method schedules the merge — for the missing-worktree class the
+      re-enqueue alone would land at the merge door, which refuses `unprovable-content` until a
+      checkout exists. The self-healing manager's single-card hook restores the checkout and
+      re-enqueues; the sweep remains the drain of record. The hook re-derives the whole class itself
+      (and refuses every card outside it), so firing it for ANY successful reset is safe.
+      */
+      // The assignment happens inside the updateTaskAtomic callback, which control-flow analysis
+      // does not track, so `outcome` is narrowed to its initializer here; the widened read is the
+      // honest comparison (the runtime value is the one the callback set).
+      if ((outcome as string) === "reset") {
+        queueMicrotask(() => {
+          if (this.shuttingDown) return;
+          void this.getSelfHealingManager()?.recoverStatusNoneIdleReviewTaskById(task.id);
+        });
+      }
     }
   }
 

@@ -1610,6 +1610,38 @@ const DB_CORRUPTION_NOTIFICATION_COOLDOWN_MS = 60 * 60 * 1000;
 const PHANTOM_EXECUTOR_BINDING_AGE_MULTIPLIER = 3;
 const MAX_NO_PROGRESS_RESUME_ATTEMPTS = 2;
 
+/*
+FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466):
+The staleness floor and the per-card re-arm budget for the status-none idle review class. The floor
+exists because a card that JUST landed in this shape may be mid-handoff (the merge queue is about to
+pick it up); the budget exists because a card whose delivery the merge door keeps refusing BY NAME must
+not be re-armed forever — after the budget the class goes quiet and the operator's Retry stays the only
+door. The engine-backed retry surfaces skip the floor for one card via the explicit-reset hook (an
+operator reset IS the signal that the handoff is wanted now); the budget applies everywhere.
+*/
+const STATUS_NONE_IDLE_REARM_STALENESS_MS = 30 * 60_000;
+const STATUS_NONE_IDLE_REARM_ATTEMPT_LIMIT = 3;
+const STATUS_NONE_IDLE_REARM_EPISODE_KEY = "statusNoneIdleReviewRearm";
+
+/** The per-card re-arm episode, written key-level into `sourceMetadata` (RUFU-246/273/393/395 channel). */
+interface StatusNoneIdleReviewRearmEpisode {
+  attempts: number;
+  firstAt: string;
+  lastAt: string;
+}
+
+function readStatusNoneIdleReviewRearmEpisode(task: Task): StatusNoneIdleReviewRearmEpisode | undefined {
+  const raw = (task.sourceMetadata as Record<string, unknown> | undefined | null)?.[STATUS_NONE_IDLE_REARM_EPISODE_KEY];
+  if (!raw || typeof raw !== "object") return undefined;
+  const episode = raw as Partial<StatusNoneIdleReviewRearmEpisode>;
+  if (typeof episode.attempts !== "number" || !Number.isFinite(episode.attempts) || episode.attempts < 0) return undefined;
+  return {
+    attempts: episode.attempts,
+    firstAt: typeof episode.firstAt === "string" ? episode.firstAt : "",
+    lastAt: typeof episode.lastAt === "string" ? episode.lastAt : "",
+  };
+}
+
 type WorkflowRecoveryRoute =
   | { kind: "node-requeue"; reason: "pause-abort-active-work" }
   | { kind: "work-item-resume"; reason: "pause-abort-review-progress" | "pause-abort-manual-merge-hold" }
@@ -31572,7 +31604,6 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         task.mergeDetails?.mergeConfirmed !== true &&
         !executingIds.has(task.id),
       );
-
       let recovered = 0;
       for (const task of candidates) {
         try {
@@ -31698,6 +31729,38 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             // `already-complete` is silent; every other refusal defers silently (the card stays parked).
             continue;
           }
+          /*
+          FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466):
+          The sibling arm for the card WITHOUT a park. A review-lane card whose steps are all
+          done/skipped, whose approved gate rows carry a `reviewInputFingerprint`, whose recorded
+          worktree is gone, and which carries no park, no error, no live owner, and no scheduled
+          merge continuation: `status: null` with `mergeDetails` null means no actor exists to enqueue
+          its merge, and every retry surface's reset ends at "card stayed in review" without scheduling
+          anything. Measured 2026-12-14: eight such cards (root RUFU-847 — 13 commits on
+          `fusion/rufu-847`, idle 25 h), each holding a file-scope lease that blocks the delivery
+          chain behind it, while `fn task retry`, the dashboard Retry, and the in-review stall park
+          reconcilers all answered "nothing to do" on the measured card.
+
+          The arm restores the checkout through the engine's own `acquireTaskWorktree` seam (never a
+          manual worktree), re-enqueues the merge lane through the fenced merge seam, and lets the
+          EXISTING merge door re-compare the standing `reviewInputFingerprint` against the now
+          computable descriptor: a match merges; a mismatch refuses `stale-content` by name; an absent
+          identity keeps refusing `unprovable-content`, by name. The door's semantics are unchanged —
+          restoration only makes the descriptor computable again, it never bypasses the comparison.
+
+          The RUFU-403 arm above owns PARKED cards (`isEngineAuthoredInReviewStallPark`), so the two
+          arms cannot both claim one card. Workspace cards were skipped at the loop head. Refusals
+          that are not actions defer silently; actions and the terminal budget exhaustion emit the
+          `task:reconcile-status-none-idle-review-rearm` row and are bounded per card by the
+          `statusNoneIdleReviewRearm` episode.
+          */
+          if (!check.misbound
+            && !isEngineAuthoredInReviewStallPark(task)
+            && await this.isStatusNoneIdleReviewRearmEligible(task, settings)) {
+            const rearmed = await this.recoverStatusNoneIdleReviewTask(task, settings, baseBranch);
+            if (rearmed) recovered++;
+            continue;
+          }
           if (!check.misbound || !check.landed) continue;
 
           const mergeDetails: MergeDetails = {
@@ -31793,6 +31856,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   private readonly absentBranchParkRepairAuditKeys = new Set<string>();
 
   /**
+   * FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466): the RUFU-403 dedupe discipline —
+   * successes always emit; repeated non-successes dedupe per (card, outcome) with the key claimed ONLY
+   * on `{ outcome: "recorded" }` (a row the sink refused must be retried, not swallowed). The History
+   * key set bounds the terminal budget-exhaustion narration the same way.
+   */
+  private readonly statusNoneIdleReviewRearmAuditKeys = new Set<string>();
+  private readonly statusNoneIdleReviewRearmHistoryKeys = new Set<string>();
+
+  /**
    * The class premise: the recorded worktree is gone (NULL pointer, or a path git no longer answers for).
    * A probe that REFUSED reads as USABLE and skips the arm — an unanswerable git must never become proof
    * of a missing worktree (the RUFU-425 honest-absence rule).
@@ -31843,6 +31915,257 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     if (current.checkoutRunId && Number.isFinite(leaseAge) && leaseAge >= 0 && leaseAge < graceMs) return "defer";
     if (!allowsAutoMergeProcessing(current, settings)) return "auto-merge-off";
     return null;
+  }
+
+  /**
+   * FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466):
+   * Admission for the status-none idle review class, re-derivable from any live row (RUFU-403's
+   * pattern): structural refusals are silent, liveness refusals defer, and the worktree probe that
+   * refuses reads as USABLE (the RUFU-425 honest-absence rule via `isStallParkedWorktreeMissing`).
+   * The merge door owns what an approval proves; this lane only requires that an approval to
+   * re-compare exists — it never re-derives a verdict and never bypasses the door.
+   */
+  private async isStatusNoneIdleReviewRearmEligible(
+    task: Task,
+    settings: Settings,
+    opts?: { ignoreStalenessFloor?: boolean },
+  ): Promise<boolean> {
+    // Class: status-none, no error, not held, singular, auto-merge on.
+    if ((task.status ?? null) !== null) return false;
+    if (task.error) return false;
+    if (task.paused || task.userPaused) return false;
+    if (isWorkspaceTask(task) || task.repositoryScope?.state === "confirmed") return false;
+    if (!allowsAutoMergeProcessing(task, settings)) return false;
+    // Review finished: every step done/skipped (or no steps at all).
+    if (task.steps.length > 0 && !task.steps.every((step) => step.status === "done" || step.status === "skipped")) return false;
+    // At least one passed APPROVE gate row: an approval to re-compare exists.
+    const results = task.workflowStepResults ?? [];
+    if (!results.some((row) => row.status === "passed" && row.verdict === "APPROVE")) return false;
+    // Liveness: the merge lane or a live owner decides the card better than this lane can.
+    if (await this.isMergeLaneOwned(task.id)) return false;
+    const livePaths = activeSessionRegistry.pathsForTask(task.id).filter((path) => activeSessionRegistry.isPathActive(path));
+    if (livePaths.length > 0) return false;
+    if (executingTaskLock.has(task.id) || this.options.isTaskActive?.(task.id) === true) return false;
+    if (task.checkoutRunId) {
+      const graceMs = (settings.taskStuckTimeoutMs ?? STALE_ACTIVE_BRANCH_EXECUTION_GRACE_MS) * PHANTOM_EXECUTOR_BINDING_AGE_MULTIPLIER;
+      const leaseAge = task.checkoutLeaseRenewedAt ? Date.now() - Date.parse(task.checkoutLeaseRenewedAt) : Number.POSITIVE_INFINITY;
+      if (Number.isFinite(leaseAge) && leaseAge >= 0 && leaseAge < graceMs) return false;
+    }
+    // Staleness floor: a card that just landed in this shape may be mid-handoff. The engine-backed
+    // retry surfaces skip the floor for one card via the explicit-reset hook (RUFU-1466 AC4): an
+    // operator reset IS the signal that the handoff is wanted now.
+    if (!opts?.ignoreStalenessFloor) {
+      const updatedAtMs = Date.parse(task.updatedAt);
+      if (!Number.isFinite(updatedAtMs) || Date.now() - updatedAtMs < STATUS_NONE_IDLE_REARM_STALENESS_MS) return false;
+    }
+    // Class premise: the recorded worktree is gone. A probe that refuses reads as USABLE and skips.
+    return await this.isStallParkedWorktreeMissing(task);
+  }
+
+  /**
+   * The recovery leg for the RUFU-1466 class: restore the reclaimed checkout through the engine's own
+   * acquisition seam and re-enqueue the merge lane. Mirrors `recoverStallParkedReviewTaskWithMissingWorktree`
+   * minus the park clear (this class carries no park): the merge door then re-compares the standing
+   * `reviewInputFingerprint` against the recomputed descriptor with its EXISTING code — match merges,
+   * mismatch refuses stale-content by name, absent identity keeps refusing unprovable-content by name.
+   * Returns true when the card was re-armed (the sweep's recovered tally counts it).
+   */
+  private async recoverStatusNoneIdleReviewTask(task: Task, settings: Settings, baseBranch: string, opts?: { ignoreStalenessFloor?: boolean }): Promise<boolean> {
+    const live = await this.store.getTask(task.id).catch(() => null);
+    if (!live) return false;
+    // Re-derive the class on the live row: a card that drifted out is left alone, silently. The
+    // explicit-reset hook threads its staleness-floor skip through, so the re-derivation agrees with
+    // the admission that called it (an operator reset IS the handoff signal).
+    if (!(await this.isStatusNoneIdleReviewRearmEligible(live, settings, opts))) return false;
+
+    const episode = readStatusNoneIdleReviewRearmEpisode(live);
+    const attempts = (episode?.attempts ?? 0) + 1;
+    if (attempts > STATUS_NONE_IDLE_REARM_ATTEMPT_LIMIT) {
+      // Terminal: the budget is spent. One deduped row and one History line, then silence — the
+      // operator's Retry remains the only door, and it re-spends nothing (the episode is not reset
+      // by Retry; a manual re-arm is a fresh operator decision the sweep honors via the hook below).
+      const key = `${task.id}:attempt-budget-exhausted`;
+      if (!this.statusNoneIdleReviewRearmAuditKeys.has(key)) {
+        const audit = await emitBoundedRunAuditWithOutcome(this.store, {
+          taskId: live.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-status-none-idle-review", live.id), domain: "database",
+          mutationType: "task:reconcile-status-none-idle-review-rearm", target: live.id,
+          metadata: { taskId: live.id, source: "self-healing", branch: live.branch ?? null, baseBranch, outcome: "attempt-budget-exhausted" },
+        }, { log });
+        if (audit.outcome === "recorded") this.statusNoneIdleReviewRearmAuditKeys.add(key);
+      }
+      if (!this.statusNoneIdleReviewRearmHistoryKeys.has(key)) {
+        await this.store.logEntry(live.id, `[status-none-rearm] Recovery budget exhausted (${STATUS_NONE_IDLE_REARM_ATTEMPT_LIMIT} re-arms); the merge door keeps refusing this card by name. Manual Retry remains the only door.`);
+        this.statusNoneIdleReviewRearmHistoryKeys.add(key);
+      }
+      return false;
+    }
+
+    // Spend the budget BEFORE the action: a crash mid-acquire must not refund the attempt.
+    await this.store.updateTask(live.id, {
+      sourceMetadataPatch: {
+        [STATUS_NONE_IDLE_REARM_EPISODE_KEY]: {
+          attempts,
+          firstAt: episode?.firstAt || new Date().toISOString(),
+          lastAt: new Date().toISOString(),
+        } satisfies StatusNoneIdleReviewRearmEpisode,
+      },
+    });
+
+    /*
+    Worktree re-creation takes the PRIMARY mechanism: a direct `acquireTaskWorktree` call with a local
+    creator running `git worktree add -f` (the RUFU-403 creator pattern — no `-b`, the branch exists).
+    Acquisition persists the `worktree`/`branch` assignment and its provenance itself, so no second
+    writer touches those columns. `runInitCommand: false` — a recovery lane never installs dependencies.
+    */
+    try {
+      await acquireTaskWorktree({
+        task: live,
+        rootDir: this.options.rootDir,
+        store: this.store,
+        settings,
+        logger: log,
+        runInitCommand: false,
+        createWorktree: async (branchName, wtPath) => {
+          await execAsync(`git worktree add -f ${shellQuote(wtPath)} ${shellQuote(branchName)}`, {
+            cwd: this.options.rootDir,
+            encoding: "utf-8",
+            timeout: 120_000,
+            maxBuffer: 10 * 1024 * 1024,
+          });
+          return { path: wtPath, branch: branchName };
+        },
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      log.warn(`recoverStatusNoneIdleReviewTask: worktree re-creation failed for ${live.id}: ${errorMessage}`);
+      await this.recordStatusNoneIdleReviewRearmOutcome(live, "worktree-recreate-failed", baseBranch);
+      return false;
+    }
+
+    /*
+    FNXC:StatusNoneIdleReviewRearm 2026-12-14-18:05 (RUFU-1466 step 1(2)-(3)):
+    The door decides — AFTER restoration, never before (the RUFU-403 lane consults the blocker
+    BEFORE re-creating the worktree and therefore cannot admit this shape; that inversion is why the
+    cards stayed refused). Re-resolve the gate and content on the RESTORED row and consult
+    `getTaskMergeBlocker`: a cleared blocker routes to the re-enqueue below; a named blocker is the
+    honest terminal for this pass — one windowed History line naming it and one deduped audit
+    outcome — and the merge lane is never dispatched to refuse the same card again. A consult that
+    cannot answer (unresolvable gate, an unavailable content descriptor, a throwing read) defers to
+    the merge lane, which consults the same door at dispatch time: the recovery lane ROUTES, the
+    door DECIDES. The lane never fabricates an approval, writes a gate row, or deletes an approve row.
+    */
+    const restored = (await this.store.getTask(live.id).catch(() => null)) ?? live;
+    const door = await this.consultStatusNoneIdleReviewDoor(restored, settings);
+    if (door.kind === "blocked") {
+      await this.recordStatusNoneIdleReviewRearmOutcome(live, "door-still-blocked", baseBranch);
+      if (typeof this.store.logEntryOnce === "function") {
+        await this.store.logEntryOnce(live.id, {
+          action: `[status-none-rearm] Checkout restored, but the merge door still refuses this card: ${door.sentence}`,
+          outcome: "door-blocked",
+          dedupeKey: `status-none-rearm:${live.id}:door-blocked`,
+          windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+        }).catch(() => undefined);
+      }
+      return false;
+    }
+
+    // Re-enqueue the merge. The boolean is captured, never assumed: an absent or refusing seam is its
+    // own honest outcome, and the card keeps its restored checkout for the next pass or the operator.
+    let enqueued: boolean | undefined;
+    try {
+      enqueued = this.options.enqueueMerge?.(live.id);
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      log.warn(`recoverStatusNoneIdleReviewTask: merge re-enqueue threw for ${live.id}: ${errorMessage}`);
+    }
+    if (enqueued !== true) {
+      await this.recordStatusNoneIdleReviewRearmOutcome(live, "enqueue-refused", baseBranch);
+      return false;
+    }
+
+    // One History line per re-arm, naming what the card can now do.
+    await this.store.logEntry(
+      live.id,
+      `[status-none-rearm] Restored the reclaimed checkout (recorded worktree missing, branch ${live.branch ?? "?"} retained) and re-enqueued the merge lane; the merge door re-compares the standing reviewInputFingerprint (attempt ${attempts}/${STATUS_NONE_IDLE_REARM_ATTEMPT_LIMIT}).`,
+    );
+    await this.recordStatusNoneIdleReviewRearmOutcome(live, "rearmed", baseBranch);
+    return true;
+  }
+
+  /**
+   * FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466 AC4): the engine-backed retry surfaces
+   * (the chat tool's `resetInReviewMergeRetry`, the dashboard in-place arm) call this for ONE card right
+   * after their reset, so the restore + re-enqueue does not wait for the next maintenance pass. The
+   * sweep remains the drain of record; this is the immediate path. It skips the staleness floor (an
+   * explicit operator reset is the handoff signal) but honors every other refusal and the budget.
+   */
+  async recoverStatusNoneIdleReviewTaskById(taskId: string): Promise<boolean> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return false;
+      const task = await this.store.getTask(taskId);
+      if (!task) return false;
+      if (!(await this.isStatusNoneIdleReviewRearmEligible(task, settings, { ignoreStalenessFloor: true }))) return false;
+      const mergeTarget = await this.resolveSelfHealingMergeTarget(task, settings, "recover-status-none-idle-review");
+      return await this.recoverStatusNoneIdleReviewTask(task, settings, mergeTarget.branch, { ignoreStalenessFloor: true });
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * FNXC:StatusNoneIdleReviewRearm 2026-12-14-18:05 (RUFU-1466 step 1(2)):
+   * The door consult for the recovery leg, AFTER the checkout is restored: re-resolve the gate and
+   * content on the restored row and ask `getTaskMergeBlocker` — the same door the merge lane consults
+   * at dispatch time. Three answers: `cleared` (route to the re-enqueue), `blocked` with the door's
+   * own sentence (the honest terminal for this pass), `unanswerable` (defer to the merge lane — an
+   * unanswerable consult must never become a refusal, the RUFU-425 honest-absence rule). The
+   * recovery lane ROUTES; the door DECIDES.
+   */
+  private async consultStatusNoneIdleReviewDoor(
+    task: Task,
+    settings: Settings,
+  ): Promise<{ kind: "cleared" } | { kind: "blocked"; sentence: string } | { kind: "unanswerable" }> {
+    try {
+      const gate = await resolvePreMergeGateForTask(this.store, task.id, task.enabledWorkflowSteps, task);
+      // An unresolvable workflow is the merge lane's problem to re-derive; this lane routes nothing.
+      if (gate.provenance === "default" && !gate.selectionAbsent) return { kind: "unanswerable" };
+      const content = await captureMergeContentDescriptor(task, { workspaceRootDir: this.options.rootDir, settings });
+      // A descriptor that could not be computed (no checkout to measure from) is the "cannot answer"
+      // case: the merge lane owns naming it at dispatch time, this lane must not convert it to a refusal.
+      if (content.kind !== "singular" || content.diff.state === "unavailable") return { kind: "unanswerable" };
+      const resolved = await resolveWorkflowIrForTaskWithProvenance(this.store, task.id, new Map(), new Map()).catch(() => undefined);
+      const own = resolved ? [...new Set(REVIEW_ROLES.flatMap((role) => columnsWithFlag(resolved.ir, role)))] : [];
+      const reviewColumns = own.length > 0 ? new Set(own) : new Set(["in-review"]);
+      const blocker = getTaskMergeBlocker(task, {
+        reviewColumns,
+        requiredPreMergeStepIds: gate.requiredPreMergeStepIds,
+        mergeContent: content,
+      });
+      if (!blocker) return { kind: "cleared" };
+      // The unrun-gate answer is a typed DEFERRAL at the merger (PreMergeStepsNotRunError), never a
+      // terminal refusal — defer it to the merge lane like an unanswerable consult.
+      if (isPreMergeStepsNotRunRefusal(blocker)) return { kind: "unanswerable" };
+      return { kind: "blocked", sentence: blocker };
+    } catch {
+      return { kind: "unanswerable" };
+    }
+  }
+
+  private async recordStatusNoneIdleReviewRearmOutcome(
+    task: Task,
+    outcome: "rearmed" | "door-still-blocked" | "worktree-recreate-failed" | "enqueue-refused" | "attempt-budget-exhausted",
+    baseBranch: string,
+  ): Promise<void> {
+    const success = outcome === "rearmed";
+    const key = `${task.id}:${outcome}`;
+    if (!success && this.statusNoneIdleReviewRearmAuditKeys.has(key)) return;
+    const audit = await emitBoundedRunAuditWithOutcome(this.store, {
+      taskId: task.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-status-none-idle-review", task.id), domain: "database",
+      mutationType: "task:reconcile-status-none-idle-review-rearm", target: task.id,
+      metadata: { taskId: task.id, source: "self-healing", branch: task.branch ?? null, baseBranch, outcome },
+    }, { log });
+    if (audit.outcome === "recorded") this.statusNoneIdleReviewRearmAuditKeys.add(key);
   }
 
   private async recoverStallParkedReviewTaskWithMissingWorktree(

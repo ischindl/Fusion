@@ -1357,6 +1357,26 @@ export type DatabaseMutationType =
   */
   | "task:reconcile-absent-branch-park-repaired"
   /*
+  FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466):
+  One row per recovery attempt on a status-none idle review card: a review-lane card whose steps are
+  all done/skipped, whose approved gate rows carry a reviewInputFingerprint, whose recorded worktree is
+  gone, and which carries no park, no error, no live owner, and no scheduled merge continuation — so
+  nothing ever enqueues its merge and the card idles indefinitely holding its file-scope lease.
+  Metadata: { taskId, source, branch, baseBranch, outcome } — ids, the recorded branch identifier, and
+  a fixed outcome enum only; refusal sentences, verdicts, and worktree paths never enter the row.
+  `outcome` is the closed set `rearmed` | `door-still-blocked` | `worktree-recreate-failed`
+  | `enqueue-refused` | `attempt-budget-exhausted`. The merge door's unprovable-content semantics are
+  UNCHANGED: the arm restores the checkout so the descriptor becomes computable, consults the SAME
+  door after restoration (the RUFU-403 lane consults BEFORE re-creating and cannot admit this shape),
+  and re-enqueues only a cleared blocker — the existing door re-compares the standing
+  reviewInputFingerprint (match merges; mismatch refuses stale-content; absent identity keeps refusing
+  unprovable-content, by name; `door-still-blocked` is that named refusal recorded instead of a
+  merge-lane dispatch that would refuse the same card). Deliberately OUTSIDE the curated delivery-pipeline tables of
+  docs/run-audit.md (RUFU-403's `task:reconcile-absent-branch-park-repaired` is the precedent),
+  documented there as prose.
+  */
+  | "task:reconcile-status-none-idle-review-rearm"
+  /*
   FNXC:WorkspaceLandedReconcile 2026-11-01-08:27 (RUFU-357):
   One row per workspace commit-free discharge from the landed-review reconcile fence.
   Metadata: { taskId, source, repoCount, dischargedCount, repoBasis (repo → "zero-ahead"|"landed"),
