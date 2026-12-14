@@ -66,12 +66,19 @@ FNXC:NodeScopedBoard 2026-12-13-21:47:
 One entry point for the board filter: returns the tasks to render for the selected node. Base
 nodes and "no node selected" return the input unchanged (identity, not a copy — the callers keep
 their referential-stability memos); worker nodes return the filtered subset.
+
+FNXC:DashboardTypecheck 2026-12-14-06:45:
+The parameter and return type are mutable `Task[]`, not `readonly Task[]`: every consumer
+(App.tsx's boardScopeTasks/footerTasks chain) feeds the result into props and memos typed with
+mutable arrays, and a readonly return made the dashboard typecheck red on main (measured by
+RUFU-1260's verify:fast run). The identity branch still returns the SAME array — mutability of
+the signature changes no runtime behavior.
 */
 export function scopeTasksToBoard(
-  tasks: readonly Task[],
+  tasks: Task[],
   node: ScopeNodeLike | null | undefined,
   projects: readonly ScopeProjectLike[],
-): readonly Task[] {
+): Task[] {
   if (!node || isBaseHostNode(node, projects)) return tasks;
   return tasks.filter((task) => taskScopedToNode(task, node.id));
 }

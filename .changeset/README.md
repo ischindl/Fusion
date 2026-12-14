@@ -35,3 +35,5 @@ The `summary` is the only content that appears in end-user release notes by defa
 ## Validation
 
 Run `pnpm check:changesets` to validate. The linter runs in the PR-check gate and `test:gate`. Legacy freeform changesets pass with a warning during the transition period.
+
+The same script accepts a delta mode: `node scripts/check-changeset-format.mjs --files <path...>` validates exactly the named changeset paths (resolved from the repository root) instead of the whole directory. The merge lane composes this form into its verification command for any branch diff that adds or modifies a `.changeset/*.md`, so the 120-character `summary` ceiling is enforced on the card that introduces the file — before the integration ref advances — instead of turning `main` red for every later card. A named file that does not exist is an error; `README.md` is skipped; a violation that exists only on the base side is never charged to a later card. Legacy freeform entries remain warnings (exit 0) in delta mode too, unless `--strict` promotes them.

@@ -2330,8 +2330,16 @@ export function useTasks(options?: UseTasksOptions) {
     updates: { title?: string; description?: string; dependencies?: string[]; dismissNearDuplicate?: boolean; githubTracking?: { enabled?: boolean }; nodeId?: string | null }
   ): Promise<Task> => {
     const previousTask = tasksRef.current.find((t) => t.id === id);
+    /*
+    FNXC:DashboardTypecheck 2026-12-14-06:48:
+    `updates.nodeId` is `string | null` (the API's clear-nodeId spelling), but Task.nodeId is
+    `string | undefined` — spreading updates verbatim made the optimistic row's nodeId
+    `string | null | undefined` and the dashboard typecheck red on main (measured by RUFU-1260).
+    Coalescing null to undefined keeps the optimistic state Task-typed; the wire payload below
+    still sends `updates` unchanged, so no runtime behavior moves.
+    */
     const optimisticTask = previousTask
-      ? { ...previousTask, ...updates, updatedAt: new Date().toISOString() }
+      ? { ...previousTask, ...updates, nodeId: updates.nodeId ?? undefined, updatedAt: new Date().toISOString() }
       : undefined;
 
     if (optimisticTask) {

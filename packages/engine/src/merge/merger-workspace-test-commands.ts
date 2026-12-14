@@ -279,6 +279,17 @@ const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx|js|jsx)$/;
  * files and test paths come from `git diff`, so every shell argument is quoted
  * via `quoteArg`.
  *
+ * FNXC:ChangesetDeltaGate 2026-12-14-05:14:
+ * When the branch diff also adds or modifies a root `.changeset/*.md`, every
+ * return branch is prefixed with the delta-scoped guard
+ * `node scripts/check-changeset-format.mjs --files <paths>` (see
+ * composeChangesetGuardSegment). A narrowed vitest command never invokes root
+ * `pretest`, so without this prefix a code card carrying a changeset could land
+ * an over-length summary that turns main's static gate red for every later
+ * card (measured: RUFU-1260, commit 97dd507be8). The guard segment carries the
+ * literal token `check:changeset-format` on failure so the existing wedge
+ * mapping (describeTaskWedge -> merge-blocked:changeset-format) fires.
+ *
  * FNXC:EngineAsyncInvariant 2026-07-29-00:00:
  * The branch diff is data-dependent, so its synchronous git-plumbing call is
  * allowed only with an explicit wall-clock timeout and bounded captured output.
@@ -408,6 +419,97 @@ export function deriveFileScopedPnpmTestCommand(
   return segments.join(" && ");
 }
 
+/*
+ * FNXC:ChangesetDeltaGate 2026-12-14-05:14:
+ * Root-level changeset paths only (`.changeset/<name>.md`). Nested paths are
+ * not changesets; `--diff-filter=d` excludes a changeset the card DELETED, so
+ * a deletion is never validated against an absent file.
+ */
+const CHANGESET_DIFF_PATH_RE = /^\.changeset\/[^/]+\.md$/;
+
+/**
+ * Derive the root-level `.changeset/*.md` files a branch diff ADDS or MODIFIES
+ * (deleted files are excluded by `--diff-filter=d`). Returns an empty array on
+ * any git failure — a diff that cannot be read grants no guard, matching the
+ * existing best-effort posture of the scoping helpers above.
+ *
+ * FNXC:EngineAsyncInvariant 2026-12-14-05:14:
+ * The branch diff is data-dependent, so its synchronous git-plumbing call is
+ * allowed only with an explicit wall-clock timeout and bounded captured output
+ * (the module-private BOUNDED_GIT_DIFF_TIMEOUT_MS / MAX_BUFFER above).
+ *
+ * @internal Exported for testing only.
+ */
+export function deriveChangedChangesetFiles(rootDir: string, baseBranch: string, branch: string): string[] {
+  let changedFilesOutput: string;
+  try {
+    changedFilesOutput = execSync(
+      `git diff --name-only --diff-filter=d ${quoteArg(baseBranch)}...${quoteArg(branch)}`,
+      {
+        cwd: rootDir,
+        stdio: "pipe",
+        encoding: "utf-8",
+        timeout: BOUNDED_GIT_DIFF_TIMEOUT_MS,
+        maxBuffer: BOUNDED_GIT_DIFF_MAX_BUFFER,
+      },
+    ).toString();
+  } catch {
+    return [];
+  }
+  return changedFilesOutput
+    .split("\n")
+    .map((f) => f.trim())
+    // README.md is not a changeset (the validator skips it in whole-repo mode
+    // too); excluding it here keeps the guard's --files list honest.
+    .filter((f) => CHANGESET_DIFF_PATH_RE.test(f) && !f.endsWith("/README.md"));
+}
+
+/**
+ * Compose the delta-scoped changeset-format guard segment for a merge
+ * verification command, or null when the guard does not apply.
+ *
+ * The guard applies only when ALL of:
+ *  - the branch diff names at least one added/modified root `.changeset/*.md`;
+ *  - `rootDir` contains `.changeset` AND `scripts/check-changeset-format.mjs`
+ *    (the validator the guard invokes must exist in the tree it validates).
+ *
+ * DELTA-SCOPED BY DESIGN: the segment names exactly the changesets THIS diff
+ * adds or modifies. Running the whole-repo validator at land time would refuse
+ * every later card for a violation already on main (RUFU-1260 measured the
+ * 142-char summary that held main red for a week); a refusal class with no
+ * owner is a forbidden shape, and a whole-repo refusal has none. Legacy
+ * freeform warning semantics are untouched: the underlying script still warns
+ * (exit 0) unless --strict.
+ *
+ * On failure the segment prints the literal token `check:changeset-format` to
+ * stderr and exits non-zero. That token is the production synthesis of the
+ * `check:<gate>` wedge mapping in task-wedge-notification.ts
+ * (describeTaskWedge -> reasonKey `merge-blocked:changeset-format`, action
+ * "Fix the changeset format, then retry the task."); before this guard the
+ * token existed only in test fixtures.
+ *
+ * @internal Exported for testing only.
+ */
+export function composeChangesetGuardSegment(
+  rootDir: string,
+  baseBranch: string,
+  branch: string,
+): string | null {
+  try {
+    const changed = deriveChangedChangesetFiles(rootDir, baseBranch, branch);
+    if (changed.length === 0) return null;
+    if (!existsSync(join(rootDir, ".changeset"))) return null;
+    if (!existsSync(join(rootDir, "scripts", "check-changeset-format.mjs"))) return null;
+    const quoted = changed.map((p) => quoteArg(p)).join(" ");
+    return (
+      `node scripts/check-changeset-format.mjs --files ${quoted} ` +
+      `|| { echo 'check:changeset-format' >&2; false; }`
+    );
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Infer a default test command based on project files.
  * Returns the command and whether it was explicitly configured or inferred.
@@ -443,6 +545,21 @@ export function inferDefaultTestCommand(
   branch?: string,
   scopeToChangedFiles?: boolean,
 ): InferredTestCommand | null {
+  /*
+   * FNXC:ChangesetDeltaGate 2026-12-14-05:14:
+   * Every return branch below carries the delta-scoped changeset guard when the
+   * diff names changesets. The guard is computed once, before any scoping, so
+   * the changeset-only diff (where file-scoping returns null and the unscoped
+   * fallback would otherwise be the ONLY pretest-reaching composition) is
+   * guarded too — that is exactly the shape of the introducing card.
+   */
+  const changesetGuard =
+    baseBranch?.trim() && branch?.trim()
+      ? composeChangesetGuardSegment(rootDir, baseBranch.trim(), branch.trim())
+      : null;
+  const withChangesetGuard = (command: string): string =>
+    changesetGuard ? `${changesetGuard} && ${command}` : command;
+
   // File-scoped verification: try first for BOTH explicit and inferred cases.
   // Only narrows when the setting is on, git context exists, and at least one
   // test file resolves from the diff; otherwise falls through to existing logic.
@@ -452,7 +569,7 @@ export function inferDefaultTestCommand(
       if (fileScoped) {
         mergerLog.debug(`Scoped verification to changed test files: ${fileScoped}`);
         const fileScopedBuildSource = explicitBuildCommand?.trim() ? "explicit" : undefined;
-        return { command: fileScoped, testSource: "inferred-scoped", buildSource: fileScopedBuildSource };
+        return { command: withChangesetGuard(fileScoped), testSource: "inferred-scoped", buildSource: fileScopedBuildSource };
       }
     } catch {
       // Fall through to existing explicit/inferred behavior.
@@ -462,7 +579,7 @@ export function inferDefaultTestCommand(
   // If explicit test command is set, use it (no inference needed)
   if (explicitTestCommand?.trim()) {
     return {
-      command: explicitTestCommand.trim(),
+      command: withChangesetGuard(explicitTestCommand.trim()),
       testSource: "explicit",
       buildSource: explicitBuildCommand?.trim() ? "explicit" : undefined,
     };
@@ -483,7 +600,7 @@ export function inferDefaultTestCommand(
             mergerLog.debug(
               `Scoped inferred test command to changed packages: ${scoped}`,
             );
-            return { command: scoped, testSource: "inferred-scoped", buildSource };
+            return { command: withChangesetGuard(scoped), testSource: "inferred-scoped", buildSource };
           }
         } catch {
           // Fall through to unscoped fallback
@@ -496,19 +613,19 @@ export function inferDefaultTestCommand(
         `scoped testCommand in project settings, e.g. \`pnpm -r --filter "...[main]" test\`.`,
       );
     }
-    return { command: "pnpm test", testSource: "inferred", buildSource };
+    return { command: withChangesetGuard("pnpm test"), testSource: "inferred", buildSource };
   }
 
   if (existsSync(join(rootDir, "yarn.lock"))) {
-    return { command: "yarn test", testSource: "inferred", buildSource };
+    return { command: withChangesetGuard("yarn test"), testSource: "inferred", buildSource };
   }
 
   if (existsSync(join(rootDir, "bun.lock")) || existsSync(join(rootDir, "bun.lockb"))) {
-    return { command: "bun test", testSource: "inferred", buildSource };
+    return { command: withChangesetGuard("bun test"), testSource: "inferred", buildSource };
   }
 
   if (existsSync(join(rootDir, "package-lock.json"))) {
-    return { command: "npm test", testSource: "inferred", buildSource };
+    return { command: withChangesetGuard("npm test"), testSource: "inferred", buildSource };
   }
 
   // No inference possible — return null, letting the caller decide what to do

@@ -210,6 +210,8 @@ export {
   packageNamesForFiles,
   deriveScopedPnpmTestCommand,
   deriveFileScopedPnpmTestCommand,
+  deriveChangedChangesetFiles,
+  composeChangesetGuardSegment,
   inferDefaultTestCommand,
 } from "./merge/merger-workspace-test-commands.js";
 export type { InferredTestCommand } from "./merge/merger-workspace-test-commands.js";

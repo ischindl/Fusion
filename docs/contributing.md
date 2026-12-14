@@ -429,6 +429,7 @@ Fusion uses Changesets + version PR workflow.
 
 - See [RELEASING.md](../RELEASING.md) for release flow details.
 - For published package behavior changes, include a changeset using the structured body format (`summary`, `category`, optional `dev` fields). See the changeset format guide in [`.changeset/README.md`](../.changeset/README.md).
+- The `summary` ceiling (120 characters) is enforced on the card that introduces the file: merge verification composes `node scripts/check-changeset-format.mjs --files <paths>` for any diff that adds or modifies a `.changeset/*.md`, so an over-length summary refuses that card before the integration ref advances. Legacy freeform entries remain warnings unless `--strict`.
 
 ## Code Signing
 
