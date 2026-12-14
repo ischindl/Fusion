@@ -874,6 +874,52 @@ pgDescribe("U14 taskstore-remaining (PostgreSQL)", () => {
     expect(due.some((i) => i.taskId === "KB-DUE")).toBe(true);
   });
 
+  /*
+  FNXC:SlaveNodeScopeDrain 2026-12-14-08:16:
+  The `nodeId` due-filter is the mechanism behind the slave-scoped continuation drain. A slave engine
+  passes its own node id so the FIFO batch window is computed over ITS routed cards, not the whole
+  project. Measured 2026-12-14: wh-01 (slave) held exactly one routed card (RUFU-1392) yet its drain
+  enumerated the project's ~92-item due set and that card ranked 65 — outside the 20-wide batch — so its
+  plan-review continuation was never claimed. These cases pin the filter's three obligations: scope to the
+  named node, never leak another node's (or an unrouted card's) work, and leave the unscoped master poll
+  byte-identical.
+  */
+  it("listDueWorkflowWorkItems nodeId filter scopes a slave drain to its routed cards", async () => {
+    // Numeric-suffix ids: the queue ORDER BY casts the id suffix to numeric (ID_NUMERIC_SUFFIX), so a
+    // non-numeric suffix (the sibling KB-DUE test's shape) raises before the filter is even exercised.
+    await insertTaskRow(ctx.layer, { ...makeMinimalTask("KB-9101"), nodeId: "node-wh" }, { lineageId: null });
+    await insertTaskRow(ctx.layer, { ...makeMinimalTask("KB-9102"), nodeId: "node-other" }, { lineageId: null });
+    await insertTaskRow(ctx.layer, makeMinimalTask("KB-9103"), { lineageId: null });
+
+    for (const taskId of ["KB-9101", "KB-9102", "KB-9103"]) {
+      await upsertWorkflowWorkItem(ctx.layer, {
+        runId: `run-scope-${taskId}`,
+        taskId,
+        nodeId: "plan-review", // the graph node, distinct from the routing node_id above
+        kind: "task",
+        state: "runnable",
+      });
+    }
+
+    // Unscoped (master / full engine): the pre-existing project-wide poll sees every card.
+    const all = await listDueWorkflowWorkItems(ctx.layer.db, { limit: 10, kinds: ["task"], states: ["runnable"] });
+    expect(all.some((i) => i.taskId === "KB-9101")).toBe(true);
+    expect(all.some((i) => i.taskId === "KB-9102")).toBe(true);
+    expect(all.some((i) => i.taskId === "KB-9103")).toBe(true);
+
+    // Scoped to node-wh (slave): only the WH-routed card — another node's and the unrouted card never leak.
+    const scoped = await listDueWorkflowWorkItems(ctx.layer.db, {
+      limit: 10, kinds: ["task"], states: ["runnable"], nodeId: "node-wh",
+    });
+    expect(scoped.map((i) => i.taskId)).toEqual(["KB-9101"]);
+
+    // Scoped to a node that holds no cards: empty, never a fallback to the project set.
+    const empty = await listDueWorkflowWorkItems(ctx.layer.db, {
+      limit: 10, kinds: ["task"], states: ["runnable"], nodeId: "node-none",
+    });
+    expect(empty).toHaveLength(0);
+  });
+
   // ── Goal citations / usage events / plugin activations ──
 
   it("goal citations dedup on (goalId, surface, sourceRef)", async () => {

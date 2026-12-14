@@ -166,6 +166,18 @@ export interface WorkflowWorkItemDueFilter {
   limit?: number;
   kinds?: WorkflowWorkItemKind[];
   states?: WorkflowWorkItemState[];
+  /*
+  FNXC:SlaveNodeScopeDrain 2026-12-14-08:16:
+  When set, the due poll admits ONLY work items whose owning task is routed to this node id
+  (`tasks.node_id = nodeId`). A SLAVE engine installs this so its continuation drain enumerates its own
+  routed cards instead of competing project-wide: measured 2026-12-14, wh-01 (slave) held exactly one
+  routed card (RUFU-1392) yet its drain enumerated the whole project's ~92-item due set, and that card
+  sat at rank 65 — outside the 20-wide FIFO batch — so its plan-review continuation was never claimed.
+  The filter is pushed into SQL (before `limit`) so the batch window applies to the SCOPED set, not the
+  project set. Unset (master / full engine) keeps the pre-existing project-wide behavior exactly.
+  A task with no node_id never matches a concrete node id, matching `isTaskRoutedToThisNode` semantics.
+  */
+  nodeId?: string;
 }
 
 /*

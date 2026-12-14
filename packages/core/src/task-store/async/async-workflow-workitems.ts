@@ -874,6 +874,17 @@ export async function listDueWorkflowWorkItems(
   if (filter.states && filter.states.length > 0) {
     conditions.push(inArray(schema.project.workflowWorkItems.state, filter.states));
   }
+  /*
+  FNXC:SlaveNodeScopeDrain 2026-12-14-08:16:
+  Node-scoped due poll. The tasks join above is a LEFT JOIN, so an item whose task is absent (an orphan)
+  or routed to ANOTHER node has `tasks.node_id` NULL or different and drops out here — exactly the slave
+  contract (`isTaskRoutedToThisNode`): a slave acts only on tasks whose node_id equals its own. Pushed
+  into the WHERE before `limit` so the batch window is computed over the scoped set. Orphans are excluded
+  by design; the master's unscoped drain still enumerates and cancels them.
+  */
+  if (filter.nodeId) {
+    conditions.push(eq(schema.project.tasks.nodeId, filter.nodeId));
+  }
 
   const query = db
     .select({ item: schema.project.workflowWorkItems })

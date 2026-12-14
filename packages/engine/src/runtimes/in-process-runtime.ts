@@ -4696,6 +4696,18 @@ export class InProcessRuntime
           */
           const items = await this.taskStore.listDueWorkflowWorkItems({
             kinds: ["task"], states: ["runnable", "retrying"], limit: DUE_PLANNING_CONTINUATION_BATCH_LIMIT,
+            /*
+            FNXC:SlaveNodeScopeDrain 2026-12-14-08:16:
+            A SLAVE drain enumerates ONLY the continuations of cards routed to its own node, so a slave's
+            single-card queue is no longer starved by the project-wide due crowd. Measured 2026-12-14:
+            wh-01 (slave) held exactly one routed card (RUFU-1392) yet this drain enumerated the whole
+            project's ~92-item due set; that card ranked 65, outside the 20-wide FIFO batch, so its
+            plan-review continuation was never claimed and the card sat in `todo` for 5 h. Scoping makes
+            wh-01 see its own card at rank 1 and claim it. The MASTER (full engine, `slaveMode === false`)
+            keeps the unscoped project-wide poll, so it still advances every card as the coordinator.
+            `isTaskRoutedToThisNode` semantics: an unrouted task (no node_id) is never the slave's.
+            */
+            ...(this.slaveMode && this.localNodeId ? { nodeId: this.localNodeId } : {}),
           });
           this.markWorkflowContinuationDrainProgress(drainGeneration, "list-due");
           return items;
