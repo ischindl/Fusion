@@ -607,6 +607,224 @@ export function toJson(result) {
  * CLI
  * ----------------------------------------------------------------------------------------------- */
 
+/*
+FNXC:DeployStateAuthority 2026-12-14-20:35 (RUFU-1477):
+The state root accumulates one directory per TASK_ID, because the deploy script derives
+STATE_DIR from TASK_ID with no glob and no iteration. Measured 2026-12-14: twelve such
+directories, twelve mutually contradictory DEPLOYED= values, and the script's DEFAULT
+directory (RUFU-1008) held one 523 commits behind main while a non-default directory
+(RUFU-684) held the value that was true. So "read the default directory" is the wrong
+reader, and this module now owns the question instead.
+
+Two decisions encode the lesson rather than the symptom:
+
+  1. The state file is parsed by splitting each line on the FIRST '=', never by column
+     offset. `DEPLOYED=` is nine characters, so its value starts at column 10; a reader
+     that slices from column 11 yields a 39-character fragment that looks like a corrupt
+     SHA. That off-by-one was measured in production and produced a phantom "DEPLOYED
+     marker corrupt" finding before it was retracted.
+  2. Authority is RANKED BY GIT ANCESTRY and the verdict REFUSES when the ranking does not
+     separate the candidates. No state directory is authoritative by construction — each
+     records what one deploy lane last did, not what is running — so a reader that picked
+     the first directory it read would fabricate an answer. Reporting the disagreement is
+     the honest outcome; naming a winner is not.
+*/
+
+/** Closed refusal vocabulary for the set-wide reader. One code, one sentence, one test. */
+export const DEPLOY_SET_REFUSAL_CODES = Object.freeze([
+  "state-root-missing",
+  "state-root-relative",
+  "no-state-dirs",
+  "ambiguous-authority",
+  "git-ancestry-unproven",
+  "state-file-unreadable",
+]);
+
+/**
+ * Exit meaning. 2 means no verdict could be established at all, which is every case where the
+ * set could not be measured; 1 means the set WAS measured and the measurement says the
+ * candidates are not separable, which is a real answer about a real set rather than an
+ * absent one. 2 and 1 stay distinct so "asked nothing" is never read as "asked and it
+ * was ambiguous".
+ */
+export const DEPLOY_SET_EXIT_BY_CODE = Object.freeze({
+  "state-root-missing": 2,
+  "state-root-relative": 2,
+  "no-state-dirs": 2,
+  "ambiguous-authority": 1,
+  "git-ancestry-unproven": 2,
+  "state-file-unreadable": 2,
+});
+
+/**
+ * The keys of a state file this module acts on. STAGED is read because it is what the
+ * activation marker is compared against; ATTEMPTED and DEPLOYED are recorded verbatim so a
+ * reader never has to guess which of the three a directory was asserting.
+ */
+export const STATE_FILE_KEYS = Object.freeze(["DEPLOYED", "STAGED", "ATTEMPTED"]);
+
+/**
+ * Parse one state file's body. Splitting on the first '=' is deliberate (see the FNXC note
+ * above): a KEY=value line may carry a value containing '=', and a fixed-width slice would
+ * silently truncate it. Unknown keys are ignored rather than rejected, because the file is
+ * written by the deploy script and gains keys without this module's involvement.
+ *
+ * @param {string} text raw state file body
+ * @returns {{ values: Record<string, string>, lineCount: number }}
+ */
+export function parseDeployStateFile(text) {
+  const values = {};
+  let lineCount = 0;
+  for (const rawLine of String(text ?? "").split("\n")) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    lineCount += 1;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Z][A-Z0-9_]*$/.test(key)) continue;
+    values[key] = line.slice(eq + 1).trim();
+  }
+  return { values, lineCount };
+}
+
+/**
+ * Read every `*-prod-redeploy` directory under the state root and rank the DEPLOYED tips
+ * each one asserts, by git ancestry against `base`.
+ *
+ * The ranking question is "is this tip an ancestor of that tip", which is the only ordering
+ * the state files can support: two tips with no ancestor relation between them are not
+ * ordered by recency, they are simply different lines of work, and refusing is the honest
+ * answer for that set.
+ *
+ * @param {object} deps
+ * @param {string} deps.stateRoot absolute directory holding the per-TASK_ID state directories
+ * @param {string} deps.base ref every tip is compared against (a ref NAME, never a tip)
+ * @param {(p: string) => string[]} deps.readDir directory listing
+ * @param {(p: string) => string} deps.readFile file body
+ * @param {(args: string[]) => { status: number, stdout: string }} deps.runGit git plumbing
+ * @returns {{ outcome: string, code: string|null, candidates: Array<object>, basis: string|null }}
+ */
+export function resolveDeployedAcrossStateRoot(deps) {
+  const { stateRoot, base, readDir, readFile, runGit } = deps;
+  const refuse = (code, extra = {}) => ({
+    outcome: "refused",
+    code,
+    candidates: [],
+    basis: null,
+    ...extra,
+  });
+
+  if (typeof stateRoot !== "string" || stateRoot === "") {
+    return refuse("state-root-relative");
+  }
+  if (!stateRoot.startsWith("/")) return refuse("state-root-relative");
+
+  let entries;
+  try {
+    entries = readDir(stateRoot);
+  } catch {
+    return refuse("state-root-missing");
+  }
+
+  const dirs = entries
+    .filter((name) => name.endsWith(STATE_DIR_SUFFIX))
+    .sort();
+  if (dirs.length === 0) return refuse("no-state-dirs");
+
+  const candidates = [];
+  for (const dir of dirs) {
+    const statePath = `${stateRoot}/${dir}/state`;
+    let parsed;
+    try {
+      parsed = parseDeployStateFile(readFile(statePath));
+    } catch {
+      return refuse("state-file-unreadable", { candidates: [{ dir, error: "state-file-unreadable" }] });
+    }
+    const deployed = parsed.values.DEPLOYED ?? "";
+    if (deployed === "") continue; // a directory that never deployed asserts nothing
+    if (!TIP_RE.test(deployed)) {
+      candidates.push({ dir, tip: deployed, tipValid: false });
+      continue;
+    }
+    candidates.push({
+      dir,
+      tip: deployed,
+      tipValid: true,
+      staged: parsed.values.STAGED ?? "",
+      attempted: parsed.values.ATTEMPTED ?? "",
+    });
+  }
+
+  if (candidates.length === 0) return refuse("no-state-dirs");
+
+  const valid = candidates.filter((candidate) => candidate.tipValid);
+  if (valid.length !== candidates.length) {
+    // A malformed tip is evidence the set is not readable, not a candidate to ignore.
+    return refuse("git-ancestry-unproven", { candidates });
+  }
+
+  const distinct = [...new Set(valid.map((candidate) => candidate.tip))];
+  if (distinct.length === 1) {
+    // Every directory that deployed anything agrees, so the set has one answer.
+    return {
+      outcome: "resolved",
+      code: null,
+      candidates: valid,
+      basis: base,
+      tip: distinct[0],
+    };
+  }
+
+  // More than one tip is claimed. Order them by ancestry against `base`; a set that does not
+  // separate cleanly is refused rather than guessed.
+  const ordered = [];
+  for (const tip of distinct) {
+    const probe = runGit(["merge-base", "--is-ancestor", tip, base]);
+    ordered.push({ tip, ancestorOfBase: probe.status === 0 });
+  }
+  const descendantCount = ordered.filter((entry) => entry.ancestorOfBase).length;
+  const unprovable = ordered.filter((entry) => !entry.ancestorOfBase);
+
+  if (unprovable.length > 0 && descendantCount === 0) {
+    return refuse("git-ancestry-unproven", { candidates: valid, basis: base });
+  }
+  if (descendantCount === 0) {
+    return refuse("ambiguous-authority", { candidates: valid, basis: base });
+  }
+
+  /*
+   * The winner is the tip that CONTAINS every other claimed tip, not the first one that
+   * happens to descend from base. Those differ: base-descend tells you a tip is on the main
+   * line, containment tells you it supersedes the others, and only the second is an answer to
+   * "which directory is right". Picking the first base-descendant named an OLDER directory as
+   * authoritative whenever two on-line tips disagreed, which is the defect this reader exists
+   * to remove wearing this module's name.
+   */
+  const containsAll = (entry) =>
+    ordered.every((other) => {
+      if (other === entry) return true;
+      return runGit(["merge-base", "--is-ancestor", other.tip, entry.tip]).status === 0;
+    });
+  const winners = ordered.filter(containsAll);
+  if (winners.length !== 1) {
+    // Zero winners means the set is genuinely ambiguous; more than one cannot happen (two tips
+    // each containing the other would make them equal), but refusing is cheaper than assuming.
+    return refuse("ambiguous-authority", { candidates: valid, basis: base });
+  }
+  const winner = winners[0];
+  const others = ordered.filter((entry) => entry !== winner);
+
+  return {
+    outcome: "resolved",
+    code: null,
+    candidates: valid,
+    basis: base,
+    tip: winner.tip,
+    supersededTips: others.map((entry) => entry.tip),
+  };
+}
+
 export function parseArgs(argv, env = process.env) {
   let mode = "resolve";
   let tip = null;
