@@ -176,7 +176,7 @@ describe("resolvePrConflicts", () => {
     expect(mockRunGitCommand).toHaveBeenCalledWith([
       "commit",
       "-m",
-      "fix(FN-5949): merge main into FN-001",
+      "fix(FN-001): merge main into FN-001",
       "-m",
       "Fusion-Task-Id: FN-001",
     ], expect.stringContaining("conflict-fn-001"), 60000);

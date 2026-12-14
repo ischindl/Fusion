@@ -439,12 +439,20 @@ Release binary signing setup is documented here:
 
 ## Git / Commit Conventions
 
-Use task-ID-scoped conventional commits:
+Use task-ID-scoped conventional commits. The scope carries the project's **full** task id in the
+live namespace (`settings.taskPrefix`; this repository mints `RUFU-`), never a bare number and never
+another namespace's id:
 
-- `feat(FN-XXX): ...`
-- `fix(FN-XXX): ...`
-- `test(FN-XXX): ...`
-- `docs(FN-XXX): ...` (for documentation-only changes)
+- `feat(RUFU-1329): ...`
+- `fix(RUFU-1329): ...`
+- `test(RUFU-1329): ...`
+- `docs(RUFU-1329): ...` (for documentation-only changes)
+
+The historical `FN-` prefix names real past cards only: it is not usable for new commits, and
+existing `FN-` commits are history — never an error and never a rewrite target. A task-id marker
+must name the card's own full id; the ownership proof
+(`getCommitTaskOwnership`) names a marker that points at another card (`foreign-subject`) or at
+something that is not an id (`unknown-task-id`) instead of silently skipping it.
 
 ## Project Memory
 

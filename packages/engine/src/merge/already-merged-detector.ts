@@ -1,12 +1,14 @@
 import { exec, execSync } from "node:child_process";
 import { promisify } from "node:util";
 
+import { createTaskIdProseRegExp, isTaskIdToken } from "@fusion/core/task-id-token";
 import { canonicalFusionBranchName, resolveTaskWorkingBranch } from "../worktree/worktree-names.js";
 import {
   COMMIT_EPOCH_FORMAT_FIELD,
   commitDeclaresForeignProject,
   commitPredatesTaskBirth,
   COMMIT_BIRTH_CLOCK_SKEW_MS,
+  DEFAULT_ATTRIBUTION_TRAILER_NAMES,
   type CommitOwnershipProofContext,
 } from "./commit-trailer-evidence.js";
 
@@ -47,14 +49,42 @@ export interface AlreadyMergedLookupResult {
 export interface CommitTaskOwnership {
   owned: boolean;
   proof?: Extract<AlreadyMergedOwnershipProof, "task-trailer" | "lineage-trailer" | "subject-anchor">;
+  /*
+  FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+  The id the marker NAMES, present-or-undefined per the existing shape. Undefined also means
+  "a marker is present but its value is not a canonical task id": an unknown-task-id refusal
+  names no id, because the value that would have been one is not one (`Fusion-Task-Id: 1255`
+  names nothing). It is never `null`.
+  */
   ownerTaskId?: string;
   ownerLineageId?: string;
   /*
   FNXC:CommitOwnership 2026-11-19-15:48: `foreign-project` and `anachronistic` extend the rejection
   vocabulary for the two states a task-id match cannot see: the commit declares a DIFFERENT
   project's namespace, or it was committed before the card that allegedly owns it was created.
+
+  FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329): `foreign-subject` and `unknown-task-id`
+  extend it for the two states the MARKER itself carries. A structural marker must name THIS
+  card's full id; `foreign-subject` is a conventional-commit scope naming a different canonical
+  id (the shape that used to fall through as a bare `{ owned: false }` with no reason - the
+  silent swallow), and `unknown-task-id` is an attempted id with the namespace letters missing
+  (a bare number: `Fusion-Task-Id: 1255`, `feat(123abc):`); other non-canonical values keep the
+  pre-existing `foreign-task` verdict so the RUFU-396 reclaim population stays byte-identical.
+  A marker that is simply ABSENT
+  stays unrefused: absence is skipped, presence is enforced. The rule is "does the marker name
+  this card's own id", never "does it start with a live prefix": a historical `FN-` id naming
+  this card is owned, and a foreign historical `FN-` id is the same refusal class as a foreign
+  live id. Neither new reason may ever be folded into `foreign-task`: the RUFU-396 reclaim
+  classifier (self-healing-git-evidence.ts) keys on `foreign-task`/`foreign-lineage` only, and
+  an observation label must not become reclaim authority.
   */
-  rejectionReason?: "foreign-task" | "foreign-lineage" | "foreign-project" | "anachronistic";
+  rejectionReason?: "foreign-task" | "foreign-lineage" | "foreign-project" | "anachronistic" | "foreign-subject" | "unknown-task-id";
+  /*
+  FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329): which site the refused marker sits on,
+  set when a marker-derived refusal fires, so a caller can say which site lied. Absent for the
+  project/clock refusals (they are not marker sites) and for unrefused verdicts.
+  */
+  markerSite?: "subject" | "trailer";
 }
 
 interface DetectAlreadyLandedInput {
@@ -76,9 +106,58 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function firstTrailerValue(body: string, trailer: "Fusion-Task-Id" | "Fusion-Task-Lineage"): string | undefined {
-  const match = body.match(new RegExp(`(?:^|\\n)${trailer}:\\s*([^\\n]+?)\\s*(?:\\n|$)`));
+function firstTrailerValue(body: string, trailer: string): string | undefined {
+  // The trailer key may be a user-configured name (settings.taskAttributionTrailerNames), so it
+  // is escaped, never interpolated raw.
+  const match = body.match(new RegExp(`(?:^|\\n)${escapeRegex(trailer)}:\\s*([^\\n]+?)\\s*(?:\\n|$)`));
   return match?.[1]?.trim();
+}
+
+/*
+FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+The attribution trailer keys to read for this verdict. Configured names win when at least one is
+usable (trimmed, non-blank); an absent or blank-only list falls back to the product default,
+mirroring the RUFU-594 guard's fallback rule. The first configured name that carries a value is
+the marker; the `Fusion-Task-Lineage` key is a separate evidence gate and never enters this list.
+*/
+function resolveAttributionTrailerNames(evidence?: CommitOwnershipProofContext): readonly string[] {
+  const configured = (evidence?.attributionTrailerNames ?? [])
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0);
+  return configured.length > 0 ? configured : DEFAULT_ATTRIBUTION_TRAILER_NAMES;
+}
+
+/*
+FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+The conventional-commit SUBJECT marker text: the scope of `type(<scope>):` when present, else the
+head token of `ID: ...`. Anything else (a bare `feat: ...`, a free-text subject) carries no
+structural marker, so it returns null and the caller skips it - absence is never a refusal.
+*/
+const SUBJECT_SCOPE_RE = /^[A-Za-z]+\(([^)]*)\)/;
+const SUBJECT_HEAD_RE = /^([^\s:()]+):/;
+
+function subjectMarkerText(subject: string): string | null {
+  const scope = SUBJECT_SCOPE_RE.exec(subject);
+  if (scope) return scope[1];
+  const head = SUBJECT_HEAD_RE.exec(subject);
+  return head ? head[1] : null;
+}
+
+/*
+FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+A single-token marker value that STARTS WITH A DIGIT is an attempted id with the namespace
+letters missing - the bare-number shape (`1255`, `123abc`) the docs template used to invite.
+Other non-canonical values (words without digits) are NOT this class: they keep the pre-existing
+`foreign-task` verdict, because the RUFU-396 reclaim classifier admits only foreign-task /
+foreign-lineage and a garbage-trailer population must not silently lose reclaim authority.
+Normal word scopes never start with a digit, and the refusal direction is conservative: it only
+renames an already-unowned fall-through, and a commit carrying this card's own trailer is owned
+before the subject is ever read. Composed from core's one id dictionary; no second
+`[A-Z][A-Z0-9]*-\d+` literal exists here.
+*/
+function looksLikeMalformedIdAttempt(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !/\s/.test(trimmed) && /^\d/.test(trimmed);
 }
 
 /**
@@ -90,6 +169,23 @@ function firstTrailerValue(body: string, trailer: "Fusion-Task-Id" | "Fusion-Tas
  * the real work. The FN-7143/FN-7187 incident added the inverse guard: explicit
  * foreign Fusion trailers are rejection evidence even when a stale branch tip,
  * patch-id, or tree-equality fallback otherwise appears to match.
+ *
+ * FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+ * A structural marker must name THIS card's own full id. The proof now answers all three
+ * marker states instead of shrugging at one of them: the marker names this card (owned), it
+ * names another canonical id (`foreign-task` for the trailer, `foreign-subject` for the
+ * subject scope - the shape that used to fall through as a bare `{ owned: false }`), or its
+ * value is not an id at all (`unknown-task-id`). AC3 owner analysis: this card adds no refusal
+ * and no audit row at any commit WRITE site, so the "a refusal class must have an owner" rule
+ * is satisfied by absence; the widened verdicts only change the two detector seams that read
+ * `rejectionReason !== undefined` (`commitOwnershipRejectsDelivery`,
+ * `commitHasForeignTaskOwnership`), and there the owning lane is the ordinary merge lane, which
+ * runs instead of the card being declared already-landed - the conservative direction. No card
+ * gains a park, a blocked state, or a new unclosable condition, so no new matcher literal is
+ * required. Precedence, stated and enforced below: a line-anchored trailer naming this card
+ * wins (owned) even when the subject names another id - that is exactly the shape
+ * pr-conflict-resolver.ts produces today - and a trailer naming a foreign id still refuses
+ * `foreign-task` first, exactly as before.
  */
 export function getCommitTaskOwnership(
   taskId: string,
@@ -98,10 +194,32 @@ export function getCommitTaskOwnership(
   body: string,
   evidence?: CommitOwnershipProofContext & { committerEpochMs?: number | null },
 ): CommitTaskOwnership {
-  const ownerTaskId = firstTrailerValue(body, "Fusion-Task-Id");
+  let ownerTaskId: string | undefined;
+  for (const name of resolveAttributionTrailerNames(evidence)) {
+    const value = firstTrailerValue(body, name);
+    if (value) {
+      ownerTaskId = value;
+      break;
+    }
+  }
   const ownerLineageId = firstTrailerValue(body, "Fusion-Task-Lineage");
   if (ownerTaskId && ownerTaskId !== taskId) {
-    return { owned: false, ownerTaskId, ownerLineageId, rejectionReason: "foreign-task" };
+    /*
+    FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+    A PRESENT marker whose value is an ATTEMPTED id with the namespace letters missing (a bare
+    number: `Fusion-Task-Id: 1255`, the shape the stale docs template invited) names no card, so
+    it is its own state, not `foreign-task`: calling it a foreign card would invent an owner that
+    does not exist. Other non-canonical values (a word with no digits, e.g. `FN-OTHER`) keep the
+    pre-existing `foreign-task` verdict byte-for-byte, because the RUFU-396 reclaim classifier
+    (self-healing-git-evidence.ts) admits ONLY foreign-task/foreign-lineage and a garbage-trailer
+    tip must stay reclaimable exactly as it was before this card existed. An id-shaped foreign
+    value also keeps `foreign-task`, which is also what a historical `FN-` id gets: the rule is
+    "does the marker name this card's own id", never "does the marker carry a live prefix".
+    */
+    if (!isTaskIdToken(ownerTaskId) && looksLikeMalformedIdAttempt(ownerTaskId)) {
+      return { owned: false, ownerTaskId, ownerLineageId, rejectionReason: "unknown-task-id", markerSite: "trailer" };
+    }
+    return { owned: false, ownerTaskId, ownerLineageId, rejectionReason: "foreign-task", markerSite: "trailer" };
   }
   if (lineageId && ownerLineageId && ownerLineageId !== lineageId) {
     return { owned: false, ownerTaskId, ownerLineageId, rejectionReason: "foreign-lineage" };
@@ -139,6 +257,29 @@ export function getCommitTaskOwnership(
   );
   if (subjectAnchor.test(subject)) {
     return { owned: true, proof: "subject-anchor", ownerTaskId, ownerLineageId };
+  }
+  /*
+  FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+  The fall-through the operator named: a subject whose conventional-commit scope (or head)
+  names a DIFFERENT canonical task id used to return a bare `{ owned: false }` with no reason,
+  indistinguishable from a commit that names nobody. It is now `foreign-subject` with the
+  named id on `ownerTaskId` and `markerSite: "subject"`; a marker value that is not an id at
+  all is `unknown-task-id`. Both run only here - after every positive proof and after the
+  project/clock refusals - so no previously owned or previously refused shape changes.
+  */
+  const markerText = subjectMarkerText(subject);
+  if (markerText !== null) {
+    // The first canonical id in the marker text that is not this card's is the foreign claim.
+    // Case-insensitive comparison, because the grammar itself is.
+    const claimedTokens = [...markerText.matchAll(createTaskIdProseRegExp(true))].map((match) => match[1]);
+    for (const token of claimedTokens) {
+      if (token.toUpperCase() !== taskId.toUpperCase()) {
+        return { owned: false, ownerTaskId: token, ownerLineageId, rejectionReason: "foreign-subject", markerSite: "subject" };
+      }
+    }
+    if (claimedTokens.length === 0 && looksLikeMalformedIdAttempt(markerText)) {
+      return { owned: false, ownerTaskId, ownerLineageId, rejectionReason: "unknown-task-id", markerSite: "subject" };
+    }
   }
   return { owned: false, ownerTaskId, ownerLineageId };
 }

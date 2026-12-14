@@ -239,6 +239,90 @@ describeIfGit("findAlreadyMergedTaskCommit ownership anchoring (real git)", () =
     expect(result).toBeNull();
   });
 
+  /*
+  FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+  Real-git reachability of the named marker states. The patch-id seam decides through
+  commitHasForeignTaskOwnership -> commitOwnershipRejectsDelivery, so a base commit whose ONLY
+  marker is a conventional-commit scope naming ANOTHER card is no longer creditable as this
+  card's landing: before this change the foreign SUBJECT fell through with no rejection reason
+  and the detector handed back the base commit as a delivery. The no-marker control must stay
+  credited (absence is skipped, never refused), and the branch-tip guard must refuse a tip whose
+  subject names another card while its own trailer is absent.
+  */
+  it("rejects a patch-id match when the landed candidate carries a foreign SUBJECT marker", async () => {
+    const repo = setupRepo();
+    git(repo, "git checkout -b fusion/fn-7777");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "foreign-subject-patch.txt"), "same-content\n", "utf-8");
+    git(repo, "git add src/foreign-subject-patch.txt && git commit -m 'work without owner'");
+    const branchBase = git(repo, "git merge-base main fusion/fn-7777");
+    git(repo, "git checkout main");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "foreign-subject-patch.txt"), "same-content\n", "utf-8");
+    git(repo, "git add src/foreign-subject-patch.txt && git commit -m 'feat(FN-9999): foreign subject landed'");
+
+    const result = await findAlreadyMergedTaskCommit({
+      taskId: "FN-7777",
+      repoDir: repo,
+      baseBranch: "main",
+      taskBranch: "fusion/fn-7777",
+      baseCommitSha: branchBase,
+    });
+
+    expect(result).toBeNull();
+  });
+
+  it("still credits a patch-id match whose landed candidate carries NO marker at all (control)", async () => {
+    const repo = setupRepo();
+    git(repo, "git checkout -b fusion/fn-amd-self-control");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "control-patch.txt"), "same-content\n", "utf-8");
+    git(repo, "git add src/control-patch.txt && git commit -m 'work without owner'");
+    const branchBase = git(repo, "git merge-base main fusion/fn-amd-self-control");
+    git(repo, "git checkout main");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "control-patch.txt"), "same-content\n", "utf-8");
+    git(repo, "git add src/control-patch.txt && git commit -m 'feat: plain landed, no marker'");
+    const baseHead = git(repo, "git rev-parse HEAD");
+
+    const result = await findAlreadyMergedTaskCommit({
+      taskId: "FN-AMD-SELF-CONTROL",
+      repoDir: repo,
+      baseBranch: "main",
+      taskBranch: "fusion/fn-amd-self-control",
+      baseCommitSha: branchBase,
+    });
+
+    // Absence is skipped: the control keeps the pre-existing credit, exactly as before RUFU-1329.
+    expect(result).not.toBeNull();
+    expect(result!.sha).toBe(baseHead);
+    expect(result!.strategy).toBe("patch-id");
+  });
+
+  it("refuses the branch-tip guard on a tip whose subject names another card", async () => {
+    const repo = setupRepo();
+    git(repo, "git checkout -b fusion/fn-8888");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "tipguard.txt"), "same-content\n", "utf-8");
+    // The tip's only marker is a conventional-commit scope naming ANOTHER card; its own trailer is absent.
+    git(repo, "git add src/tipguard.txt && git commit -m 'feat(FN-9999): tip names another card'");
+    git(repo, "git checkout main");
+    mkdirSync(path.join(repo, "src"), { recursive: true });
+    writeFileSync(path.join(repo, "src", "tipguard.txt"), "same-content\n", "utf-8");
+    git(repo, "git add src/tipguard.txt && git commit -m 'feat: equivalent landed plain'");
+
+    const result = await findAlreadyMergedTaskCommit({
+      taskId: "FN-8888",
+      repoDir: repo,
+      baseBranch: "main",
+      taskBranch: "fusion/fn-8888",
+    });
+
+    // Before RUFU-1329 the tip guard passed (the foreign subject carried no rejection reason) and
+    // the patch-id path credited the equivalent base commit; the named state now refuses at the tip.
+    expect(result).toBeNull();
+  });
+
   it("rejects branch-fallback attribution when task metadata points at another task branch", async () => {
     const repo = setupRepo();
     git(repo, "git checkout -b fusion/fn-amd-other-tip");

@@ -279,7 +279,12 @@ export async function resolvePrConflicts(input: ResolvePrConflictsInput): Promis
         await store.logEntry(taskId, "AI PR conflict resolution completed", `${conflictedFiles.length} conflicted file(s) resolved`);
         const committed = await stageAndCommitIfNeeded(cwd, [
           "-m",
-          `fix(FN-5949): resolve PR conflicts for ${taskId}`,
+          // FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+          // The subject used to hardcode a foreign card's id (`fix(FN-5949): ...`) into commits
+          // made for whatever card is running, minting a structural marker that names a card it
+          // does not belong to. The scope now carries the running card's OWN full id, agreeing
+          // with the authoritative line-anchored trailer written right below it.
+          `fix(${taskId}): resolve PR conflicts`,
           "-m",
           `Fusion-Task-Id: ${taskId}`,
           // FNXC:CommitOwnership 2026-11-19-15:48: a resolution merge is an AI write into a
@@ -313,7 +318,9 @@ export async function resolvePrConflicts(input: ResolvePrConflictsInput): Promis
 
     const committed = await stageAndCommitIfNeeded(cwd, [
       "-m",
-      `fix(FN-5949): merge ${baseRef} into ${taskId}`,
+      // FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329): own full id in the scope, never a
+      // foreign card's - see the resolved-conflicts site above.
+      `fix(${taskId}): merge ${baseRef} into ${taskId}`,
       "-m",
       `Fusion-Task-Id: ${taskId}`,
       // FNXC:CommitOwnership 2026-11-19-15:48: see the resolved-conflicts site above.

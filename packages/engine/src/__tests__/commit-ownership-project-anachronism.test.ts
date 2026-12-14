@@ -190,3 +190,137 @@ describe("getCommitTaskOwnership refuses foreign project and anachronism", () =>
     expect(getCommitTaskOwnership("RUFU-391", undefined, "s", "Fusion-Task-Id: RUFU-388").rejectionReason).toBe("foreign-task");
   });
 });
+
+/*
+FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+The swapped-id family. A structural marker must name THIS card's own full id, and the proof has to
+name all three marker states instead of shrugging at one: the marker is mine (owned), it names
+another canonical id (foreign-subject for the subject scope - the shape that used to fall through
+as a bare `{ owned: false }` with no reason - and foreign-task for the trailer, unchanged), or its
+value is not an id at all (unknown-task-id). Both directions are asserted: the correct pair is
+owned, the swapped pair is refused with a NAMED state, and the absence control stays unrefused.
+Historical `FN-` ids follow the same rule in BOTH directions - an `FN-` id naming this card is
+owned, a foreign `FN-` id is the same refusal class as a foreign live id, because the question is
+"does the marker name this card's own id", never "does it carry a live prefix".
+*/
+describe("getCommitTaskOwnership names the marker states (RUFU-1329 swapped-id family)", () => {
+  const CARD = "RUFU-1255";
+  const FOREIGN = "RUFU-9999";
+
+  it("owns the correct pair: own subject AND own trailer", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, `feat(${CARD}): complete Step 2`, `Fusion-Task-Id: ${CARD}`);
+    expect(verdict.owned).toBe(true);
+    expect(verdict.proof).toBe("task-trailer");
+    expect(verdict.rejectionReason).toBeUndefined();
+  });
+
+  it("owns the correct pair on the subject alone, unchanged", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, `feat(${CARD}): subject-only work`, "body prose");
+    expect(verdict.owned).toBe(true);
+    expect(verdict.proof).toBe("subject-anchor");
+  });
+
+  it("refuses a foreign id in the SUBJECT with the named subject state", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, `feat(${FOREIGN}): add the admission`, "body prose");
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBe("foreign-subject");
+    expect(verdict.markerSite).toBe("subject");
+    expect(verdict.ownerTaskId).toBe(FOREIGN);
+  });
+
+  it("refuses a foreign id in the subject HEAD the same way", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, `${FOREIGN}: merge main into the branch`, "");
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBe("foreign-subject");
+    expect(verdict.markerSite).toBe("subject");
+    expect(verdict.ownerTaskId).toBe(FOREIGN);
+  });
+
+  it("keeps refusing a foreign id in the TRAILER as foreign-task, now naming the site", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, "feat: subject without marker", `Fusion-Task-Id: ${FOREIGN}`);
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBe("foreign-task");
+    expect(verdict.markerSite).toBe("trailer");
+    expect(verdict.ownerTaskId).toBe(FOREIGN);
+  });
+
+  it("refuses a trailer marker whose value is not an id at all", () => {
+    // The bare-number shape the stale docs template invited: the marker is present but names no card.
+    const verdict = getCommitTaskOwnership(CARD, undefined, "feat: subject without marker", "Fusion-Task-Id: 1255");
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBe("unknown-task-id");
+    expect(verdict.markerSite).toBe("trailer");
+    expect(verdict.ownerTaskId).toBe("1255");
+  });
+
+  it("keeps non-canonical non-digit trailer garbage on the pre-existing foreign-task verdict", () => {
+    // RUFU-396 reclaim admits ONLY foreign-task/foreign-lineage: a garbage-trailer population
+    // (a value that is not an id and does not even look like an attempted one) must not silently
+    // lose reclaim authority to the new observation label. Measured on the existing
+    // self-healing-already-merged fixture `Fusion-Task-Id: FN-OTHER`.
+    const verdict = getCommitTaskOwnership(CARD, undefined, "feat: subject without marker", "Fusion-Task-Id: FN-OTHER");
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBe("foreign-task");
+    expect(verdict.markerSite).toBe("trailer");
+    expect(verdict.ownerTaskId).toBe("FN-OTHER");
+  });
+
+  it("refuses a subject scope whose value is not an id at all", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, "feat(123abc): attempted id without prefix", "");
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBe("unknown-task-id");
+    expect(verdict.markerSite).toBe("subject");
+  });
+
+  it("owns the precedence shape: own trailer wins over a foreign subject", () => {
+    // Exactly the shape pr-conflict-resolver.ts produced before RUFU-1329: a foreign subject with
+    // the correct trailer must stay owned, never newly refused.
+    const verdict = getCommitTaskOwnership(CARD, undefined, `fix(RUFU-5949): merge main into ${CARD}`, `Fusion-Task-Id: ${CARD}`);
+    expect(verdict.owned).toBe(true);
+    expect(verdict.proof).toBe("task-trailer");
+  });
+
+  it("owns a historical FN- id when it IS this card's own id", () => {
+    const verdict = getCommitTaskOwnership("FN-1255", undefined, "feat(FN-1255): legacy card work", "Fusion-Task-Id: FN-1255");
+    expect(verdict.owned).toBe(true);
+  });
+
+  it("refuses a historical FN- id naming ANOTHER card the same class as a foreign live id", () => {
+    const trailer = getCommitTaskOwnership(CARD, undefined, "feat: work", "Fusion-Task-Id: FN-1255");
+    expect(trailer.owned).toBe(false);
+    expect(trailer.rejectionReason).toBe("foreign-task");
+    const subject = getCommitTaskOwnership(CARD, undefined, "feat(FN-1255): legacy card work", "");
+    expect(subject.owned).toBe(false);
+    expect(subject.rejectionReason).toBe("foreign-subject");
+  });
+
+  it("skips the absent marker: no marker is never a refusal", () => {
+    const verdict = getCommitTaskOwnership(CARD, undefined, "feat: a generic subject", "body mentions RUFU-9999 in prose only");
+    expect(verdict.owned).toBe(false);
+    expect(verdict.rejectionReason).toBeUndefined();
+    expect(verdict.markerSite).toBeUndefined();
+  });
+
+  it("reads the attribution trailer from the configured names, not one hardcoded key", () => {
+    const configured = { attributionTrailerNames: ["Project-Task"] };
+    // The configured key is the marker: owned.
+    expect(getCommitTaskOwnership(CARD, undefined, "feat: work", "Project-Task: RUFU-1255", configured).owned).toBe(true);
+    // The default key is NOT a marker on a project that renamed it: unowned, and - absence is
+    // skipped - never a refusal.
+    const renamed = getCommitTaskOwnership(CARD, undefined, "feat: work", "Fusion-Task-Id: RUFU-1255", configured);
+    expect(renamed.owned).toBe(false);
+    expect(renamed.rejectionReason).toBeUndefined();
+    // A foreign id under the configured key still refuses with the existing vocabulary.
+    const foreignRenamed = getCommitTaskOwnership(CARD, undefined, "feat: work", "Project-Task: RUFU-9999", configured);
+    expect(foreignRenamed.rejectionReason).toBe("foreign-task");
+    expect(foreignRenamed.markerSite).toBe("trailer");
+  });
+
+  it("keeps the RUFU-396 reclaim vocabulary closed: a foreign-subject commit never answers foreign-task", () => {
+    // self-healing-git-evidence.ts's reclaim gate admits ONLY foreign-task/foreign-lineage; the new
+    // observation labels must stay out of it, or an observation would silently become reclaim authority.
+    const verdict = getCommitTaskOwnership(CARD, undefined, `feat(${FOREIGN}): work`, "");
+    expect(verdict.rejectionReason).not.toBe("foreign-task");
+    expect(verdict.rejectionReason).not.toBe("foreign-lineage");
+  });
+});

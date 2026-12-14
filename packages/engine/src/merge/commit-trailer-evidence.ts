@@ -59,7 +59,27 @@ export interface CommitOwnershipProofContext {
   projectNamespace?: string | null;
   /** The owning card's `createdAt` in epoch ms, `null`/omitted when unknown. */
   taskCreatedAtMs?: number | null;
+  /*
+  FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+  The attribution trailer keys the ownership proof reads, sourced from
+  `settings.taskAttributionTrailerNames` (default `["Fusion-Task-Id"]`). Absent or blank-only:
+  the proof falls back to the product default below, mirroring the RUFU-594 main-checkout
+  guard's fallback rule so a project that renamed the key is not blind. Names are user
+  configured strings: consumers must escape them when composing any regex, never interpolate
+  raw. This list feeds the MARKER read only; the `Fusion-Task-Lineage` and
+  `Fusion-Project-Id` keys are evidence gates with their own fixed spellings and never move.
+  */
+  attributionTrailerNames?: readonly string[];
 }
+
+/*
+FNXC:CommitAttribution 2026-12-14-14:53 (RUFU-1329):
+The product-default attribution trailer key. Mirrors the RUFU-594 guard's private
+`FALLBACK_ATTRIBUTION_TRAILER_NAMES` (workspace-main-checkout-guard.ts) byte-for-byte; that
+constant stays private to its own module, so this is the proof side's single spelling of the
+same default rather than a second opinion about what it is.
+*/
+export const DEFAULT_ATTRIBUTION_TRAILER_NAMES: readonly string[] = ["Fusion-Task-Id"];
 
 export interface CommitOwnershipEvidence {
   /** The card the commit claims, already line-anchored or subject-anchored by the caller. */

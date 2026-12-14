@@ -426,10 +426,22 @@ Use `superviseSpawn(...)` from `@fusion/core` for managed child processes; do no
 
 ### Git Conventions
 
-- Commit prefixes: `feat(FN-XXX):`, `fix(FN-XXX):`, `test(FN-XXX):`
+<!--
+FNXC:CommitAttribution 2026-12-14-14:53:
+These templates used to spell the historical `FN-` namespace as their literal exemplars, a namespace
+this board stopped minting in October 2026. An agent that filled the template with its own card
+number produced an `FN-` id for a `RUFU-` card (measured: commit `120ef9df95` on
+`fusion/rufu-1255`), so the commit claimed an id that names no card and no ownership survey could
+hand it back. The template is now prefix-neutral and driven by the project's own
+`settings.taskPrefix`, and it states the invariant the ownership proof checks: a structural marker
+must carry the card's FULL id. Historical `FN-` commits name real past cards, are never an error,
+and are never a rewrite target.
+-->
+
+- Commit prefixes use the project's live task-id namespace (this board mints `RUFU-`; the prefix comes from `settings.taskPrefix`): `feat(RUFU-1329):`, `fix(RUFU-1329):`, `test(RUFU-1329):`. The historical `FN-` prefix names real past cards only — it is NOT usable for new commits, and existing `FN-` commits/branches are history: never an error, never a rewrite target.
 - One commit per step boundary
-- Include task ID prefix
-- Fusion task-worktree commits should carry `Fusion-Task-Id: FN-NNNN` trailers
+- Include the task-ID prefix: the marker must carry the card's **full** id (e.g. `RUFU-1329`), never a bare number (`1329`) and never another namespace's id. The same full id appears in the conventional-commit scope and, when `includeTaskIdInCommit` is on, in a line-anchored trailer named by `settings.taskAttributionTrailerNames` (default `Fusion-Task-Id`): `Fusion-Task-Id: RUFU-1329`.
+- Fusion task-worktree commits should carry `Fusion-Task-Id: <full task id>` trailers
 - **Branch work uses worktrees:** when a change needs a feature branch, create a worktree (`wt switch --create <branch>` or `git worktree add -b …`) and work there — do not switch the primary checkout off `main`. Direct commits on `main` are fine when the change belongs on main. See **Standing Rule: Prefer `main` For Direct Work; Use Worktrees For Branches**.
 
 ### Merging Branches Into Main
