@@ -12531,6 +12531,7 @@ export default interface Resources {
     },
     "health": {
       "anomaly": {
+        "declaredPrefixConflictsWithCorpus": "Declared task prefix is contradicted by this project's own task IDs",
         "duplicateActiveId": "Duplicate active task ID",
         "idInBothStorages": "Task ID present in active and archived storage",
         "sequenceOverlap": "Allocator next sequence overlaps an existing task ID",

@@ -4,6 +4,12 @@ import {
   getSqliteMigrationState,
   detectTaskIdIntegrityAnomaliesAsync,
   DEFAULT_HEALTH_PROBE_BUDGET_MS,
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+  The health probe hands the detector this project's declared prefix, using the same shape rule every other
+  surface uses, so "not declared" and "declared something malformed" cannot be conflated here either.
+  */
+  normalizeTaskPrefix,
   type AsyncDataLayer,
   type HealthProbeMiss,
   type HealthProbeMissReason,
@@ -373,12 +379,34 @@ export async function evaluateDashboardPostgresHealth(
   unbound caller retains the detector's intentional global diagnostic mode.
   */
   const taskIdIntegrityProjectId = context?.projectId?.trim() || layer.projectId?.trim() || undefined;
+
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+  The detector is now told what prefix this project DECLARES, which is what lets it separate the two prefix
+  faults instead of reporting both as `task_row_outside_known_prefix`. The read is the existing merged
+  settings read, not a new API, and it deliberately includes an INHERITED global/default value: `saneca`
+  never chose `RUFU` per-project, it inherited it when its folder was reattached, and a read that only saw
+  project-scoped settings would call that project undeclared and report nothing. A blank or unset prefix is
+  passed as `undefined`, which means "not declared" and reports nothing -- the detector may not invent a
+  declaration to contradict. A settings read that fails degrades to undeclared rather than dropping the
+  whole integrity stage: the four pre-existing checks are still worth measuring.
+  */
+  let declaredTaskPrefix: string | undefined;
+  try {
+    declaredTaskPrefix = normalizeTaskPrefix((await store.getSettings()).taskPrefix);
+  } catch {
+    declaredTaskPrefix = undefined;
+  }
+
   let taskIdIntegrity: DashboardTaskIdIntegrityHealth;
   const integrityStageBudgetMs = remaining();
   const integrityStageStartedAt = Date.now();
   try {
     taskIdIntegrity = await withDeadline(
-      () => detectTaskIdIntegrityAnomaliesAsync(layer.healthDb, { projectId: taskIdIntegrityProjectId }),
+      () => detectTaskIdIntegrityAnomaliesAsync(layer.healthDb, {
+        projectId: taskIdIntegrityProjectId,
+        declaredTaskPrefix,
+      }),
       integrityStageBudgetMs,
       TASK_ID_INTEGRITY_STAGE,
       timeoutMs,

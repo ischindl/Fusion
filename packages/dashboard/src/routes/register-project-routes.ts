@@ -15,6 +15,17 @@ import {
   isTerminalColumnRole,
   resolveEffectiveConcurrency,
   emitBoundedRunAudit,
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-11:58 (RUFU-582):
+  Registration asks the same question the id-integrity metric asks, so it imports the one corpus rule
+  rather than counting ids a second way. `readTaskIdPrefixCorpus` is the metric's own read.
+  */
+  normalizeTaskPrefix,
+  evaluateTaskPrefixCorpusCoherence,
+  formatTaskIdPrefixCorpus,
+  suggestTaskPrefix,
+  readTaskIdPrefixCorpus,
+  type TaskIdPrefixCorpus,
   // FNXC:IsolationHonesty 2026-12-02-19:44 (RUFU-595): core-owned so every accepting surface quotes one sentence.
   buildIsolationRefusalMessage,
   needsHonorBoundIsolationRuntime,
@@ -900,12 +911,23 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
       /*
       FNXC:Onboarding 2026-06-24-18:00:
       For new registrations (not reattachments), configure workspace mode (if specified or
-      auto-detected), set a task prefix, and default workflow via the per-project TaskStore
-      config.json so the project is immediately usable without manual settings configuration.
+      auto-detected) and set the default workflow via the per-project TaskStore config.json so the
+      project is immediately usable without manual settings configuration.
+
+      FNXC:TaskPrefixCorpusCoherence 2026-12-06-11:58 (RUFU-582):
+      The task-prefix decision deliberately NO LONGER LIVES IN THIS BLOCK. It used to sit in here, inside
+      a `catch {}` that swallowed everything, which meant a contradiction between the chosen prefix and the
+      project's own stored ids could never surface -- and because the whole block ran only for
+      `outcome === "registered"`, the `existing` and `reattached` outcomes wrote nothing at all and silently
+      kept the global/default prefix. That inherited default is the `saneca` cause shape: 570+ `SANE-*`
+      cards under a declared `RUFU`. The prefix decision now runs for every outcome below, outside any
+      swallowing catch, because a refusal is required to reach the operator. Workspace mode and the default
+      workflow stay here and stay non-fatal: registration already succeeded, and neither is the operator's
+      id namespace.
       */
       if (activeProjectWithOutcome.outcome === "registered") {
         try {
-          const { suggestTaskPrefix, detectWorkspaceRepos, saveWorkspaceConfig, isWorkspaceRootGitRepository, WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL } = await import("@fusion/core");
+          const { detectWorkspaceRepos, saveWorkspaceConfig, isWorkspaceRootGitRepository, WORKSPACE_ROOT_GIT_REPOSITORY_REFUSAL } = await import("@fusion/core");
           /*
           FNXC:PostgresCutover 2026-07-05-12:00:
           Use the shared backend-booted project store (getOrCreateProjectStore)
@@ -951,15 +973,119 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
             }
           }
 
-          const rawPrefix = typeof taskPrefix === "string" ? taskPrefix.trim().toUpperCase() : "";
-          const validPrefix = /^[A-Z]{1,5}$/.test(rawPrefix) ? rawPrefix : "";
-          const prefix = validPrefix || suggestTaskPrefix(normalizedName);
-          await store.updateSettings({
-            taskPrefix: prefix,
-            defaultWorkflowId: "builtin:coding",
-          });
+          await store.updateSettings({ defaultWorkflowId: "builtin:coding" });
         } catch {
           // Non-fatal: project registration succeeded; settings can be configured later
+        }
+      }
+
+      /*
+      FNXC:TaskPrefixCorpusCoherence 2026-12-06-11:58 (RUFU-582):
+      The project's declared task-id prefix is now decided here, for EVERY outcome and outside any
+      swallowing catch, because the prefix is the only thing separating this project's id namespace from
+      every other project's and a refusal must reach the operator.
+
+      Measured origin: `saneca` was attached declaring `RUFU` over 570+ `SANE-*` cards. The old code only
+      validated the prefix's SHAPE, and only wrote one for `outcome === "registered"`, so `existing` /
+      `reattached` kept an inherited global default that contradicted every card on the board. The
+      consequence was not cosmetic: the id-integrity metric counted that project's six fresh cards as
+      foreign prefixes while `RUFU-576`..`RUFU-581` existed simultaneously in the fusion project, so a
+      genuine cross-project collision was indistinguishable from a settings typo.
+
+      Three dispositions, and the boundaries between them are the whole point:
+       - an EXPLICITLY requested prefix that the corpus contradicts is a 400 and no write, because the
+         operator asked for a namespace their own history disproves;
+       - a prefix nobody chose (name suggestion or inherited default) that the corpus contradicts is
+         REPLACED by the corpus prefix, but only when the corpus is unanimous;
+       - a MIXED corpus is never guessed at: nothing is written and the metric reports the conflict, since
+         inventing a policy the data does not support is worse than an honest unresolved state.
+      A corpus that cannot be read FAILS OPEN to today's behavior -- an unreadable database is not evidence
+      of a contradiction. A PROVEN contradiction never fails open.
+      */
+      {
+        const explicitPrefix = normalizeTaskPrefix(taskPrefix);
+        const store = await getOrCreateProjectStore(activeProjectWithOutcome.activeProject.id);
+
+        // Read what this project's own stored cards actually use, from the same partition the integrity
+        // metric reads. Failure is logged and carried as `undefined` so the fail-open arm below can tell
+        // "no cards" apart from "could not ask".
+        let corpus: TaskIdPrefixCorpus | undefined;
+        try {
+          const layer = store.getAsyncLayer();
+          if (layer) {
+            corpus = await readTaskIdPrefixCorpus(layer.db, { projectId: layer.projectId ?? activeProjectWithOutcome.activeProject.id });
+          } else {
+            runtimeLogger.child("projects").warn(
+              `Task-prefix corpus unavailable for ${activeProjectWithOutcome.activeProject.id}: no PostgreSQL async layer; keeping the existing prefix behavior.`,
+            );
+          }
+        } catch (error) {
+          runtimeLogger.child("projects").warn(
+            `Task-prefix corpus read failed for ${activeProjectWithOutcome.activeProject.id}, failing open: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+
+        // The candidate nobody explicitly chose: the caller's answer if there was one, else the
+        // name-derived suggestion the old code would have persisted.
+        const chosenPrefix = explicitPrefix ?? suggestTaskPrefix(normalizedName);
+        const verdict = corpus
+          ? evaluateTaskPrefixCorpusCoherence(chosenPrefix, corpus)
+          : { contradicted: false, corpusPrefixes: [], unanimousCorpusPrefix: undefined };
+
+        if (verdict.contradicted && explicitPrefix) {
+          // Refuse, and write nothing: persisting the contradicted value is the defect this branch removes.
+          // The sentence names the corpus prefixes WITH COUNTS and the repair, because the operator's own
+          // report could only ask "which of these did I break" when one signal covered both faults.
+          const corpusDescription = formatTaskIdPrefixCorpus(verdict.corpusPrefixes);
+          const refusalMessage =
+            `Task prefix ${explicitPrefix} contradicts this project's own stored cards, which use ${corpusDescription} `
+            + `and include no ${explicitPrefix} ids. Re-register with one of those prefixes, or leave the field `
+            + `empty to adopt it automatically.`;
+          throw badRequest(refusalMessage, {
+            error: "task_prefix_conflicts_with_project_corpus",
+            message: refusalMessage,
+            declaredPrefix: explicitPrefix,
+            corpusPrefixes: verdict.corpusPrefixes,
+            totalCards: corpus?.totalCards ?? 0,
+          });
+        }
+
+        /*
+        What may be persisted, decided per outcome -- because "no contradiction" is not the same as
+        "this prefix should now be written".
+
+        Writing the NAME-DERIVED suggestion for every outcome would be a new defect, not a fix: an existing
+        project named `fusion` whose declared `RUFU` prefix its own corpus agrees with is perfectly healthy,
+        and re-registering that folder would have overwritten it with `FUSI`. The old code wrote a prefix
+        only for `registered`, and every arm below keeps that boundary. Nothing here writes a prefix that
+        the corpus did not ask for, except the pre-existing new-project default.
+        */
+        const isFreshRegistration = activeProjectWithOutcome.outcome === "registered";
+        let prefixToPersist: string | undefined;
+        if (verdict.contradicted) {
+          // Adopt only a unanimous corpus; a mixed one is left for the metric to report, never guessed at.
+          prefixToPersist = verdict.unanimousCorpusPrefix;
+        } else if (explicitPrefix) {
+          // An operator who named a prefix the corpus agrees with gets it written, on every outcome.
+          prefixToPersist = explicitPrefix;
+        } else if (isFreshRegistration) {
+          // Today's default for a project that has no prefix of its own yet, unchanged.
+          prefixToPersist = chosenPrefix;
+        }
+
+        if (prefixToPersist) {
+          await store.updateSettings({ taskPrefix: prefixToPersist });
+          if (verdict.contradicted && prefixToPersist === verdict.unanimousCorpusPrefix) {
+            runtimeLogger.child("projects").warn(
+              `Task prefix for ${activeProjectWithOutcome.activeProject.id} adopted from its own card corpus: ${chosenPrefix} `
+              + `contradicted ${formatTaskIdPrefixCorpus(verdict.corpusPrefixes)}, persisting ${prefixToPersist}.`,
+            );
+          }
+        } else if (verdict.contradicted) {
+          runtimeLogger.child("projects").warn(
+            `Task prefix ${chosenPrefix} for ${activeProjectWithOutcome.activeProject.id} is contradicted by a mixed card `
+            + `corpus (${formatTaskIdPrefixCorpus(verdict.corpusPrefixes)}); persisting nothing so the integrity metric reports it.`,
+          );
         }
       }
 

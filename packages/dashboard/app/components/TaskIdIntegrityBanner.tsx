@@ -38,6 +38,20 @@ function getAnomalyLabel(kind: TaskIdIntegrityReport["anomalies"][number]["kind"
       return t("health.anomaly.sequenceOverlap", "Allocator next sequence overlaps an existing task ID");
     case "task_row_outside_known_prefix":
       return t("health.anomaly.unknownPrefix", "Task row uses a prefix outside allocator state");
+    /*
+    FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+    The settings class, labeled so it cannot be read as the class above. A project whose declared prefix
+    contradicts its own stored cards used to report through `unknownPrefix` -- "a prefix outside allocator
+    state" -- which sent an operator with a mistyped project setting to investigate foreign writes. Measured
+    origin: saneca declared `RUFU` over 570+ `SANE-*` cards and its six fresh cards were reported as foreign
+    at the same moment `RUFU-576`..`RUFU-581` existed in another project, so the two readings were
+    indistinguishable. The label names the subject (the project's declaration) so the two never collapse again.
+    */
+    case "declared_prefix_conflicts_with_corpus":
+      return t(
+        "health.anomaly.declaredPrefixConflictsWithCorpus",
+        "Declared task prefix is contradicted by this project's own task IDs",
+      );
     default:
       /*
       FNXC:TaskIdClaimScope 2026-11-09-08:57 (RUFU-904):

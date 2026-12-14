@@ -3949,7 +3949,16 @@ export {
   clearSyncPassphrase,
   hasSyncPassphraseConfigured,
 } from "./secrets/secrets-sync-passphrase.js";
-export { suggestTaskPrefix } from "./tasks/task-prefix.js";
+export {
+  suggestTaskPrefix,
+  normalizeTaskPrefix,
+  buildTaskIdPrefixCorpus,
+  evaluateTaskPrefixCorpusCoherence,
+  formatTaskIdPrefixCorpus,
+  EMPTY_TASK_ID_PREFIX_CORPUS,
+  type TaskIdPrefixCorpus,
+  type TaskPrefixCorpusVerdict,
+} from "./tasks/task-prefix.js";
 export { TASK_ID_TOKEN_SOURCE, TASK_ID_TOKEN_PROSE_SOURCE, createTaskIdProseRegExp, isTaskIdToken, taskIdPrefixOf } from "./tasks/task-id-token.js";
 /*
 FNXC:WorkspaceWorktree 2026-08-20-02:45:

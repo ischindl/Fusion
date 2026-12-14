@@ -34,7 +34,8 @@ import {
   vacuumAnalyze,
   EXPECTED_PROJECT_COLUMNS,
 } from "../../postgres/postgres-health.js";
-import { detectTaskIdIntegrityAnomaliesAsync } from "../../postgres/async-task-id-integrity.js";
+import { detectTaskIdIntegrityAnomaliesAsync, readTaskIdPrefixCorpus } from "../../postgres/async-task-id-integrity.js";
+import type { DrizzleDb } from "../../postgres/data-layer.js";
 import { PROJECT_SCHEMA } from "../../postgres/schema/_shared.js";
 
 /*
@@ -305,6 +306,211 @@ pgDescribe("Task-ID integrity detector (U8) — VAL-HEALTH-003", () => {
         prefix: "ZZ",
       }),
     );
+  });
+});
+
+/*
+FNXC:TaskPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+The two prefix classes measured against a real PostgreSQL partition, in the shape the operator reported.
+`saneca` carried `taskPrefix: RUFU` while all 570+ of its cards were `SANE-*`, and its six fresh cards
+`SANE-576`..`SANE-581` were counted as foreign prefixes while `RUFU-576`..`RUFU-581` existed in the fusion
+project the same day. These cases are the symptom contract: the wrong declared prefix must be its own
+kind, the cards must STOP being classified as foreign, the collision class must stay catchable (reverse
+control), and correcting the declaration must clear the anomaly rather than suppress it.
+*/
+const SANECA = "proj_saneca_coherence";
+
+async function insertSaneCorpus(db: DrizzleDb, count = 6): Promise<void> {
+  const now = new Date().toISOString();
+  const values = Array.from({ length: count }, (_, i) => `('${SANECA}', 'SANE-${i + 1}', 'test', 'todo', '${now}', '${now}')`).join(", ");
+  await db.execute(sql.raw(
+    `INSERT INTO ${PROJECT_SCHEMA}.tasks (project_id, id, description, "column", created_at, updated_at) VALUES ${values}`,
+  ));
+  // The allocator legitimately knows SANE: the cards really were minted here. That is what makes the old
+  // "foreign prefix" reading a false accusation rather than a missed fault.
+  await db.execute(sql.raw(
+    `INSERT INTO ${PROJECT_SCHEMA}.distributed_task_id_state (project_id, prefix, next_sequence, committed_cluster_task_count, last_committed_task_id, updated_at) VALUES ('${SANECA}', 'SANE', ${count + 1}, 0, NULL, '${now}')`,
+  ));
+}
+
+pgDescribe("Task-ID prefix coherence (RUFU-582) — declared prefix vs its own corpus", () => {
+  let ctx: TestCtx | null = null;
+
+  afterEach(async () => {
+    await teardownCtx(ctx);
+    ctx = null;
+  });
+
+  it("reports a contradicted declared prefix as its own kind and stops calling the project's own cards foreign", async () => {
+    ctx = await setupCtx();
+    await insertSaneCorpus(ctx.layer.db);
+
+    const report = await detectTaskIdIntegrityAnomaliesAsync(ctx.layer.db, {
+      projectId: SANECA,
+      declaredTaskPrefix: "RUFU",
+    });
+
+    expect(report.status).toBe("anomaly");
+    const conflict = report.anomalies.find((a) => a.kind === "declared_prefix_conflicts_with_corpus");
+    expect(conflict).toBeDefined();
+    expect(conflict).toMatchObject({ prefix: "RUFU" });
+    // The exact conflation the report complained about: six legitimate SANE cards, zero foreign ones.
+    expect(report.anomalies.filter((a) => a.kind === "task_row_outside_known_prefix")).toEqual([]);
+    expect(conflict?.details).toContain("SANE (6 cards)");
+    expect(conflict?.details).toContain("task_row_outside_known_prefix");
+    expect(conflict?.affectedIds).toEqual(["SANE-1", "SANE-2", "SANE-3", "SANE-4", "SANE-5", "SANE-6"]);
+  });
+
+  it("clears the anomaly once the declared prefix matches the corpus (resolved, not suppressed)", async () => {
+    ctx = await setupCtx();
+    await insertSaneCorpus(ctx.layer.db);
+
+    const report = await detectTaskIdIntegrityAnomaliesAsync(ctx.layer.db, {
+      projectId: SANECA,
+      declaredTaskPrefix: "SANE",
+    });
+
+    expect(report).toMatchObject({ status: "ok", anomalies: [] });
+  });
+
+  it("reverse control: a genuine allocator-unknown prefix still raises task_row_outside_known_prefix", async () => {
+    ctx = await setupCtx();
+    const db = ctx.layer.db;
+    const now = new Date().toISOString();
+    await insertSaneCorpus(db);
+    // A row this board did NOT mint, alongside a correctly-declared prefix. The collision class the metric
+    // exists to catch must stay catchable even while the declaration is right.
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.tasks (project_id, id, description, "column", created_at, updated_at) VALUES ('${SANECA}', 'FOREIGN-9', 'not minted here', 'todo', '${now}', '${now}')`,
+    ));
+
+    const report = await detectTaskIdIntegrityAnomaliesAsync(db, {
+      projectId: SANECA,
+      declaredTaskPrefix: "SANE",
+    });
+
+    expect(report.anomalies).toContainEqual(
+      expect.objectContaining({ kind: "task_row_outside_known_prefix", prefix: "FOREIGN" }),
+    );
+    // SANE holds cards, so the declaration is not contradicted even though the corpus is now mixed.
+    expect(report.anomalies.some((a) => a.kind === "declared_prefix_conflicts_with_corpus")).toBe(false);
+  });
+
+  it("a mixed corpus contradicts a prefix that holds no cards, reports the conflict, and never adopts one", async () => {
+    ctx = await setupCtx();
+    const db = ctx.layer.db;
+    const now = new Date().toISOString();
+    await insertSaneCorpus(db, 3);
+    // Per-mission `taskPrefix` overrides are the documented way a corpus becomes mixed (docs/missions.md).
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.tasks (project_id, id, description, "column", created_at, updated_at) VALUES ('${SANECA}', 'ERR-1', 'mission override', 'todo', '${now}', '${now}')`,
+    ));
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.distributed_task_id_state (project_id, prefix, next_sequence, committed_cluster_task_count, last_committed_task_id, updated_at) VALUES ('${SANECA}', 'ERR', 2, 0, NULL, '${now}')`,
+    ));
+
+    const report = await detectTaskIdIntegrityAnomaliesAsync(db, {
+      projectId: SANECA,
+      declaredTaskPrefix: "RUFU",
+    });
+
+    const conflict = report.anomalies.find((a) => a.kind === "declared_prefix_conflicts_with_corpus");
+    expect(conflict).toBeDefined();
+    expect(conflict?.details).toContain("ERR (1 card)");
+    expect(conflict?.details).toContain("SANE (3 cards)");
+    // The mission caveat rides in the details, so a mixed corpus is explained rather than ignored.
+    expect(conflict?.details).toContain("per-mission taskPrefix overrides");
+    expect(report.anomalies.filter((a) => a.kind === "task_row_outside_known_prefix")).toEqual([]);
+  });
+
+  it("an empty corpus with any declared prefix stays ok", async () => {
+    ctx = await setupCtx();
+    const report = await detectTaskIdIntegrityAnomaliesAsync(ctx.layer.db, {
+      projectId: "proj_brand_new",
+      declaredTaskPrefix: "RUFU",
+    });
+    expect(report).toMatchObject({ status: "ok", anomalies: [] });
+  });
+
+  it("blank and absent declared prefixes are 'not declared' and change nothing about the four pre-existing checks", async () => {
+    ctx = await setupCtx();
+    const db = ctx.layer.db;
+    const now = new Date().toISOString();
+    // Trip three of the pre-existing checks at once: cross-table collision, sequence drift, and a row
+    // outside allocator state, all inside one partition.
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.tasks (project_id, id, description, "column", created_at, updated_at) VALUES
+       ('${SANECA}', 'SANE-50', 'active', 'todo', '${now}', '${now}'),
+       ('${SANECA}', 'SANE-100', 'drift', 'todo', '${now}', '${now}'),
+       ('${SANECA}', 'FOREIGN-1', 'unknown prefix', 'todo', '${now}', '${now}')`,
+    ));
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.archived_tasks (project_id, id, data, archived_at) VALUES ('${SANECA}', 'SANE-50', '{}', '${now}')`,
+    ));
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.distributed_task_id_state (project_id, prefix, next_sequence, committed_cluster_task_count, last_committed_task_id, updated_at) VALUES ('${SANECA}', 'SANE', 100, 0, NULL, '${now}')`,
+    ));
+
+    const baseline = await detectTaskIdIntegrityAnomaliesAsync(db, { projectId: SANECA });
+    const blank = await detectTaskIdIntegrityAnomaliesAsync(db, { projectId: SANECA, declaredTaskPrefix: "   " });
+    const unchosen = await detectTaskIdIntegrityAnomaliesAsync(db, { projectId: SANECA, declaredTaskPrefix: undefined });
+
+    expect(baseline.status).toBe("anomaly");
+    expect(baseline.anomalies.map((a) => a.kind).sort()).toEqual([
+      "id_in_active_and_archived",
+      "next_sequence_at_or_below_used",
+      "task_row_outside_known_prefix",
+    ]);
+    // Identical anomalies: a settings read that comes back blank must not add or remove a single one.
+    // Only the anomaly set is compared -- `checkedAt` is this call's own wall-clock stamp and legitimately
+    // differs between scans, so asserting the whole report equal would fail for an unrelated reason.
+    expect(blank.anomalies).toEqual(baseline.anomalies);
+    expect(unchosen.anomalies).toEqual(baseline.anomalies);
+    expect(blank.status).toBe(baseline.status);
+    expect(unchosen.status).toBe(baseline.status);
+  });
+
+  it("caps the anomaly payload while stating the true card count in details", async () => {
+    ctx = await setupCtx();
+    await insertSaneCorpus(ctx.layer.db, 30);
+
+    const report = await detectTaskIdIntegrityAnomaliesAsync(ctx.layer.db, {
+      projectId: SANECA,
+      declaredTaskPrefix: "RUFU",
+    });
+    const conflict = report.anomalies.find((a) => a.kind === "declared_prefix_conflicts_with_corpus");
+
+    // A 570-card corpus must not become a 570-id payload, and the bound must not hide the magnitude.
+    expect(conflict?.affectedIds).toHaveLength(25);
+    expect(conflict?.details).toContain("its own 30 stored cards");
+  });
+
+  it("readTaskIdPrefixCorpus counts the partition's own ids, soft-deleted rows included", async () => {
+    ctx = await setupCtx();
+    const db = ctx.layer.db;
+    const now = new Date().toISOString();
+    await insertSaneCorpus(db, 3);
+    // A soft-deleted card still reserves its id (FN-5105), so it must still count toward the corpus.
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.tasks (project_id, id, description, "column", created_at, updated_at, deleted_at) VALUES ('${SANECA}', 'SANE-99', 'soft deleted', 'todo', '${now}', '${now}', '${now}')`,
+    ));
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.archived_tasks (project_id, id, data, archived_at) VALUES ('${SANECA}', 'SANE-77', '{}', '${now}')`,
+    ));
+    // A sibling partition's ids must not leak into this project's corpus.
+    await db.execute(sql.raw(
+      `INSERT INTO ${PROJECT_SCHEMA}.tasks (project_id, id, description, "column", created_at, updated_at) VALUES ('proj_other', 'OTHER-1', 'sibling', 'todo', '${now}', '${now}')`,
+    ));
+
+    const corpus = await readTaskIdPrefixCorpus(db, { projectId: SANECA });
+    expect(corpus).toEqual({
+      totalCards: 5,
+      countsByPrefix: { SANE: 5 },
+      prefixesWithCards: ["SANE"],
+    });
+
+    const unscoped = await readTaskIdPrefixCorpus(db);
+    expect(unscoped.countsByPrefix).toEqual({ SANE: 5, OTHER: 1 });
   });
 });
 

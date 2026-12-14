@@ -120,6 +120,7 @@
   },
   "health": {
     "anomaly": {
+      "declaredPrefixConflictsWithCorpus": "O prefixo de tarefa declarado entra em conflito com os IDs de tarefas deste proprio projeto",
       "duplicateActiveId": "ID de tarefa ativa duplicado",
       "idInBothStorages": "ID de tarefa presente no armazenamento ativo e arquivado",
       "sequenceOverlap": "A próxima sequência do alocador sobrepõe um ID de tarefa existente",

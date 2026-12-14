@@ -21,7 +21,20 @@ export type TaskIdIntegrityAnomalyKind =
   | "duplicate_active_id"
   | "id_in_active_and_archived"
   | "next_sequence_at_or_below_used"
-  | "task_row_outside_known_prefix";
+  | "task_row_outside_known_prefix"
+  /*
+  FNXC:TaskIdPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+  The second prefix class, and the reason `task_row_outside_known_prefix` could not carry both meanings.
+  That kind answers "these ids were not minted against allocator state this board owns"; this kind answers
+  "the project's OWN declared prefix disagrees with its OWN stored ids". Measured origin: saneca declared
+  `RUFU` over 570+ `SANE-*` cards, so its six fresh cards were reported as foreign prefixes with the same
+  signal as a genuine cross-project write, while `RUFU-576`..`RUFU-581` existed simultaneously in the
+  fusion project. One number reporting both classes cannot tell a broken board from a broken setting, so
+  the two are separate kinds and each keeps its own label and recommended action. NEITHER may be widened,
+  allow-listed, or skipped for a project whose prefix disagrees with its corpus: that hides the collision
+  class the metric exists to catch (the operator's stated non-goal).
+  */
+  | "declared_prefix_conflicts_with_corpus";
 
 export interface TaskIdIntegrityAnomaly {
   kind: TaskIdIntegrityAnomalyKind;

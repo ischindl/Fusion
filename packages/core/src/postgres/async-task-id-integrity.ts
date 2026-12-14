@@ -29,6 +29,13 @@ import {
   type TaskIdIntegrityAnomaly,
   type TaskIdIntegrityReport,
 } from "../tasks/task-id-integrity.js";
+import {
+  buildTaskIdPrefixCorpus,
+  evaluateTaskPrefixCorpusCoherence,
+  formatTaskIdPrefixCorpus,
+  normalizeTaskPrefix,
+  type TaskIdPrefixCorpus,
+} from "../tasks/task-prefix.js";
 import { PROJECT_SCHEMA, ARCHIVE_SCHEMA } from "./schema/_shared.js";
 
 /*
@@ -58,6 +65,67 @@ function uniqueSorted(values: Iterable<string>): string[] {
   return Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
 }
 
+/** The project partition a corpus read belongs to, resolved the same way the detector resolves it. */
+function corpusProjectFilter(projectId: string | undefined) {
+  /*
+  FNXC:TaskIdIntegrity 2026-09-23-01:47:
+  Task IDs and allocator prefixes are project-partitioned, so all detector reads must use the same
+  optional partition. An absent or blank scope intentionally remains a global diagnostic for
+  single-project and administrative callers.
+  */
+  return projectId ? sql` WHERE project_id = ${projectId}` : sql``;
+}
+
+interface ProjectTaskIdSets {
+  activeIds: string[];
+  archivedIds: string[];
+}
+
+async function readProjectTaskIdSets(db: DrizzleDb, projectId: string | undefined): Promise<ProjectTaskIdSets> {
+  // Intentionally NO `deletedAt` filter on `tasks`: soft-deleted ids stay reserved and stay visible to
+  // integrity checks (FN-5105, docs/storage.md). A corpus that excluded them would let a project adopt a
+  // prefix its deleted-but-reserved cards contradict.
+  const activeRows = (await db.execute(
+    sql`SELECT id FROM ${sql.raw(`${PROJECT_SCHEMA}.tasks`)}${corpusProjectFilter(projectId)}`,
+  )) as unknown as Array<{ id: string }>;
+  const archivedRows = (await db.execute(
+    sql`SELECT id FROM ${sql.raw(`${PROJECT_SCHEMA}.archived_tasks`)}${corpusProjectFilter(projectId)}`,
+  )) as unknown as Array<{ id: string }>;
+  return {
+    activeIds: activeRows.map((r) => String(r.id ?? "")),
+    archivedIds: archivedRows.map((r) => String(r.id ?? "")),
+  };
+}
+
+/**
+ * Count what a project's own stored task ids say about its prefix namespace.
+ *
+ * FNXC:TaskIdPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+ * Exported so project registration can ask the same question the integrity metric asks, from the same
+ * partition, before it persists a declared prefix. Registration previously validated only the prefix's
+ * SHAPE, so the `saneca` project could be registered claiming `RUFU` over 570+ `SANE-*` cards. This read
+ * covers the same `tasks` + `archived_tasks` population the detector uses, with the same project
+ * partition and the same deliberate absence of a `deletedAt` filter, so the two can never argue from two
+ * different corpora. Ids that do not parse as `PREFIX-N` are excluded by the shared builder.
+ *
+ * A read that fails THROWS: an unreadable database must not be reported as an empty corpus, because an
+ * empty corpus is the answer that lets registration keep an inherited default. Callers that want to fail
+ * open (registration does) catch this and keep today's behavior; a proven contradiction may never fail
+ * open.
+ */
+export async function readTaskIdPrefixCorpus(
+  db: DrizzleDb,
+  options?: { projectId?: string },
+): Promise<TaskIdPrefixCorpus> {
+  const projectId = options?.projectId?.trim() || undefined;
+  try {
+    const ids = await readProjectTaskIdSets(db, projectId);
+    return buildTaskIdPrefixCorpus([...ids.activeIds, ...ids.archivedIds]);
+  } catch (error) {
+    throw new TaskIdIntegrityMeasurementError(error);
+  }
+}
+
 function buildReport(
   checkedAt: string,
   anomalies: TaskIdIntegrityAnomaly[],
@@ -82,38 +150,35 @@ function buildReport(
  * table — soft-deleted IDs must remain visible to integrity checks (FN-5105).
  *
  * @param db The runtime Drizzle instance.
- * @param options Optional project partition; omitted or blank retains global diagnostics.
+ * @param options Optional project partition; omitted or blank retains global diagnostics. Optional
+ *   `declaredTaskPrefix` is the prefix the project declares for itself (its effective settings value);
+ *   supplying it enables the declaration-vs-corpus check described in
+ *   `evaluateTaskPrefixCorpusCoherence` (`@fusion/core`).
  * @returns The integrity report with the same shape as the SQLite version.
  */
 export async function detectTaskIdIntegrityAnomaliesAsync(
   db: DrizzleDb,
-  options?: { projectId?: string },
+  options?: { projectId?: string; declaredTaskPrefix?: string },
 ): Promise<TaskIdIntegrityReport> {
   const checkedAt = new Date().toISOString();
   const projectId = options?.projectId?.trim() || undefined;
   /*
-  FNXC:TaskIdIntegrity 2026-09-23-01:47:
-  Task IDs and allocator prefixes are project-partitioned, so all detector reads
-  must use the same optional partition. An absent or blank scope intentionally
-  remains a global diagnostic for single-project and administrative callers.
+  FNXC:TaskIdPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+  A blank or absent declared prefix is "not declared", never "declared as the empty string": without this
+  normalization a settings value of `"  "` would be evaluated as a prefix and raise a false conflict on a
+  project that simply never set one.
   */
-  const projectFilter = projectId ? sql` WHERE project_id = ${projectId}` : sql``;
+  const declaredTaskPrefix = normalizeTaskPrefix(options?.declaredTaskPrefix);
+  const projectFilter = corpusProjectFilter(projectId);
 
   try {
     const anomalies: TaskIdIntegrityAnomaly[] = [];
 
-    // Read all active and archived task IDs. We intentionally do not filter
-    // deletedAt on tasks (FN-5105). Use raw SQL for direct column access
-    // without needing full Drizzle row-type mapping.
-    const activeRows = (await db.execute(
-      sql`SELECT id FROM ${sql.raw(`${PROJECT_SCHEMA}.tasks`)}${projectFilter}`,
-    )) as unknown as Array<{ id: string }>;
-    const archivedRows = (await db.execute(
-      sql`SELECT id FROM ${sql.raw(`${PROJECT_SCHEMA}.archived_tasks`)}${projectFilter}`,
-    )) as unknown as Array<{ id: string }>;
-
-    const activeIds = activeRows.map((r) => String(r.id ?? ""));
-    const archivedIds = archivedRows.map((r) => String(r.id ?? ""));
+    // Read all active and archived task IDs through the same helper the corpus read uses, so the
+    // detector's own prefix corpus is built from the ids it already has rather than a second query.
+    const idSets = await readProjectTaskIdSets(db, projectId);
+    const activeIds = idSets.activeIds;
+    const archivedIds = idSets.archivedIds;
     const allIds = [...activeIds, ...archivedIds];
 
     // 1. Duplicate active IDs.
@@ -215,6 +280,49 @@ export async function detectTaskIdIntegrityAnomaliesAsync(
                 : `Active task rows use prefix ${prefix}, which is not declared in distributed_task_id_state.`,
           });
         }
+      }
+    }
+
+    /*
+    5b. A declared prefix the project's own stored cards contradict.
+
+    FNXC:TaskIdPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+    This is the class `task_row_outside_known_prefix` could not carry, and the two must never be conflated
+    again: that kind means "these ids were NOT minted against allocator state this board owns" (foreign /
+    minted-here-is-false), while this kind means "these cards were minted HERE, but the project declares a
+    prefix none of them uses" (a wrong setting). Measured origin: saneca declared `RUFU` over 570+ `SANE-*`
+    cards and its six fresh cards `SANE-576`..`SANE-581` were counted as foreign, indistinguishable from
+    the genuine `RUFU-576`..`RUFU-581` that existed in the fusion project the same day.
+
+    The corpus is built from the ids this scan already read -- never a second query -- so the declaration
+    and the metric can only ever disagree about data they both actually saw.
+    */
+    if (declaredTaskPrefix) {
+      const corpus = buildTaskIdPrefixCorpus(allIds);
+      const verdict = evaluateTaskPrefixCorpusCoherence(declaredTaskPrefix, corpus);
+      if (verdict.contradicted) {
+        // A 570-card corpus must not become a 570-id payload: the ids are a bounded sample, the count is
+        // stated in `details`, which is where the operator-facing magnitude lives.
+        const contradictingPrefixes = new Set(verdict.corpusPrefixes.map((entry) => entry.prefix));
+        const sampleIds = uniqueSorted(
+          allIds.filter((id) => {
+            const parsed = parseTaskId(id);
+            return parsed !== null && contradictingPrefixes.has(parsed.prefix);
+          }),
+        ).slice(0, 25);
+        anomalies.push({
+          kind: "declared_prefix_conflicts_with_corpus",
+          prefix: declaredTaskPrefix,
+          affectedIds: sampleIds,
+          details:
+            `This project declares task prefix ${declaredTaskPrefix}, but its own ${corpus.totalCards} stored ` +
+            `cards use ${formatTaskIdPrefixCorpus(verdict.corpusPrefixes)} and none uses ${declaredTaskPrefix}. ` +
+            `These cards were minted here and are not foreign; correct this project's declared task prefix ` +
+            `(Settings, or PUT /api/settings for this projectId) to one of the prefixes above. If the cards ` +
+            `came from per-mission taskPrefix overrides (docs/missions.md), the corpus is mixed by design ` +
+            `and no single prefix describes it. A prefix this board never minted is a different fault and is ` +
+            `reported as task_row_outside_known_prefix.`,
+        });
       }
     }
 

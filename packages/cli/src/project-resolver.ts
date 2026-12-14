@@ -24,6 +24,19 @@ import {
   detectWorkspaceRepos,
   saveWorkspaceConfig,
   suggestTaskPrefix,
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-12:40 (RUFU-582):
+  The same core rule the dashboard registration route and the id-integrity metric use, imported rather than
+  re-implemented, so `fn project add` cannot disagree with the wizard about the same folder. The old CLI arm
+  kept its own inline `replace(/[^A-Z]/g, "")` spelling of the shape rule, which silently REPAIRED answers
+  that were not prefixes; that repair is gone.
+  */
+  normalizeTaskPrefix,
+  evaluateTaskPrefixCorpusCoherence,
+  formatTaskIdPrefixCorpus,
+  readTaskIdPrefixCorpus,
+  EMPTY_TASK_ID_PREFIX_CORPUS,
+  type TaskIdPrefixCorpus,
   type TaskStore,
   type RegisteredProject,
 } from "@fusion/core";
@@ -47,6 +60,13 @@ export class ProjectResolutionError extends Error {
       | "NO_PROJECTS"
       | "PATH_MISMATCH"
       | "NOT_INITIALIZED"
+      /*
+      FNXC:TaskPrefixCorpusCoherence 2026-12-06-12:40 (RUFU-582):
+      A chosen task prefix that the project's own stored card ids contradict. Its own code because the
+      remedy is a different prefix, not a retry, and a caller that maps codes must not send the operator to
+      re-run the same command that was just refused.
+      */
+      | "TASK_PREFIX_CONFLICT"
       | "CANCELLED",
     public readonly context?: Record<string, unknown>
   ) {
@@ -817,6 +837,23 @@ export async function registerProjectInteractive(
   the first 2-4 chars of the project name so each project gets recognizable task IDs
   (e.g., "MYPR" for "my-project"). The workflow defaults to coding. Both are persisted
   to config.json via the TaskStore.
+
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-12:40 (RUFU-582):
+  That default is now checked against what the project's own stored cards already use, by the same core
+  rule the dashboard route and the integrity metric use, so `fn project add` and `POST /api/projects`
+  cannot disagree about the same folder.
+
+  Two defects are closed here, not one. The old prompt validated only the answer's SHAPE, and repaired it
+  on the way through: `.replace(/[^A-Z]/g, "")` silently turned `sane 6` into `SANE`, so an answer that was
+  not a prefix was accepted as one. `normalizeTaskPrefix` REFUSES that shape instead of inventing a prefix,
+  which is why the repaired value can no longer reach `updateSettings`. And nothing ever asked whether the
+  prefix the folder actually stores agrees with the one being persisted -- the `saneca` shape (570+ `SANE-*`
+  cards under a declared `RUFU`) arrived through this surface exactly as it could arrive through the wizard.
+
+  The dispositions match the route's, because the rule is shared: an ANSWERED prefix the corpus contradicts
+  is refused with its own error code and writes nothing; a prefix nobody answered adopts a UNANIMOUS corpus
+  prefix; a MIXED corpus persists no prefix at all and says so, because guessing would invent a policy the
+  data does not support. An unreadable corpus fails open to today's behavior.
   */
   {
     // FNXC:PostgresCutover 2026-07-04: persist prefix/workflow via a PostgreSQL
@@ -825,19 +862,91 @@ export async function registerProjectInteractive(
        completed by now, so `project.id` exists and the store binds to it. */
     const store = await createProjectStore(absPath, project.id);
     try {
-      let prefix = suggestTaskPrefix(name);
+      // Read the prefix namespace the folder's own cards actually use. Logged and treated as absent on
+      // failure, so the fail-open arm can tell "no stored cards" apart from "could not ask".
+      let corpus: TaskIdPrefixCorpus | undefined;
+      try {
+        const layer = store.getAsyncLayer();
+        if (layer) {
+          corpus = await readTaskIdPrefixCorpus(layer.db, { projectId: layer.projectId ?? project.id });
+        }
+      } catch (error) {
+        console.log(`  ! Could not read the stored task-id corpus, keeping the usual prefix behavior: ${error instanceof Error ? error.message : String(error)}`);
+      }
+
+      const suggestedPrefix = suggestTaskPrefix(name);
+      const suggestedVerdict = corpus
+        ? evaluateTaskPrefixCorpusCoherence(suggestedPrefix, corpus)
+        : { contradicted: false, corpusPrefixes: [], unanimousCorpusPrefix: undefined };
+
+      /*
+      The prompt shows the prefix that would ACTUALLY be stored. Defaulting it to a suggestion the corpus
+      disproves would ask the operator to confirm a value the rule is about to discard, which is how a bad
+      default survives: the operator presses enter, and the adoption silently contradicts what they saw.
+      */
+      const defaultPrefix = suggestedVerdict.contradicted
+        ? suggestedVerdict.unanimousCorpusPrefix ?? suggestedPrefix
+        : suggestedPrefix;
+
+      let answeredPrefix: string | undefined;
       if (interactive) {
         const rl = createInterface({ input: process.stdin, output: promptOutputStream() });
-        const prefixInput = await rl.question(`\n  Task prefix [${prefix}]: `);
+        const prefixInput = await rl.question(`\n  Task prefix [${defaultPrefix}]: `);
         rl.close();
-        const rawPrefix = prefixInput.trim().toUpperCase().replace(/[^A-Z]/g, "");
-        if (rawPrefix.length >= 1 && rawPrefix.length <= 5) prefix = rawPrefix;
+        answeredPrefix = normalizeTaskPrefix(prefixInput);
+        /*
+        FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:40 (RUFU-582):
+        An answer that is not a prefix is "no answer", never a repaired prefix -- but it must not be silence
+        either. The arm this replaces did `.replace(/[^A-Z]/g, "")`, so `sane 6` became `SANE` and was
+        persisted as if it had been typed that way; the card's own incident is a prefix nobody chose on
+        purpose, so an answer being dropped is worth one line the operator can read.
+        */
+        if (!answeredPrefix && prefixInput.trim().length > 0) {
+          console.log(`  ! "${prefixInput.trim()}" is not a task prefix (1-5 letters); keeping the default "${defaultPrefix}".`);
+        }
       }
+
+      if (answeredPrefix) {
+        const answeredVerdict = evaluateTaskPrefixCorpusCoherence(answeredPrefix, corpus ?? EMPTY_TASK_ID_PREFIX_CORPUS);
+        if (answeredVerdict.contradicted) {
+          // Refuse with its own code and persist NOTHING: this command created the project row, so a
+          // prefix written here is the only lasting damage the refusal could otherwise do.
+          throw new ProjectResolutionError(
+            `Task prefix ${answeredPrefix} contradicts the cards this project already stores, which use `
+            + `${formatTaskIdPrefixCorpus(answeredVerdict.corpusPrefixes)} and include no ${answeredPrefix} ids. `
+            + `Re-run with one of those prefixes, or accept the default to adopt it automatically.`,
+            "TASK_PREFIX_CONFLICT",
+            {
+              projectPath: absPath,
+              declaredPrefix: answeredPrefix,
+              corpusPrefixes: answeredVerdict.corpusPrefixes,
+              totalCards: corpus?.totalCards ?? 0,
+            },
+          );
+        }
+      }
+
+      const prefixToPersist = answeredPrefix
+        ?? (suggestedVerdict.contradicted ? suggestedVerdict.unanimousCorpusPrefix : suggestedPrefix);
+
       await store.updateSettings({
-        taskPrefix: prefix,
+        ...(prefixToPersist ? { taskPrefix: prefixToPersist } : {}),
         defaultWorkflowId: "builtin:coding",
       });
-      console.log(`  ✓ Task prefix set to "${prefix}", default workflow: coding`);
+
+      if (prefixToPersist) {
+        console.log(`  ✓ Task prefix set to "${prefixToPersist}", default workflow: coding`);
+        if (prefixToPersist !== suggestedPrefix) {
+          console.log(`    (adopted from this project's own ${formatTaskIdPrefixCorpus(suggestedVerdict.corpusPrefixes)}, `
+            + `which the name-derived "${suggestedPrefix}" contradicts)`);
+        }
+      } else {
+        // A mixed corpus with nobody having chosen a prefix: the prefix is left unset on purpose and the
+        // integrity metric reports the conflict, rather than a guess becoming the project's setting.
+        console.log(`  ! Task prefix left unset: this project's cards are split across prefixes `
+          + `(${formatTaskIdPrefixCorpus(suggestedVerdict.corpusPrefixes)}), so none was guessed. `
+          + `Set one explicitly with a prefix that its own cards use.`);
+      }
     } finally {
       await store.close();
     }

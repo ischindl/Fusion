@@ -167,6 +167,34 @@ function integrityRecommendedAction(report: Extract<DashboardTaskIdIntegrityHeal
   }
 }
 
+/*
+FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+The anomaly action is now chosen per class, because the sentence was written for allocator drift and reads
+as an emergency even when the fault is a project setting. `Pause task delegation ... run the allocator audit`
+sent an operator who had mistyped a prefix to the allocator, while the actual repair is one field in the
+project's settings and needs no pause at all -- the ids are intact. When a real allocator-class anomaly is
+present alongside a contradicted prefix, the emergency sentence wins: it is the one that must not be
+missed, and understating it is the failure mode this file has already been fixed for once (RUFU-301).
+*/
+const ALLOCATOR_INTEGRITY_ACTION =
+  "Pause task delegation, inspect the affected task IDs, and run the allocator audit before creating new tasks.";
+
+const DECLARED_PREFIX_CONFLICT_ACTION =
+  "This project's declared task prefix is contradicted by the card IDs it already stores. Correct the prefix "
+  + "in the project's settings to one of the prefixes named above -- the cards themselves are intact, so this "
+  + "needs no allocator audit and no pause in task creation.";
+
+/** True when any reported anomaly belongs to the allocator-drift class rather than the settings class. */
+function hasAllocatorClassAnomaly(anomalies: readonly { kind: string }[]): boolean {
+  return anomalies.some((anomaly) => anomaly.kind !== "declared_prefix_conflicts_with_corpus");
+}
+
+function integrityAnomalyAction(anomalies: readonly { kind: string }[]): string {
+  return hasAllocatorClassAnomaly(anomalies)
+    ? ALLOCATOR_INTEGRITY_ACTION
+    : DECLARED_PREFIX_CONFLICT_ACTION;
+}
+
 function buildTaskIdIntegrityHealth(report: DashboardTaskIdIntegrityHealth) {
   return {
     status: report.status,
@@ -175,7 +203,7 @@ function buildTaskIdIntegrityHealth(report: DashboardTaskIdIntegrityHealth) {
     ...(report.status === "error" ? { error: report.error, failure: report.failure } : {}),
     recommendedAction:
       report.status === "anomaly"
-        ? "Pause task delegation, inspect the affected task IDs, and run the allocator audit before creating new tasks."
+        ? integrityAnomalyAction(report.anomalies)
         : report.status === "error"
           ? integrityRecommendedAction(report)
         : null,

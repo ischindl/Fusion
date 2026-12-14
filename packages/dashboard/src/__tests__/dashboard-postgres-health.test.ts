@@ -63,7 +63,7 @@ describe("evaluateDashboardPostgresHealth", () => {
     const result = await evaluateDashboardPostgresHealth(store);
 
     expect(healthMocks.checkPostgresHealth).toHaveBeenCalledWith(layer);
-    expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(layer.healthDb, { projectId: undefined });
+    expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(layer.healthDb, { projectId: undefined, declaredTaskPrefix: undefined });
     expect(result.database.healthy).toBe(true);
     expect(result.taskIdIntegrity.status).toBe("ok");
   });
@@ -105,6 +105,7 @@ describe("evaluateDashboardPostgresHealth", () => {
 
     expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(boundLayer.healthDb, {
       projectId: "daemon-project",
+      declaredTaskPrefix: undefined,
     });
   });
 
@@ -116,6 +117,78 @@ describe("evaluateDashboardPostgresHealth", () => {
 
     expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(boundLayer.healthDb, {
       projectId: "layer-project",
+      declaredTaskPrefix: undefined,
+    });
+  });
+
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+  Threading the DECLARED prefix into the detector is the only thing that lets it report
+  `declared_prefix_conflicts_with_corpus` at all, so the seam that reads the setting is worth pinning on its
+  own. The three cases below are the three answers the detector can be handed, and the third is the one that
+  must not be silently upgraded into a declaration: `saneca` never chose `RUFU` per-project, it INHERITED it,
+  so a read that only saw project-scoped settings would have called that project undeclared and reported
+  nothing about the exact fault this exists to catch.
+  */
+  it("passes the project's effective declared prefix to the detector", async () => {
+    const store = {
+      getAsyncLayer: () => layer,
+      getSettings: async () => ({ taskPrefix: "RUFU" }),
+    } as unknown as TaskStore;
+
+    await evaluateDashboardPostgresHealth(store);
+
+    expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(layer.healthDb, {
+      projectId: undefined,
+      declaredTaskPrefix: "RUFU",
+    });
+  });
+
+  it("normalizes a stored prefix of any case, and treats a blank one as 'not declared'", async () => {
+    for (const [stored, expected] of [[" sane ", "SANE"], ["   ", undefined], ["", undefined], [undefined, undefined]] as const) {
+      healthMocks.detectTaskIdIntegrityAnomaliesAsync.mockClear();
+      const store = {
+        getAsyncLayer: () => layer,
+        getSettings: async () => ({ taskPrefix: stored }),
+      } as unknown as TaskStore;
+
+      await evaluateDashboardPostgresHealth(store);
+
+      expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(layer.healthDb, {
+        projectId: undefined,
+        declaredTaskPrefix: expected,
+      });
+    }
+  });
+
+  it("a settings read that fails still measures the four pre-existing checks instead of dropping the stage", async () => {
+    const store = {
+      getAsyncLayer: () => layer,
+      getSettings: async () => { throw new Error("settings unreadable"); },
+    } as unknown as TaskStore;
+
+    const result = await evaluateDashboardPostgresHealth(store);
+
+    expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(layer.healthDb, {
+      projectId: undefined,
+      declaredTaskPrefix: undefined,
+    });
+    expect(result.taskIdIntegrity.status).toBe("ok");
+  });
+
+  it("a malformed stored prefix is not a declaration the detector should try to contradict", async () => {
+    // `normalizeTaskPrefix` refuses rather than repairs, so `SANE-BOARD` never reaches the detector as a
+    // repaired `SANE`. Passing it through would manufacture a contradiction out of a typo.
+    const store = {
+      getAsyncLayer: () => layer,
+      getSettings: async () => ({ taskPrefix: "SANE-BOARD" }),
+    } as unknown as TaskStore;
+
+    await evaluateDashboardPostgresHealth(store);
+
+    expect(healthMocks.detectTaskIdIntegrityAnomaliesAsync).toHaveBeenCalledWith(layer.healthDb, {
+      projectId: undefined,
+      declaredTaskPrefix: undefined,
     });
   });
 

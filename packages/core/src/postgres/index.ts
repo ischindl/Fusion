@@ -269,6 +269,12 @@ export {
 export {
   detectTaskIdIntegrityAnomaliesAsync,
   /*
+  FNXC:TaskIdPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+  Project registration's prefix corpus read, exported on the same shipped path as the async detector so the
+  dashboard route and the CLI ask the metric's own question instead of counting ids a second way.
+  */
+  readTaskIdPrefixCorpus,
+  /*
   FNXC:TaskIdIntegrityCanary 2026-10-18-22:31 (RUFU-333):
   This stays a RE-EXPORT, not a definition. `TaskIdIntegrityMeasurementError` is defined once in
   `tasks/task-id-integrity.ts`; `./async-task-id-integrity.ts` re-exports it purely so this shipped path keeps

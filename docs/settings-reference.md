@@ -910,7 +910,7 @@ Default notes:
 - `worktrunk.enabled`: Default: off (opt-in).
 - `worktreesDir`: Default: `<projectRoot>/.fusion/worktrees`; Fusion names native task worktrees with the lowercased task ID. While unset, an existing `<projectRoot>/.worktrees` root remains honored and swept; recorded paths are never migrated.
 
-| `taskPrefix` | `string` | `"FN"` | Prefix used for newly generated task IDs. |
+| `taskPrefix` | `string` | `"FN"` | Prefix used for newly generated task IDs. Shape: 1–5 letters (`normalizeTaskPrefix`). **Corpus coherence (RUFU-582):** project registration (`POST /api/projects` and `fn project add`) compares the prefix against the ids this project already stores (`tasks` + `archived_tasks`, soft-deleted rows included). An explicitly chosen prefix that the project's own cards contradict is **refused** and nothing is written; a prefix nobody chose (the name suggestion or an inherited global default) that the corpus contradicts is **replaced by the corpus prefix** when the corpus is unanimous; a mixed corpus is never guessed at and persists no prefix. `PUT /api/settings` stays the remediation path and is deliberately **not** refused, so a project can always correct itself; a persistent contradiction is reported by the `declared_prefix_conflicts_with_corpus` integrity anomaly instead. |
 | `includeTaskIdInCommit` | `boolean` | `true` | Include task ID as commit scope in generated commits. |
 | `commitAuthorEnabled` | `boolean` | `true` | Add deterministic `Co-authored-by` attribution on Fusion commits. |
 | `commitAuthorName` | `string` | `"Fusion"` | Co-author trailer name when `commitAuthorEnabled` is true. |

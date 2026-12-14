@@ -4748,7 +4748,16 @@ export {
   clearSyncPassphrase,
   hasSyncPassphraseConfigured,
 } from "./secrets/secrets-sync-passphrase.js";
-export { suggestTaskPrefix } from "./tasks/task-prefix.js";
+export {
+  suggestTaskPrefix,
+  normalizeTaskPrefix,
+  buildTaskIdPrefixCorpus,
+  evaluateTaskPrefixCorpusCoherence,
+  formatTaskIdPrefixCorpus,
+  EMPTY_TASK_ID_PREFIX_CORPUS,
+  type TaskIdPrefixCorpus,
+  type TaskPrefixCorpusVerdict,
+} from "./tasks/task-prefix.js";
 export { TASK_ID_TOKEN_SOURCE, TASK_ID_TOKEN_PROSE_SOURCE, createTaskIdProseRegExp, isTaskIdToken, taskIdPrefixOf } from "./tasks/task-id-token.js";
 
 // ── U1: PostgreSQL connection layer (backend resolution + connection pool) ──
@@ -4805,6 +4814,12 @@ export {
   validateAndHealSchema,
   vacuumAnalyze,
   detectTaskIdIntegrityAnomaliesAsync,
+  /*
+  FNXC:TaskIdPrefixCorpusCoherence 2026-12-06-11:45 (RUFU-582):
+  Project registration asks this before it persists a declared prefix, so the declaration and the
+  integrity metric read ONE corpus rather than two different populations.
+  */
+  readTaskIdPrefixCorpus,
   /*
   FNXC:TaskIdIntegrityCanary 2026-10-18-22:31 (RUFU-333):
   `TaskIdIntegrityMeasurementError` is no longer listed in this PostgreSQL block. The class moved to

@@ -215,6 +215,41 @@ describe("buildHealthPayload pair invariant", () => {
     expect(result.taskIdIntegrity.recommendedAction).toContain("Pause task delegation");
   });
 
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+  The recommended action is the operator's only instruction on the banner, and one sentence for two fault
+  classes instructed the wrong repair for one of them: "pause task delegation and run the allocator audit"
+  over a contradicted project prefix asks for a halt and an audit when the ids are intact and the fix is one
+  settings field. The two directions are now distinguishable, and an allocator-class anomaly alongside one
+  still yields the emergency sentence -- understating that class is the failure this file already guards.
+  */
+  it("recommends correcting the project setting for a contradicted declared prefix, with no pause", () => {
+    const result = payload(database(), {
+      status: "anomaly",
+      checkedAt: CHECKED_AT.toISOString(),
+      anomalies: [
+        { kind: "declared_prefix_conflicts_with_corpus", prefix: "RUFU", affectedIds: ["SANE-576"], details: "own cards use SANE" },
+      ],
+    });
+
+    expect(result.taskIdIntegrity.recommendedAction).toContain("settings");
+    expect(result.taskIdIntegrity.recommendedAction).not.toContain("Pause task delegation");
+    expect(result.taskIdIntegrity.recommendedAction).not.toContain("allocator audit before");
+  });
+
+  it("keeps the allocator emergency sentence when an allocator-class anomaly is present alongside one", () => {
+    const result = payload(database(), {
+      status: "anomaly",
+      checkedAt: CHECKED_AT.toISOString(),
+      anomalies: [
+        { kind: "declared_prefix_conflicts_with_corpus", prefix: "RUFU", affectedIds: ["SANE-576"], details: "own cards use SANE" },
+        { kind: "duplicate_active_id", prefix: "FN", affectedIds: ["FN-1"], details: "duplicate" },
+      ],
+    });
+
+    expect(result.taskIdIntegrity.recommendedAction).toContain("Pause task delegation");
+  });
+
   it("names the evidence class it has in the recommended action", () => {
     const action = (failure: "unconfigured" | "unreachable" | "incomplete") =>
       payload(

@@ -58,6 +58,61 @@ describe("TaskIdIntegrityBanner", () => {
     expect(screen.queryByRole("button", { name: /dismiss/i })).toBeNull();
   });
 
+  /*
+  FNXC:TaskPrefixCorpusCoherence 2026-12-06-13:10 (RUFU-582):
+  The two prefix classes must be distinguishable ON THE BANNER, not only in the report object. Before the
+  split, a project whose declared prefix contradicted its own stored ids was labeled "Task row uses a prefix
+  outside allocator state" -- the foreign-write sentence -- which sent an operator with a mistyped project
+  setting to investigate another project writing into their board. `saneca` was that project: 570+ `SANE-*`
+  cards under a declared `RUFU`.
+  */
+  it("labels a contradicted declared prefix as a settings fault, not as a foreign-prefix fault", () => {
+    render(
+      <TaskIdIntegrityBanner
+        report={{
+          status: "anomaly",
+          checkedAt: "2026-05-12T10:00:00.000Z",
+          anomalies: [
+            {
+              kind: "declared_prefix_conflicts_with_corpus" as const,
+              prefix: "RUFU",
+              affectedIds: ["SANE-576"],
+              details: "The project's own 572 stored cards use SANE (572 cards).",
+            },
+          ],
+        }}
+        recommendedAction="Correct the prefix in the project's settings."
+      />,
+    );
+
+    expect(
+      screen.getByText("Declared task prefix is contradicted by this project's own task IDs"),
+    ).toBeInTheDocument();
+    // The two classes never share a label: the foreign-prefix sentence must not appear for a settings fault.
+    expect(screen.queryByText("Task row uses a prefix outside allocator state")).toBeNull();
+  });
+
+  it("labels the two prefix classes differently when a project somehow raises both", () => {
+    render(
+      <TaskIdIntegrityBanner
+        report={{
+          status: "anomaly",
+          checkedAt: "2026-05-12T10:00:00.000Z",
+          anomalies: [
+            { kind: "task_row_outside_known_prefix" as const, prefix: "ZZ", affectedIds: ["ZZ-1"], details: "Not minted here." },
+            { kind: "declared_prefix_conflicts_with_corpus" as const, prefix: "RUFU", affectedIds: ["SANE-1"], details: "Own cards use SANE." },
+          ],
+        }}
+        recommendedAction="Inspect both."
+      />,
+    );
+
+    expect(screen.getByText("Task row uses a prefix outside allocator state")).toBeInTheDocument();
+    expect(
+      screen.getByText("Declared task prefix is contradicted by this project's own task IDs"),
+    ).toBeInTheDocument();
+  });
+
   it("re-checks health on demand", async () => {
     mockRefreshDashboardHealth.mockResolvedValueOnce({
       status: "ok",
