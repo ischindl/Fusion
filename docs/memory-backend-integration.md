@@ -492,9 +492,13 @@ and refusing are therefore both true of this one file, at two different numbers.
 The breach surfaces as `memory:long-term-over-budget`, `memory:long-term-consolidated`, and
 `memory:long-term-consolidation-failed`, documented in
 [Long-term memory budget maintenance](./run-audit.md#long-term-memory-budget-maintenance-rufu-279). The
+<!-- FNXC:MemoryBudget 2026-12-14-01:29 (RUFU-1163): the ceiling sentence now describes the per-pass work bound, replacing the retired "reported but deliberately left unwritten" claim. -->
 budget is a code constant, not a settings knob, and a file above `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES`
-(8 MiB) is still reported but deliberately left unwritten, so one pathological file cannot make every
-maintenance pass re-parse megabytes.
+(8 MiB) switches to the bounded **streamed retirement** path (RUFU-1163): the file is scanned with memory
+independent of its size, at most the bound's worth of whole sections is retired per pass into the dated
+cold tier, and the continuation runs across passes until the file descends under the bound. The bound is
+therefore a cost bound on the *work*, not an eligibility gate — the old "reported but deliberately left
+unwritten" shape is what let a pathological file grow forever.
 
 **The snapshot that protects a maintenance rewrite is per file, not per tree (RUFU-1162).** A maintenance
 pass is backup-first: before it rewrites a long-term memory file, a snapshot must cover that file - and

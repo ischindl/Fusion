@@ -9,6 +9,7 @@ import {
   MEMORY_LONG_TERM_BYTE_BUDGET,
   MEMORY_LONG_TERM_HOT_TARGET_BYTES,
   MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES,
+  MEMORY_LONG_TERM_RETIREMENT_CHUNK_BYTES,
   archiveMemoryFileName,
   countMemoryEntries,
   formatLongTermMemoryAppendReport,
@@ -237,6 +238,26 @@ describe("hot target and cold-tier filename contract (RUFU-665)", () => {
     expect(MEMORY_LONG_TERM_BYTE_BUDGET - MEMORY_LONG_TERM_HOT_TARGET_BYTES).toBe(8 * 1024);
     // The cost bound is unchanged by this card and sits far above both working numbers.
     expect(MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES).toBeGreaterThan(MEMORY_LONG_TERM_BYTE_BUDGET);
+  });
+
+  /*
+  FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+  The streaming retirement path binds WORK, not eligibility, and its relationships are only meaningful
+  as constraints: a chunk smaller than one heading line could split a line (the scanner's partial-line
+  buffer makes that safe, but the shipped bound must still never demand it), a per-pass bound below one
+  chunk would make every retirement a degenerate partial chunk, and the three size constants must keep
+  their existing order. Asserted as values and code-owned relationships, never as a settings shape.
+  */
+  it("keeps the streaming retirement bounds ordered and injectable-shaped (RUFU-1163)", () => {
+    // A chunk is at least one line for every realistic heading/body line in a memory file.
+    expect(MEMORY_LONG_TERM_RETIREMENT_CHUNK_BYTES).toBeGreaterThanOrEqual(1024);
+    // The per-pass retirement bound is at least one chunk.
+    expect(MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES).toBeGreaterThanOrEqual(MEMORY_LONG_TERM_RETIREMENT_CHUNK_BYTES);
+    // The working-set order is untouched by the re-pointed bound.
+    expect(MEMORY_LONG_TERM_HOT_TARGET_BYTES).toBeLessThan(MEMORY_LONG_TERM_BYTE_BUDGET);
+    expect(MEMORY_LONG_TERM_BYTE_BUDGET).toBe(32 * 1024);
+    expect(MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES).toBe(8 * 1024 * 1024);
+    expect(MEMORY_LONG_TERM_RETIREMENT_CHUNK_BYTES).toBe(256 * 1024);
   });
 
   it("accepts the dated archive shape the roll-up writes", () => {

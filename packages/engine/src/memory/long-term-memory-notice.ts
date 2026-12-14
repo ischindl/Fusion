@@ -93,10 +93,18 @@ export function buildLongTermMemoryNoticeId(
 export function buildLongTermMemoryNoticeBody(finding: LongTermMemoryNoticeFinding): string {
   if (isWriteCeilingFinding(finding)) return buildWriteCeilingNoticeBody(finding);
   const owner = finding.scope === "agent" ? `agent \`${finding.agentId ?? "unknown-agent"}\`` : "the project";
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * The too-large body used to claim the file was never opened ("above the size maintenance will even
+   * open", "Entries: not parsed"). The bounded streaming scan opens every above-bound file now, so a
+   * too-large finding is a MEASUREMENT: the scan proved no whole section can be retired inside the
+   * per-pass bound. The entry count is reported like any other, because it is one.
+   */
   const why = finding.tooLarge
-    ? "It is above the size maintenance will even open, so no automated remedy parses it: the roll-up "
-      + "cannot retire sections it cannot read, and the write-side ceiling cannot help a file that is "
-      + "already past that ceiling."
+    ? "It was measured above the per-pass retirement bound: the bounded scan opened it, and no whole "
+      + "section can be retired inside the bound without emptying the file, so the automatic retirement "
+      + "has nothing it may legally move. The write-side ceiling cannot help a file that is already past "
+      + "that ceiling."
     : "No automated remedy can converge it: collapsing leaves nothing to collapse, and retiring the "
       + "oldest sections would empty the file, which the roll-up deliberately refuses. The write-side "
       + "ceiling cannot help a file that is already past it.";
@@ -105,10 +113,7 @@ export function buildLongTermMemoryNoticeBody(finding: LongTermMemoryNoticeFindi
     "",
     `- File: \`${finding.path}\``,
     `- Size: ${humanBytes(finding.bytes)} of a ${humanBytes(finding.budgetBytes)} budget (${budgetMultiple(finding.bytes, finding.budgetBytes)} over budget)`,
-    // An un-parsed file cannot report a section count, so the line says that instead of claiming zero.
-    finding.tooLarge
-      ? "- Entries: not parsed (the file is above the maintenance ceiling, so its section count is unproven)"
-      : `- Entries: ${finding.entryCount}`,
+    `- Entries: ${finding.entryCount}`,
     "",
     why,
     "",

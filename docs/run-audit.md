@@ -2516,15 +2516,39 @@ distinct used to be unfixable by any legal rewrite, so `stillOverBudget: true` w
 a `-failed` row named the only remedy the pass had (collapse duplicates) — an instruction that could not
 be followed. `memory:long-term-over-budget` now also answers *which* of the two remedies can still work:
 `collapseCanConverge` and `retirementCanConverge`. Both false is the honest exhaustion case; either true
-means a later pass can land. The pair is also what separates "we refused to open this file" from "we
-opened it and could not fix it": the maintenance cost bound (`MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES`,
-8 MiB) skips a file without parsing it, and before these booleans an above-ceiling breach and an
-all-distinct parsed breach wrote the same nothing-can-be-done row. A ceiling skip claims NEITHER remedy —
-an un-parsed file proves nothing about either — while a parsed over-budget file reports
-`retirementCanConverge: true`, so `tooLarge: true` beside both false can now only mean the sweep never
-read the file. The ceiling itself stays a skip: reclassifying it as a cost bound on *rewriting* rather
-than on *reading* is a separate decision about how much of a 13 MB file maintenance may hold in memory
-per pass.
+means a later pass can land.
+
+<!-- FNXC:MemoryBudget 2026-12-14-01:29 (RUFU-1163): the ceiling prose was re-pointed from an eligibility skip to a per-pass work bound; the rows below name what each path now proves. -->
+**The cost bound selects the WORK, not eligibility** (RUFU-1163). The maintenance cost bound
+(`MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES`, 8 MiB) used to be consulted as an eligibility gate: a file
+above it was never parsed, never retired, and grew forever - measured at 19,011,892 bytes (580x the
+32 KiB budget) on a production agent memory while the rows claimed the breach and `archives=0`. The same
+number now bounds the *work*: a file above it is scanned by a bounded streaming pass (memory independent
+of file size, positioned reads only - the module holds no whole-file buffer), at most the bound's worth
+of whole sections is retired per pass into the dated cold tier with a read-back proof per chunk, and the
+continuation runs across passes until the file descends under the bound, at which point the ordinary
+whole-file path finishes the job. The rows follow the same re-pointing:
+
+- `memory:long-term-over-budget` gains `retirementMode` (`whole-file`/`streamed`) and `collapseEvaluated`
+  (a streamed pass never evaluates a collapse, so `false` there means "not measured", never "no
+  duplicates"). `tooLarge: true` is now a MEASURED claim, emitted only when the scan proved no whole
+  section can be retired inside the bound, and it carries the real `entryCount` - the file WAS parsed.
+  The old shape (`tooLarge: true` beside `entryCount: 0`, meaning "never opened") is gone, and with it
+  the both-false ambiguity: `tooLarge: true` beside `collapseCanConverge: false` and
+  `retirementCanConverge: false` now means "parsed, and no whole section fits the bound".
+- `memory:long-term-consolidated` gains the same `retirementMode` key. A `streamed` row carries NO
+  `duplicateSectionsCollapsed`/`conflictsRetained` (never evaluated on that path), and its
+  `rolledUpSections`/`rolledUpBytes` name the streamed retirement instead.
+- `memory:long-term-consolidation-failed`'s narrowed `stage: "too-large"` row carries the measurement
+  that proves the refusal - `entryCount` and `oldestSectionBytes` - so a reader can re-derive the claim
+  arithmetically from the row instead of trusting the stage name. A heading-less file above the bound
+  reports `entryCount: 0` and `oldestSectionBytes: 0` as measurements, not as an unopened file.
+
+The family still gains **no** new event, no new `stage` member, and no new setting: the streamed path is
+a work shape inside the existing three events, and `packages/engine/src/__tests__/memory-long-term-audit-contract.test.ts`
+pins that the streaming module names no event literal and emits nothing of its own. What the bound never
+became is a memory budget: the per-chunk retire buffer is at most the bound's worth, and the scan keeps
+O(1) state, so a 13 MB file costs the same scan memory as a 13 KB one.
 
 **Both false is also a Mailbox notice now, not only a row** (RUFU-965). No board surface can read
 run-audit, so the one verdict in this family that says *an operator has to act* was the one fact the rows

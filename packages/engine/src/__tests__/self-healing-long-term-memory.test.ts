@@ -230,6 +230,9 @@ describe("self-healing long-term memory budget sweep", () => {
       "entryCountAfter",
       "entryCountBefore",
       "hotTargetBytes",
+      // FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163): the retirement-mode key joins the closed set;
+      // this row is the whole-file path, so it reads "whole-file". Listed in sorted position.
+      "retirementMode",
       "rolledUpBytes",
       "rolledUpSections",
       "scope",
@@ -376,7 +379,14 @@ describe("self-healing hands a provably non-convergent file to the operator mail
     expect(result?.nonConvergentFindings).toHaveLength(1);
     expect(mailbox.calls).toHaveLength(1);
     expect(mailbox.calls[0].content).toContain(memoryPath);
-    expect(mailbox.calls[0].key).toContain("system:memory-long-term-notice:project:");
+    /*
+     * FNXC:MemoryBackupShape 2026-12-12-06:05 (RUFU-1162, AC9):
+     * The notice id gained a `kind` segment so a non-convergent notice and a write-ceiling notice for
+     * the same owner never suppress each other. This assertion still named the pre-RUFU-1162 shape and
+     * went stale when that card landed without updating it; RUFU-1163 corrects it to the shipped
+     * `non-convergent` lane. The `project:project` owner segment and the window bucket are unchanged.
+     */
+    expect(mailbox.calls[0].key).toContain("system:memory-long-term-notice:non-convergent:project:");
     // Ids/counts only in metadata; the path stays in the prose an operator reads.
     expect(JSON.stringify(mailbox.calls[0].metadata)).not.toContain(".fusion/");
   });

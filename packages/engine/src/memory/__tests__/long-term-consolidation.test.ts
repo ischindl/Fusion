@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -647,50 +647,337 @@ describe("runLongTermMemoryMaintenance", () => {
     expect(audit.rows.some((row) => row.metadata.stage === "concurrent-write")).toBe(true);
   });
 
-  it("reports a file above the cost bound without parsing it", async () => {
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * The former test at this location - "reports a file above the cost bound without parsing it" -
+   * asserted the ELIGIBILITY skip: a file above `maxBytes` was never parsed, never retired, and grew
+   * forever while the row claimed the breach. That contract is deliberately removed: the bound now
+   * selects the WORK path. What replaces it is the convergence invariant: above the bound the bounded
+   * streaming scan runs, retires at most the bound's worth of whole sections per pass into the cold
+   * tier, and continues across passes until the file descends. The `too-large` row survives ONLY as a
+   * measured no-work claim (no whole section fits the bound), and it carries the measurement
+   * (entryCount, oldestSectionBytes) that makes the claim arithmetically checkable.
+   */
+  it("stream-retires a file above the cost bound and converges across passes", async () => {
     const root = await makeTempProject();
-    const path = await writeProjectMemory(root, memoryContent(6, { duplicateOf: 3 }));
+    // ~3 KB of whole sections, far above the injected 400 B per-pass bound.
+    const content = memoryContent(30);
+    const path = await writeProjectMemory(root, content);
     const before = await readFile(path, "utf8");
     const audit = collectAudit();
 
     const result = await runLongTermMemoryMaintenance({
       rootDir: root,
       budgetBytes: 200,
-      maxBytes: 64,
+      hotTargetBytes: 200,
+      maxBytes: 400,
       audit: audit.emit,
-      createBackup: async () => ({ scope: "all" }),
+      now: CLOCK_2026_09_30,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    expect(result.overBudget).toBe(1);
+    expect(result.streamedTargets).toBe(1);
+    expect(result.skippedTooLarge).toBe(0);
+    expect(result.rewritten).toBe(1);
+    // A streamed retirement is never a collapse: the counts stay at zero because the path does not
+    // evaluate duplicates at all.
+    expect(result.duplicateSectionsCollapsed).toBe(0);
+    expect(result.conflictsRetained).toBe(0);
+    expect(result.failures).toBe(0);
+    expect(result.bytesToHotTarget).toBeGreaterThan(0);
+
+    const after = await readFile(path, "utf8");
+    expect(Buffer.byteLength(after, "utf8")).toBeLessThan(Buffer.byteLength(before, "utf8"));
+    // Nothing is lost: every body lives in the hot file or in the cold tier, never nowhere.
+    const archives = await archivePathsIn(join(root, ".fusion", "memory"));
+    expect(archives).toEqual([join(root, ".fusion", "memory", ARCHIVE_FILE)]);
+    const archive = await readFile(archives[0]!, "utf8");
+    let lost = 0;
+    for (let i = 0; i < 30; i++) {
+      if (!after.includes(`Body ${i} —`) && !archive.includes(`Body ${i} —`)) lost += 1;
+    }
+    expect(lost).toBe(0);
+    // The retired regions are whole sections, verbatim.
+    expect(archive).toContain("## Entry 0\n");
+
+    // The finding announces a REAL convergent path, not the old both-false ceiling skip.
+    const finding = audit.rows.find((row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
+    expect(finding?.metadata).toMatchObject({
+      tooLarge: false,
+      retirementMode: "streamed",
+      retirementCanConverge: true,
+      collapseEvaluated: false,
+      entryCount: 30,
+    });
+    const consolidated = audit.rows.find((row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.consolidated);
+    expect(consolidated?.metadata).toMatchObject({
+      retirementMode: "streamed",
+      stillOverBudget: true,
+      scope: "project",
+    });
+    // The streamed row's closed key set: no collapse counts (never evaluated), mode named.
+    expect(Object.keys(consolidated!.metadata).sort()).toEqual(
+      [
+        "scope",
+        "bytesBefore",
+        "bytesAfter",
+        "budgetBytes",
+        "hotTargetBytes",
+        "entryCountBefore",
+        "entryCountAfter",
+        "rolledUpSections",
+        "rolledUpBytes",
+        "stillOverBudget",
+        "retirementMode",
+      ].sort(),
+    );
+
+    // The continuation: a second pass retires more at the same bound, and the archive grows.
+    const firstSize = (await stat(path)).size;
+    const firstArchiveSize = (await stat(archives[0]!)).size;
+    const audit2 = collectAudit();
+    const result2 = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 200,
+      maxBytes: 400,
+      audit: audit2.emit,
+      now: CLOCK_2026_09_30,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+    expect(result2.rewritten).toBe(1);
+    expect((await stat(path)).size).toBeLessThan(firstSize);
+    expect((await stat(archives[0]!)).size).toBeGreaterThan(firstArchiveSize);
+    // The region retired in pass one is NOT re-retired in pass two (the hot file's head moved on).
+    const archive2 = await readFile(archives[0]!, "utf8");
+    expect(archive2).toContain("## Entry 0\n");
+  });
+
+  it("reports a measured too-large only when no whole section fits the per-pass bound", async () => {
+    const root = await makeTempProject();
+    // Two sections, the oldest alone above the 100 B bound: the scan proves the refusal.
+    const content = `# Project Memory\n\n## The enormous one\n${"u".repeat(500)}\n\n## Small\nok\n`;
+    const path = await writeProjectMemory(root, content);
+    const before = await readFile(path, "utf8");
+    const audit = collectAudit();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 50,
+      maxBytes: 100,
+      audit: audit.emit,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
     });
 
     expect(result.overBudget).toBe(1);
     expect(result.skippedTooLarge).toBe(1);
+    expect(result.streamedTargets).toBe(0);
     expect(result.rewritten).toBe(0);
-    // A deliberate skip is not a maintenance failure.
+    // A measured no-work claim is not a maintenance failure.
     expect(result.failures).toBe(0);
     expect(await readFile(path, "utf8")).toBe(before);
-    expect(audit.rows.some((row) => row.metadata.stage === "too-large")).toBe(true);
-    const finding = audit.rows.find(
-      (row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget && row.metadata.tooLarge === true,
-    );
-    expect(finding, "the size skip must still announce the breach").toBeDefined();
+    expect(await archivePathsIn(join(root, ".fusion", "memory"))).toEqual([]);
 
-    /*
-     * FNXC:MemoryBudget 2026-11-20-13:50 (RUFU-665, carried Delta 1 from RUFU-774):
-     * "Refused to read it" and "read it and could not converge" used to be the SAME row: an all-unique
-     * breach and an above-ceiling breach both reported no remedy, so an operator could not tell a file
-     * whose ceiling could be widened from one whose content needs a human decision. The two convergence
-     * booleans are what separate them — and the contrast is only real because a parsed over-budget file
-     * now reports `retirementCanConverge: true` (asserted on the convergence case above). A ceiling skip
-     * claims NEITHER: an un-parsed file proves nothing about either remedy, and both false beside
-     * `tooLarge: true` can therefore only mean the sweep never opened the file.
-     */
+    const failed = audit.rows.find((row) => row.metadata.stage === "too-large");
+    expect(failed?.event).toBe(LONG_TERM_MEMORY_AUDIT_EVENTS.failed);
+    // The row carries the MEASUREMENT that proves the refusal, so a reader can re-derive it.
+    expect(failed?.metadata).toMatchObject({
+      stage: "too-large",
+      entryCount: 2,
+      retirementMode: "streamed",
+    });
+    expect(Number(failed?.metadata.oldestSectionBytes)).toBeGreaterThan(100);
+
+    const finding = audit.rows.find((row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
     expect(finding?.metadata).toMatchObject({
       tooLarge: true,
-      collapseCanConverge: false,
-      retirementCanConverge: false,
+      retirementMode: "streamed",
+      // The real entry count - the file WAS parsed. The old shape claimed 0 because it never opened.
+      entryCount: 2,
+      collapseEvaluated: false,
+    });
+    // Both convergence booleans false beside a MEASURED tooLarge now means "parsed, and no whole
+    // section fits the bound" - a different claim from the retired "never opened the file".
+    expect(finding?.metadata.collapseCanConverge).toBe(false);
+    expect(finding?.metadata.retirementCanConverge).toBe(false);
+  });
+
+  it("reports a heading-less file above the bound as measured no-work with zero entries", async () => {
+    const root = await makeTempProject();
+    const content = `# Project Memory\n\n${"bullet ".repeat(200)}\n`;
+    const path = await writeProjectMemory(root, content);
+    const before = await readFile(path, "utf8");
+    const audit = collectAudit();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 50,
+      maxBytes: 100,
+      audit: audit.emit,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    expect(result.skippedTooLarge).toBe(1);
+    expect(result.rewritten).toBe(0);
+    expect(result.failures).toBe(0);
+    expect(await readFile(path, "utf8")).toBe(before);
+
+    const failed = audit.rows.find((row) => row.metadata.stage === "too-large");
+    expect(failed?.metadata).toMatchObject({ entryCount: 0, oldestSectionBytes: 0, retirementMode: "streamed" });
+    const finding = audit.rows.find((row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
+    expect(finding?.metadata).toMatchObject({ tooLarge: true, entryCount: 0, retirementMode: "streamed" });
+  });
+
+  it("refuses a streamed target whose backup receipt does not cover its scope, creating no cold tier", async () => {
+    const root = await makeTempProject();
+    const agentPath = await writeAgentMemory(root, "agent-1", memoryContent(30));
+    const agentBefore = await readFile(agentPath, "utf8");
+    const audit = collectAudit();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 200,
+      maxBytes: 400,
+      audit: audit.emit,
+      createBackup: async () => ({ scope: "project" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    expect(result.rewritten).toBe(0);
+    expect(result.failures).toBe(1);
+    expect(await readFile(agentPath, "utf8")).toBe(agentBefore);
+    // An uncovered streamed target gets NO cold-tier file, exactly as an uncovered whole-file target.
+    expect(await archivePathsIn(join(root, ".fusion", "agent-memory", "agent-1"))).toEqual([]);
+    const scopeFailure = audit.rows.find((row) => row.metadata.stage === "backup-scope");
+    expect(scopeFailure?.metadata).toMatchObject({
+      scope: "agent",
+      agentId: "agent-1",
+      backupScope: "project",
+      retirementMode: "streamed",
     });
   });
 
-  it("keeps a within-budget file untouched even when it holds duplicates", async () => {
+  it("refuses a streamed rewrite when the file changed after the scan, keeping the author's bytes", async () => {
+    const root = await makeTempProject();
+    const content = memoryContent(30);
+    const path = await writeProjectMemory(root, content);
+    const audit = collectAudit();
+    const concurrentAppend = "\n## Someone else\nwritten during the sweep\n";
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 200,
+      maxBytes: 400,
+      audit: audit.emit,
+      // The backup call is the window in which a concurrent append can land; prove the re-verify wins.
+      createBackup: async () => {
+        await writeFile(path, content + concurrentAppend);
+        return { scope: "all" } satisfies LongTermMemoryBackupReceipt;
+      },
+    });
+
+    const after = await readFile(path, "utf8");
+    expect(result.rewritten).toBe(0);
+    expect(result.failures).toBe(1);
+    // The concurrent author's bytes survive untouched; the retirement waits for the next sweep.
+    expect(after).toContain(concurrentAppend.trim());
+    // A refused streamed retirement must not duplicate author text into a second file either.
+    expect(await archivePathsIn(join(root, ".fusion", "memory"))).toEqual([]);
+    expect(audit.rows.some((row) => row.metadata.stage === "concurrent-write" && row.metadata.retirementMode === "streamed")).toBe(true);
+  });
+
+  it("stream-retires every scope of a multi-agent sweep independently", async () => {
+    const root = await makeTempProject();
+    const projectPath = await writeProjectMemory(root, memoryContent(30));
+    const agent1Path = await writeAgentMemory(root, "agent-1", memoryContent(30));
+    const agent2Path = await writeAgentMemory(root, "agent-2", memoryContent(30));
+    const audit = collectAudit();
+
+    const result = await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 200,
+      maxBytes: 400,
+      audit: audit.emit,
+      now: CLOCK_2026_09_30,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    expect(result.streamedTargets).toBe(3);
+    expect(result.rewritten).toBe(3);
+    expect(result.failures).toBe(0);
+    // Each target's cold tier lands beside its own hot file, never in another scope's directory.
+    expect((await archivePathsIn(join(root, ".fusion", "memory"))).length).toBe(1);
+    expect((await archivePathsIn(join(root, ".fusion", "agent-memory", "agent-1"))).length).toBe(1);
+    expect((await archivePathsIn(join(root, ".fusion", "agent-memory", "agent-2"))).length).toBe(1);
+    const fullSize = Buffer.byteLength(memoryContent(30), "utf8");
+    for (const p of [projectPath, agent1Path, agent2Path]) {
+      expect(Buffer.byteLength(await readFile(p, "utf8"), "utf8")).toBeLessThan(fullSize);
+    }
+  });
+
+  it("converges the shipped-constant case: an ~8.9 MB file descends under the default budget", async () => {
+    /*
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * The ONE multi-megabyte case in this family: no injected bound anywhere, the shipped constants
+     * (32 KiB budget, 32 KiB hot target, 8 MiB per-pass bound), and a fixture above the ceiling that
+     * the production defect measured growing forever. The passes must walk it down: the first pass is
+     * STREAMED (above the bound, retiring at most the bound's worth), and once the file descends under
+     * the bound the ordinary whole-file path finishes the job. Convergence is asserted against the
+     * shipped budget, not an injected one.
+     */
+    const root = await makeTempProject();
+    const sectionCount = 48000;
+    const parts: string[] = ["# Project Memory", ""];
+    for (let i = 0; i < sectionCount; i++) {
+      parts.push(`## Lesson ${i}`, `Durable lesson ${i}: ${"prose ".repeat(25)}`, "");
+    }
+    const content = `${parts.join("\n")}\n`;
+    const path = await writeProjectMemory(root, content);
+    const startBytes = Buffer.byteLength(content, "utf8");
+    expect(startBytes).toBeGreaterThan(8 * 1024 * 1024); // the fixture is genuinely above the bound
+
+    const audit = collectAudit();
+    let passes = 0;
+    let last: Awaited<ReturnType<typeof runLongTermMemoryMaintenance>> | null = null;
+    for (; passes < 6; passes++) {
+      last = await runLongTermMemoryMaintenance({
+        rootDir: root,
+        audit: audit.emit,
+        now: CLOCK_2026_09_30,
+        createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+      });
+      const size = (await stat(path)).size;
+      if (size <= 32 * 1024) break;
+    }
+
+    const size = (await stat(path)).size;
+    expect(size).toBeLessThanOrEqual(32 * 1024);
+    expect(passes).toBeLessThan(6);
+    // The descent completed without failures, and the first pass was the streamed path.
+    expect(last).not.toBeNull();
+    expect(last!.failures).toBe(0);
+    const firstConsolidated = audit.rows.find((row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.consolidated);
+    expect(firstConsolidated?.metadata).toMatchObject({ retirementMode: "streamed" });
+    // No measured no-work claim ever fired: the default path always found movable sections.
+    expect(audit.rows.some((row) => row.metadata.stage === "too-large")).toBe(false);
+    // Nothing was lost: the hot file keeps the newest sections and the cold tier holds the rest.
+    const archives = await archivePathsIn(join(root, ".fusion", "memory"));
+    expect(archives.length).toBeGreaterThan(0);
+    const archive = await readFile(archives[0]!, "utf8");
+    const hot = await readFile(path, "utf8");
+    expect(hot).toContain(`## Lesson ${sectionCount - 1}`);
+    expect(archive).toContain("## Lesson 0\n");
+    let lost = 0;
+    for (let i = 0; i < sectionCount; i += 997) {
+      if (!hot.includes(`Durable lesson ${i}:`) && !archive.includes(`Durable lesson ${i}:`)) lost += 1;
+    }
+    expect(lost).toBe(0);
+  });  it("keeps a within-budget file untouched even when it holds duplicates", async () => {
     const root = await makeTempProject();
     const path = await writeAgentMemory(root, "agent-1", "## A\nalpha\n\n## A\nalpha\n");
     const before = await readFile(path, "utf8");
@@ -992,6 +1279,10 @@ describe("runLongTermMemoryMaintenance snapshot retention", () => {
         "rolledUpSections",
         "rolledUpBytes",
         "stillOverBudget",
+        // FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163): which path produced the row. The whole-file
+        // path reads "whole-file"; the streamed path emits "streamed" rows WITHOUT the two collapse
+        // counts (never evaluated there), so the mode key is what keeps the two shapes distinguishable.
+        "retirementMode",
       ].sort(),
     );
     expect(audit.rows[1].metadata).toMatchObject({
@@ -1221,15 +1512,35 @@ describe("runLongTermMemoryMaintenance non-convergent findings (RUFU-965)", () =
     expect(result.nonConvergentFindings[0]).toMatchObject({ entryCount: 0, tooLarge: false });
   });
 
-  it("counts a file the pass refused to even open, flagged as too large", async () => {
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * The former shape of this case - "counts a file the pass refused to even open" - asserted the
+   * eligibility skip: `tooLarge: true` beside `entryCount: 0`, claiming the sweep never opened the
+   * file. RUFU-1163 removes that contract: above the bound the file IS scanned, and the classification
+   * is a MEASUREMENT. A file with movable whole sections is classified convergent-streamed (no human
+   * finding, real entry count), and the measured no-work shape is owned by the dedicated cases in the
+   * `runLongTermMemoryMaintenance` suite above.
+   */
+  it("classifies a file above the bound by its measured convergence, not by an unopened refusal", async () => {
     const root = await makeTempProject();
     await writeProjectMemory(root, distinctMemory(200));
 
-    // `maxBytes` is injectable precisely so this shape is testable without a multi-megabyte fixture.
-    const { result } = await runProjectPass(root, { maxBytes: 1_024 });
+    // `maxBytes` is injectable precisely so this shape is testable without a multi-megabyte fixture;
+    // `hotTargetBytes` is injected alongside so the scan's split rule has a reachable target.
+    const { result, audit } = await runProjectPass(root, { maxBytes: 1_024, hotTargetBytes: 512 });
 
-    expect(result.nonConvergentFindings).toHaveLength(1);
-    expect(result.nonConvergentFindings[0]).toMatchObject({ tooLarge: true, entryCount: 0 });
+    // The scan proved a legal whole-section split: a convergent streamed path, not a human finding.
+    expect(result.nonConvergentFindings).toEqual([]);
+    expect(result.streamedTargets).toBe(1);
+    const finding = overBudgetRow(audit);
+    expect(finding?.metadata).toMatchObject({
+      tooLarge: false,
+      retirementMode: "streamed",
+      retirementCanConverge: true,
+      collapseEvaluated: false,
+      // The REAL entry count: the file was parsed. The old shape claimed 0 because it never opened.
+      entryCount: 200,
+    });
   });
 
   it("leaves out a file the duplicate collapse alone can fix", async () => {

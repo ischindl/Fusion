@@ -123,11 +123,24 @@ describe("the operator notice body", () => {
 
   it("explains why no automated remedy applies and promises no silent loss", () => {
     const text = buildLongTermMemoryNoticeBody(finding);
-    expect(text).toContain("above the size maintenance will even open");
+    /*
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * The old assertion named the retired eligibility-skip sentence ("above the size maintenance will
+     * even open"). A too-large finding is now a MEASUREMENT: the bounded scan opened the file and
+     * proved no whole section fits the per-pass bound.
+     */
+    expect(text).toContain("measured above the per-pass retirement bound");
     expect(text).toContain("will not shorten or drop entries it did not move");
   });
 
-  it("separates a file maintenance could not open from one whose two remedies were both evaluated", () => {
+  it("reports the measured entry count for both finding kinds, never an 'unproven' claim", () => {
+    /*
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * The old body separated "a file maintenance could not open" (Entries: not parsed / section count
+     * is unproven) from an evaluated one. That separation encoded the eligibility skip: above-bound
+     * files are scanned now, so BOTH kinds report a measured entry count and neither can claim the
+     * count is unproven. The two kinds still differ in WHY no remedy applies.
+     */
     const evaluated: LongTermMemoryNoticeFinding = {
       ...finding,
       path: ".fusion/agent-memory/agent-ed4e02dd/MEMORY.md",
@@ -135,12 +148,18 @@ describe("the operator notice body", () => {
       tooLarge: false,
       entryCount: 0,
     };
-    // An un-parsed file cannot claim a section count it never read.
-    expect(buildLongTermMemoryNoticeBody(finding)).toContain("section count is unproven");
-    const text = buildLongTermMemoryNoticeBody(evaluated);
-    expect(text).not.toContain("section count is unproven");
-    expect(text).toContain("Entries: 0");
-    expect(text).toContain("which the roll-up deliberately refuses");
+    const tooLargeText = buildLongTermMemoryNoticeBody(finding);
+    const evaluatedText = buildLongTermMemoryNoticeBody(evaluated);
+    // Both report the measured count; neither claims an unproven one.
+    expect(tooLargeText).toContain("Entries: 0");
+    expect(evaluatedText).toContain("Entries: 0");
+    expect(tooLargeText).not.toContain("not parsed");
+    expect(tooLargeText).not.toContain("unproven");
+    expect(evaluatedText).not.toContain("not parsed");
+    expect(evaluatedText).not.toContain("unproven");
+    // The evaluated kind keeps its own reason: retiring would empty the file.
+    expect(evaluatedText).toContain("which the roll-up deliberately refuses");
+    expect(tooLargeText).toContain("measured above the per-pass retirement bound");
   });
 
   it("names the one writer the write ceiling does not gate", () => {

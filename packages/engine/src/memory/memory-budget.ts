@@ -28,15 +28,42 @@
 export const MEMORY_LONG_TERM_BYTE_BUDGET = 32 * 1024;
 
 /**
- * Cost bound for one maintenance pass over one file.
+ * Cost bound for the WORK one maintenance pass may do over one file.
  *
  * FNXC:MemoryBudget 2026-09-29-23:56:
  * Parsing is O(file), and the sweep runs on startup recovery plus every maintenance batch, so a
  * pathologically large file must not be re-parsed every pass. Above this ceiling the sweep still
  * reports the breach but does not attempt a rewrite, which keeps the sweep's worst case bounded
  * without ever discarding content.
+ *
+ * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+ * The second half of that contract was the defect. Consulting this number as an ELIGIBILITY gate fused
+ * "I cannot afford to rewrite this" with "I refuse to read this": measured on RunFusion 2026-11-22, a
+ * 19,011,892 B agent MEMORY.md (580x the 32 KiB budget, growing +42.7 kB/day) was skipped outright by
+ * every pass, its own breach rows testified `entryCount: 0` - a pass that never opened the file - and
+ * the tool was available precisely to the files that did not need it. The VALUE is unchanged; what it
+ * binds changed: it is the per-pass retirement bound (at most this many bytes leave the hot file per
+ * pass) and the mode-selection threshold (above it the bounded streaming path in
+ * `long-term-stream-retirement.ts` runs instead of the whole-file parse). It is no longer a reason to
+ * skip a file: an above-bound file converges over MULTIPLE passes, each retiring at most this bound's
+ * worth of bytes, until the hot file descends under it - at which point the whole-file path takes over
+ * unchanged. `stage: "too-large"` survives as a narrower, arithmetically checkable claim: the scan
+ * proved no whole section can be retired inside this bound.
  */
 export const MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES = 8 * 1024 * 1024;
+
+/*
+FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+Group size for the streaming path's archive append/verify cycles and its shrink copy, named here
+because the per-pass bound (MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES) answers "how much work may one
+pass do" while this answers "in how many proven pieces": the retired region travels in chunks, and
+every chunk is read back from the cold tier and byte-compared before the next one is written, so the
+move is proven in bounded slices instead of one unbounded read-back of an up-to-8-MiB region. The
+value is I/O sizing only - correctness is byte-equality per chunk, never the chunk size - so it is a
+constant, not a settings key, and every seam that needs it accepts an injectable override for tests
+(a tiny chunk proves the multi-cycle verify behavior without a multi-megabyte fixture).
+*/
+export const MEMORY_LONG_TERM_RETIREMENT_CHUNK_BYTES = 256 * 1024;
 
 /*
 FNXC:MemoryBudget 2026-11-20-10:20 (RUFU-665):
@@ -84,6 +111,14 @@ roll-up can reach at all: above `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` (8 MiB)
 the file, and one section bigger than the hot target is the single shape `planLongTermMemoryRollup`
 deliberately refuses to retire (retiring it would empty the file — `noop(false)`,
 `long-term-consolidation.ts:265-266`). Both shapes are permanent, and both are created by ONE write.
+
+FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+The first of those two shapes is gone: the eligibility reading of
+`MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` above was re-pointed at the per-pass work bound, so an
+above-8-MiB file now converges through the bounded streaming retirement path over multiple passes
+instead of being refused. The second shape (one section bigger than the hot target) is unchanged and
+remains the write ceiling's real justification; the ceiling arithmetic below is untouched by that
+card.
 
 The fix is a ceiling on the write side, derived so the chain
 

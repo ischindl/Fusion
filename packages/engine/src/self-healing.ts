@@ -13299,10 +13299,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
        * audit (paths never enter a metadata row). Without these two numbers a converged file would look
        * identical in the log to a file that was only duplicate-collapsed, and "did retirement actually
        * move anything?" would be unanswerable from the engine log.
+       *
+       * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+       * `streamed` and `bytes-to-hot-target` join the line because the cost bound now selects a
+       * multi-pass work path: "the sweep is converging, at N bytes per pass, with M still to go" must
+       * be readable from the engine log, and a streamed pass is otherwise indistinguishable from a
+       * whole-file one in this narration. Counts only - no path, no filename, no date, no heading text.
        */
       const summary = `Long-term memory maintenance: scanned=${result.scanned} within-budget=${result.withinBudget} over-budget=${result.overBudget} ` +
         `duplicates-collapsed=${result.duplicateSectionsCollapsed} conflicts-retained=${result.conflictsRetained} ` +
         `rolled-up-sections=${result.rolledUpSections} rolled-up-bytes=${result.rolledUpBytes} ` +
+        `streamed=${result.streamedTargets} bytes-to-hot-target=${result.bytesToHotTarget} ` +
         `rewritten=${result.rewritten} suppressed-findings=${result.suppressedFindings} failures=${result.failures}`;
       if (result.failures > 0) log.warn(summary);
       else log.debug(summary);

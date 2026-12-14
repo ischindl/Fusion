@@ -63,4 +63,29 @@ describe("memory:long-term-* audit contract", () => {
     expect(selfHealing).toMatch(/audit: \(mutationType, payload\) => emitBoundedRunAudit\(this\.store,/);
     expect(selfHealing).toContain("runLongTermMemoryMaintenance");
   });
+
+  it("adds no fourth event name: the streaming retirement module emits nothing of its own", async () => {
+    /*
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * The bounded streaming path re-points an existing number at the WORK; it adds no run-audit event,
+     * no `stage` member, and no setting. The streaming module therefore names no event literal, holds
+     * no audit-event vocabulary, and never writes to the store; the new metadata keys
+     * (`retirementMode`, `collapseEvaluated`, the measured `entryCount`/`oldestSectionBytes` on the
+     * narrowed too-large row) ride the EXISTING three events. Pinned as code constructs, because the
+     * tempting regression - "a streamed pass deserves its own event" - would pass every behavioral
+     * test while breaking the closed three-event contract this file exists to hold.
+     */
+    const streamModule = await read("src/memory/long-term-stream-retirement.ts");
+    for (const event of EVENTS) {
+      expect(streamModule, `${event} must not appear in the streaming module`).not.toContain(event);
+    }
+    expect(streamModule).not.toContain("memory:long-term");
+    expect(streamModule).not.toMatch(/LONG_TERM_MEMORY_AUDIT_EVENTS/);
+    expect(streamModule).not.toMatch(/\.recordRunAuditEvent\(/);
+    // The union itself is unchanged: exactly the three literals above exist in run-audit.ts.
+    const runAudit = await read("src/util/run-audit.ts");
+    const declared = new Set(runAudit.match(/"memory:long-term[^"]*"/g) ?? []);
+    expect(declared.size).toBe(EVENTS.length);
+    for (const event of EVENTS) expect(declared.has(`"${event}"`)).toBe(true);
+  });
 });

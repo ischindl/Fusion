@@ -61,6 +61,17 @@ import {
   type LongTermMemoryWriteDecision,
   type MemorySection,
 } from "./memory-budget.js";
+/*
+ * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+ * The bounded streaming retirement path for files above the cost bound. The import direction is one-way
+ * (consolidation -> streaming): the streaming module imports nothing from this file, so the two cannot
+ * form an import cycle and the streaming path can never capture a core binding at import time.
+ */
+import {
+  applyStreamedLongTermRetirement,
+  scanLongTermMemoryFile,
+  type StreamedRetirementScan,
+} from "./long-term-stream-retirement.js";
 /** Run-audit event names owned by this module (declared in `util/run-audit.ts`). */
 export const LONG_TERM_MEMORY_AUDIT_EVENTS = {
   overBudget: "memory:long-term-over-budget",
@@ -559,6 +570,20 @@ export type LongTermMemoryMaintenanceResult = {
   rewritten: number;
   skippedTooLarge: number;
   failures: number;
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * Targets this pass retired through the bounded streaming path (files above the cost bound). The
+   * whole-file path never sets it. Caller-logable counts only; like `snapshotsPruned` they carry no
+   * run-audit key of their own - the per-target rows already name the mode via `retirementMode`.
+   */
+  streamedTargets: number;
+  /**
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * Bytes every file this pass rewrote still sits above the hot target after the rewrite, summed. It is
+   * the "is the sweep converging, and how much work is left?" number for the engine-log summary line:
+   * a multi-pass streamed file reports its remaining distance here until a pass lands it under target.
+   */
+  bytesToHotTarget: number;
   /**
    * Snapshot trees this sweep removed (over-retention snapshots plus abandoned staging trees). Added by
    * RUFU-1301 because retention that reports nothing is indistinguishable from retention that never ran.
@@ -709,9 +734,15 @@ export type LongTermMemoryNonConvergentFinding = {
   bytes: number;
   /** The budget it failed, so a caller never re-derives a multiple from a different constant. */
   budgetBytes: number;
-  /** `## ` sections parsed from the file, or 0 when the file was never parsed. */
+  /** Measured `## ` section count from the bounded scan; 0 means the file genuinely has no sections. */
   entryCount: number;
-  /** True when the file is above `MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES` and cannot even be opened. */
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * The old claim was "above the cost bound and cannot even be opened". The bound now selects the work
+   * path, so `tooLarge` is a MEASURED claim: the bounded scan opened the file and proved no whole
+   * section can be retired inside the per-pass bound. The row that announced it carries the
+   * measurement (`entryCount`, `oldestSectionBytes`) so the claim stays arithmetically checkable.
+   */
   tooLarge: boolean;
 };
 
@@ -767,6 +798,42 @@ type PendingRewrite = {
   bytesBefore: number;
   entryCountBefore: number;
 };
+
+/*
+ * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+ * A pending streamed retirement. Unlike `PendingRewrite` it holds NO file content: the scan's
+ * cross-checked length and SHA-256 digest are the bounded analog of `original`, and the region bytes
+ * are read at apply time (at most the per-pass bound's worth). The archive path is named here through
+ * core's single filename authority, exactly as the whole-file path names it, under the pass clock.
+ */
+type PendingStreamedRewrite = {
+  target: LongTermMemoryTarget;
+  scan: StreamedRetirementScan;
+  bytesBefore: number;
+  entryCountBefore: number;
+  archivePath: string;
+};
+
+/*
+ * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+ * Failure-row metadata for a pending item of either kind. A streamed item reports no collapse counts:
+ * they were never measured, and a zero there would read as "no duplicates found" rather than "not
+ * evaluated". The mode key says which path the row is about.
+ */
+function pendingFailureMetadata(
+  item: PendingRewrite | PendingStreamedRewrite,
+  stage: LongTermMemoryFailureStage,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = { ...identityOf(item.target), stage, bytes: item.bytesBefore };
+  if ("scan" in item) return { ...base, retirementMode: "streamed", ...extra };
+  return {
+    ...base,
+    duplicateSectionsCollapsed: item.planned.duplicateSectionsCollapsed,
+    conflictsRetained: item.planned.conflictsRetained,
+    ...extra,
+  };
+}
 
 /**
  * Measure every long-term memory file, report breaches, and collapse exact duplicates behind a backup.
@@ -875,6 +942,8 @@ export async function runLongTermMemoryMaintenance(
     rewritten: 0,
     skippedTooLarge: 0,
     failures: 0,
+    streamedTargets: 0,
+    bytesToHotTarget: 0,
     snapshotsPruned: 0,
     nonConvergentFindings: [],
     writeCeilingFindings: [],
@@ -897,11 +966,31 @@ export async function runLongTermMemoryMaintenance(
      * re-appended restatements is fixed by collapsing duplicates, while the measured production file
      * (every section distinct) is not, and maintenance has to say which lever exists before an author
      * goes looking for one. `retirementCanConverge` false beside `collapseCanConverge` false is the
-     * only honest "this one needs a human decision" signal; `tooLarge` is reported as both false
-     * because an un-parsed file proves nothing about either remedy.
+     * only honest "this one needs a human decision" signal.
+     *
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * The old sentence "`tooLarge` is reported as both false because an un-parsed file proves nothing
+     * about either remedy" described the eligibility skip this card removed. `tooLarge` is now a
+     * MEASURED claim: the bounded scan opened the file, counted its sections, and proved no whole
+     * section can be retired inside the per-pass bound. Both-false beside it therefore means the
+     * remedies were evaluated and neither can converge - never "the sweep never looked".
      */
     collapseCanConverge: boolean;
     retirementCanConverge: boolean;
+    /*
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * Which path produced this row, and whether the duplicate collapse was actually MEASURED for it.
+     * A streamed pass does not evaluate a collapse - the identity needs the normalized body of every
+     * section and must not be forked into the scanner - so on a `streamed` row `duplicatesFound`,
+     * `conflictsFound` and `collapseCanConverge` mean "not measured", which `collapseEvaluated: false`
+     * makes unmistakable instead of letting a false read as a verdict. `retirementCanConverge` stays a
+     * REAL measurement on both paths: a legal whole-section split exists, or it provably does not.
+     * Neither key may enter `longTermMemoryOverBudgetSignature` (RUFU-665's note: per-row booleans are
+     * not rate-limit identity), so the first pass after this lands legitimately writes one fresh row
+     * per affected file - the pre-change rows bucketed `toolarge` and `e0` for files this pass now reads.
+     */
+    retirementMode: "whole-file" | "streamed";
+    collapseEvaluated: boolean;
   }): Promise<void> {
     /*
      * FNXC:MemoryBudget 2026-11-23 (RUFU-965):
@@ -952,11 +1041,20 @@ export async function runLongTermMemoryMaintenance(
         tooLarge: input.tooLarge,
         collapseCanConverge: input.collapseCanConverge,
         retirementCanConverge: input.retirementCanConverge,
+        retirementMode: input.retirementMode,
+        collapseEvaluated: input.collapseEvaluated,
       },
     });
   }
 
   const pending: PendingRewrite[] = [];
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * Streamed pending slots share the pass's ONE backup and ONE eviction with the whole-file slots, and
+   * share `backupCoversScope` on the injected seam: an uncovered streamed target is refused with
+   * `backup-scope` and creates no cold tier, exactly as an uncovered whole-file target is.
+   */
+  const streamedPending: PendingStreamedRewrite[] = [];
   const writeCeilingCandidates: Array<{
     target: LongTermMemoryTarget;
     bytes: number;
@@ -987,24 +1085,91 @@ export async function runLongTermMemoryMaintenance(
       }
 
       if (size > maxBytes) {
-        // Cost bound: report the breach, refuse to parse it. This is a deliberate skip, not a failure.
-        result.overBudget += 1;
-        result.skippedTooLarge += 1;
-        await emitFinding({
-          target,
-          bytes: size,
-          entryCount: 0,
-          duplicatesFound: false,
-          conflictsFound: false,
-          tooLarge: true,
-          // An un-parsed file proves nothing about either remedy; claiming either would be a guess.
-          collapseCanConverge: false,
-          retirementCanConverge: false,
+        /*
+         * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+         * The cost bound selects the WORK path, not eligibility. Above it the bounded streaming scan
+         * runs: memory independent of file size, at most the bound's worth of bytes retired per pass,
+         * continuation across passes until the file descends under it. The narrowed `too-large` row is
+         * emitted ONLY when the scan proves no whole section can be retired inside the bound, and
+         * carries the measurement (entry count, oldest section bytes) that makes the claim
+         * arithmetically checkable from the row itself.
+         */
+        const scan = await scanLongTermMemoryFile({
+          path: target.path,
+          hotTargetBytes,
+          maxBytes,
         });
-        await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
-          target: auditTargetFor(target),
-          metadata: { ...identityOf(target), stage: "too-large", bytes: size, maxBytes },
-        });
+        if (scan.plan.noWorkReason === null && scan.plan.retireBytes > 0) {
+          result.overBudget += 1;
+          result.streamedTargets += 1;
+          await emitFinding({
+            target,
+            bytes: size,
+            entryCount: scan.entryCount,
+            duplicatesFound: false,
+            conflictsFound: false,
+            tooLarge: false,
+            // Not measured: the streamed path does not evaluate a collapse (see emitFinding's note).
+            collapseCanConverge: false,
+            // A REAL measurement: the scan proved a legal whole-section split exists.
+            retirementCanConverge: true,
+            retirementMode: "streamed",
+            collapseEvaluated: false,
+          });
+          streamedPending.push({
+            target,
+            scan,
+            bytesBefore: size,
+            entryCountBefore: scan.entryCount,
+            archivePath: join(dirname(target.path), archiveMemoryFileName(new Date(now()))),
+          });
+        } else if (scan.plan.noWorkReason === "within-target") {
+          // Unreachable under the shipped constants (hot target < budget < bound) and only reachable
+          // through an injected hot target above the bound: report the breach honestly, skip no
+          // parse, and refuse nothing - there is no work because the file is already within target.
+          result.overBudget += 1;
+          await emitFinding({
+            target,
+            bytes: size,
+            entryCount: scan.entryCount,
+            duplicatesFound: false,
+            conflictsFound: false,
+            tooLarge: false,
+            collapseCanConverge: false,
+            retirementCanConverge: false,
+            retirementMode: "streamed",
+            collapseEvaluated: false,
+          });
+        } else {
+          // Measured no-work: the narrowed `too-large` claim with the measurement that proves it, so
+          // a reader can re-derive the refusal from the row instead of trusting a stage name.
+          result.overBudget += 1;
+          result.skippedTooLarge += 1;
+          await emitFinding({
+            target,
+            bytes: size,
+            entryCount: scan.entryCount,
+            duplicatesFound: false,
+            conflictsFound: false,
+            tooLarge: true,
+            collapseCanConverge: false,
+            retirementCanConverge: false,
+            retirementMode: "streamed",
+            collapseEvaluated: false,
+          });
+          await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
+            target: auditTargetFor(target),
+            metadata: {
+              ...identityOf(target),
+              stage: "too-large",
+              bytes: size,
+              maxBytes,
+              entryCount: scan.entryCount,
+              oldestSectionBytes: scan.oldestSectionBytes,
+              retirementMode: "streamed",
+            },
+          });
+        }
         continue;
       }
 
@@ -1047,6 +1212,8 @@ export async function runLongTermMemoryMaintenance(
         tooLarge: false,
         collapseCanConverge: planned.duplicateSectionsCollapsed > 0 && collapseOnlyConverges,
         retirementCanConverge: rollup.changed && rollup.converged,
+        retirementMode: "whole-file",
+        collapseEvaluated: true,
       });
       if (planned.changed || rollup.changed) {
         pending.push({
@@ -1081,6 +1248,13 @@ export async function runLongTermMemoryMaintenance(
   unwritable for appends, still convergent, nothing rewritten, no existing notice.
   */
   const pendingPaths = new Set(pending.map((item) => item.target.path));
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * A streamed target this pass rewrites is suppressed from the write-ceiling findings exactly as a
+   * whole-file one is: the streamed retirement lands the file back down, and the standing finding is
+   * the silent case AC9 exists for.
+   */
+  for (const item of streamedPending) pendingPaths.add(item.target.path);
   const announcedPaths = new Set(result.nonConvergentFindings.map((finding) => finding.path));
   result.writeCeilingFindings = writeCeilingCandidates
     .filter((candidate) => !pendingPaths.has(candidate.target.path) && !announcedPaths.has(candidate.target.path))
@@ -1096,7 +1270,7 @@ export async function runLongTermMemoryMaintenance(
       refusal: "file-over-ceiling" as const,
     }));
 
-  if (pending.length === 0) {
+  if (pending.length === 0 && streamedPending.length === 0) {
     /*
     FNXC:MemorySnapshotRetention 2026-12-01-13:48 (RUFU-1301):
     This is the arm that used to freeze a snapshot directory forever. See the block above the seam for the
@@ -1141,7 +1315,7 @@ export async function runLongTermMemoryMaintenance(
     try {
       receipt = await options.createBackup();
     } catch (error) {
-      options.log?.warn?.(`long-term memory maintenance skipped ${pending.length} rewrite(s): backup failed (${describe(error)})`);
+      options.log?.warn?.(`long-term memory maintenance skipped ${pending.length + streamedPending.length} rewrite(s): backup failed (${describe(error)})`);
       failureStage = isDiskSpaceFailure(error) ? "disk-space" : "backup";
     }
   } else {
@@ -1158,39 +1332,45 @@ export async function runLongTermMemoryMaintenance(
       else uncovered.push(item);
     }
     result.snapshotCoveredFiles = [...coveredRelPaths].sort();
-    if (uncovered.length === 0) {
+    /*
+     * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+     * A streamed target is never content-probed: holding the file to compare against an existing
+     * snapshot is exactly the unbounded read this path exists to avoid. It always routes to the
+     * targeted snapshot, which copies the current bytes itself - the backup-first guarantee, at one
+     * file's copy per pass.
+     */
+    if (uncovered.length === 0 && streamedPending.length === 0) {
       // Every file this pass rewrites is already covered by an existing snapshot: create nothing.
       receipt = { scope: undefined };
     } else {
       try {
-        await snapshotManager.createTargetedBackup(
-          uncovered.map((item) => ({
+        await snapshotManager.createTargetedBackup([
+          ...uncovered.map((item) => ({
             sourcePath: item.target.path,
             snapshotRelPath: snapshotRelPathForTarget(item.target),
           })),
-        );
+          ...streamedPending.map((item) => ({
+            sourcePath: item.target.path,
+            snapshotRelPath: snapshotRelPathForTarget(item.target),
+          })),
+        ]);
         result.createdSnapshot = true;
         for (const item of uncovered) targetedRelPaths.add(snapshotRelPathForTarget(item.target));
+        for (const item of streamedPending) targetedRelPaths.add(snapshotRelPathForTarget(item.target));
         receipt = { scope: undefined };
       } catch (error) {
-        options.log?.warn?.(`long-term memory maintenance skipped ${uncovered.length} rewrite(s): targeted backup failed (${describe(error)})`);
+        options.log?.warn?.(`long-term memory maintenance skipped ${uncovered.length + streamedPending.length} rewrite(s): targeted backup failed (${describe(error)})`);
         failureStage = isDiskSpaceFailure(error) ? "disk-space" : "backup";
       }
     }
   }
 
   if (failureStage) {
-    for (const item of pending) {
+    for (const item of [...pending, ...streamedPending]) {
       result.failures += 1;
       await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
         target: auditTargetFor(item.target),
-        metadata: {
-          ...identityOf(item.target),
-          stage: failureStage,
-          bytes: item.bytesBefore,
-          duplicateSectionsCollapsed: item.planned.duplicateSectionsCollapsed,
-          conflictsRetained: item.planned.conflictsRetained,
-        },
+        metadata: pendingFailureMetadata(item, failureStage),
       });
     }
     await runSnapshotRetention();
@@ -1198,17 +1378,11 @@ export async function runLongTermMemoryMaintenance(
   }
 
   if (!receipt) {
-    for (const item of pending) {
+    for (const item of [...pending, ...streamedPending]) {
       result.failures += 1;
       await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
         target: auditTargetFor(item.target),
-        metadata: {
-          ...identityOf(item.target),
-          stage: "backup",
-          bytes: item.bytesBefore,
-          duplicateSectionsCollapsed: item.planned.duplicateSectionsCollapsed,
-          conflictsRetained: item.planned.conflictsRetained,
-        },
+        metadata: pendingFailureMetadata(item, "backup"),
       });
     }
 
@@ -1391,10 +1565,14 @@ export async function runLongTermMemoryMaintenance(
       result.rolledUpSections += movedSections;
       result.rolledUpBytes += movedBytes;
       const bytesAfter = Buffer.byteLength(written, "utf8");
+      result.bytesToHotTarget += Math.max(0, bytesAfter - hotTargetBytes);
       await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.consolidated, {
         target: auditTargetFor(item.target),
         metadata: {
           ...identity,
+          // FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163): which path produced this row. The
+          // whole-file path is the original one; `streamed` rows are emitted by the loop below.
+          retirementMode: "whole-file",
           bytesBefore: item.bytesBefore,
           bytesAfter,
           budgetBytes,
@@ -1427,6 +1605,76 @@ export async function runLongTermMemoryMaintenance(
         metadata: { ...identity, stage: "write", bytes: item.bytesBefore },
       });
     }
+  }
+
+  /*
+   * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
+   * The streamed application loop. Same coverage doctrine as the whole-file loop (one receipt for the
+   * pass, per-file proof on the real-manager path, `backupCoversScope` on the injected seam), then the
+   * streaming module's own ordering: re-verify the scanned bytes -> cold tier first with a read-back
+   * proof per chunk -> hot shrink last through a verified temp rename. Every refusal leaves the hot
+   * file byte-identical and records an EXISTING stage; a streamed consolidated row carries no collapse
+   * counts because a streamed pass never evaluated them.
+   */
+  for (const item of streamedPending) {
+    const identity = identityOf(item.target);
+    const relPath = snapshotRelPathForTarget(item.target);
+    const covered = options.createBackup
+      ? backupCoversScope(receipt, item.target.scope)
+      : coveredRelPaths.has(relPath) || targetedRelPaths.has(relPath);
+    if (!covered) {
+      result.failures += 1;
+      await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
+        target: auditTargetFor(item.target),
+        metadata: { ...identity, stage: "backup-scope", bytes: item.bytesBefore, backupScope: receipt.scope ?? "unknown", retirementMode: "streamed" },
+      });
+      continue;
+    }
+
+    const applied = await applyStreamedLongTermRetirement({
+      path: item.target.path,
+      scan: item.scan,
+      archivePath: item.archivePath,
+      archivePreamble: archiveMemoryPreamble(item.scan.newline),
+    });
+    if (applied.outcome === "refused") {
+      result.failures += 1;
+      options.log?.warn?.(
+        `long-term memory streamed retirement refused for ${item.target.path} (${applied.stage ?? "unknown"}): ${applied.detail ?? "no detail"}`,
+      );
+      await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.failed, {
+        target: auditTargetFor(item.target),
+        metadata: { ...identity, stage: applied.stage, bytes: item.bytesBefore, retirementMode: "streamed" },
+      });
+      continue;
+    }
+
+    result.rewritten += 1;
+    result.rolledUpSections += applied.sectionsRetired;
+    result.rolledUpBytes += applied.retiredBytes;
+    result.bytesToHotTarget += Math.max(0, applied.bytesAfter - hotTargetBytes);
+    const entryCountAfter = Math.max(0, item.entryCountBefore - applied.sectionsRetired);
+    await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.consolidated, {
+      target: auditTargetFor(item.target),
+      metadata: {
+        ...identity,
+        retirementMode: "streamed",
+        bytesBefore: applied.bytesBefore,
+        bytesAfter: applied.bytesAfter,
+        budgetBytes,
+        hotTargetBytes,
+        entryCountBefore: item.entryCountBefore,
+        entryCountAfter,
+        rolledUpSections: applied.sectionsRetired,
+        rolledUpBytes: applied.retiredBytes,
+        stillOverBudget: applied.bytesAfter > budgetBytes,
+      },
+    });
+    options.log?.debug?.(
+      `long-term memory streamed retirement (${auditTargetFor(item.target)}): ${item.entryCountBefore} -> ${entryCountAfter} entries, ` +
+        `${applied.bytesBefore} -> ${applied.bytesAfter} bytes (per-pass bound ${maxBytes}, hot target ${hotTargetBytes}` +
+        `${applied.resumedFromPriorAppend ? ", resumed a prior append" : ""}).`,
+    );
   }
 
   return result;
