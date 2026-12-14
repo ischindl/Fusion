@@ -108,6 +108,25 @@ describe("classifyWorktreeRemovalContent", () => {
     { name: "preserves quoted Fusion scratch", porcelain: '!! ".fusion/"\n', options: { provenScratchRootEntries: new Set([".fusion"]) }, expected: "ignored-only" },
     { name: "preserves mixed proven scratch and env file", porcelain: "!! .fusion/\n!! .env\n", options: { provenScratchRootEntries: new Set([".fusion"]) }, expected: "ignored-only" },
     { name: "does not let proven scratch mask an untracked file", porcelain: "!! .fusion/\n?? wip.txt\n", options: { provenScratchRootEntries: new Set([".fusion"]) }, expected: "deliverable" },
+    /*
+    FNXC:WorktreeCleanup 2026-12-14-07:55 (RUFU-1276):
+    The Python families that pinned whole merged checkouts on the reporting board: `<pkg>.egg-info`
+    (setuptools writes it for `pip install -e .`) and `.ruff_cache` (ruff's own cache). Matching is
+    last-segment-only, the suffix is anchored at the END of the name, quoted paths still fail closed,
+    and `.engine/` (a linked worktree of this repository, never regenerable) is a permanent guard row.
+    */
+    { name: "classifies an editable-install metadata directory as regenerable", porcelain: "!! stashai.egg-info/\n", expected: "regenerable-ignored" },
+    { name: "classifies the ruff cache directory as regenerable", porcelain: "!! .ruff_cache/\n", expected: "regenerable-ignored" },
+    { name: "classifies any egg-info package name, not one hardcoded basename", porcelain: "!! somepkg.egg-info/\n", expected: "regenerable-ignored" },
+    { name: "classifies the reporting board's real shape of regenerable rows plus the unknown one", porcelain: "!! .ruff_cache/\n!! node_modules/\n!! stashai.egg-info/\n!! .pytest_cache/\n", expected: "regenerable-ignored" },
+    { name: "classifies nested egg-info metadata as regenerable", porcelain: "!! packages/core/stashai.egg-info/\n", expected: "regenerable-ignored" },
+    { name: "preserves an env file alongside regenerable ignored output", porcelain: "!! .ruff_cache/\n!! .env\n", expected: "ignored-only" },
+    { name: "preserves a card's own nested engine checkout (linked worktree, never regenerable)", porcelain: "!! .engine/\n", expected: "ignored-only" },
+    { name: "does not let a name that merely contains the egg-info token clear", porcelain: "!! egg-info-notes/\n", expected: "ignored-only" },
+    { name: "does not let a name that merely contains the ruff-cache token clear", porcelain: "!! .ruff_cache.bak/\n", expected: "ignored-only" },
+    { name: "fails closed for a quoted egg-info path even though the suffix family exists", porcelain: '!! "stashai.egg-info/"\n', expected: "ignored-only" },
+    { name: "does not let regenerable ignored output mask an untracked file (AC3)", porcelain: "!! .ruff_cache/\n?? wip.txt\n", expected: "deliverable" },
+    { name: "does not let regenerable ignored output mask a modified tracked file (AC3)", porcelain: "!! .ruff_cache/\n M tracked.ts\n", expected: "deliverable" },
   ])("$name", ({ porcelain, options, expected }) => {
     expect(classifyWorktreeRemovalContent(porcelain, options)).toBe(expected);
   });
@@ -144,6 +163,11 @@ describe("probeWorktreeRemovalContent", () => {
     { name: "reports allowlisted ignored output as regenerable", stdout: "!! dist/\n", expected: "regenerable-ignored", entryCount: 1, uncommittedPaths: [] as string[] },
     { name: "reports non-allowlisted ignored output as ignored-only", stdout: "!! .env\n", expected: "ignored-only", entryCount: 1, uncommittedPaths: [] as string[] },
     { name: "reports an untracked file as deliverable without throwing", stdout: "?? wip.txt\n", expected: "deliverable", entryCount: 1, uncommittedPaths: ["wip.txt"] },
+    /*
+    FNXC:WorktreeCleanup 2026-12-14-07:55 (RUFU-1276): the probe - not just the pure classifier - must
+    return the widened class for the two Python families, because every deciding consumer reads the probe.
+    */
+    { name: "reports the Python family ignored output as regenerable", stdout: "!! stashai.egg-info/\n!! .ruff_cache/\n", expected: "regenerable-ignored", entryCount: 2, uncommittedPaths: [] as string[] },
   ])("$name", async ({ stdout, expected, entryCount, uncommittedPaths }) => {
     execFileMock.mockResolvedValueOnce({ stdout, stderr: "" });
 

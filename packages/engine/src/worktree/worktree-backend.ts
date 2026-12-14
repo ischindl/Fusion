@@ -1343,8 +1343,27 @@ proof gate; quoted porcelain paths are deliberately unparseable and therefore fa
 export const REGENERABLE_IGNORED_DIR_NAMES = new Set([
   "node_modules", "dist", "build", "out", "target", "bin", "obj", "coverage",
   ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache", ".pytest_cache",
-  ".mypy_cache", "__pycache__", ".gradle", ".venv", "venv",
+  ".mypy_cache", "__pycache__", ".gradle", ".venv", "venv", ".ruff_cache",
 ]);
+
+/*
+FNXC:WorktreeCleanup 2026-12-14-07:55 (RUFU-1276):
+The exact-name half above was falsified on the reporting board: `classifyWorktreeRemovalContent`
+requires `entries.every(...)`, so ONE unknown ignored family pinned a whole merged checkout as
+`ignored-only` forever while its refusal line ("uncommitted or ignored content present") repeated on
+every sweep. Measured there: a 6.9 GiB worktree held by `.ruff_cache/` and another by
+`stashai.egg-info/`, zero recoverable work in either.
+
+Two families were added, each reproducible by its generating tool: `<name>.egg-info` (setuptools
+writes it for an editable install, so the directory NAME is tool-generated, not author-chosen) and
+`.ruff_cache` (ruff's own cache). The suffix half admits a family only when the tool itself composes
+the name from the package - which is exactly why `.engine/` (a card's linked worktree of this
+repository) and `.env` (operator-owned local content) may never join either half. Matching stays
+last-segment-only, anchored at the END of the name, and quoted porcelain paths keep failing closed:
+a name that merely contains the token must not clear.
+*/
+/** Ignored-directory name SUFFIXES whose final segment is tool-generated reproducible output. */
+export const REGENERABLE_IGNORED_DIR_SUFFIXES: readonly string[] = Object.freeze([".egg-info"]);
 
 export type WorktreeRemovalContentClassification = "clean" | "regenerable-ignored" | "ignored-only" | "deliverable";
 
@@ -1373,7 +1392,12 @@ function isRegenerableIgnoredPorcelainEntry(entry: string, provenScratchRootEntr
   if (!path || path.startsWith('"')) return false;
   if (provenScratchRootEntries?.has(path) && isTopLevelUnquotedDirectoryEntry(entry, path)) return true;
   const lastSegment = path.split("/").at(-1);
-  return lastSegment !== undefined && REGENERABLE_IGNORED_DIR_NAMES.has(lastSegment);
+  // FNXC:WorktreeCleanup 2026-12-14-07:55 (RUFU-1276): ONE predicate feeds every consumer (the removal
+  // door's probe and the RUFU-753 disposability prover alike) - the suffix family joins the exact-name
+  // set here and nowhere else, so the two halves can never drift.
+  return lastSegment !== undefined
+    && (REGENERABLE_IGNORED_DIR_NAMES.has(lastSegment)
+      || REGENERABLE_IGNORED_DIR_SUFFIXES.some((suffix) => lastSegment.endsWith(suffix)));
 }
 
 /** Classify porcelain output without allowing ignored entries to mask deliverable content. */
