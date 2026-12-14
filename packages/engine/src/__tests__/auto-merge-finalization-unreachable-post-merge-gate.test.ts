@@ -17,7 +17,7 @@ deferral reason) can no longer be produced.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MessageStore, Task, TaskStore } from "@fusion/core";
 
-import { resetFinalizationNoticeState } from "../merge/finalization-refusal-notice.js";
+import { clearFinalizationNotice, resetFinalizationNoticeState } from "../merge/finalization-refusal-notice.js";
 
 import {
   isTerminalPostMergeReseedRefusal,
@@ -395,6 +395,98 @@ describe("the unreachable announcement is bounded per window, not per pass (RUFU
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  /*
+  FNXC:BoundedRefusalWriterProof 2026-12-14-01:41 (RUFU-1128):
+  The RUFU-408 cases above pin the collapse of an IDENTICAL refusal to one row. The invariant is finer:
+  `count(*)` over this type must answer "cards and distinct walls per window", so every discriminating
+  field (`refusal`, `gateId`) must record a new row immediately, and `clearFinalizationNotice` must re-arm
+  the collapsed key so a card's next real refusal is never swallowed. The three cases below assert that at
+  ROW level through `notifyUnreachablePostMergeGate` itself - on the store's recorded audit events, not on
+  helper return values - because the shipped discrimination only ever proved at helper/key level before.
+  */
+  it("records a new row when the refusal changes, at row level through the writer", async () => {
+    const { store, auditEvents } = fakeStore();
+    const { messageStore, counts } = fakeMailbox();
+    const now = Date.UTC(2026, 11, 14, 0, 0, 0);
+
+    // Same card, same gate, same fixed `now` (one cooldown bucket); only the refusal changes.
+    const first = await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-1128-DISCRIM-REFUSAL", gateId: GATE_ID, refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+    const second = await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-1128-DISCRIM-REFUSAL", gateId: GATE_ID, refusal: "rerun-budget-exhausted",
+      evidenceBlocker: BLOCKER, now,
+    });
+
+    expect([first.notice, first.recorded, second.notice, second.recorded]).toEqual(["inserted", true, "inserted", true]);
+    // A changed refusal is a transition, not a restatement: two distinct rows, each keeping the shape.
+    const rows = unreachableRows(auditEvents);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]?.metadata).toMatchObject({ taskId: "RUFU-1128-DISCRIM-REFUSAL", workflowStepId: GATE_ID, refusal: "workspace", notice: "inserted" });
+    expect(rows[1]?.metadata).toMatchObject({ taskId: "RUFU-1128-DISCRIM-REFUSAL", workflowStepId: GATE_ID, refusal: "rerun-budget-exhausted", notice: "inserted" });
+    // With a mailbox wired both rows arrive through the `inserted` arm: the second notice key differs,
+    // so the mailbox store inserts a new row too.
+    expect(counts.insertions).toBe(2);
+  });
+
+  it("records a new row when the named gate changes, including the gate-less arm", async () => {
+    const { store, auditEvents } = fakeStore();
+    const { messageStore } = fakeMailbox();
+    const now = Date.UTC(2026, 11, 14, 0, 30, 0);
+
+    await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-1128-DISCRIM-GATE", gateId: GATE_ID, refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+    await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-1128-DISCRIM-GATE", gateId: "plan-review", refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+    // No gate at all: the row renders `workflowStepId: null` (the emit writes `args.gateId ?? null`) while
+    // the notice key renders the `unknown` gate arm.
+    await notifyUnreachablePostMergeGate({
+      store, messageStore, taskId: "RUFU-1128-DISCRIM-GATE", refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+
+    const rows = unreachableRows(auditEvents);
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.metadata?.workflowStepId)).toEqual([GATE_ID, "plan-review", null]);
+    for (const row of rows) {
+      expect(row.metadata).toMatchObject({ taskId: "RUFU-1128-DISCRIM-GATE", refusal: "workspace", notice: "inserted" });
+    }
+  });
+
+  it("re-arms the collapsed key after clearFinalizationNotice so the next refusal is never swallowed", async () => {
+    const { store, auditEvents } = fakeStore();
+    const now = Date.UTC(2026, 11, 14, 1, 0, 0);
+    // Mailbox-less on purpose: `unavailable` is the arm that consults the funnel guard
+    // (`shouldRecordFinalizationRefusal`), so this case measures the guard through the writer.
+    await notifyUnreachablePostMergeGate({
+      store, messageStore: null, taskId: "RUFU-1128-FORGETTABLE", gateId: GATE_ID, refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+    // Identical identity again: the repeat collapses to the first row.
+    await notifyUnreachablePostMergeGate({
+      store, messageStore: null, taskId: "RUFU-1128-FORGETTABLE", gateId: GATE_ID, refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+    expect(unreachableRows(auditEvents)).toHaveLength(1);
+
+    // The RUFU-386 property through the writer: the audit key lives inside the set-enumerated clear in
+    // `clearFinalizationNotice`, so after the clear the same refusal is news again.
+    clearFinalizationNotice("RUFU-1128-FORGETTABLE");
+    await notifyUnreachablePostMergeGate({
+      store, messageStore: null, taskId: "RUFU-1128-FORGETTABLE", gateId: GATE_ID, refusal: "workspace",
+      evidenceBlocker: BLOCKER, now,
+    });
+    expect(unreachableRows(auditEvents)).toHaveLength(2);
+    expect(unreachableRows(auditEvents)[1]?.metadata).toMatchObject({
+      taskId: "RUFU-1128-FORGETTABLE", workflowStepId: GATE_ID, refusal: "workspace", notice: "unavailable",
+    });
   });
 });
 

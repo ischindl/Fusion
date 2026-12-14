@@ -367,7 +367,17 @@ describeIfGit("vanished-approved-work diagnostic — what RUFU-282's shape repor
     ]);
     expect(keys[0]).toBe(keys[1]);
     expect(keys[2]).not.toBe(keys[1]);
-    // Three passes, three audit rows, one presence read per pass — and still no consumer but the mailbox.
+    /*
+    FNXC:BoundedRefusalWriterProof 2026-12-14-01:45 (RUFU-1128):
+    Three passes, three audit rows, one presence read per pass - and still no consumer but the mailbox.
+    The three rows are a property of THIS fixture, not of production cadence: the `run()` helper above
+    calls `storeWith()` per pass, so each pass gets a FRESH store instance, and RUFU-523's bound
+    (`shouldRecordVanishedWorkAudit` in `vanished-work-audit-notice.ts`) is a per-store WeakMap keyed on
+    (taskId, signature) whose cooldown window only collapses repeats WITHIN one store. Production holds one
+    store per project, so there an unchanged finding inside the same window suppresses the repeat, while a
+    changed signature or an elapsed window records again. Do not read `toHaveLength(3)` as the production
+    row count for a stuck card; the window behavior itself is pinned in `vanished-work-audit-notice.test.ts`.
+    */
     expect(auditRows).toHaveLength(3);
     expect(presenceCalls).toBe(3);
   });
