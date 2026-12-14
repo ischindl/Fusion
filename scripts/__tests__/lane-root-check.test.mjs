@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -33,6 +34,15 @@ mode this card was written to close.
 Hermetic by construction: the fixture root is first proven to sit inside no repository, GIT_CONFIG_NOSYSTEM
 plus GIT_CONFIG_GLOBAL and HOME point inside the fixture, and the one commit the linked-worktree shape
 legitimately needs carries `-c commit.gpgsign=false`. KEEP=1 preserves the fixture directory.
+
+FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+This fixture and the instrument it proves both used to report something they never measured: every
+git failure was published as NO-REPO - an absence the tool never proved - and the doc-inventory leg
+diffed against the index, so once the documents were committed it examined zero added lines and
+counted that emptiness as a satisfied row. The shim scenarios below differ ONLY in what git said
+while both shims exit 128, so a classifier keyed on the return code cannot pass them; the refusal
+shapes (missing git binary, refused store read, unenterable operand) each carry their own scenario
+and counter, and the planted-mismatch self-test grew a fourth plant on a forced-UNKNOWN run.
 */
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -116,6 +126,47 @@ function addLinkedWorktree(repo, env, worktreePath, branch) {
   gitAt(repo, ["worktree", "add", "-q", "-b", branch, worktreePath, "HEAD"], env);
   return worktreePath;
 }
+
+/** Shell-quote a string for single-quoted sh contexts (embedded single quotes get the POSIX escape). */
+function shQuote(value) {
+  return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
+/** Write a `git` shim that prints `body` to stderr and exits `code` for EVERY invocation. */
+function writeGitShim(dir, body, code) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "git"), `#!/bin/sh\nprintf '%s\\n' ${shQuote(body)} >&2\nexit ${code}\n`, { mode: 0o755 });
+  return join(dir, "git");
+}
+
+/** Write a `git` shim that refuses ONLY invocations whose argv contains `refuseNeedle`, delegating the rest. */
+function writeSelectiveGitShim(dir, realGit, refuseNeedle, body, code) {
+  mkdirSync(dir, { recursive: true });
+  const script = `#!/bin/sh\ncase "$*" in\n*${refuseNeedle}*)\nprintf '%s\\n' ${shQuote(body)} >&2\nexit ${code}\n;;\nesac\nexec ${shQuote(realGit)} "$@"\n`;
+  writeFileSync(join(dir, "git"), script, { mode: 0o755 });
+  return join(dir, "git");
+}
+
+/*
+FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+Synthetic repository for the doc-batch leg's self-proof: a clean doc line on local `main`, then a
+branch whose single added line carries a mutating verb COMPOSED from the VERB_INVENTORY table at
+runtime. The composition is the point: a verb literal written outside this delimited region would
+make S12's own outside-block check fail on the proof of the guard, and a verb never planted at all
+would leave the leg's red-capability unproven on this host.
+*/
+function buildDocBatchFixture(t, root, env, dirName) {
+  const synth = initRepoAt(join(root, dirName), env);
+  writeFileSync(join(synth, "AGENTS.md"), "# guide\nplain line\n");
+  gitAt(synth, ["add", "AGENTS.md"], env);
+  gitAt(synth, ["commit", "-q", "-m", "chore: clean doc base"], env);
+  gitAt(synth, ["checkout", "-q", "-b", "doc-batch"], env);
+  const planted = VERB_INVENTORY[0];
+  writeFileSync(join(synth, "AGENTS.md"), `# guide\nplain line\nrun ${planted} carefully\n`);
+  gitAt(synth, ["add", "AGENTS.md"], env);
+  gitAt(synth, ["commit", "-q", "-m", "chore: planted doc line"], env);
+  return { synth, planted };
+}
 // FIXTURE-BUILDER-ONLY END
 
 // Output Contract accessors. Each returns a BOOLEAN so the same helper serves a strict assertion
@@ -162,8 +213,13 @@ function runInstrument(env, argv, { interpreter } = {}) {
   return spawnSync(bin, args, { encoding: "utf8", env, cwd: repoRoot });
 }
 
-/** The verdict vocabulary is closed; a fourth token is a contract break, not a newly discovered shape. */
-const VERDICT_TOKENS = ["OWNED", "WALKS-UP", "NO-REPO"];
+/*
+FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+The vocabulary stays CLOSED and now carries the refusal token: UNKNOWN is not a geometry, it names
+a probe that could not ask, and adding it changes nothing about what OWNED, WALKS-UP or NO-REPO
+mean for callers. A fifth token remains a contract break, not a newly discovered shape.
+*/
+const VERDICT_TOKENS = ["OWNED", "WALKS-UP", "NO-REPO", "UNKNOWN"];
 function verdictToken(verdict) {
   return String(verdict ?? "").startsWith("WALKS-UP(") ? "WALKS-UP" : String(verdict ?? "");
 }
@@ -415,22 +471,149 @@ test("S11 sh and bash reach identical verdicts and exit codes", (t) => {
   mkdirSync(flatLane, { recursive: true });
   const member = initRepoAt(join(parent, ".fusion", "worktrees", "nested-lane", "saneca"), env);
 
+  // FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+  // The refused shape joins the parity sweep: sh and bash must reach IDENTICAL rows AND identical
+  // exit status when git refuses, not only for the two answered shapes measured before this card.
+  const refuseDir = join(root, "parity-refuse-shim");
+  writeGitShim(refuseDir, `fatal: detected dubious ownership in repository at ${flatLane}`, 128);
+  const refuseEnv = { ...env, PATH: `${refuseDir}:${process.env.PATH}` };
+
   const tally = new Tally("s11_shells");
-  for (const [label, operand, expectedRc] of [
-    ["walk-up", flatLane, 1],
-    ["owned", member, 0],
+  for (const [label, operand, expectedRc, scenarioEnv] of [
+    ["walk-up", flatLane, 1, env],
+    ["owned", member, 0, env],
+    ["refused", flatLane, 1, refuseEnv],
   ]) {
-    const viaSh = runInstrument(env, [operand], { interpreter: "sh" });
-    const viaBash = runInstrument(env, [operand], { interpreter: "bash" });
+    const viaSh = runInstrument(scenarioEnv, [operand], { interpreter: "sh" });
+    const viaBash = runInstrument(scenarioEnv, [operand], { interpreter: "bash" });
     tally.check(`${label}: sh and bash print identical rows`, viaSh.stdout === viaBash.stdout);
     tally.check(`${label}: sh and bash agree on exit status (${viaSh.status}/${viaBash.status})`, viaSh.status === viaBash.status && rc_is(viaSh, expectedRc));
+    if (label === "refused") {
+      tally.check("refused: sh and bash hand git's own words to stderr identically", viaSh.stderr === viaBash.stderr);
+    }
+  }
+  tally.report();
+});
+
+// ---------------------------------------------------------------------------
+// S16 — AC2: the two PATH-shim scenarios that differ ONLY in what git said while both exit 128.
+// A classifier keyed on the return code alone cannot pass this pair: one refusal answers UNKNOWN
+// with no absence claim anywhere, the other answer of absence keeps NO-REPO with no refusal rows.
+test("S16 a shim refusal answers UNKNOWN while the same-rc answer stays NO-REPO", (t) => {
+  const { root, env } = makeFixtureRoot(t, "lane-root-s16");
+  const target = mkdirSync(join(root, "some-repo-dir"), { recursive: true });
+
+  const refuseDir = join(root, "shim-refuse");
+  writeGitShim(refuseDir, `fatal: detected dubious ownership in repository at ${target}`, 128);
+  const refusal = runInstrument({ ...env, PATH: `${refuseDir}:${process.env.PATH}` }, [target]);
+  const refusalTally = new Tally("s16_refusal");
+  refusalTally.check("a dubious-ownership refusal exits 1", rc_is(refusal, 1));
+  refusalTally.check(`the refusal answers UNKNOWN, got ${fieldOf(refusal.stdout, "verdict")}`, row_eq(refusal.stdout, "verdict", "UNKNOWN"));
+  refusalTally.check("the deciding read is named as refused", row_eq(refusal.stdout, "probe_refused", "toplevel"));
+  refusalTally.check("probe_error carries git's first line", row_re(refusal.stdout, "probe_error", /dubious ownership/));
+  refusalTally.check("no absence is claimed anywhere in stdout", absent(refusal.stdout, "NO-REPO"));
+  refusalTally.check("git's own words arrive on the tool's stderr", /dubious ownership/.test(refusal.stderr ?? ""));
+  refusalTally.check("UNKNOWN is a member of the closed vocabulary", VERDICT_TOKENS.includes("UNKNOWN"));
+  refusalTally.check("the verdict row is printed last", String(refusal.stdout).trimEnd().split("\n").at(-1) === `verdict=${fieldOf(refusal.stdout, "verdict")}`);
+  refusalTally.report();
+
+  const answerDir = join(root, "shim-answer");
+  writeGitShim(answerDir, "fatal: not a git repository (or any of the parent directories): .git", 128);
+  const answer = runInstrument({ ...env, PATH: `${answerDir}:${process.env.PATH}` }, [target]);
+  const answerTally = new Tally("s16_answer");
+  answerTally.check("the same-rc absence answer exits 1", rc_is(answer, 1));
+  answerTally.check("git's own absence sentence still answers NO-REPO", row_eq(answer.stdout, "verdict", "NO-REPO"));
+  answerTally.check("an answered absence prints no refusal row", absent(answer.stdout, "probe_refused="));
+  answerTally.check("an answered absence prints no probe_error row", absent(answer.stdout, "probe_error="));
+  answerTally.report();
+});
+
+// ---------------------------------------------------------------------------
+// S17 — a PATH with no git at all: rc 127 is a refusal, never an absence.
+test("S17 a missing git binary answers UNKNOWN, never NO-REPO", (t) => {
+  const { root, env } = makeFixtureRoot(t, "lane-root-s17");
+  const target = mkdirSync(join(root, "some-repo-dir"), { recursive: true });
+  const emptyBin = join(root, "no-git-bin");
+  mkdirSync(emptyBin, { recursive: true });
+
+  // The instrument is fork-free on the failure path, so a PATH holding no helper binaries at all is
+  // a legitimate measurement: only shell builtins and the two git reads exist between here and the
+  // refusal, and `git` itself is exactly what this PATH does not have.
+  const result = runInstrument({ ...env, PATH: emptyBin }, [target]);
+  const tally = new Tally("s17_missing_git");
+  tally.check("a missing git binary exits 1", rc_is(result, 1));
+  tally.check(`the missing binary answers UNKNOWN, got ${fieldOf(result.stdout, "verdict")}`, row_eq(result.stdout, "verdict", "UNKNOWN"));
+  tally.check("the deciding read is named as refused", row_eq(result.stdout, "probe_refused", "toplevel"));
+  tally.check("no absence is claimed anywhere in stdout", absent(result.stdout, "NO-REPO"));
+  tally.report();
+});
+
+// ---------------------------------------------------------------------------
+// S18 — AC1 protocol stability: the store read is informational. Refusing it names itself WITHOUT
+// changing a proven OWNED verdict, because flipping OWNED to rc 1 would change what OWNED means.
+test("S18 a store-read refusal names itself and leaves an OWNED verdict unchanged", (t) => {
+  const { root, env } = makeFixtureRoot(t, "lane-root-s18");
+  const repo = makeRepo(root, env, "store-repo");
+  const shimDir = join(root, "store-refuse-shim");
+  writeSelectiveGitShim(shimDir, realGit, "--git-common-dir", "fatal: unable to read sha1 file", 128);
+
+  const result = runInstrument({ ...env, PATH: `${shimDir}:${process.env.PATH}` }, [repo]);
+  const tally = new Tally("s18_store_refusal");
+  tally.check("an OWNED verdict survives a store-read refusal at rc 0", rc_is(result, 0) && row_eq(result.stdout, "verdict", "OWNED"));
+  tally.check("the refusal names the store read", row_eq(result.stdout, "probe_refused", "git-common-dir"));
+  tally.check("the store value is empty", row_eq(result.stdout, "git_common_dir", ""));
+  tally.check("the deciding read did not refuse", absent(result.stdout, "probe_refused=toplevel"));
+  tally.check("the store refusal is not a verdict change", VERDICT_TOKENS.includes(verdictToken(fieldOf(result.stdout, "verdict"))));
+  tally.report();
+});
+
+// ---------------------------------------------------------------------------
+// S19 — the second refusal site the operator did not name: a cd that REFUSES on a directory that
+// exists is not an absence. Root can enter every directory, so the strong assertion sits behind a
+// named skip that counts no row while the always-measurable assertion carries the tally.
+test("S19 an existing but unenterable operand is UNKNOWN, never a claimed absence", (t) => {
+  const { root, env } = makeFixtureRoot(t, "lane-root-s19");
+  const locked = join(root, "locked-dir");
+  mkdirSync(locked, { recursive: true });
+  chmodSync(locked, 0o400);
+
+  let result;
+  try {
+    result = runInstrument(env, [locked]);
+  } finally {
+    // Restore before the fixture-root teardown tries to remove the directory.
+    chmodSync(locked, 0o755);
+  }
+
+  const tally = new Tally("s19_unreadable_operand");
+  // Always measurable, root or not: exactly one verdict row, printed last, no crash.
+  const verdictRows = String(result.stdout).split("\n").filter((line) => line.startsWith("verdict="));
+  tally.check("exactly one verdict row is printed", verdictRows.length === 1);
+  tally.check("the verdict row is printed last", String(result.stdout).trimEnd().split("\n").at(-1) === verdictRows[0]);
+  tally.check("the run did not crash", typeof result.status === "number");
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    console.log(`SKIP-ROOT-UID uid=${process.getuid()} enters every directory, so the refusal shape is unmeasurable on this run and counted no row`);
+  } else {
+    tally.check("an unenterable directory answers UNKNOWN with rc 1", rc_is(result, 1) && row_eq(result.stdout, "verdict", "UNKNOWN"));
+    tally.check("the refusal is annotated operand-unreadable, never operand-missing", row_eq(result.stdout, "note", "operand-unreadable"));
+    tally.check("no absence is claimed", absent(result.stdout, "NO-REPO"));
   }
   tally.report();
 });
 
 // ---------------------------------------------------------------------------
 // AC4 — the mutating-verb inventory, machine-checked instead of promised.
-test("S12 no mutating git verb reaches the instrument, the test outside the builder block, or the added doc lines", () => {
+/*
+FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+The doc leg used to diff the guide files against the index, so once the documents were committed
+and the tree was clean it examined 0 added lines, counted that emptiness as a satisfied row through
+Tally's floor, and stayed green forever while sibling legs of the same scenario carried the report.
+The leg now measures the delivered batch against a resolved base ref (local-first, hex-peeled, the
+ref NAME recorded as the basis), a refused git read fails the leg instead of folding into an empty
+list, and a zero-line measurement is a named skip that counts nothing. The synthetic control proves
+the leg is red-capable on this host regardless of the live repository state.
+*/
+test("S12 no mutating git verb reaches the instrument, the test outside the builder block, or the doc batch", (t) => {
   const instrumentSource = readFileSync(instrumentPath, "utf8");
   const testSource = readFileSync(fileURLToPath(import.meta.url), "utf8");
 
@@ -439,13 +622,49 @@ test("S12 no mutating git verb reaches the instrument, the test outside the buil
   const outsideBlock = outsideBuilderBlock(testSource);
   tally.check(`the test file carries zero inventory verbs outside the builder block, found: ${verbHits(outsideBlock).join(" | ")}`, verbHits(outsideBlock).length === 0);
   tally.check("the builder block exists so the boundary is a real region, not a wish", testSource.includes(BUILDER_BEGIN_MARKER) && testSource.includes(BUILDER_END_MARKER));
-
-  const added = addedMarkdownLines();
-  console.log(`s12_verb_inventory_markdown_lines_examined=${added.length}`);
-  if (added.length === 0) console.log("SKIP-NO-UNCOMMITTED-MARKDOWN-DIFF neither doc file has uncommitted added lines, so this leg measured nothing");
-  tally.check(`the added doc lines carry zero inventory verbs, found: ${verbHits(added.join("\n")).join(" | ")}`, verbHits(added.join("\n")).length === 0);
   tally.check("the inventory is the full seven-verb table", VERB_INVENTORY.length === 7);
   tally.report();
+
+  // The doc leg has its OWN tally: a vacuous live measurement can no longer be carried by its
+  // siblings, and the skip paths below deliberately add no counted row.
+  const docTally = new Tally("s12_doc_inventory");
+
+  const base = resolveDocBaseRef(repoRoot);
+  if (base.refused) {
+    console.log(`SKIP-NO-DOC-BASE-REF none of the base ref candidates resolved (${base.refused.join(", ")}); the doc leg examined nothing and counted nothing`);
+  } else {
+    const batch = measureDocBatch(repoRoot, base.basis);
+    if (batch.refused) {
+      throw new Error(`[s12_doc_inventory] the diff read against ${base.basis} failed with exit ${batch.status}; a refused git read is never folded into an empty list`);
+    }
+    console.log(`s12_doc_inventory_basis=${base.basis}`);
+    console.log(`s12_doc_inventory_lines_examined=${batch.lines.length}`);
+    if (batch.lines.length === 0) {
+      console.log(`SKIP-NO-DOC-BATCH-AGAINST-BASE base ${base.basis} and head HEAD add no lines to AGENTS.md or docs/workspaces.md; the live leg examined nothing and counted nothing`);
+    } else {
+      docTally.check(`the doc batch lines carry zero inventory verbs, found: ${verbHits(batch.lines.join("\n")).join(" | ")}`, verbHits(batch.lines.join("\n")).length === 0);
+    }
+  }
+
+  // Synthetic control: the same measurement over a throwaway repository in which one added line
+  // carries a verb composed from the inventory table at runtime. The leg must examine it and
+  // detect exactly that one verb - this is what proves the guard red on this host.
+  const { root, env } = makeFixtureRoot(t, "lane-root-docbatch");
+  const { synth, planted } = buildDocBatchFixture(t, root, env, "doc-batch-repo");
+  const synthBase = resolveDocBaseRef(synth);
+  docTally.check(`the synthetic base resolves to the local main ref, got ${JSON.stringify(synthBase)}`, !synthBase.refused && synthBase.basis === "refs/heads/main");
+  const synthBatch = measureDocBatch(synth, synthBase.basis);
+  docTally.check("the synthetic diff read succeeded", !synthBatch.refused);
+  docTally.check(`the synthetic leg examined at least one added line, got ${synthBatch.lines?.length ?? 0}`, (synthBatch.lines?.length ?? 0) >= 1);
+  const synthHits = verbHits((synthBatch.lines ?? []).join("\n"));
+  docTally.check(`the synthetic leg detects exactly the planted verb, got ${synthHits.join(" | ")}`, synthHits.length === 1 && synthHits[0] === planted);
+
+  // A repository with no base-ref candidate reports a named refusal instead of an empty list.
+  const bare = initRepoAt(join(root, "no-base-repo"), env);
+  const bareBase = resolveDocBaseRef(bare);
+  docTally.check("an unresolvable base is a named refusal, never an empty measurement", Array.isArray(bareBase.refused) && bareBase.refused.length > 0);
+
+  docTally.report();
 });
 
 function verbHits(text) {
@@ -474,20 +693,44 @@ function outsideBuilderBlock(source) {
   return kept.join("\n");
 }
 
-/** Added lines of the two documentation files from `git diff --unified=0`, never their whole bodies. */
-function addedMarkdownLines() {
-  const diff = spawnSync("git", ["-C", repoRoot, "diff", "--unified=0", "--", "AGENTS.md", "docs/workspaces.md"], { encoding: "utf8" });
-  if (diff.status !== 0) return [];
-  return diff.stdout
+/*
+FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+Base resolution is local-first and refuses anything that does not peel to a hex commit: a symbolic
+base would answer with the measured checkout's own tip and read zero forever. The resolving ref
+NAME is the measured basis, never a tip, because "which ref did you check" is the only way to tell
+"nothing added" from "asked a frozen ref" after the fact. This replaces addedMarkdownLines(), which
+diffed against the index and could not tell an empty batch from a clean tree.
+*/
+function resolveDocBaseRef(repo) {
+  const candidates = ["refs/heads/main", "refs/remotes/origin/main"];
+  for (const ref of candidates) {
+    const probe = spawnSync("git", ["-C", repo, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { encoding: "utf8" });
+    const peeled = (probe.stdout ?? "").trim();
+    if (probe.status === 0 && /^[0-9a-f]{6,}$/i.test(peeled)) {
+      return { basis: ref };
+    }
+  }
+  return { refused: candidates };
+}
+
+/** The delivered batch against the resolved base: exactly the command the operator measured. */
+function measureDocBatch(repo, basis) {
+  const diff = spawnSync("git", ["-C", repo, "diff", "--unified=0", `${basis}...HEAD`, "--", "AGENTS.md", "docs/workspaces.md"], { encoding: "utf8" });
+  if (diff.status !== 0) return { refused: true, status: diff.status };
+  const lines = diff.stdout
     .split("\n")
     .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
     .map((line) => line.slice(1));
+  return { lines };
 }
 
 // ---------------------------------------------------------------------------
-// AC6 — the harness must be able to go red. Three wrong expectations are planted and exactly three
+// AC6 — the harness must be able to go red. Four wrong expectations are planted and exactly four
 // detections are required: fewer means the counter is blind, more means it fires on correct
 // expectations too. A green that asserts nothing is the failure this card exists to prevent.
+// FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332): the fourth plant rides a forced-UNKNOWN run
+// (a refusal shim) so the counter is proven blind-proof on the new token too, not only on the old
+// three; the "a correct expectation never registers" invariant is unchanged.
 test("AC6 planted mismatches are detected so a green that asserts nothing cannot pass", (t) => {
   const { root, env } = makeFixtureRoot(t, "lane-root-selftest");
   const parent = makeRepo(root, env, "primary");
@@ -498,6 +741,10 @@ test("AC6 planted mismatches are detected so a green that asserts nothing cannot
   const walkUpRun = runInstrument(env, [flatLane]);
   const ownedRun = runInstrument(env, [member]);
 
+  const refuseDir = join(root, "selftest-refuse-shim");
+  writeGitShim(refuseDir, `fatal: detected dubious ownership in repository at ${member}`, 128);
+  const unknownRun = runInstrument({ ...env, PATH: `${refuseDir}:${process.env.PATH}` }, [member]);
+
   let detected = 0;
   const probe = (ok) => {
     if (!ok) detected += 1;
@@ -506,15 +753,17 @@ test("AC6 planted mismatches are detected so a green that asserts nothing cannot
   probe(row_eq(walkUpRun.stdout, "verdict", "OWNED"));
   probe(row_re(ownedRun.stdout, "verdict", /^WALKS-UP\(/));
   probe(absent(ownedRun.stdout, "verdict=OWNED"));
-  const afterThree = detected;
+  // The forced-UNKNOWN run answered UNKNOWN; expecting NO-REPO here is wrong and must be noticed.
+  probe(row_eq(unknownRun.stdout, "verdict", "NO-REPO"));
+  const afterPlants = detected;
   probe(row_eq(ownedRun.stdout, "verdict", "OWNED"));
   probe(row_re(walkUpRun.stdout, "verdict", /^WALKS-UP\(/));
 
   console.log(`selftest_detection_rows_matched=${detected}`);
   const tally = new Tally("selftest_control");
-  tally.check(`exactly the three planted mismatches were detected, got ${detected}`, detected === 3);
-  tally.check("all three detections came from the three planted expectations", afterThree === 3);
-  tally.check("a CORRECT expectation never registers as a detection", detected === afterThree);
+  tally.check(`exactly the four planted mismatches were detected, got ${detected}`, detected === 4);
+  tally.check("all four detections came from the four planted expectations", afterPlants === 4);
+  tally.check("a CORRECT expectation never registers as a detection", detected === afterPlants);
   // This control is asserted with the primitive, never through Tally.check: the thing under test is
   // the checker itself, and a weakened checker would also swallow the complaint that it weakened.
   assert.ok(strictPathThrows(), "Tally.check no longer throws on a false condition, so every counter row above is theatre");

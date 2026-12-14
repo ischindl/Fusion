@@ -369,6 +369,12 @@ Fusion writes `.fusion-workspace-root` only while acquiring an external shared r
      of them can answer a git question about itself. Recorded here because the rule was prose and every
      measurement taken at a flat lane path described a different checkout. -->
 
+<!-- FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332): the row table and the exit-status sentence below
+     name the refusal value. An empty captured value stopped being evidence of absence: every git failure
+     used to be printed as NO-REPO, so an unreadable .git or a dubious-ownership refusal read as "there is
+     no repository here". The protocol now separates an answer from a refusal, and NO-REPO stays reserved
+     for the cases where git itself answered absence. -->
+
 Two lane shapes live in the same container and only one of them is a repository. Both were read on this
 host on 2026-12-03, and the distinction is not cosmetic: it decides which checkout a measurement
 describes.
@@ -406,15 +412,24 @@ sh scripts/lane-root-check.sh .fusion/worktrees
 | `requested=` | the physical operand path, after symlink resolution |
 | `toplevel=` | the physical repository root that answered, empty when none did |
 | `git_common_dir=` | the physical shared git store, empty when unreadable |
+| `probe_refused=` | `toplevel` or `git-common-dir`: a read git REFUSED; on the store read the verdict is unchanged |
+| `probe_error=` | git's first refusal line, capped at 200 chars; refusals only, never on a proven absence — git's full words go to stderr |
 | `note=enclosing-checkout` | the operand sits strictly inside the checkout that answered |
 | `note=operand-missing` | the operand is absent or is not a directory |
+| `note=operand-unreadable` | the operand directory exists but could not be entered |
 | `remedy=` | printed on every non-OWNED run; names a path to re-run against, never a command to run |
-| `verdict=` | last row: `OWNED`, `WALKS-UP(<toplevel>)`, or `NO-REPO` |
+| `verdict=` | last row: `OWNED`, `WALKS-UP(<toplevel>)`, `NO-REPO`, or `UNKNOWN` |
 
-Exit status is the machine-readable half: `0` only for `OWNED`, `1` for `WALKS-UP` and for `NO-REPO`, and
-`2` when the operand count is wrong, with `usage:` on stderr, so a caller can tell "you asked the wrong
+Exit status is the machine-readable half: `0` only for `OWNED`, `1` for `WALKS-UP`, `NO-REPO`, and
+`UNKNOWN`, and `2` when the operand count is wrong, with `usage:` on stderr, so a caller can tell "you asked the wrong
 question" apart from "this path escapes the lane". A missing operand, a file operand, and a directory
-inside no repository are all `NO-REPO` with `1`, never a crash and never a silent `0`. Run
+inside no repository are all `NO-REPO` with `1`, never a crash and never a silent `0`. `UNKNOWN` is not
+a claim about the folder's geometry: it says the probe could not ask, because git refused or answered
+with nothing usable. `NO-REPO` is printed only when git itself answered absence with its own sentence,
+or the operand was proven absent without git ever being asked; a refusal never takes that name. A
+store-read refusal names itself (`probe_refused=git-common-dir`) without changing the verdict, because
+that read is informational and flipping a proven `OWNED` would change what `OWNED` means for callers.
+Run
 `pnpm test:scripts -- scripts/__tests__/lane-root-check.test.mjs` for the fixture that builds both shapes
 in a throwaway directory, proves the instrument mutates nothing, and proves the fixture itself can fail.
 

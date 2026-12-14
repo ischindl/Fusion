@@ -51,7 +51,7 @@ cd ../kb-worktrees/<branch-name>
 - Do all branch-scoped file edits, tests, and commits **inside that worktree**. Report the worktree path in handoffs.
 - Land branch work via PR, `wt merge`, or an explicit operator request — do not move the primary checkout onto the feature branch as the default workflow.
 - If you need a branch and discover you are about to switch the primary tree off `main`, stop and open a worktree instead.
-- **Verify the path answers for itself before measuring it.** A lane folder is not always a repository: a workspace lane's directory owns no git directory of its own, so a git command given that path walks up and answers with the enclosing checkout — the operator's primary checkout, or the workspace root — while looking like a normal result. Run `scripts/lane-root-check.sh <path>` first; it prints which repository will reply and exits non-zero when that repository is not the folder you pointed at. Measured cost of skipping it: a reviewer published another project's dirt as findings against a clean card and had to retract them, and RUFU-390 lost 42 cards to acquisition asking a member directory which repository it belonged to. Geometry and the exit-status contract: [docs/workspaces.md](./docs/workspaces.md#lane-geometry-a-lane-folder-is-not-always-a-repository).
+- **Verify the path answers for itself before measuring it.** A lane folder is not always a repository: a workspace lane's directory owns no git directory of its own, so a git command given that path walks up and answers with the enclosing checkout — the operator's primary checkout, or the workspace root — while looking like a normal result. Run `scripts/lane-root-check.sh <path>` first; it prints which repository will reply and exits non-zero when that repository is not the folder you pointed at, and when git could not be asked at all it answers with a named refusal (`verdict=UNKNOWN`, exit 1) so a refusal never reads as "there is no repository here". Measured cost of skipping it: a reviewer published another project's dirt as findings against a clean card and had to retract them, and RUFU-390 lost 42 cards to acquisition asking a member directory which repository it belonged to. Geometry and the exit-status contract: [docs/workspaces.md](./docs/workspaces.md#lane-geometry-a-lane-folder-is-not-always-a-repository).
 
 <!-- FNXC:LaneRootOwnership 2026-12-03-23:19 (RUFU-426):
      This section has demanded since SANE-412 that branch work stay inside its worktree, but the demand was
@@ -61,6 +61,15 @@ cd ../kb-worktrees/<branch-name>
      board as RUFU-390's 42 acquire failures. The bullet now names the read-only instrument that turns the
      written rule into a measurable check at the call site. The instrument is consultable only: no wrapper,
      no alias, no hook, no automatic gate. -->
+
+<!-- FNXC:LaneRootOwnership 2026-12-14-16:31 (RUFU-1332):
+     An empty captured value stopped being evidence: the pre-RUFU-1332 instrument discarded the return
+     codes and stderr of both rev-parse reads and decided the verdict on an empty value alone, so every
+     git failure (ownership refusal, unreadable .git, broken worktree administration, missing binary)
+     was published as NO-REPO - an absence the instrument never measured. The bullet above now names the
+     refusal value: a probe that could not ask answers verdict=UNKNOWN with exit 1 and git's own words on
+     stderr, while NO-REPO stays reserved for git's own answer of absence and for proven-absent operands.
+     OWNED, WALKS-UP and the exit codes keep their meanings for existing callers. -->
 
 ### Standing Rule: A Workspace Leg Must Be Its Own Repository Before Anything Measures It (RUFU-425)
 
