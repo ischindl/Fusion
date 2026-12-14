@@ -2113,6 +2113,28 @@ export function useTasks(options?: UseTasksOptions) {
     }
   }, [projectId, reconcileConfirmedTask]);
 
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  The operator's manual WIP-admission release request. `api.promoteTask` posts to
+  POST /tasks/:id/promote, whose authority is the SAME `promoteHeldTask` the hold/release sweep
+  uses; the client picks no destination (the server resolves it with `resolveReleaseTarget`), so
+  FN-198's invariant — the operator may request a release, never choose a column — holds by
+  construction. Like Move and Boost this is a plain reconciliation: wait for the server's
+  confirmed row, never an optimistic column write, and a refused press (409) leaves the row
+  untouched for the caller to narrate.
+
+  Verdict retention: the confirmed promote response does not carry `releaseGate` (it is a
+  GET-list enrichment), and `normalizeNonBoardTask` strips it from every non-GET row by design
+  (PromoteVisibility 2026-08-13-22:23). The retained verdict comes from the CURRENT board row via
+  `mergeIncomingTask` -> `carryReleaseGate` (provenance + 30s freshness), the same mechanism that
+  keeps `reviewBypass` alive across the stall anti-flicker clear. Neither field is in
+  `reconcileConfirmedTask`'s cleared-fields list, and must not be added: an SSE payload that omits
+  the field must not blink the control out after a move event.
+  */
+  const promoteTask = useCallback(async (id: string): Promise<Task> => {
+    return reconcileConfirmedTask(await api.promoteTask(id, projectId));
+  }, [projectId, reconcileConfirmedTask]);
+
   const pauseTask = useCallback(async (id: string): Promise<Task> => {
     return reconcileConfirmedTask(await api.pauseTask(id, projectId));
   }, [projectId, reconcileConfirmedTask]);
@@ -2596,7 +2618,7 @@ export function useTasks(options?: UseTasksOptions) {
 
 
   return {
-    tasks, isStale, isBoardRefreshInFlight, lastRefreshErrorAt, createTask, moveTask, boostTask, pauseTask, unpauseTask, deleteTask, mergeTask, retryTask, bypassReview, resumeWorkflowStep, resetTask, duplicateTask, updateTask, revertTask, restoreTaskRevert,
+    tasks, isStale, isBoardRefreshInFlight, lastRefreshErrorAt, createTask, moveTask, boostTask, promoteTask, pauseTask, unpauseTask, deleteTask, mergeTask, retryTask, bypassReview, resumeWorkflowStep, resetTask, duplicateTask, updateTask, revertTask, restoreTaskRevert,
     loadMoreCurrentTasks, retryCurrentTasksPagination, currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError,
     currentTasksProgressKey: `${projectId ?? "default"}:${searchIncarnationRef.current}:${currentTasksProgress}`,
     loadMoreCompletedTasks, retryCompletedTasksPagination, completedTotal, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError,

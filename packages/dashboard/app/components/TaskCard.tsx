@@ -95,6 +95,14 @@ import { formatCompactLifecycleDate, useLocaleFormat } from "../i18n/format";
 import { WorkspaceWorktreesSummary, isWorkspaceTask } from "./WorkspaceWorktreesSummary";
 import { WorkflowIcon } from "./WorkflowIcon";
 import { TaskContextMenu, buildTaskActionMenuModel, getTaskPrAutomationLabel, type TaskContextMenuColumnFlags, type TaskContextMenuColumnMetadata, type TaskMenuItemDescriptor } from "./TaskContextMenu";
+/*
+FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+The refusal translators are Column's single copy table (exported there since RUFU-718/RUFU-727);
+reusing them here is deliberate — a second copy table is how FN-8471 printed a raw key at
+operators. The import cycle (Column renders TaskCard) is safe because both sides only CALL these
+function declarations at event time, never during module evaluation.
+*/
+import { extractTransitionRejection, translateRejection } from "./Column";
 import { formatCost, hasTaskCost, taskTotalCost } from "../utils/taskTokenCost";
 import { getTaskTitleDisplay } from "../utils/taskTitleDisplay";
 import {
@@ -1029,6 +1037,12 @@ interface TaskCardProps {
   server and hands back the canonical row — the card never reorders anything itself.
   */
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  The operator's manual WIP-admission release request (POST /tasks/:id/promote). Omitting the
+  callback withholds the menu item; a host never renders a dead shell for it.
+  */
+  onPromoteTask?: (id: string) => Promise<Task>;
   /** Whether GitHub CLI auth is available for creating PRs from task cards. */
   prAuthAvailable?: boolean;
   /** Project default auto-merge setting; per-task overrides are applied via resolveEffectiveAutoMerge. */
@@ -1227,6 +1241,9 @@ function areTaskCardPropsEqual(previous: TaskCardProps, next: TaskCardProps): bo
     /* FNXC:TaskQueueOrder 2026-09-17-12:07: a host that starts or stops supplying Boost must
        re-render the card, or the affordance would appear/disappear a tick late. */
     previous.onBoostTask === next.onBoostTask &&
+    /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): same stale-callback class — the
+       release item must appear/disappear with the host's wiring, not one render late. */
+    previous.onPromoteTask === next.onPromoteTask &&
     previous.mergeStrategy === next.mergeStrategy &&
     previous.onOpenPullRequest === next.onOpenPullRequest &&
     previous.prNode?.id === next.prNode?.id &&
@@ -1423,6 +1440,7 @@ function TaskCardComponent({
   onOpenMission,
   onMoveTask,
   onBoostTask,
+  onPromoteTask,
   taskColumnFlags,
   taskMoveColumns,
   lastFetchTimeMs,
@@ -2219,6 +2237,28 @@ function TaskCardComponent({
       setBoostPending(false);
     }
   }, [addToast, boostPending, onBoostTask, t, task]);
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  The operator's manual release press, cloned from handleBoost's pending guard: press once, ignore
+  re-entry while in flight, and let the SERVER arbitrate (no confirmation dialog — FN-245 removed
+  the waiver and its confirm keys; a press is a plain release attempt). A structured 409 resolves
+  through Column's shared rejection translators so the operator reads the reason-specific sentence,
+  never a raw board.rejection.* key (the FN-8471 defect class).
+  */
+  const [releasePending, setReleasePending] = useState(false);
+  const handleTaskActionReleaseFromHold = useCallback(async () => {
+    if (!onPromoteTask || releasePending) return;
+    setReleasePending(true);
+    try {
+      await onPromoteTask(task.id);
+      addToast?.(t("tasks.released", "Released {{taskId}}", { taskId: task.id }), "success");
+    } catch (err) {
+      const rejection = extractTransitionRejection(err);
+      addToast?.(rejection ? translateRejection(t, rejection) : getErrorMessage(err), "error");
+    } finally {
+      setReleasePending(false);
+    }
+  }, [addToast, onPromoteTask, releasePending, t, task.id]);
   /*
   FNXC:TaskCardOptionalGateBadge 2026-07-21-22:30:
   Match FN-8055: optional-gate badges pulse only while the card is agent-active (queue/pause gates suppress the badge).
@@ -3659,6 +3699,7 @@ function TaskCardComponent({
     onStartPrReview: () => setIsPrCreateOpen(true),
     onCheckPrStatus: task.prInfo ? handleTaskActionCheckPrStatus : undefined,
     onEnableGithubTracking: onUpdateTask ? handleTaskActionEnableGithubTracking : undefined,
+    onReleaseFromHold: onPromoteTask ? handleTaskActionReleaseFromHold : undefined,
     routeTargets: routeTargetsForMenu,
     onRouteToNode: nodeRoutingAllowed && routeTargetsForMenu ? (targetId) => { void handleRouteToNode(targetId); } : undefined,
     onRouteBackToMain: nodeRoutingAllowed && task.nodeId ? () => { void handleRouteToNode(null); } : undefined,
@@ -3685,6 +3726,8 @@ function TaskCardComponent({
     handleTaskActionReset,
     handleTaskActionRetry,
     handleTaskActionTogglePause,
+    handleTaskActionReleaseFromHold,
+    onPromoteTask,
     isPaused,
     onDeleteTask,
     onMergeTask,
@@ -3720,7 +3763,17 @@ function TaskCardComponent({
     always true for a filed card: this list, and nothing else, decides whether the door exists. Proven
     by `archive-lane-browser.test.ts`, which drives a host wiring the archive seam and nothing else.
     */
-    if (!isCompleteColumn && !onArchiveTask && !onUnarchiveTask && !onDeleteTask && !onRevertTask && !onRestoreRevertTask && !onDuplicateTask && !onRetryTask && !onResetTask && !onPauseTask && !onUnpauseTask && !onMergeTask && !onUpdateTask) {
+    /*
+    FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+    The emptiness guard must not eat the release item. Its intent is "never render an empty ⋯
+    shell", not "hide a held card": a host that wires ONLY the release operation (the dock's
+    minimal shape, a plugin embed) would otherwise return [] here and take the operator's only
+    manual escape hatch down with it — the exact unreachable-affordance class this card closes.
+    A row whose server verdict names a release target is an action list with one member, and the
+    ⋯ button exists for it.
+    */
+    const hasReleaseAction = taskActionMenuModel.actions.some((action) => action.id === "release-from-hold");
+    if (!isCompleteColumn && !hasReleaseAction && !onArchiveTask && !onUnarchiveTask && !onDeleteTask && !onRevertTask && !onRestoreRevertTask && !onDuplicateTask && !onRetryTask && !onResetTask && !onPauseTask && !onUnpauseTask && !onMergeTask && !onUpdateTask) {
       return [];
     }
     const actions: TaskMenuItemDescriptor[] = [...taskActionMenuModel.actions];

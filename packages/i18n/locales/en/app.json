@@ -972,6 +972,8 @@
     "queuedForPlanning": "Queued {{taskId}} for planning",
     "start": "Start",
     "boostFailed": "Could not boost {{taskId}} — it may have started or moved. Refresh to see its current place.",
+    "releaseFromHold": "Release from hold",
+    "released": "Released {{taskId}}",
     "fanoutStale_one": "{{count}} stale",
     "createdByAgentShort": "by {{name}}",
     "refineSimplify": "Simplify",
@@ -1293,6 +1295,7 @@
     "inProgress": "In Progress",
     "rejection": {
       "guardRejected": "This move is not allowed by the workflow.",
+      "promoteRejected": "The workflow guard still holds this card. Check its plan approval and the target lane's capacity, then try again.",
       "staleMovePrecondition": "This card already moved on. Refresh to see where it is now.",
       "workflowMismatch": "Drag can't move a card between workflows. Use the workflow switcher instead.",
       "unknownColumn": "That column doesn't exist in this task's workflow.",

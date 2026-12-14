@@ -121,6 +121,8 @@ interface AppModalsProps {
     /* FNXC:TaskRevert 2026-09-15-10:00 (FN-416): restore-the-revert action for a reverted task. */
     restoreTaskRevert?: (taskId: string, body?: RestoreTaskRevertOptions) => Promise<RestoreTaskRevertResult>;
     retryTask: (taskId: string) => Promise<Task>;
+    /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the operator's manual WIP-admission release request, threaded to TaskDetailModal like the other lifecycle ops. */
+    promoteTask?: (taskId: string) => Promise<Task>;
     pauseTask: (taskId: string) => Promise<Task>;
     unpauseTask: (taskId: string) => Promise<Task>;
     archiveTask: (taskId: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
@@ -426,6 +428,7 @@ export function AppModals({
             /* FNXC:TaskRevert 2026-09-15-10:00 (FN-416): a reverted task is resolved by restoring its revert, not by a Revise draft. */
             onRestoreRevertTask={taskOperations.restoreTaskRevert}
             onRetryTask={taskOperations.retryTask}
+            onPromoteTask={taskOperations.promoteTask}
             onOpenChatWithPrefill={onOpenChatWithPrefill}
             onPauseTask={taskOperations.pauseTask}
             onUnpauseTask={taskOperations.unpauseTask}

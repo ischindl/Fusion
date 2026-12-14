@@ -49,6 +49,7 @@
       "capacityExhausted": "That column is at capacity. Try again when a slot frees up.",
       "gateEvidenceMissing": "This task can't complete yet — a required workflow gate has not reported an approving verdict.",
       "guardRejected": "This move is not allowed by the workflow.",
+      "promoteRejected": "The workflow guard still holds this card. Check its plan approval and the target lane's capacity, then try again.",
       "mergeBlocked": "This task is blocked from completing until its merge step finishes.",
       "staleMovePrecondition": "This card already moved on. Refresh to see where it is now.",
       "unknownColumn": "That column doesn't exist in this task's workflow.",

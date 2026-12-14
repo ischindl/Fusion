@@ -54,6 +54,8 @@ export interface RightDockControllerInput {
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 — every host that renders a LIVE card forwards Boost,
      so the affordance is not tied to one surface. Omitting it withholds the button. */
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): threaded through so the dock's Task Detail host renders the same release affordance as the modal and pop-out hosts. */
+  onPromoteTask?: (id: string) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
   /*
@@ -313,6 +315,7 @@ export function useRightDockController(input: RightDockControllerInput): RightDo
       onMergeTask={input.onMergeTask}
       onRetryTask={input.onRetryTask}
       onOpenChatWithPrefill={input.onOpenChatWithPrefill}
+      onPromoteTask={input.onPromoteTask}
       onPauseTask={input.onPauseTask}
       onUnpauseTask={input.onUnpauseTask}
       onArchiveTask={input.onArchiveTask}

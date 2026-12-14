@@ -232,6 +232,8 @@ export interface MainContentProps {
   ) => Promise<Task>;
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509's durable move-to-head; see `useTasks.boostTask`. */
   boostTask: (id: string, scope?: { expectedColumn?: string; expectedColumnEntryAt?: string }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the operator's manual release request; see `useTasks.promoteTask`. */
+  promoteTask: (id: string) => Promise<Task>;
   pauseTask: (id: string) => Promise<Task>;
   /*
   FNXC:ForkedProductLine 2026-12-02-07:19 (RUFU-564):

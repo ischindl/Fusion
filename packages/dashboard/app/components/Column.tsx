@@ -193,8 +193,23 @@ function releaseRejectionCopy(t: TFn, messageKey: string): string {
 
 export function translateRejection(t: TFn, rejection: TransitionRejectionDetail): string {
   switch (rejection.code) {
-    case "guard-rejected":
+    case "guard-rejected": {
+      /*
+      FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+      The promote route's guard-rejected fallback carries `board.rejection.promoteRejected` in its
+      messageKey, and routing two sentences under one code by code alone is exactly the drift
+      RUFU-1083 measured: the operator of a refused release would read the generic MOVE refusal for a
+      refusal that is about a release. The carried key decides which remedy sentence prints; the
+      generic move refusal remains the answer for every other guard-rejected body.
+      */
+      if (rejection.messageKey === "board.rejection.promoteRejected") {
+        return t(
+          "board.rejection.promoteRejected",
+          "The workflow guard still holds this card. Check its plan approval and the target lane's capacity, then try again.",
+        );
+      }
       return t("board.rejection.guardRejected", "This move is not allowed by the workflow.");
+    }
     case "capacity-exhausted":
       return t("board.rejection.capacityExhausted", "That column is at capacity. Try again when a slot frees up.");
     case "unknown-column":
@@ -269,6 +284,16 @@ export function translateRejectionKey(t: TFn, messageKey: string): string {
   switch (messageKey) {
     case "board.rejection.guardRejected":
       return t("board.rejection.guardRejected", "This move is not allowed by the workflow.");
+    /*
+    FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+    The promote route's guard-rejected fallback key resolves here byte-identically to the 409 path,
+    so a bare pre-check and a refused release press never print two sentences for one refusal.
+    */
+    case "board.rejection.promoteRejected":
+      return t(
+        "board.rejection.promoteRejected",
+        "The workflow guard still holds this card. Check its plan approval and the target lane's capacity, then try again.",
+      );
     case "board.rejection.unknownColumn":
       return t("board.rejection.unknownColumn", "That column doesn't exist in this task's workflow.");
     case "board.rejection.workflowMismatch":
@@ -346,6 +371,8 @@ interface ColumnProps {
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 — every host that renders a LIVE card forwards Boost,
      so the affordance is not tied to one surface. Omitting it withholds the button. */
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the operator's manual release request, forwarded to every card this column renders. */
+  onPromoteTask?: (id: string) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
   onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
@@ -504,7 +531,7 @@ function renderLaneLoadFailure(
   );
 }
 
-function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeGrouping, onOpenHistory, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, totalTaskCount, serverHasMore, serverLoadingMore, serverPaginationError, serverProgressKey, paginationCollectionKey, paginationActive = true, onLoadMoreServer, onRetryServer, collapsed, onToggleCollapse, allTasks, availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, isSearchActive, onOpenMission, lastFetchTimeMs, taskCardFieldDefs, taskWorkflowBadges, blockerFanoutMap, prAuthAvailable, holdTaskIds, workflowMode, workflowId, workflowOptions, defaultWorkflowId, columnDisplayName, columnDescription, columnFlags, workflowContextMenuColumns, taskContextMenuColumnsByTaskId }: ColumnProps) {
+function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeGrouping, onOpenHistory, onMoveTask, onBoostTask, onPromoteTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, totalTaskCount, serverHasMore, serverLoadingMore, serverPaginationError, serverProgressKey, paginationCollectionKey, paginationActive = true, onLoadMoreServer, onRetryServer, collapsed, onToggleCollapse, allTasks, availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, isSearchActive, onOpenMission, lastFetchTimeMs, taskCardFieldDefs, taskWorkflowBadges, blockerFanoutMap, prAuthAvailable, holdTaskIds, workflowMode, workflowId, workflowOptions, defaultWorkflowId, columnDisplayName, columnDescription, columnFlags, workflowContextMenuColumns, taskContextMenuColumnsByTaskId }: ColumnProps) {
   const { t } = useTranslation("app");
   // Anchor the board.rejection.* catalog keys for the i18next extractor (it
   // scopes `t` to the useTranslation binding, so the shared translateRejection
@@ -543,6 +570,14 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
     unplannedForExecutionDuplicateRedirect: t("board.rejection.unplannedForExecutionDuplicateRedirect", "This card is only a duplicate redirect — resolve it against its canonical card before executing."),
     unplannedForExecutionSeedPrompt: t("board.rejection.unplannedForExecutionSeedPrompt", "This card hasn't been planned yet — its plan is still just the original request. Plan it first."),
     staleMovePrecondition: t("board.rejection.staleMovePrecondition", "This card already moved on. Refresh to see where it is now."),
+    /*
+    FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+    The promote route's guard-rejected fallback is operator-facing refusal copy, so unlike RUFU-727's
+    release-admission family (deliberately shipped untranslated) it IS anchored and shipped in all
+    seven catalogs: an operator reading a refused release must read a translated sentence, and the
+    extractor only sees keys anchored here.
+    */
+    promoteRejected: t("board.rejection.promoteRejected", "The workflow guard still holds this card. Check its plan approval and the target lane's capacity, then try again."),
   }), [t]);
   void rejectionCopy;
   /*
@@ -973,6 +1008,7 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
                   globalPaused={globalPaused}
                   onUpdateTask={onUpdateTask}
                   onBoostTask={onBoostTask}
+                  onPromoteTask={onPromoteTask}
                   onPauseTask={onPauseTask}
                   onRetryTask={onRetryTask}
                   onOpenChatWithPrefill={onOpenChatWithPrefill}
@@ -1021,6 +1057,7 @@ function ColumnComponent({ column, tasks, projectId, maxWorktrees, showWorktreeG
                   globalPaused={globalPaused}
                   onUpdateTask={onUpdateTask}
                   onBoostTask={onBoostTask}
+                  onPromoteTask={onPromoteTask}
                   onPauseTask={onPauseTask}
                   onRetryTask={onRetryTask}
                   onOpenChatWithPrefill={onOpenChatWithPrefill}

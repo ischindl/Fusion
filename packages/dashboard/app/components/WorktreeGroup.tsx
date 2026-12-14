@@ -32,6 +32,8 @@ interface WorktreeGroupProps {
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 — every host that renders a LIVE card forwards Boost,
      so the affordance is not tied to one surface. Omitting it withholds the button. */
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the operator's manual release request, forwarded to BOTH the active and the queued card branch. */
+  onPromoteTask?: (id: string) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
   onUnarchiveTask?: (id: string) => Promise<Task>;
@@ -88,6 +90,7 @@ function WorktreeGroupComponent({
   globalPaused,
   onUpdateTask,
   onBoostTask,
+  onPromoteTask,
   onPauseTask,
   onArchiveTask,
   onUnarchiveTask,
@@ -162,6 +165,7 @@ function WorktreeGroupComponent({
           globalPaused={globalPaused}
           onUpdateTask={onUpdateTask}
           onBoostTask={onBoostTask}
+          onPromoteTask={onPromoteTask}
           onPauseTask={onPauseTask}
           onArchiveTask={onArchiveTask}
           onUnarchiveTask={onUnarchiveTask}
@@ -202,6 +206,7 @@ function WorktreeGroupComponent({
           globalPaused={globalPaused}
           onUpdateTask={onUpdateTask}
           onBoostTask={onBoostTask}
+          onPromoteTask={onPromoteTask}
           onPauseTask={onPauseTask}
           onArchiveTask={onArchiveTask}
           onUnarchiveTask={onUnarchiveTask}

@@ -417,7 +417,17 @@ describe("FN-198 dashboard task relocation removal", () => {
     expect(onMoveTask).not.toHaveBeenCalled();
   });
 
-  it("keeps Stop All but no bulk relocation in processing and review column menus", () => {
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  Stale-test ownership. These three cases ("keeps Stop All…", "replans todo-like columns…",
+  "disables empty bulk replans…") asserted the column "…" menu's contents — a menu FN-509
+  (2026-09-17) deliberately removed together with its Replan All / Stop All shortcuts, so every
+  case failed on a subject that no longer exists at baseline. What this file genuinely guards is
+  the no-relocation invariant, and the honest current truth is: there is NO column-level menu at
+  all — no bulk relocation, no bulk replan, no Stop All — only per-task surfaces. This case states
+  that truth; the no-move and no-move-invocation assertions are preserved unchanged.
+  */
+  it("renders no column-level menu, bulk replan, or stop shortcut after FN-509 removed them", () => {
     const onMoveTask = moveSpy();
     const props = {
       tasks: [task()],
@@ -429,88 +439,24 @@ describe("FN-198 dashboard task relocation removal", () => {
       showWorktreeGrouping: false,
     };
     const processing = render(<BoardColumn {...props} column="in-progress" columnFlags={{ countsTowardWip: true }} />);
-    fireEvent.click(screen.getByRole("button", { name: /column actions/i }));
-    expect(screen.getByRole("menuitem", { name: /Stop All/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /column actions/i })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Stop All/i })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Replan All/i })).toBeNull();
     expectNoMoveItems();
     expect(onMoveTask).not.toHaveBeenCalled();
     processing.unmount();
 
-    render(<BoardColumn {...props} tasks={[task({ column: "in-review" as Column })]} column="in-review" columnFlags={{ humanReview: true }} />);
-    fireEvent.click(screen.getByRole("button", { name: /column actions/i }));
-    expect(screen.getByRole("menuitem", { name: /Stop All/i })).toBeInTheDocument();
-    expectNoMoveItems();
-    expect(onMoveTask).not.toHaveBeenCalled();
-  });
-
-  it("replans todo-like columns through the server-owned spec rebuild without moving cards", async () => {
-    const onMoveTask = moveSpy();
-    mockConfirm.mockResolvedValue(true);
-    vi.spyOn(dashboardApi, "rebuildTaskSpec").mockResolvedValue(task({ column: "triage" as Column, status: "needs-replan" }));
     render(
       <BoardColumn
-        tasks={[task({ column: "todo" as Column })]}
+        {...props}
+        tasks={[task({ column: "todo" as Column }), task({ id: "FN-198-b", column: "todo" as Column })]}
         column="todo"
         columnFlags={{ hold: true }}
-        maxConcurrent={2}
-        maxWorktrees={2}
-        onMoveTask={onMoveTask}
-        onOpenDetail={noop}
-        addToast={noop}
-        projectId="project-fn-198"
-        showWorktreeGrouping={false}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /column actions/i }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("menuitem", { name: /Replan All/i }));
-    });
-    await waitFor(() => expect(dashboardApi.rebuildTaskSpec).toHaveBeenCalledWith("FN-198", "project-fn-198"));
-    expect(onMoveTask).not.toHaveBeenCalled();
-  });
-
-  it("disables empty bulk replans and reports a partial server-replan failure without moving cards", async () => {
-    const onMoveTask = moveSpy();
-    const empty = render(
-      <BoardColumn
-        tasks={[]}
-        column="todo"
-        columnFlags={{ hold: true }}
-        maxConcurrent={2}
-        maxWorktrees={2}
-        onMoveTask={onMoveTask}
-        onOpenDetail={noop}
-        addToast={noop}
-        showWorktreeGrouping={false}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /column actions/i }));
-    expect(screen.getByRole("menuitem", { name: /Replan All/i })).toBeDisabled();
-    empty.unmount();
-
-    const addToast = vi.fn();
-    vi.spyOn(dashboardApi, "rebuildTaskSpec")
-      .mockResolvedValueOnce(task({ id: "FN-198-success" }))
-      .mockRejectedValueOnce(new Error("replan failed"));
-    render(
-      <BoardColumn
-        tasks={[task({ id: "FN-198-success", column: "todo" as Column }), task({ id: "FN-198-failed", column: "todo" as Column })]}
-        column="todo"
-        columnFlags={{ hold: true }}
-        maxConcurrent={2}
-        maxWorktrees={2}
-        onMoveTask={onMoveTask}
-        onOpenDetail={noop}
-        addToast={addToast}
         projectId="project-fn-198-partial"
-        showWorktreeGrouping={false}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /column actions/i }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("menuitem", { name: /Replan All/i }));
-    });
-    await waitFor(() => expect(addToast).toHaveBeenCalledWith(expect.stringMatching(/Replanned 1 of 2 tasks; 1 failed/i), "error"));
+    expect(screen.queryByRole("button", { name: /column actions/i })).toBeNull();
+    expectNoMoveItems();
     expect(onMoveTask).not.toHaveBeenCalled();
   });
 

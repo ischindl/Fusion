@@ -225,6 +225,7 @@ export function MainContentListView(props: AppMainPanelTaskDetailMainContentProp
     remoteData,
     currentProject,
     retryTask,
+    promoteTask,
     onOpenChatWithPrefill,
     deleteTask,
     pauseTask,
@@ -259,6 +260,7 @@ export function MainContentListView(props: AppMainPanelTaskDetailMainContentProp
         tasks={isRemote && remoteData.tasks.length > 0 ? remoteData.tasks : tasks}
         projectId={currentProject?.id}
         onRetryTask={retryTask}
+        onPromoteTask={promoteTask}
         onOpenChatWithPrefill={onOpenChatWithPrefill}
         onDeleteTask={deleteTask}
         onPauseTask={pauseTask}

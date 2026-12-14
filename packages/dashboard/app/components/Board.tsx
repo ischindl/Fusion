@@ -114,6 +114,8 @@ interface BoardProps {
   /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 — every host that renders a LIVE card forwards Boost,
      so the affordance is not tied to one surface. Omitting it withholds the button. */
   onBoostTask?: (id: string, scope: { expectedColumn: string; expectedColumnEntryAt: string }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): operator release request forwarded to every card host; omitting it withholds the menu item. */
+  onPromoteTask?: (id: string) => Promise<Task>;
   onPauseTask?: (id: string) => Promise<Task>;
   onUnpauseTask?: (id: string) => Promise<Task>;
   onArchiveTask?: (id: string, options?: { removeLineageReferences?: boolean }) => Promise<Task>;
@@ -269,7 +271,7 @@ function BoardWorkflowSkeleton({ empty = false, t }: { empty?: boolean; t: TFunc
   );
 }
 
-function BoardContent({ tasks: providedTasks, scopedNodeId, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, archivedTasks = [], onLoadArchived, archivedHasMore = false, archivedLoadingMore = false, onLoadMoreArchived, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
+function BoardContent({ tasks: providedTasks, scopedNodeId, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPromoteTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, archivedTasks = [], onLoadArchived, archivedHasMore = false, archivedLoadingMore = false, onLoadMoreArchived, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
   const { t } = useTranslation("app");
   /*
   FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
@@ -1188,6 +1190,7 @@ function BoardContent({ tasks: providedTasks, scopedNodeId, projectId, maxConcur
                   showWorktreeGrouping={showWorktreeGrouping}
                   onMoveTask={onMoveTask}
                   onBoostTask={onBoostTask}
+                  onPromoteTask={onPromoteTask}
                   onPauseTask={onPauseTask}
                   onUnpauseTask={onUnpauseTask}
                   onArchiveTask={onArchiveTask}
@@ -1278,6 +1281,7 @@ function BoardContent({ tasks: providedTasks, scopedNodeId, projectId, maxConcur
                 showWorktreeGrouping={showWorktreeGrouping}
                 onMoveTask={onMoveTask}
                 onBoostTask={onBoostTask}
+                onPromoteTask={onPromoteTask}
                 onPauseTask={onPauseTask}
                 onUnpauseTask={onUnpauseTask}
                 onArchiveTask={onArchiveTask}

@@ -58,6 +58,7 @@ function renderBoardSubtree(
     showWorktreeGrouping,
     moveTask,
     boostTask,
+    promoteTask,
     pauseTask,
     archiveTask,
     unarchiveTask,
@@ -123,6 +124,7 @@ function renderBoardSubtree(
       ) : null}
       <Board
         onBoostTask={boostTask}
+        onPromoteTask={promoteTask}
         tasks={filteredBoardTasks}
         scopedNodeId={scopedNodeId}
         projectId={currentProject?.id}
@@ -205,6 +207,7 @@ function renderListSubtree(
     tasks,
     currentProject,
     retryTask,
+    promoteTask,
     onOpenChatWithPrefill,
     deleteTask,
     pauseTask,
@@ -245,6 +248,7 @@ function renderListSubtree(
         tasks={isRemote && remoteData.tasks.length > 0 ? remoteData.tasks : tasks}
         projectId={currentProject?.id}
         onRetryTask={retryTask}
+        onPromoteTask={promoteTask}
         onOpenChatWithPrefill={onOpenChatWithPrefill}
         onDeleteTask={deleteTask}
         onPauseTask={pauseTask}

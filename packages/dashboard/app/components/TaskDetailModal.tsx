@@ -135,6 +135,8 @@ import { useTaskMergeApproval } from "../hooks/useTaskMergeApproval";
 import { getTaskStatusBadgeLabel, hasTaskStatusBadge, isTaskPlanningActive } from "../utils/taskStatusBadgeLabel";
 import { ACTIVE_STATUSES, resolveEffectiveExecutor, resolveEffectivePlanning, resolveEffectiveTaskChat, resolveEffectiveThinkingLevel, resolveEffectiveValidator, type ModelSelection } from "./effective-model-resolution";
 import { TaskContextMenu, buildTaskActionMenuModel, getTaskPrAutomationLabel } from "./TaskContextMenu";
+/* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): Column's single rejection copy table, reused so Task Detail cannot print a raw board.rejection.* key. */
+import { extractTransitionRejection, translateRejection } from "./Column";
 import { useTaskTransferModal } from "../hooks/useTaskTransferModal";
 import type { TaskContextMenuColumnFlags, TaskContextMenuColumnMetadata, TaskMenuItemDescriptor } from "./TaskContextMenu";
 import { FLOATING_WINDOW_GEOMETRY_CHANGE_EVENT } from "./FloatingWindow";
@@ -564,6 +566,8 @@ export interface TaskDetailModalProps {
   onMergeTask: (id: string) => Promise<MergeResult>;
   /* FNXC:ColumnRestart 2026-09-17-09:16 (FN-499): optional preserve-work choice for the WIP Retry confirmation. */
   onRetryTask?: (id: string, options?: { preserveWork?: boolean }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the operator's manual WIP-admission release request; hosts that omit it withhold the menu item. */
+  onPromoteTask?: (id: string) => Promise<Task>;
   onOpenChatWithPrefill?: (prefillText: string) => void;
   /** Shared lifecycle operations reconcile confirmed rows before detail hosts render their next frame. */
   onPauseTask?: (id: string) => Promise<Task>;
@@ -1006,6 +1010,7 @@ export function TaskDetailContent({
   onRestoreRevertTask,
   onMergeTask,
   onRetryTask,
+  onPromoteTask,
   onOpenChatWithPrefill,
   onPauseTask,
   onUnpauseTask,
@@ -4566,6 +4571,28 @@ export function TaskDetailContent({
     }
   }, [addToast, onUnarchiveTask, t, task.id]);
 
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  The operator's manual release press on the Task Detail host. Press once, let the server arbitrate
+  (no confirmation dialog — FN-245 removed the waiver and its confirm keys), and resolve a
+  structured 409 through Column's shared rejection translators so the refusal is the reason-specific
+  sentence, never a raw key.
+  */
+  const [releasePending, setReleasePending] = useState(false);
+  const handleReleaseFromHold = useCallback(async () => {
+    if (!onPromoteTask || releasePending) return;
+    setReleasePending(true);
+    try {
+      await onPromoteTask(task.id);
+      addToast(t("tasks.released", "Released {{taskId}}", { taskId: task.id }), "success");
+    } catch (err) {
+      const rejection = extractTransitionRejection(err);
+      addToast(rejection ? translateRejection(t, rejection) : getErrorMessage(err), "error");
+    } finally {
+      setReleasePending(false);
+    }
+  }, [addToast, onPromoteTask, releasePending, t, task.id]);
+
   const taskActionMenuModel = useMemo(() => buildTaskActionMenuModel({
     task,
     t,
@@ -4619,6 +4646,7 @@ export function TaskDetailContent({
     */
     onArchive: onArchiveTask ? handleArchiveTask : undefined,
     onUnarchive: onUnarchiveTask ? handleUnarchiveTask : undefined,
+    onReleaseFromHold: onPromoteTask ? handleReleaseFromHold : undefined,
   }), [
     task,
     t,
@@ -4650,6 +4678,8 @@ export function TaskDetailContent({
     handleStartPrReviewMenuItemClick,
     handleCheckPrStatus,
     handleBypassReview,
+    handleReleaseFromHold,
+    onPromoteTask,
   ]);
 
   /*

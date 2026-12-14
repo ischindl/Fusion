@@ -61,6 +61,11 @@ const REJECTION_CASES: { code: string; key: string }[] = [
   // attempt without naming a refusal, so the key is reachable and belongs in the census.
   { code: "release-deferred", key: "board.rejection.releaseDeferred" },
   { code: "release-deferred", key: "board.rejection.releaseRefused" },
+  // FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the promote route's guard-rejected fallback
+  // carries this key in its messageKey. It shares the `guard-rejected` code with the generic move
+  // refusal, so the census row exists to pin that BOTH sentences resolve — the resolver routes on the
+  // carried key, and every `t()` literal the source grew must have a census row (the same-set guard).
+  { code: "guard-rejected", key: "board.rejection.promoteRejected" },
 ];
 
 /*
@@ -220,6 +225,21 @@ describe("board rejection copy is read from the catalog, not from the code defau
       translateRejection(enT, rejection("unplanned-for-execution", "board.rejection.unplannedForExecution")),
     );
     expect(translateRejection(enT, unknown)).not.toContain("SomeNewReason");
+  });
+
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  The promote route's guard-rejected fallback shares ONE wire code with the generic move refusal and
+  is told apart ONLY by its carried messageKey. This pins both directions: a refused release reads
+  the release remedy (not the generic move refusal), and a guard rejection that carries no promote
+  key keeps reading the generic move sentence — over-routing is as wrong as under-routing.
+  */
+  it("routes guard-rejected by its carried key, not by the code alone", () => {
+    const release = translateRejection(enT, rejection("guard-rejected", "board.rejection.promoteRejected"));
+    expect(release).toBe(catalogValue(enCatalog, "board.rejection.promoteRejected"));
+    expect(release).not.toBe(catalogValue(enCatalog, "board.rejection.guardRejected"));
+    const other = translateRejection(enT, rejection("guard-rejected", "board.rejection.guardRejected"));
+    expect(other).toBe(catalogValue(enCatalog, "board.rejection.guardRejected"));
   });
 
   it("would have caught RUFU-718: with the catalog entry gone the copy stops coming from the catalog", () => {

@@ -48,6 +48,7 @@
     "rejection": {
       "capacityExhausted": "Essa coluna está com capacidade esgotada. Tente novamente quando uma vaga se abrir.",
       "guardRejected": "Este movimento não é permitido pelo fluxo de trabalho.",
+      "promoteRejected": "O guarda do fluxo de trabalho ainda retém este cartão. Verifique a aprovação do plano e a capacidade da coluna de destino e tente novamente.",
       "mergeBlocked": "Esta tarefa está bloqueada para conclusão até que sua etapa de merge termine.",
       "staleMovePrecondition": "",
       "unknownColumn": "Essa coluna não existe no fluxo de trabalho desta tarefa.",

@@ -48,6 +48,7 @@
     "rejection": {
       "capacityExhausted": "",
       "guardRejected": "",
+      "promoteRejected": "워크플로우 가드가 이 카드를 아직 보류하고 있습니다. 플랜 승인과 대상 열의 용량을 확인한 뒤 다시 시도하세요.",
       "mergeBlocked": "",
       "staleMovePrecondition": "",
       "unknownColumn": "",

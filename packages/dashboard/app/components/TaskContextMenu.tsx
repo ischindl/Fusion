@@ -6,6 +6,8 @@ import type { TFunction } from "i18next";
 import type { ColumnId, Task, TaskDetail } from "@fusion/core";
 /* FNXC:TaskFollowUp 2026-09-17-18:10: FN-513's eligibility rule is a PURE core helper reachable through the barrel. */
 import { isFollowUpEligible } from "@fusion/core";
+/* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the pure server-verdict read that gates the release item. */
+import { resolveReleaseAffordance } from "../utils/taskReleaseAffordance";
 /*
 FNXC:PostMergeGateOperatorWaiver 2026-11-14-02:10 (RUFU-599 Step 7):
 The waiver label is resolved by the helper `TaskDetailModal` also uses for its audit-reason prompt. The import
@@ -212,6 +214,18 @@ export interface BuildTaskActionMenuModelOptions {
   task-detail actions surface intentionally.
   */
   onBypassReview?: () => void;
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  The operator's manual WIP-admission release request (POST /tasks/:id/promote). Host-gated like
+  every other operation here: a host that cannot reach the endpoint must not render the row rather
+  than render a dead one. The item is pushed only when the row ALSO carries a server release
+  verdict with a non-empty release target (resolveReleaseAffordance); the destination is the
+  workflow's, resolved server-side by resolveReleaseTarget, never the operator's choice — FN-198's
+  invariant. The item stays ENABLED even when the verdict says promoteBlocked: the server answers
+  a refused press with a reason-specific sentence, and hiding on a derived verdict is the
+  unreachable-escape class this card exists to close.
+  */
+  onReleaseFromHold?: () => void;
   /*
   FNXC:ForkedProductLine 2026-12-02-06:54 (RUFU-564):
   Archive and Un-archive, host-gated like every other operation here: a host that cannot reach
@@ -499,6 +513,29 @@ export function buildTaskActionMenuModel(options: BuildTaskActionMenuModelOption
   by the engine, so no task context menu offers it on any host or breakpoint; the remaining Planning
   Mode entry points (inline create, quick entry, task form, GitHub import) are untouched.
   */
+
+  /*
+  FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+  ONE enabled, pressable release item per held card, rendered from the server verdict the row
+  already carries. It is not a relocation: pressing it sends a release REQUEST whose destination the
+  server computes with resolveReleaseTarget, so the label deliberately never matches FN-198's
+  destination-choice guard (noMoveLabels) and no column name appears in it.
+
+  It stays ENABLED when the verdict reports promoteBlocked: the server re-arbitrates the press and
+  answers with the reason-specific refusal sentence (board.rejection.*), which is the honest
+  operator feedback; a disabled row, a tone:"note" row, or a hide-on-derived-verdict are all
+  affordances whose onSelect can never fire — the dead-affordance class RUFU-179 measured and this
+  card exists to close.
+  */
+  if (options.onReleaseFromHold && resolveReleaseAffordance(task).available) {
+    actions.push({
+      id: "release-from-hold",
+      label: t("tasks.releaseFromHold", "Release from hold"),
+      tone: "default",
+      testId: "task-release-from-hold",
+      onSelect: options.onReleaseFromHold,
+    });
+  }
 
   /*
   FNXC:TaskFollowUp 2026-09-17-18:10:

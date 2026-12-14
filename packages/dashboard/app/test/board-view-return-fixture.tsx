@@ -111,6 +111,7 @@ export function buildBoardReturnMainContentProps(overrides: Partial<MainContentP
     showWorktreeGrouping: false,
     moveTask: asyncNoop,
     boostTask: asyncNoop,
+    promoteTask: asyncNoop,
     pauseTask: asyncNoop,
     openBoardTaskDetail: noop,
     openTaskDetailInMainPanel: noop,

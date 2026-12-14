@@ -48,6 +48,7 @@
     "rejection": {
       "capacityExhausted": "",
       "guardRejected": "",
+      "promoteRejected": "工作流守衛仍扣住此卡片。請檢查計畫核准與目標欄容量，然後重試。",
       "mergeBlocked": "",
       "staleMovePrecondition": "",
       "unknownColumn": "",

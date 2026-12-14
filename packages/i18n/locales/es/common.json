@@ -48,6 +48,7 @@
     "rejection": {
       "capacityExhausted": "",
       "guardRejected": "",
+      "promoteRejected": "El guardián del flujo de trabajo aún retiene esta tarjeta. Revisa la aprobación del plan y la capacidad de la columna de destino, e inténtalo de nuevo.",
       "mergeBlocked": "",
       "staleMovePrecondition": "",
       "unknownColumn": "",

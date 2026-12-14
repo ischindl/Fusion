@@ -1003,3 +1003,76 @@ describe("FNXC NodeTaskRouting entries", () => {
     expect(onRouteToNode).toHaveBeenCalledWith("n-wh");
   });
 });
+
+/*
+FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+The operator's manual WIP-admission release item. The facts pinned here are the ones the card's
+acceptance rests on: the item appears EXACTLY when the row carries a server release verdict with a
+non-empty release target; it is pressable (never disabled, never a note) even when the verdict
+reports promoteBlocked, because the server answers a refused press with the reason-specific
+sentence; its label never matches FN-198's destination-choice guard; and pressing it calls the
+host callback once — no destination picker, no confirmation dialog.
+*/
+describe("RUFU-999 release-from-hold descriptor", () => {
+  const verdict = (overrides: Record<string, unknown> = {}) => ({
+    promoteBlocked: false,
+    unplannedForExecution: false,
+    blockedOnApproval: false,
+    reason: null,
+    readyAtCapacityBoundary: false,
+    evaluatedAt: "2026-12-14T10:00:00.000Z",
+    ...overrides,
+  });
+
+  it("appears exactly when the row carries a server verdict with a release target", () => {
+    const held = makeTask({ column: "todo" as Task["column"], releaseGate: verdict({ releaseTargetColumn: "in-progress" }) as never });
+    const onReleaseFromHold = vi.fn();
+
+    expect(actionIds(held, { onReleaseFromHold })).toContain("release-from-hold");
+    // No verdict, no target, empty target: the item is absent, not disabled.
+    expect(actionIds(makeTask({ column: "todo" as Task["column"] }), { onReleaseFromHold })).not.toContain("release-from-hold");
+    expect(actionIds(makeTask({ column: "todo" as Task["column"], releaseGate: verdict() as never }), { onReleaseFromHold })).not.toContain("release-from-hold");
+    expect(actionIds(makeTask({ column: "todo" as Task["column"], releaseGate: verdict({ releaseTargetColumn: "" }) as never }), { onReleaseFromHold })).not.toContain("release-from-hold");
+  });
+
+  it("stays enabled and pressable when the verdict reports promoteBlocked", () => {
+    const blocked = makeTask({
+      column: "todo" as Task["column"],
+      releaseGate: verdict({ promoteBlocked: true, reason: "plan-review-pending", releaseTargetColumn: "in-progress" }) as never,
+    });
+    const onReleaseFromHold = vi.fn();
+    const item = buildTaskActionMenuModel({ task: blocked, t, onReleaseFromHold }).actions.find((a) => a.id === "release-from-hold");
+
+    expect(item).toBeDefined();
+    expect(item?.disabled).toBeUndefined();
+    expect(item?.tone).not.toBe("note");
+    expect(item?.onSelect).toBeTypeOf("function");
+  });
+
+  it("never matches FN-198's destination-choice guard and never prints a column destination", () => {
+    const noMoveLabels = /^(Move to|Back to|Done \(no merge\)|Move All to Todo)/;
+    const held = makeTask({ column: "todo" as Task["column"], releaseGate: verdict({ releaseTargetColumn: "in-progress" }) as never });
+    const item = buildTaskActionMenuModel({ task: held, t, onReleaseFromHold: vi.fn() }).actions.find((a) => a.id === "release-from-hold");
+
+    expect(item).toBeDefined();
+    expect(noMoveLabels.test(item!.label)).toBe(false);
+    expect(item!.label).not.toContain("in-progress");
+    expect(item!.testId).toMatch(/^task-release-/);
+  });
+
+  it("calls the host callback once per press and offers no destination choice", () => {
+    const held = makeTask({ column: "todo" as Task["column"], releaseGate: verdict({ releaseTargetColumn: "in-progress" }) as never });
+    const onReleaseFromHold = vi.fn();
+    const model = buildTaskActionMenuModel({ task: held, t, onReleaseFromHold });
+    const item = model.actions.find((a) => a.id === "release-from-hold");
+
+    item?.onSelect?.();
+    expect(onReleaseFromHold).toHaveBeenCalledTimes(1);
+    expect(onReleaseFromHold).toHaveBeenCalledWith();
+  });
+
+  it("is absent when the host cannot reach the endpoint", () => {
+    const held = makeTask({ column: "todo" as Task["column"], releaseGate: verdict({ releaseTargetColumn: "in-progress" }) as never });
+    expect(actionIds(held, {})).not.toContain("release-from-hold");
+  });
+});

@@ -49,6 +49,8 @@ import { useAgentsMapCache } from "../hooks/useAgentsMapCache";
 import { useHeaderWorkflowSlot } from "../hooks/useHeaderWorkflowSlot";
 import { useUnmappedWorkflowRefetch } from "../hooks/useUnmappedWorkflowRefetch";
 import { TaskContextMenu, buildTaskActionMenuModel, getTaskPrAutomationLabel, type TaskContextMenuColumnMetadata, type TaskMenuItemDescriptor } from "./TaskContextMenu";
+/* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): Column's single rejection copy table, reused so the list row cannot print a raw board.rejection.* key. */
+import { extractTransitionRejection, translateRejection } from "./Column";
 import type { DetailTaskOpenOptions } from "../hooks/useModalManager";
 import { isTaskReverted } from "../utils/taskRevert";
 import { isTaskTransferred } from "../utils/taskTransfer";
@@ -236,6 +238,8 @@ interface ListViewProps {
   tasks: Task[];
   /* FNXC:ColumnRestart 2026-09-17-09:16 (FN-499): optional preserve-work choice for the WIP Retry confirmation. */
   onRetryTask?: (id: string, options?: { preserveWork?: boolean }) => Promise<Task>;
+  /* FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999): the operator's manual release request; one builder feeds the desktop right-click, phone long-press, and row overflow menus. */
+  onPromoteTask?: (id: string) => Promise<Task>;
   onOpenChatWithPrefill?: (prefillText: string) => void;
   onDeleteTask: (id: string, options?: {
     removeDependencyReferences?: boolean;
@@ -382,6 +386,7 @@ function getTaskProgress(
 export function ListView({
   tasks,
   onRetryTask,
+  onPromoteTask,
   onOpenChatWithPrefill,
   onDeleteTask,
   onPauseTask,
@@ -2006,6 +2011,22 @@ export function ListView({
       onStartPrReview: () => setPrCreateState({ task }),
       onCheckPrStatus: task.prInfo ? () => void handleListContextCheckPrStatus(task) : undefined,
       onEnableGithubTracking: onTasksUpdated ? () => void handleListContextEnableGithubTracking(task) : undefined,
+      /*
+      FNXC:ReleaseAffordance 2026-12-14-10:30 (RUFU-999):
+      One builder feeds the desktop right-click, the phone long-press, and the row overflow, so
+      wiring it here covers all three menu surfaces at once. A structured 409 resolves through
+      Column's shared rejection translators; a press is a plain release attempt with no confirmation
+      dialog (FN-245 removed the waiver and its confirm keys).
+      */
+      onReleaseFromHold: onPromoteTask ? async () => {
+        try {
+          await onPromoteTask(task.id);
+          addToast(t("tasks.released", "Released {{taskId}}", { taskId: task.id }), "success");
+        } catch (err) {
+          const rejection = extractTransitionRejection(err);
+          addToast(rejection ? translateRejection(t, rejection) : getErrorMessage(err), "error");
+        }
+      } : undefined,
     });
 
     const actions: TaskMenuItemDescriptor[] = [...model.actions];
@@ -2040,7 +2061,7 @@ export function ListView({
       actions.push({ id: model.reviewAction.id, label: model.reviewAction.label, disabled: model.reviewAction.disabled, onSelect: model.reviewAction.onSelect });
     }
     return actions.filter((action) => "items" in action || action.tone === "note" || action.disabled === true || Boolean(action.onSelect));
-  }, [addToast, autoMerge, boardWorkflows, getTaskColumnFlags, confirm, confirmWithSelect, handleListContextCheckPrStatus, handleListContextEnableGithubTracking, handleListTaskDelete, handleListTaskRevert, isMobile, lastFetchTimeMs, mergeStrategy, onDuplicateTask, onMergeTask, onOpenDetail, onPauseTask, onResetTask, onRetryTask, onUnpauseTask, onRevertTask, onTasksUpdated, projectId, t, transferHost, useSinglePaneList, handleListTaskRestoreRevert, onRestoreRevertTask]);
+  }, [addToast, autoMerge, boardWorkflows, getTaskColumnFlags, confirm, confirmWithSelect, handleListContextCheckPrStatus, handleListContextEnableGithubTracking, handleListTaskDelete, handleListTaskRevert, isMobile, lastFetchTimeMs, mergeStrategy, onDuplicateTask, onMergeTask, onOpenDetail, onPauseTask, onPromoteTask, onResetTask, onRetryTask, onUnpauseTask, onRevertTask, onTasksUpdated, projectId, t, transferHost, useSinglePaneList, handleListTaskRestoreRevert, onRestoreRevertTask]);
 
   const contextMenuActions = useMemo(
     () => (contextMenuState ? buildListContextMenuActions(contextMenuState.task) : []),

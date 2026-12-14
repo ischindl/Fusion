@@ -48,6 +48,7 @@
     "rejection": {
       "capacityExhausted": "",
       "guardRejected": "",
+      "promoteRejected": "Le garde du workflow retient encore cette carte. Vérifiez l'approbation du plan et la capacité de la colonne cible, puis réessayez.",
       "mergeBlocked": "",
       "staleMovePrecondition": "",
       "unknownColumn": "",
