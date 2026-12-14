@@ -75,3 +75,20 @@ export function scopeTasksToBoard(
   if (!node || isBaseHostNode(node, projects)) return tasks;
   return tasks.filter((task) => taskScopedToNode(task, node.id));
 }
+
+/*
+FNXC:NodeScopedBoard 2026-12-14-01:55:
+Board.tsx merges per-lane queue-head pages (useTaskQueuePages, up to `limit` rows per lane fetched
+straight from the server) ON TOP OF the scoped `tasks` prop — the merge additions bypassed the board
+scope entirely, so a worker node selection still rendered every lane's head rows (measured on the
+operator's board 2026-12-14: wh-01 showed the full board). This is the scope decision applied to
+THOSE additions, sharing the same responsible-set vocabulary as the prop path — one predicate, two
+ingress points, no drift. `null`/undefined scopedNodeId = unscoped (base node or no selection).
+*/
+export function scopeQueueHeadAdditions(
+  additions: readonly Task[],
+  scopedNodeId: string | null | undefined,
+): readonly Task[] {
+  if (!scopedNodeId) return additions;
+  return additions.filter((task) => taskScopedToNode(task, scopedNodeId));
+}

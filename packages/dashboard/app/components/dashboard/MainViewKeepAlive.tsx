@@ -50,6 +50,7 @@ function renderBoardSubtree(
     capacityRiskSignal,
     handleDismissCapacityRisk,
     filteredBoardTasks,
+    scopedNodeId,
     currentProject,
     isRemote,
     maxConcurrent,
@@ -123,6 +124,7 @@ function renderBoardSubtree(
       <Board
         onBoostTask={boostTask}
         tasks={filteredBoardTasks}
+        scopedNodeId={scopedNodeId}
         projectId={currentProject?.id}
         maxConcurrent={maxConcurrent}
         maxWorktrees={maxWorktrees}

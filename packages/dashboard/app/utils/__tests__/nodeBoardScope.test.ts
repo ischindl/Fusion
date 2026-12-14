@@ -7,7 +7,7 @@ responsible set (pinned ∪ effective ∪ executed ∪ planned).
 
 import { describe, expect, it } from "vitest";
 import type { Task } from "@fusion/core";
-import { isBaseHostNode, scopeTasksToBoard, taskScopedToNode } from "../nodeBoardScope";
+import { isBaseHostNode, scopeQueueHeadAdditions, scopeTasksToBoard, taskScopedToNode } from "../nodeBoardScope";
 
 const task = (overrides: Partial<Task> & { id: string }): Task =>
   ({ description: "", column: "todo", ...overrides }) as Task;
@@ -90,5 +90,36 @@ describe("scopeTasksToBoard", () => {
   it("returns an empty scope rather than everything when the worker processed nothing", () => {
     const idle = { id: "n-idle", type: "remote" };
     expect(scopeTasksToBoard(tasks, idle, projects)).toEqual([]);
+  });
+});
+
+/*
+FNXC:NodeScopedBoard 2026-12-14-01:55 (RUFU-1461 operator report):
+Board merges per-lane queue-head pages on top of the scoped prop; those additions are the second
+ingress and must carry the same scope decision. These tests pin the merge seam.
+*/
+describe("scopeQueueHeadAdditions", () => {
+  const task = (id: string, extra: Record<string, unknown> = {}) =>
+    ({ id, title: id, column: "todo", dependencies: [], steps: [], currentStep: 0, log: [], createdAt: "", updatedAt: "", ...extra }) as never;
+
+  it("returns additions unchanged when the selection is unscoped", () => {
+    const additions = [task("A"), task("B")];
+    expect(scopeQueueHeadAdditions(additions, null)).toBe(additions);
+    expect(scopeQueueHeadAdditions(additions, undefined)).toEqual(additions);
+  });
+
+  it("keeps only the responsible-set rows for a worker node", () => {
+    const additions = [
+      task("A", { executedNodeId: "node-1" }),
+      task("B"),
+      task("C", { plannedNodeId: "node-1" }),
+    ];
+    const kept = scopeQueueHeadAdditions(additions, "node-1");
+    expect(kept.map((t) => t.id)).toEqual(["A", "C"]);
+  });
+
+  it("never leaks a row whose only attribution is another node", () => {
+    const additions = [task("A", { executedNodeId: "node-2" }), task("B", { nodeId: "node-2" })];
+    expect(scopeQueueHeadAdditions(additions, "node-1")).toHaveLength(0);
   });
 });

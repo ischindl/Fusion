@@ -215,6 +215,12 @@ export interface MainContentProps {
   devServerEnabled: boolean;
   mainPanelDetailTask: Task | TaskDetail | null;
   filteredBoardTasks: Task[];
+  /*
+  FNXC:NodeScopedBoard 2026-12-14-01:55 (RUFU-1461): the worker-node scope id (or null when the
+  selection is a base node / nothing). The Board filters its server-fetched queue-head additions
+  through it so the second task ingress cannot bypass the board scope.
+  */
+  scopedNodeId?: string | null;
   maxConcurrent: number;
   /** Execution-worktree ceiling used by the board's Up Next worktree preview. */
   maxWorktrees: number;

@@ -25,6 +25,9 @@ import { useTaskQueuePages, type TaskQueueScope } from "../hooks/useTaskQueuePag
 import { buildBoardLaneScopes } from "../api/client/board-request-scope";
 import { useHeaderWorkflowSlot } from "../hooks/useHeaderWorkflowSlot";
 import { useUnmappedWorkflowRefetch } from "../hooks/useUnmappedWorkflowRefetch";
+/* FNXC:NodeScopedBoard 2026-12-14-01:55: the shared responsible-set vocabulary — one definition
+   for the prop path (App) and the queue-head ingress (this file). */
+import { scopeQueueHeadAdditions } from "../utils/nodeBoardScope";
 import { ALL_WORKFLOWS_BOARD_VIEW_ID } from "../utils/boardWorkflowSelection";
 import type { TaskContextMenuColumnMetadata } from "./TaskContextMenu";
 import { resetBoardColumnsOnArrival } from "../utils/boardScrollSnapshot";
@@ -82,6 +85,13 @@ function resolveUnrenderedArchiveLanes(
 
 interface BoardProps {
   tasks: Task[];
+  /*
+  FNXC:NodeScopedBoard 2026-12-14-01:55:
+  The node scope of the current board selection (worker node id, or null for base/unscoped). The
+  queue-head merge below filters its server-fetched additions through it so the per-lane page
+  cannot re-inject rows the board scope excluded (RUFU-1461 operator report).
+  */
+  scopedNodeId?: string | null;
   /*
   FNXC:ArchivePagination 2026-12-02-07:19 (RUFU-564):
   The Archived lane's own page, fetched from `GET /tasks/archived`. It arrives beside `tasks` rather
@@ -259,7 +269,7 @@ function BoardWorkflowSkeleton({ empty = false, t }: { empty?: boolean; t: TFunc
   );
 }
 
-function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, archivedTasks = [], onLoadArchived, archivedHasMore = false, archivedLoadingMore = false, onLoadMoreArchived, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
+function BoardContent({ tasks: providedTasks, scopedNodeId, projectId, maxConcurrent, maxWorktrees, showWorktreeGrouping, onMoveTask, onBoostTask, onPauseTask, onUnpauseTask, onArchiveTask, onUnarchiveTask, onResetTask, onDuplicateTask, onMergeTask, onOpenDetail, onRefinementCreated, onOpenGroupModal, addToast, onQuickCreate, onNewTask: _onNewTask, autoMerge, mergeStrategy = "direct", globalPaused, onUpdateTask, onRetryTask, onOpenChatWithPrefill, onRevertTask, onRestoreRevertTask, onDeleteTask, onLoadMoreCurrentTasks, currentTasksTotal: _currentTasksTotal, currentTasksHasMore, currentTasksLoadingMore, currentTasksPaginationError, currentTasksProgressKey, onRetryCurrentTasks, onLoadMoreCompletedTasks, completedCounts, completedHasMore, completedLoadingMore, completedPaginationError, completedProgressKey, onRetryCompletedTasks, archivedTasks = [], onLoadArchived, archivedHasMore = false, archivedLoadingMore = false, onLoadMoreArchived, searchQuery = "", availableModels, onPlanningMode, onOpenDetailWithTab, favoriteProviders, favoriteModels, onToggleFavorite, onToggleModelFavorite, onOpenMission, staleHighFanoutBlockerAgeThresholdMs, lastFetchTimeMs, prAuthAvailable, workflowControlsInHeader = false, active = true, onOpenHistory }: BoardProps) {
   const { t } = useTranslation("app");
   /*
   FNXC:PlanningSessionGlow 2026-12-12-18:20 (RUFU-1445):
@@ -537,9 +547,19 @@ function BoardContent({ tasks: providedTasks, projectId, maxConcurrent, maxWorkt
   const tasks = useMemo(() => {
     if (queueHeadTasks.length === 0) return providedTasks;
     const known = new Set(providedTasks.map((task) => task.id));
-    const additions = queueHeadTasks.filter((task) => !known.has(task.id));
+    /*
+    FNXC:NodeScopedBoard 2026-12-14-01:55 (RUFU-1461 operator report):
+    The queue-head pages arrive straight from the server and know nothing about the board's node
+    scope; without this filter a worker-node selection rendered every lane's head rows anyway —
+    the scope on the `tasks` prop was bypassed through this second ingress. The terminal lane is
+    never read here (buildBoardLaneReadScope), so the Done lane stays scope-true by construction.
+    */
+    const additions = scopeQueueHeadAdditions(
+      queueHeadTasks.filter((task) => !known.has(task.id)),
+      scopedNodeId,
+    );
     return additions.length === 0 ? providedTasks : [...providedTasks, ...additions];
-  }, [providedTasks, queueHeadTasks]);
+  }, [providedTasks, queueHeadTasks, scopedNodeId]);
 
   /*
   FNXC:BoardNavigation 2026-09-17-09:49:

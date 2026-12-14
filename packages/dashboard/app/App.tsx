@@ -49,7 +49,7 @@ import { useBackgroundSessions } from "./hooks/useBackgroundSessions";
 import { useGitHubStarPromptState, markGitHubStarPromptShown, refreshGitHubStarPromptDismissal } from "./hooks/useGitHubStarPrompt";
 import { useSessionBannersHidden } from "./hooks/useSessionBannerPref";
 import { useTasks } from "./hooks/useTasks";
-import { scopeTasksToBoard } from "./utils/nodeBoardScope";
+import { isBaseHostNode, scopeTasksToBoard } from "./utils/nodeBoardScope";
 import { useBoardWorkflows } from "./hooks/useBoardWorkflows";
 import { useTaskReveal } from "./hooks/useTaskReveal";
 import type { ExecutorColumnFlags } from "./hooks/useExecutorStats";
@@ -920,6 +920,16 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     () => scopeTasksToBoard(boardSourceTasks, currentNode, projects),
     [boardSourceTasks, currentNode, projects],
   );
+  /*
+  FNXC:NodeScopedBoard 2026-12-14-01:55 (RUFU-1461 operator report): the Board's queue-head merge
+  is a SECOND task ingress that the server knows nothing about — it needs the scope id itself, not
+  just the filtered prop. Base node / no selection = null (unscoped). Same isBaseHostNode decision
+  as the prop path, so the two ingresses can never disagree about whether this selection is scoped.
+  */
+  const boardScopeNodeId = useMemo(() => {
+    if (!currentNode || isBaseHostNode(currentNode, projects)) return null;
+    return currentNode.id;
+  }, [currentNode, projects]);
   const footerTasks = boardScopeTasks;
   const footerColumnFlagsByTaskId = useMemo(() => {
     const index = new Map<string, ExecutorColumnFlags>();
@@ -2655,6 +2665,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     handleGitHubImport,
     devServerEnabled,
     filteredBoardTasks: boardScopeTasks,
+    scopedNodeId: boardScopeNodeId,
     maxConcurrent,
     maxWorktrees,
     showWorktreeGrouping,
