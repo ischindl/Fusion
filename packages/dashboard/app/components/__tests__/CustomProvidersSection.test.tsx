@@ -1291,4 +1291,100 @@ describe("CustomProvidersSection", () => {
       });
     });
   });
+
+  /*
+  FNXC:CustomProviderVisionSave 2026-12-14-01:35:
+  Operator report on dsai1/deepseek-v4: ticking "Accepts images" and saving never persisted —
+  the checkbox was unchecked after every reload. Root cause measured in this component:
+  handleSave's parsedModels emitted windows/timeout/thinking flags but never supportsImages,
+  so the flag died between the row state and the wire body. These tests pin the save payload
+  on both paths (create POST, edit PUT), the edit pre-fill round-trip, and the
+  absent-when-unchecked rule that keeps default rows byte-identical.
+  */
+  it("sends the per-model vision opt-in in the create save payload", async () => {
+    mockFetchCustomProviders.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+
+    render(<CustomProvidersSection embedded />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Add Custom Provider/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Add Custom Provider/i }));
+    fireEvent.change(screen.getByLabelText("Provider name"), { target: { value: "dsai1" } });
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://litellm.example.com/v1" } });
+    fireEvent.change(screen.getByLabelText("Model ID 1"), { target: { value: "deepseek-v4" } });
+    fireEvent.click(screen.getByLabelText("Accepts images 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Save Provider" }));
+
+    await waitFor(() => {
+      expect(mockAddCustomProvider).toHaveBeenCalledWith(expect.objectContaining({
+        models: [{ id: "deepseek-v4", name: "deepseek-v4", supportsImages: true }],
+      }));
+    });
+  });
+
+  it("omits supportsImages from the create save payload when unchecked", async () => {
+    mockFetchCustomProviders.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+
+    render(<CustomProvidersSection embedded />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Add Custom Provider/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Add Custom Provider/i }));
+    fireEvent.change(screen.getByLabelText("Provider name"), { target: { value: "Text Only Host" } });
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://api.example.com" } });
+    fireEvent.change(screen.getByLabelText("Model ID 1"), { target: { value: "gpt-4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Provider" }));
+
+    await waitFor(() => {
+      expect(mockAddCustomProvider).toHaveBeenCalledWith(expect.objectContaining({
+        models: [{ id: "gpt-4", name: "gpt-4" }],
+      }));
+    });
+    expect(mockAddCustomProvider).toHaveBeenCalledWith(expect.objectContaining({
+      models: [expect.not.objectContaining({ supportsImages: expect.anything() })],
+    }));
+  });
+
+  it("pre-fills the vision checkbox from the stored record and carries it through the edit PUT", async () => {
+    mockFetchCustomProviders
+      .mockResolvedValueOnce([
+        {
+          id: "dsai1",
+          name: "dsai1",
+          apiType: "openai-compatible",
+          baseUrl: "https://litellm.example.com/v1",
+          models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: "dsai1",
+          name: "dsai1",
+          apiType: "openai-compatible",
+          baseUrl: "https://litellm.example.com/v1",
+          models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+        },
+      ]);
+
+    render(<CustomProvidersSection embedded />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText("Edit dsai1")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByLabelText("Edit dsai1"));
+    // The stored declaration pre-fills the checkbox — the operator does not re-tick it.
+    expect(screen.getByLabelText("Accepts images 1")).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => {
+      expect(mockUpdateCustomProvider).toHaveBeenCalledWith("dsai1", expect.objectContaining({
+        models: [{ id: "deepseek-v4", name: "DeepSeek V4", supportsImages: true }],
+      }));
+    });
+  });
 });

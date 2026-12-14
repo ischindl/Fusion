@@ -629,6 +629,15 @@ export function CustomProvidersSection({ embedded = false, onProviderChange }: C
         // is the authority on the full pi-ai union, so the cast is safe.
         ...(thinkingFormat !== "" ? { thinkingFormat: thinkingFormat as CustomProviderThinkingFormat } : {}),
         ...(row.noThinkingParams ? { reasoning: false } : {}),
+        /*
+        FNXC:CustomProviderVisionSave 2026-12-14-01:35:
+        The save payload must carry the row's vision opt-in. Before this the checkbox and the
+        row field existed and the edit form pre-filled from the stored record, but parsedModels
+        never emitted supportsImages — so ticking "Accepts images" and saving dropped the flag
+        from the PUT body (measured on dsai1/deepseek-v4: checkbox unchecked after every reload).
+        Same explicit-true rule as the record normalize above and the route validator.
+        */
+        ...(row.supportsImages ? { supportsImages: true } : {}),
       }];
     });
     const payload: Omit<CustomProvider, "id"> = {
