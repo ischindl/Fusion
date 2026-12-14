@@ -1,5 +1,6 @@
 import { readFile, writeFile, mkdir, access } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
+import { createHash } from "node:crypto";
 import { isAbsolute, resolve, relative, normalize, sep, dirname } from "node:path";
 import {
   readProjectMemory,
@@ -36,6 +37,85 @@ const log = createLogger("agent-instructions");
 const MAX_INSTRUCTIONS_PATH_LENGTH = 500;
 export const MAX_INSTRUCTIONS_TEXT_LENGTH = 50_000;
 export const MAX_SOUL_LENGTH = 10_000;
+
+/*
+FNXC:IdentitySnapshotPerObject 2026-12-13-23:50 (RUFU-1218):
+The Identity Snapshot used to print ONE combined number under the `instructions` label — the joined
+length of inline instructions + instruction file + memory + rating feedback — so a lane whose memory
+sat near MAX_MEMORY_LENGTH read an `instructions` size above MAX_INSTRUCTIONS_TEXT_LENGTH and
+concluded its directives had been silently truncated (measured: agent-3ac88b82 filed two privileged
+config-write escalations on that figure while its real instruction objects were ~10 KB and ~7.5 KB,
+both far under the ceiling). The only clamps in that pipeline were per-object (trimAndClamp on
+instructionsText, the instruction file body, and soul), and their sole disclosure was a log.warn on
+engine stderr — unreadable by the agent, which is why the per-object measurements below are produced
+AT the clamp site, from the same computation that produced the render, and consumed by the snapshot
+renderer instead of a size re-derived from the joined string.
+
+Measurement contract: each report carries its state, the trimmed input length (sourceChars), the
+rendered post-clamp length (renderedChars), the ceiling applied (maxChars), the dropped amount
+(clampedChars), and an 8-char hash of the rendered text. A count is only ever present for an object
+the producer actually measured — unset/empty/absent/rejected/unreadable objects carry no counts, so a
+failed read can never render as `0 chars`. This inventory is metadata: it must never enter a prompt
+string other than the per-tick Identity Snapshot renderer, and never the serialized system prompt
+(RUFU-267). Ceilings are NOT tuned here — MAX_INSTRUCTIONS_TEXT_LENGTH, MAX_SOUL_LENGTH and
+MAX_MEMORY_LENGTH stay byte-identical; this card changes only what is reported.
+*/
+
+export type InstructionClampObjectState = "unset" | "empty" | "loaded" | "clamped";
+
+export type InstructionFileClampState =
+  | "unset"
+  | "rejected"
+  | "absent"
+  | "unreadable"
+  | "empty"
+  | "loaded"
+  | "clamped";
+
+/** Per-object clamp measurement for an instruction-family object with a numeric ceiling. */
+export interface InstructionClampReport {
+  state: InstructionClampObjectState;
+  /** Trimmed input length. Absent when there was no input to measure (unset/empty). */
+  sourceChars?: number;
+  /** Post-clamp length actually rendered. Absent when nothing rendered. */
+  renderedChars?: number;
+  /** `sourceChars - renderedChars`; 0 when nothing was dropped. */
+  clampedChars?: number;
+  /** The ceiling applied to this object. Stated even on state-only rows so the line names its own limit. */
+  maxChars: number;
+  /** 8-char sha256 of the rendered text. Absent when nothing rendered. */
+  renderedHash?: string;
+}
+
+/** Per-object clamp measurement for the instruction FILE, including its non-size failure states. */
+export interface InstructionFileClampReport {
+  /** `rejected` = path failed validation; `absent` = ENOENT; `unreadable` = other read failure. */
+  state: InstructionFileClampState;
+  sourceChars?: number;
+  renderedChars?: number;
+  clampedChars?: number;
+  maxChars: number;
+  renderedHash?: string;
+}
+
+/** Performance-feedback measurement. No ceiling applies to the formatted rating-summary block. */
+export interface PerformanceFeedbackClampReport {
+  state: "unset" | "loaded";
+  renderedChars?: number;
+  renderedHash?: string;
+}
+
+/** One measurement per clamp subject, produced where each clamp runs (see the FNXC block above). */
+export interface AgentInstructionClampInventory {
+  instructionsText: InstructionClampReport;
+  instructionsFile: InstructionFileClampReport;
+  performanceFeedback: PerformanceFeedbackClampReport;
+  soul: InstructionClampReport;
+}
+
+function shortContentHash(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 8);
+}
 
 function trimAndClamp(value: string, maxLength: number, label: string, agentId: string): string {
   const trimmed = value.trim();
@@ -457,12 +537,36 @@ function getTrendLabel(trend: AgentRatingSummary["trend"]): string {
   }
 }
 
-function formatSoulSection(soul: string, agentId: string): string {
+function formatSoulSection(
+  soul: string,
+  agentId: string,
+): { text: string; report: InstructionClampReport } {
+  const raw = soul.trim();
+  if (!raw) {
+    return { text: "", report: { state: "empty", maxChars: MAX_SOUL_LENGTH } };
+  }
   const trimmed = trimAndClamp(soul, MAX_SOUL_LENGTH, "soul", agentId);
   if (!trimmed) {
-    return "";
+    return { text: "", report: { state: "empty", maxChars: MAX_SOUL_LENGTH } };
   }
-  return `## Soul\n\n${trimmed}`;
+  /*
+  FNXC:IdentitySnapshotPerObject 2026-12-13-23:50 (RUFU-1218):
+  The soul clamp measurement is taken HERE, at the clamp site, from the same computation that produced
+  the render — never a second read or a slice-length guess — so the snapshot's soul line can state the
+  rendered/source/overflow truth instead of the raw field length.
+  */
+  const clamped = trimmed.length < raw.length;
+  return {
+    text: `## Soul\n\n${trimmed}`,
+    report: {
+      state: clamped ? "clamped" : "loaded",
+      sourceChars: raw.length,
+      renderedChars: trimmed.length,
+      clampedChars: raw.length - trimmed.length,
+      maxChars: MAX_SOUL_LENGTH,
+      renderedHash: shortContentHash(trimmed),
+    },
+  };
 }
 
 function memoryWorkspaceDisplayPath(agentId: string): string {
@@ -825,6 +929,13 @@ export interface AgentInstructionParts {
   memorySection: string;
   /** Rating-summary performance-feedback block — volatile, request tail. */
   performanceFeedback: string;
+  /*
+  FNXC:IdentitySnapshotPerObject 2026-12-13-23:50 (RUFU-1218):
+  Additive metadata: the per-object clamp measurements of THIS call's render. Lanes that build a
+  serialized system prompt must ignore it (RUFU-267); only the per-tick Identity Snapshot renderer
+  consumes it. Absent on the empty-parts early returns.
+  */
+  clampInventory?: AgentInstructionClampInventory;
 }
 
 /**
@@ -846,40 +957,84 @@ export async function resolveAgentInstructionParts(
   if (!agent) return { configTime: "", memorySection: "", performanceFeedback: "" };
 
   const parts: string[] = [];
+  /*
+  FNXC:IdentitySnapshotPerObject 2026-12-13-23:50 (RUFU-1218):
+  One measurement per clamp subject, initialized to honest state-only defaults and overwritten at each
+  clamp site below. The memory object is deliberately NOT part of this inventory: its render-truth claim
+  belongs to RUFU-876 (never landed) and re-deriving it here would write the memory claim twice.
+  */
+  const clampInventory: AgentInstructionClampInventory = {
+    instructionsText: { state: "unset", maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH },
+    instructionsFile: { state: "unset", maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH },
+    performanceFeedback: { state: "unset" },
+    soul: { state: "unset", maxChars: MAX_SOUL_LENGTH },
+  };
 
   // Inline instructions take first position
   if (agent.instructionsText?.trim()) {
+    const inlineRaw = agent.instructionsText.trim();
     const inline = trimAndClamp(
       agent.instructionsText,
       MAX_INSTRUCTIONS_TEXT_LENGTH,
       "instructionsText",
       agent.id,
     );
+    clampInventory.instructionsText = {
+      state: inline.length < inlineRaw.length ? "clamped" : "loaded",
+      sourceChars: inlineRaw.length,
+      renderedChars: inline.length,
+      clampedChars: inlineRaw.length - inline.length,
+      maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH,
+      renderedHash: inline ? shortContentHash(inline) : undefined,
+    };
     if (inline) {
       parts.push(inline);
     }
+  } else if (agent.instructionsText !== undefined && agent.instructionsText !== null) {
+    // Configured but whitespace-only: an honest `empty` state, never a character count.
+    clampInventory.instructionsText = { state: "empty", maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH };
   }
 
   // File-based instructions appended after inline text
   if (agent.instructionsPath?.trim()) {
     const filePath = resolveValidatedInstructionsPath(agent.instructionsPath, rootDir, agent.id);
 
-    if (filePath) {
+    if (!filePath) {
+      // Validation refused the path (absolute/traversal/outside root/too long/not .md).
+      clampInventory.instructionsFile = { state: "rejected", maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH };
+    } else {
       try {
         const content = await readFile(filePath, "utf-8");
-        const normalizedContent = trimAndClamp(
-          content,
-          MAX_INSTRUCTIONS_TEXT_LENGTH,
-          "instructions file content",
-          agent.id,
-        );
-        if (normalizedContent) {
-          parts.push(normalizedContent);
+        const trimmedContent = content.trim();
+        if (!trimmedContent) {
+          clampInventory.instructionsFile = { state: "empty", maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH };
+        } else {
+          const normalizedContent = trimAndClamp(
+            content,
+            MAX_INSTRUCTIONS_TEXT_LENGTH,
+            "instructions file content",
+            agent.id,
+          );
+          clampInventory.instructionsFile = {
+            state: normalizedContent.length < trimmedContent.length ? "clamped" : "loaded",
+            sourceChars: trimmedContent.length,
+            renderedChars: normalizedContent.length,
+            clampedChars: trimmedContent.length - normalizedContent.length,
+            maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH,
+            renderedHash: normalizedContent ? shortContentHash(normalizedContent) : undefined,
+          };
+          if (normalizedContent) {
+            parts.push(normalizedContent);
+          }
         }
       } catch (err: unknown) {
         // Graceful fallback: file doesn't exist or is unreadable
         // Log a warning but don't throw — instructionsText is still used
         const code = (err as NodeJS.ErrnoException).code;
+        clampInventory.instructionsFile = {
+          state: code === "ENOENT" ? "absent" : "unreadable",
+          maxChars: MAX_INSTRUCTIONS_TEXT_LENGTH,
+        };
         if (code === "ENOENT") {
           log.warn(`Instructions file not found for agent ${agent.id}: ${filePath}`);
         } else {
@@ -891,10 +1046,14 @@ export async function resolveAgentInstructionParts(
 
   // Soul/personality section (after instructions, before memory/performance feedback)
   if (agent.soul?.trim()) {
-    const soulSection = formatSoulSection(agent.soul, agent.id);
-    if (soulSection) {
-      parts.push(soulSection);
+    const soulResult = formatSoulSection(agent.soul, agent.id);
+    clampInventory.soul = soulResult.report;
+    if (soulResult.text) {
+      parts.push(soulResult.text);
     }
+  } else if (agent.soul !== undefined && agent.soul !== null) {
+    // Configured but whitespace-only: honest `empty`, matching the pre-inventory snapshot state.
+    clampInventory.soul = { state: "empty", maxChars: MAX_SOUL_LENGTH };
   }
 
   const configTime = parts.join("\n\n");
@@ -914,7 +1073,15 @@ export async function resolveAgentInstructionParts(
       ? formatPerformanceFeedbackSection(ratingSummary)
       : "";
 
-  return { configTime, memorySection, performanceFeedback };
+  clampInventory.performanceFeedback = performanceFeedback
+    ? {
+        state: "loaded",
+        renderedChars: performanceFeedback.length,
+        renderedHash: shortContentHash(performanceFeedback),
+      }
+    : { state: "unset" };
+
+  return { configTime, memorySection, performanceFeedback, clampInventory };
 }
 
 /**

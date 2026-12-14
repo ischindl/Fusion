@@ -135,6 +135,10 @@ import {
   buildPluginPromptSection,
   resolveAgentHeartbeatProcedure,
   ensureDefaultHeartbeatProcedureFile,
+  type AgentInstructionClampInventory,
+  type InstructionClampReport,
+  type InstructionFileClampReport,
+  type PerformanceFeedbackClampReport,
 } from "./agents/agent-instructions.js";
 import { resolveHeartbeatPromptTemplate, resolveHeartbeatScopeDisciplineMode, selectHeartbeatProcedure } from "./agents/heartbeat-procedure-resolver.js";
 import { buildPromptLayers, collapsePromptLayers, buildRequestVolatileContext, appendRequestVolatileContext, type RequestVolatileInput } from "./execution/prompt-layers.js";
@@ -1191,8 +1195,16 @@ export function buildIdentitySnapshot(args: {
   agent: Agent;
   resolvedInstructions: SnapshotFieldState;
   workspaceMemory: SnapshotFieldState;
+  /*
+  FNXC:IdentitySnapshotPerObject 2026-12-13-23:55 (RUFU-1218):
+  The producer's per-object clamp inventory. When present, the snapshot renders one line per clamp
+  subject with that object's own measured size and ceiling; when absent (whole-resolution load-error
+  or a caller that did not measure), no instruction-family count is printed at all — a size claim may
+  only ever describe an object the producer actually measured.
+  */
+  clampInventory?: AgentInstructionClampInventory;
 }): string {
-  const { agent, resolvedInstructions, workspaceMemory } = args;
+  const { agent, resolvedInstructions, workspaceMemory, clampInventory } = args;
 
   const toSnapshotState = (value: unknown): SnapshotFieldState => {
     if (value === undefined || value === null) {
@@ -1216,6 +1228,49 @@ export function buildIdentitySnapshot(args: {
     return `loaded (${field.value!.length} chars, sha256:${shortContentHash(field.value!)}${sourceLabel})`;
   };
 
+  /*
+  FNXC:IdentitySnapshotPerObject 2026-12-13-23:55 (RUFU-1218):
+  The instruction-family lines are rendered ONLY from the producer's per-object clamp inventory
+  (agents/agent-instructions.ts), never from a size re-derived from the joined instructions string:
+  one line per clamp subject, each carrying that object's own measured chars, its own ceiling and its
+  hash, and a real trim is disclosed on the same line the size is claimed (rendered / source /
+  overflow) so the agent never has to read engine stderr to learn its directives were cut. An
+  unset/empty/rejected/absent/unreadable object renders its state and NEVER a character count — a
+  failed read must not read as `0 chars`. The old merged `- instructions: loaded (N chars)` line is
+  gone; `- instructions: load-error` survives as the whole-resolution failure state. The memory line
+  keeps its pre-existing field-size claim: its render-truth contract belongs to RUFU-876 (never
+  landed) and re-deriving it here would write the memory claim twice.
+  */
+  const formatInstructionClampReport = (
+    label: string,
+    report: InstructionClampReport | InstructionFileClampReport,
+  ): string => {
+    const { state } = report;
+    if (
+      state === "unset" ||
+      state === "empty" ||
+      state === "rejected" ||
+      state === "absent" ||
+      state === "unreadable"
+    ) {
+      return `- ${label}: ${state}`;
+    }
+    if (state === "loaded") {
+      return `- ${label}: loaded (${report.renderedChars} chars of ${report.maxChars} max, sha256:${report.renderedHash})`;
+    }
+    return `- ${label}: clamped (rendered ${report.renderedChars} of ${report.sourceChars} source chars, ${report.clampedChars} over the ${report.maxChars} max, sha256:${report.renderedHash})`;
+  };
+
+  const formatPerformanceFeedbackReport = (
+    label: string,
+    report: PerformanceFeedbackClampReport,
+  ): string => {
+    if (report.state !== "loaded") {
+      return `- ${label}: ${report.state}`;
+    }
+    return `- ${label}: loaded (${report.renderedChars} chars, sha256:${report.renderedHash})`;
+  };
+
   const soulState = toSnapshotState(agent.soul);
   const inlineMemoryState = toSnapshotState(agent.memory);
   const memoryState = inlineMemoryState.status === "loaded"
@@ -1225,6 +1280,20 @@ export function buildIdentitySnapshot(args: {
     ? "inline"
     : memoryState.status === "loaded" ? "workspace" : undefined;
 
+  const instructionLines: string[] = [];
+  if (clampInventory) {
+    instructionLines.push(
+      formatInstructionClampReport("instructionsText", clampInventory.instructionsText),
+      formatInstructionClampReport("instructionsFile", clampInventory.instructionsFile),
+      formatPerformanceFeedbackReport("performanceFeedback", clampInventory.performanceFeedback),
+    );
+  } else if (resolvedInstructions.status === "load-error") {
+    instructionLines.push("- instructions: load-error");
+  } else if (resolvedInstructions.status === "unset" || resolvedInstructions.status === "empty") {
+    instructionLines.push(`- instructions: ${resolvedInstructions.status}`);
+  }
+  // loaded-without-inventory renders no line: no honest per-object count exists for the joined string.
+
   return [
     "## Identity Snapshot",
     "",
@@ -1233,8 +1302,10 @@ export function buildIdentitySnapshot(args: {
     `- agentId: ${agent.id}`,
     `- name: ${agent.name}`,
     `- role: ${agent.role}`,
-    `- soul: ${formatField(soulState)}`,
-    `- instructions: ${formatField(resolvedInstructions)}`,
+    clampInventory
+      ? formatInstructionClampReport("soul", clampInventory.soul)
+      : `- soul: ${formatField(soulState)}`,
+    ...instructionLines,
     `- memory: ${formatField(memoryState, memorySource)}`,
   ].join("\n");
 }
@@ -6471,6 +6542,14 @@ export class HeartbeatMonitor {
         let resolvedInstructionsForIdentity: SnapshotFieldState = { status: "unset" };
         let workspaceMemoryForIdentity: SnapshotFieldState = { status: "unset" };
         /*
+        FNXC:IdentitySnapshotPerObject 2026-12-13-23:55 (RUFU-1218):
+        The per-object clamp inventory comes from the SAME resolveAgentInstructionPartsWithRatings
+        call whose output is rendered — no second resolution, no second clamp, no size re-derived from
+        the joined string. It stays undefined when resolution throws, so the snapshot renders its
+        `load-error` state instead of a measurement it does not have.
+        */
+        let identityClampInventory: AgentInstructionClampInventory | undefined;
+        /*
         FNXC:PromptByteStability 2026-09-24-02:10 (RUFU-267):
         The heartbeat head previously received one string that mixed the agent's instruction file
         (config-time) with its memory bodies and the rating-summary block (both runtime-mutable), so
@@ -6483,6 +6562,7 @@ export class HeartbeatMonitor {
         try {
           const resolvedParts = await resolveAgentInstructionPartsWithRatings(agent, rootDir, this.store, resolvedMemoryMode.mode);
           heartbeatConfigInstructions = resolvedParts.configTime;
+          identityClampInventory = resolvedParts.clampInventory;
           resolvedInstructionsText = [resolvedParts.configTime, resolvedParts.memorySection, resolvedParts.performanceFeedback]
             .filter((part) => part?.trim())
             .join("\n\n");
@@ -7475,6 +7555,7 @@ export class HeartbeatMonitor {
             agent,
             resolvedInstructions: resolvedInstructionsForIdentity,
             workspaceMemory: workspaceMemoryForIdentity,
+            clampInventory: identityClampInventory,
           });
           if (resolvedInstructionsForIdentity.status === "load-error" || workspaceMemoryForIdentity.status === "load-error") {
             heartbeatLog.warn(
