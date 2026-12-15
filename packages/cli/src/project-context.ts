@@ -146,13 +146,26 @@ async function closeOwnedProjectStore(store: TaskStore): Promise<void> {
 }
 
 /**
- * Resolve a project from explicit name flag, default project, or CWD detection.
+ * Resolve a project from an explicit name flag (including the `@default` token) or from CWD detection.
  *
- * Resolution order:
- * 1. If `projectNameFlag` provided: look up by name (case-insensitive) or ID (exact)
- * 2. Else if default project set in global settings: use that project
- * 3. Else: auto-detect from CWD using `.fusion/project.json` (or a legacy
- *    SQLite database only as migration input)
+ * Resolution order (the contract implemented by the body below):
+ * 1. If `projectNameFlag` provided: look up by name (case-insensitive) or ID (exact); the reserved
+ *    `@default` token (DEFAULT_PROJECT_TOKEN) dereferences the stored default project HERE and
+ *    nowhere else.
+ * 2. Else: auto-detect from CWD using `.fusion/project.json` (or a legacy
+ *    SQLite database only as migration input).
+ * 3. Else: throw the `No fusion project found…` error.
+ *
+ * The stored default project is NEVER an implicit routing tier for one-shot commands (see
+ * FNXC:DefaultProjectNotARouter). It is reachable only through (a) the `@default` flag token and
+ * (b) the boot-time host binding `resolveHostRuntimeProjectPath()` used by the long-lived hosts
+ * (`fn serve` / `fn daemon` / `fn dashboard`).
+ *
+ * FNXC:ProjectContextJsdocParity 2026-12-15-22:43 (RUFU-1489):
+ * RUFU-572 removed the default-before-cwd routing tier from `resolveProject`, but this header JSDoc
+ * still advertised it as branch 2. Synced to the implemented contract: explicit flag (including the
+ * `@default` deref) then CWD detection, otherwise the error, with the stored default reachable only
+ * via the `@default` token and the boot-time host binding. Comment-only change; zero behavior change.
  *
  * @param projectNameFlag - Optional explicit project name/ID from --project flag; the reserved value
  *   `@default` (DEFAULT_PROJECT_TOKEN) dereferences the stored default project here and nowhere else
