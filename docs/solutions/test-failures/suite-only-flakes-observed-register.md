@@ -467,6 +467,20 @@ where confidence is worthless and a revert experiment is cheap.
   - **Disposition:** recorded, not quarantined — the file holds 35 other passing cases and quarantine is file-level. No timeout widened, no retry added, no assertion relaxed, no `.skip` added. This card did edit `project.test.ts` elsewhere, but not this case: its hunks in that file land at `:24`, `:76`, `:130`, `:255`, `:263`, `:348` and `:356`, while the failing case sits at `:178` with its body and its dynamic import unedited (zero matching lines in the card's diff of the file). A second sighting of THIS identity is an ordinary file-level quarantine.
   - **What a fix would look like:** this is the same cold-transform cost the record above suspects; both sightings are the FIRST generic command module an isolated CLI test file imports, so any repair belongs at the shared seam (warm the command graph in a setup file, or split the module the test imports) rather than in either test file.
 
+<!--
+FNXC:CliColdImportTimeout 2026-12-15-21:05 (RUFU-1488):
+Second sighting of this identity, dispositioned by the second-sighting rule: quarantine landed on
+sight, then the register's own prescribed shared-seam repair was proven and the quarantine lifted
+in lockstep as a rescue. Append-only record: the RUFU-595 lines above are untouched.
+-->
+
+- **Second sighting + disposition (2026-12-15, RUFU-1488):**
+  - **File:** `packages/cli/src/commands/__tests__/project.test.ts`
+  - **Exact test:** `project commands > exports all project command functions`
+  - **Observed tree/SHA:** second sighting 2026-12-15T19:02Z on the RUFU-571 worktree (`fusion/rufu-571`, clean tree); executor baseline RUFU-1488 worktree at `598fe2b675289862c17808e6b3c27769182674e0`.
+  - **Reproduction:** the record above's repro command was re-run at the executor baseline under `CPUQuota=1200%`: RED, `Test timed out in 5000ms`, 1 failed | 38 skipped, run duration 7.1 s. The recorded second sighting measured red 3/3 isolated and 7688 ms under `--testTimeout=120000`; the control file `backup-lock-retry.test.ts` in the same tree showed the same timeout shape on three tests, marking the mechanism as host cold-import slowness, not a branch regression.
+  - **Disposition:** quarantined on sight in lockstep (commit `2bf704373e`: ledger row + `quarantinedCliTests` exclude, 14-day deletion clock from 2026-12-15), then RESCUED before the deadline via the repair this block prescribed at :468: mechanism A, a CLI-local Vitest setup module `packages/cli/src/__test-utils__/warm-command-graph.ts` wired into `packages/cli/vitest.config.ts` `setupFiles` after the core setup file, importing `../commands/project.js` so the command-graph transform is paid during setup instead of inside the first test's budget. Measured post-warm at the same loaded conditions: the case passes in **183 ms** at the default 5000 ms budget (setup 6.41 s absorbs the warm import; transform 4.48 s pre-paid), three consecutive green repro runs, whole-file run green, control file green. Both rescue conditions hold: (a) the test catches real regressions — it asserts the complete export surface of the command module, so a removed or renamed `runProject*` export turns it red; (b) root-cause fix — the shared-seam warm removes the cold-import cost rather than hiding it. Ledger row and exclude were removed in lockstep; `project.test.ts` itself was never edited; no timeout widened, no retry added, no assertion relaxed, no `.skip`. Precedent: the RUFU-956 rescue lifted both halves the same way.
+
 ## Merge-gate eviction records
 
 ### 6. Sync workflow IR default canary setup hook

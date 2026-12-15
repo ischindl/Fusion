@@ -140,6 +140,18 @@ const quarantinedCliTests: string[] = [
   comment-only is load-bearing: lockstep-cli-quarantine.test.ts parses this declaration with a regex
   that needs the opening bracket and the closing `];` on their own lines.
   */
+  /*
+  FNXC:TestQuarantineRatchet 2026-12-15-21:05 (RUFU-1488):
+  project.test.ts was quarantined on its second cold-import flake sighting (2026-12-15) and then
+  RESCUED before its 2026-12-29 deletion deadline: the register-prescribed shared-seam warm
+  (src/__test-utils__/warm-command-graph.ts, wired into setupFiles) pre-pays the command-graph
+  transform, and the case `exports all project command functions` went from timing out at 5000ms
+  to passing in 183ms at the default budget under the same loaded conditions. Both rescue
+  conditions hold: the test asserts the complete export surface of the command module, and the
+  fix removes the cold-import cost rather than hiding it. Ledger row and this exclude were
+  removed in lockstep; do not re-quarantine this signature without a new root cause under the
+  deletion ratchet.
+  */
 ];
 
 /*
@@ -340,6 +352,11 @@ export default defineConfig({
     exclude: withFusionTreeExcludes(["**/node_modules/**", "**/dist/**", "src/__tests__/build-exe*.test.ts", ...activeQuarantinedCliTests]),
     setupFiles: [
       resolve(__dirname, "../core/src/__test-utils__/vitest-setup.ts"),
+      // FNXC:CliColdImportTimeout 2026-12-15-20:55 (RUFU-1488): pre-pay the cold transform of the
+      // command graph (project.ts + its @fusion/core barrel edge) during setup, outside any test's
+      // default 5000 ms budget. Must stay AFTER the core setup file; CLI-local warm, never in the
+      // shared core setup. See the warm module's header for the full rationale.
+      resolve(__dirname, "src/__test-utils__/warm-command-graph.ts"),
     ],
     globalSetup: [resolve(__dirname, "../core/src/__test-utils__/vitest-teardown.ts")],
     pool: "forks",
