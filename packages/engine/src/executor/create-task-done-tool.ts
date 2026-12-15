@@ -84,6 +84,19 @@ import { evaluateTaskDoneRefusal } from "./task-done-refusal.js";
 import { skipBypassTaintUpdateForRefusal } from "./completion-predicates.js";
 import { MAX_TASK_DONE_REQUEUE_RETRIES } from "./task-done-refusal-handler.js";
 import { validateCompletionRecommendations } from "./validate-completion-recommendations.js";
+/*
+FNXC:TaskDoneVocabulary 2026-12-15-20:16 (RUFU-1388):
+One module owns this tool's closed vocabularies so the schema description, the fail-closed guard in
+`execute`, and the tests all read the same list. See the module header for why the const-gated
+`Type.Union` shape had to go.
+*/
+import {
+  TASK_DONE_OUTCOME_VALUES,
+  TASK_DONE_OBSTACLE_VALUES,
+  buildTaskDoneVocabularyRefusal,
+  isAdmissibleTaskDoneOutcome,
+  isAdmissibleTaskDoneObstacle,
+} from "./completion-vocabulary.js";
 import type { FinalizeAcceptedNoOpCompletionParams } from "./plan-review-no-op.js";
 
 export type CreateTaskDoneToolDeps = {
@@ -187,17 +200,35 @@ export function createTaskDoneTool(
         `blocked` outcome is the sanctioned honest exit: it parks the task `failed` (error `BLOCKED: <reason>`) without any
         completion claim, so laundering is never the cheapest path.
         */
-        outcome: Type.Optional(Type.Union(
-          [Type.Literal("completed"), Type.Literal("blocked")],
-          { description: "\"completed\" (default) finishes the task; \"blocked\" honestly parks it as failed because the work cannot proceed. Use \"blocked\" instead of skipping steps + completing when you are stuck." },
-        )),
+        /*
+        FNXC:TaskDoneVocabulary 2026-12-15-20:16 (RUFU-1388):
+        `outcome` was a Type.Union of two Type.Literal arms, which compiles to
+        `anyOf: [{ const: ... }, { const: ... }]`. The third-party argument validator rejects that shape
+        with "must be equal to constant" per arm plus "must match a schema in anyOf" -- text naming NO
+        admissible value -- and the validator is not Fusion-owned (measured and recorded in
+        task-write-target.ts), so the vocabulary moved to the layer that can name it: a plain
+        Type.String carrying the admissible set in its description (the shape `category` established on
+        2026-12-04), refused fail-closed at the top of `execute` by the same vocabulary module. Safety
+        is unchanged and now enforced explicitly: an off-list `outcome` is refused BEFORE the blocked
+        branch and before every completion gate, so a typo can never fall through to a completion claim.
+        */
+        outcome: Type.Optional(Type.String({
+          description: "Exactly one of: completed | blocked. Any other value is refused and the task is NOT marked done; resend the same call with one of these two values. \"completed\" (default) finishes the task; \"blocked\" honestly parks it as failed because the work cannot proceed. Use \"blocked\" instead of skipping steps + completing when you are stuck.",
+        })),
         blockedBy: Type.Optional(Type.Array(Type.String(), {
           description: "When outcome=\"blocked\": Fusion task IDs (e.g. [\"FN-8145\"]) that must complete before this task can proceed. Task IDs become real dependency edges. Open GitHub PRs are not valid blockers.",
         })),
-        obstacle: Type.Optional(Type.Union(
-          [Type.Literal("outside-worktree"), Type.Literal("inside-worktree")],
-          { description: "Required when outcome=\"blocked\": outside-worktree freezes only classified host-resource, network, model-provider, or credential failures. Missing tooling, optional services, and unrunnable commands are repairable and refused back to the session; use inside-worktree for code/tests/plan/review." },
-        )),
+        /*
+        FNXC:TaskDoneVocabulary 2026-12-15-20:16 (RUFU-1388):
+        `obstacle` carried the same const-gated Type.Union shape as `outcome` and moved to the same
+        naming layer. The handler compared `obstacle` to "outside-worktree" only, so an off-list string
+        would have silently behaved as "inside-worktree"; the fail-closed guard at the top of `execute`
+        refuses every value outside the two declared ones, and the `obstacle === undefined` refusal
+        inside the blocked branch stays reachable exactly as before.
+        */
+        obstacle: Type.Optional(Type.String({
+          description: "Exactly one of: outside-worktree | inside-worktree. Any other value is refused; resend the same call with one of these two values. Required when outcome=\"blocked\": outside-worktree freezes only classified host-resource, network, model-provider, or credential failures. Missing tooling, optional services, and unrunnable commands are repairable and refused back to the session; use inside-worktree for code/tests/plan/review.",
+        })),
         /*
         FNXC:OperatorClosurePark 2026-11-20-16:38 (RUFU-648):
         The honest exit for "the work already landed (or was withdrawn) and only a human may retire this
@@ -222,7 +253,13 @@ export function createTaskDoneTool(
           unblockCondition: Type.Optional(Type.String()),
         }, { description: "Optional safe operator report for an accepted outside-worktree block. State what was verified, why work stopped, what remains undone, and the precise unblock condition. Never include prompts, logs, stack traces, or credentials." })),
       }),
-      execute: async (_id: string, params: { summary?: string; recommendations?: TaskRecommendation[]; outcome?: "completed" | "blocked"; blockedBy?: string[]; obstacle?: "outside-worktree" | "inside-worktree"; operatorClose?: boolean; reason?: string; blockedReport?: { verifiedCondition?: string; stopReason?: string; unimplementedWork?: string; unblockCondition?: string } }) => {
+      /*
+      FNXC:TaskDoneVocabulary 2026-12-15-20:16 (RUFU-1388):
+      `outcome` and `obstacle` are declared as plain strings because the schema no longer const-gates
+      them; the fail-closed guard below is what admits exactly the two values of each vocabulary, so the
+      runtime type stays honest about what arrives while the guard keeps the admitted set closed.
+      */
+      execute: async (_id: string, params: { summary?: string; recommendations?: TaskRecommendation[]; outcome?: string; blockedBy?: string[]; obstacle?: string; operatorClose?: boolean; reason?: string; blockedReport?: { verifiedCondition?: string; stopReason?: string; unimplementedWork?: string; unblockCondition?: string } }) => {
         /*
         FNXC:CrossCardWriteAuth 2026-09-23-22:56:
         RUFU-281: `fn_task_done` is the terminal transition — bulk step completion, the completion blocker,
@@ -248,6 +285,31 @@ export function createTaskDoneTool(
               details: { error: message, code: "AGENT_TEXT_CHARSET", disallowedCodePoints: summaryFindings.map((f) => f.codePoint) },
             };
           }
+        }
+        /*
+        FNXC:TaskDoneVocabulary 2026-12-15-20:16 (RUFU-1388):
+        Fail-closed admission for the two widened vocabularies, BEFORE the blocked branch and before
+        every completion gate. An `outcome` that is neither exactly "completed" nor exactly "blocked"
+        is refused here -- it can never fall through to the completion claim -- and an `obstacle` outside
+        its two values is refused here, so a near-miss can never silently behave as "inside-worktree".
+        The refusal is the file's existing shape (tool-result text plus an `error` detail, no throw), and
+        the message names every admissible value so the caller repairs in one retry. Nothing is written
+        and no step claim is consumed: the card sits exactly as it was, which is the state the session
+        owner (the fn_task_done retry ladder and the stranded-completed sweep) already knows how to read.
+        */
+        if (params.outcome !== undefined && !isAdmissibleTaskDoneOutcome(params.outcome)) {
+          const message = buildTaskDoneVocabularyRefusal("outcome", params.outcome, TASK_DONE_OUTCOME_VALUES);
+          return {
+            content: [{ type: "text" as const, text: message }],
+            details: { error: message },
+          };
+        }
+        if (params.obstacle !== undefined && !isAdmissibleTaskDoneObstacle(params.obstacle)) {
+          const message = buildTaskDoneVocabularyRefusal("obstacle", params.obstacle, TASK_DONE_OBSTACLE_VALUES);
+          return {
+            content: [{ type: "text" as const, text: message }],
+            details: { error: message },
+          };
         }
         /*
         FNXC:Lifecycle 2026-07-16-10:20:

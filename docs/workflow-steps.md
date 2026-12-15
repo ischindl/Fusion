@@ -1476,6 +1476,46 @@ Fusion also enforces a completion-time scope-leak check in the executor `fn_task
 
 Review Level `0` and `>=2` run in warn-only telemetry mode (never block).
 
+<!--
+FNXC:TaskDoneVocabulary 2026-12-15-20:16 (RUFU-1388):
+This section answers two questions the board asked in production: why a finished card could not report
+that it finished (RUFU-1169, 2026-12-01: four valueless schema refusals, then a session death with a
+complete step ledger), and who re-admits a card each `fn_task_done` arm can leave behind. The measured
+reading is the code itself: `packages/engine/src/executor/completion-vocabulary.ts` (the vocabularies
+and the naming refusal), the fail-closed guard at the top of `execute` in
+`packages/engine/src/executor/create-task-done-tool.ts`, and the claimant lanes named below.
+-->
+
+### `fn_task_done` closed vocabularies and post-mortem ownership (RUFU-1388)
+
+`fn_task_done` carries three closed vocabularies: `outcome` (`completed | blocked`), `obstacle`
+(`outside-worktree | inside-worktree`), and `recommendations[].category` (`improvement | feature | bug |
+other`). Every one of them is refused at the layer that can NAME its admissible values: the tool returns
+a refusal whose text lists the accepted set and the repair, so a near-miss costs one self-correcting
+retry. None of them is declared as a schema union of literals: that shape compiles to `anyOf: [{ const: ... }]`,
+whose rejection text from the third-party argument validator (`@earendil-works/pi-ai`,
+`validateToolArguments`) is "must be equal to constant" repeated per arm with no value named - the exact
+message that killed the RUFU-1169 executor session. The declared parameter schema therefore carries plain
+strings with the admissible set spelled into each description, a fail-closed guard in `execute` refuses
+any other value before the blocked branch and before every completion gate (an off-list `outcome` can
+never fall through to a completion claim; an off-list `obstacle` can never silently behave as
+`inside-worktree`), and a structural ratchet test
+(`packages/engine/src/__tests__/executor-task-done-schema-ratchet.test.ts`) refuses any future
+`anyOf`/`const`/`enum` node below the declared parameters so the class cannot re-open.
+
+**Post-mortem ownership.** Every state an arm of this tool can leave a card in has a named claimant. No
+argument-shaped rejection is an exception: a vocabulary refusal writes nothing, leaves the card exactly
+as it was, and the session owner below remains the claimant.
+
+| Post-mortem shape | Named claimant (file measured) |
+| --- | --- |
+| (a) Vocabulary/gate refusal returned to the session; card untouched | The executing session itself retries; a session that keeps failing is owned by the `fn_task_done` retry ladder, `MAX_TASK_DONE_SESSION_RETRIES = 3` in `packages/engine/src/executor/run-implementation.ts` |
+| (b) Accepted honest-blocked park with `blockedBy` (`failed` + `BLOCKED:` error) | Dependency recovery requeues it when the named dependency completes; operator Retry (`fn_task_retry`) is the manual door |
+| (c) Accepted honest-blocked with empty `blockedBy` (`needs-replan`) | Triage replan rediscovery re-admits the card |
+| (d) Accepted `outside-worktree` freeze or `operatorClose` park (`externalBlock` fence; the fence, not `status`/`paused`, is the source of truth per AGENTS.md RUFU-648) | Operator Retry on the Blocked panel is the only door; agent retries and unpauses refuse |
+| (e) Session ends with no accepted `fn_task_done` at all | First the retry sessions (`MAX_TASK_DONE_SESSION_RETRIES = 3`, `run-implementation.ts`, terminal message "Agent finished without calling fn_task_done (after N retries)"), then the requeue budget `MAX_TASK_DONE_REQUEUE_RETRIES = 3` (`handleImplicitTaskDoneRefusal` in `packages/engine/src/executor/task-done-refusal-handler.ts`) |
+| (f) All-steps-done card stranded in a planner lane | `recoverStrandedCompletedTodoTasks` in `packages/engine/src/self-healing.ts`; its candidate guards are the paused/executing checks, the all-steps-done/skipped predicate, skip-bypass taint, a set `task.error`, the `STRANDED_COMPLETED_TODO_ACTIVE_STATUSES` veto (which deliberately does NOT contain `blocked`), the refresh-status check, the per-workflow hold-column match, and in the promotion loop the failure-provenance guard and the post-merge evidence fence |
+
 ### Hard Failures vs Revisions
 
 Not all workflow failures are revision requests:
