@@ -4943,6 +4943,50 @@ Corollary for anyone adding a delivery writer or a reader: if a shape can be wri
 `packages/engine/src/__tests__/overlap-resume-delivery-authority.test.ts`. A face proven only on the repro that
 was reported is how this class came back before.
 
+### Invariant: A dropped store connection is one transient class with one owner (RUFU-1196)
+
+A failed TCP write to PostgreSQL is a transport state that clears on its own. It is therefore **not** a lifecycle
+event, **not** a stall reason, and **not** a capacity fact, and no lane may decide anything durable about a card
+from it. Every lane that can catch one asks the same question through the same predicate —
+`isStoreTransportFailure` / `classifyStoreTransportFailure`
+(`packages/core/src/postgres/transport-failure.ts`) — and gets the same answer, because a lane that hand-rolls
+`message.includes("ECONNRESET")` is the drift that let this class orphan whole sweeps.
+
+The predicate is two-directional on purpose:
+
+- **Positive arm** — `CONNECTION_ENDED`, `CONNECTION_DESTROYED`, `Connection terminated unexpectedly`,
+  `ECONNRESET`, `ECONNREFUSED`, matched bare and nested in a `cause`/`AggregateError` chain, because Drizzle
+  re-wraps the driver error and the outer message names the failed query, not the token.
+- **Negative arm** — `55P03` / `canceling statement due to lock timeout` / `SchemaMutationLockTimeoutError` is
+  NOT a drop: that statement reached the server, so the transport was alive. Its owner is the schema-mutation
+  lock class (RUFU-1235/RUFU-496), and it stays loud. Merging the two classes would make every lock refusal read
+  as an outage and would hide the holder an operator is hunting.
+
+What each lane may do with a drop, and nothing else:
+
+| Lane | Permitted disposition |
+| --- | --- |
+| hold/release sweep | degrade the pass and **return** the partial result (`storeDegradedCount`), so committed releases still dispatch from `scheduler.ts` |
+| heartbeat tick | log `heartbeat-tick-degraded` and stop; never call `completeRun` over the same dead connection; never feed the durable-error ladder (RUFU-286) |
+| heartbeat terminal close | defer the closure to a bounded registry (3 attempts) that carries the caller's own result; the reap drains it before deciding |
+| review dispatch busy probe | record the verdict as UNREADABLE — neither free nor busy — and leave the card untouched for one tick |
+
+Two consequences every reader must respect:
+
+1. **A pass that degraded is a pass that returned.** `scheduler.ts` dispatches `for (const taskId of
+   result.released)` AFTER its single sweep catch, so a throw from the sweep discards releases the board has
+   already seen move. Any new throw path out of `runHoldReleaseSweep` must be a non-transport error.
+2. **Unknown is not idle.** An unreadable reviewer verdict must not become a free slot (it starts a second
+   session on a working lane) and must not become a busy slot (it leaves a card waiting behind an idle reviewer
+   and announces `reviewer-busy`, which is advice to add capacity). `resolveReviewSlot`'s `probeUnreadable` is
+   the only sanctioned way to say "I could not look".
+
+Deliberately unchanged, and not this invariant's to fix: no capacity or cadence constant moved (RUFU-1064 forbids
+raising a number to paper over a defect), and `packages/core/src/postgres/connection.ts` pool configuration is
+untouched. The residual multi-host risk is stated in
+`docs/solutions/reliability/dropped-store-connection-killed-sweeps-and-left-runs-open.md` — `agent_runs` carries
+no lease or epoch column, so a close owned by a second Fusion host is not distinguishable by this lane.
+
 ## Un-renewed claim resolution invariant (RUFU-1222)
 
 A durable claim is a **liveness assertion with a duty attached**: whoever writes `lease_owner` owes a

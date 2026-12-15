@@ -745,6 +745,25 @@ the narrowed fallback, and the total-by-construction vocabulary mapping, and def
 documents that own it.
 -->
 
+## Store-transport degradation fields (RUFU-1196)
+
+A dropped database connection now costs one unit of work, never a pass, a tick, a run's terminal state, or a reviewer slot. Three log surfaces carry the degradation, and they are distinct from the capacity/truncation fields above:
+
+- `store-degraded=N` on the hold/release sweep summary — `N` candidates (or the pass preamble) this pass refused to guess about because a store read died with a transport drop. Printed only when `N > 0`, outside the reconciling parenthesis list, in the `armed-first=` / `starved-armed=` / `rotated-deferred=` style. A degraded candidate is held with the reason `store-transport-drop` and re-examined by the next pass; the releases the pass already committed are still returned and dispatched. A non-transport failure (including a `55P03` lock timeout) never prints this field — it fails the pass loudly, exactly as before.
+- `heartbeat-tick-degraded agentId=… token=… syscall=… burst=… lagMaxMs=…` — a timer tick whose store read died skipped itself instead of dying into `Timer tick error for …`. The lane is healthy and the store is not; the next interval is a fresh attempt, no run row is opened over the dead connection, and no durable-error park is written.
+- `reviewer-busy-probe-unreadable reviewer=… token=… burst=… lagMaxMs=…` — one reviewer's busy verdict could not be read this tick. That reviewer is offered nothing and is never counted busy; if NO lane could be read the sweep logs `review-dispatch-deferred-store-probe task=… unreadableReviewers=N — no verdict, no dispatch, no decline record` and leaves the card where it is. A run whose terminal close dropped is deferred to the bounded pending-closure registry and drained at the reap cadence (`agent:heartbeat-run-closure-deferred`, prose in `docs/run-audit.md`), so an `ended_at IS NULL` row never holds a reviewer slot again.
+
+### Telling the four look-alike states apart
+
+| Surface | `budget-truncated` / `rotated-deferred` | `store-degraded` | Genuine reviewer busy | Boot lost a lock wait |
+| --- | --- | --- | --- | --- |
+| What happened | The pass ran out of its 10 s budget and stopped evaluating | A store read died with a dropped connection (`CONNECTION_ENDED` / `CONNECTION_DESTROYED` / `ECONNRESET`) | Every pool lane answered with a live active run | The `fusion:sqlite-migration-state` advisory-lock wait was cancelled at 20 s by another session holding the key (`55P03`, `canceling statement due to lock timeout`) |
+| Which lanes | Scheduler hold/release summary | Scheduler summary, heartbeat tick, review dispatch | Review dispatch (`reviewer-busy` class) | Boot (`startup-factory: backend.<phase> FAILED`) |
+| Class | Capacity arithmetic (RUFU-1064/RUFU-698) | Dead transport (this card) | Real work in flight | Live transport, cancelled wait (RUFU-1235/RUFU-496 own it) |
+| Remedy | Lower the cost of the named leg; never raise the budget | None needed per unit; the witness row `db:connection-drop-observed` names the cause | Wait, or the operator's capacity decision — never this card's answer | Identify the holder; clearing a stuck holder is an operator action |
+
+The classifier keeps the last two columns apart by construction: a lock-timeout refusal is never counted as a connection drop, so a `store-degraded` or `db:connection-drop-observed` row can never describe a lock wait.
+
 ## `/metrics` observability endpoint (RUFU-081)
 
 The dashboard HTTP server exposes **`GET /metrics`** — a plain-text Prometheus exposition endpoint (`text/plain; version=0.0.4; charset=utf-8`) serving the system / runtime / Fusion-domain measurements that earlier CPU and UI-responsiveness diagnoses had to collect by hand (`curl /api/health` for event-loop latency, `ps` for child-process cadence, `psql` for query rate, RAM-usage sampling for RSS). A `curl /metrics` returns the same numbers a Prometheus/Grafana scrape would consume; no OTLP collector or `prom-client` dependency is involved — the module serializes Prometheus text in-process.

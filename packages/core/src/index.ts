@@ -5537,3 +5537,31 @@ export type {
   PlatformHandoffRequest,
   PlatformHandoffResult,
 } from "./handoff/platform-handoff.js";
+
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+The one store-transport classifier and the one event-loop lag witness, exported from the main barrel because
+every engine lane needs them and a subpath would need a matching alias in the dashboard vite/vitest configs and
+in the engine gate bundle (see the note above `retention-host-sources.js`). `transport-failure.ts` imports
+nothing; `event-loop-lag.ts` imports only `node:perf_hooks`, the same class of dependency the barrel already
+carries through `process/process-supervisor.js` and `process/cpu-priority.js`.
+*/
+export {
+  STORE_TRANSPORT_TOKENS,
+  classifyStoreTransportFailure,
+  isStoreTransportFailure,
+  type StoreTransportFailureMatch,
+  type StoreTransportSyscall,
+  type StoreTransportToken,
+} from "./postgres/transport-failure.js";
+export {
+  startEventLoopLagMonitor,
+  readEventLoopLagSample,
+  resetEventLoopLagMonitorForTests,
+  observeStoreDropGap,
+  type EventLoopLagSample,
+  type EventLoopLagHistogram,
+  type EventLoopLagMonitorOptions,
+  type StoreDropGapObservation,
+} from "./process/event-loop-lag.js";
+export { DEFAULT_IDLE_TIMEOUT_LABEL_SECONDS } from "./postgres/transport-failure.js";

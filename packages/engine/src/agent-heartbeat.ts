@@ -54,6 +54,12 @@ Reused for the durable-write-unavailable fallback so a lost observation costs on
 (recipient, message, verdict) instead of one per pass.
 */
 import { createRepeatSuppressedLog, type RepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+The heartbeat lane shares the ONE store-drop classifier with the scheduler sweep and the review dispatcher, so
+a `write CONNECTION_ENDED` means the same thing in all three and emits the same event shape.
+*/
+import { reportStoreDrop, type StoreDropVerdict } from "./observability/store-drop-observation.js";
 import {
   ApprovalRequestStore,
   buildExecutionMemoryInstructions,
@@ -1604,6 +1610,30 @@ count stays readable without any prose or timestamp formatting in the row.
 */
 export type HeartbeatDispatchContentionOutcome = "refused" | "overlap-admitted";
 export type HeartbeatDispatchOverlapAgeBucket = "lt-1m" | "1m-10m" | "10m-60m" | "gt-60m" | "unknown";
+
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+Named because a DEFERRED closure has to carry the caller's exact terminal result to the retry. Inlining the
+shape at `completeRunInner` left the retry with no type to hold, and re-deriving it from `Parameters<...>`
+would let a future field be dropped from a pending closure silently.
+*/
+export interface HeartbeatRunCompletion {
+      status: "completed" | "failed" | "terminated";
+      exitCode?: number;
+      sessionIdAfter?: string;
+      usageJson?: { inputTokens: number; outputTokens: number; cachedTokens: number; cacheWriteTokens: number };
+      resultJson?: Record<string, unknown>;
+      stdoutExcerpt?: string;
+      stderrExcerpt?: string;
+      /*
+      FNXC:AgentHeartbeat 2026-07-12-20:10:
+      Failure classification (recoverable vs unrecoverable park, FN-7835/FN-7859) must run on the provider error MESSAGE, never on a stack-bearing detail string: stack frames contain classifier-triggering identifiers — e.g. `at withRateLimitRetry (.../rate-limit-retry.ts)` matches the usage-limit /rate[_\s]?limit/ pattern and would misclassify EVERY failed heartbeat as usage-limit/unrecoverable. `stderrExcerpt` keeps the full detail for run-detail observability; `errorMessage` (message-only) drives classification and `agent.lastError`.
+      */
+      /** Message-only failure text used for error classification and agent.lastError; falls back to stderrExcerpt. */
+      errorMessage?: string;
+      /** When true, preserve current agent state instead of forcing a terminal transition. */
+      skipStateTransition?: boolean;
+    }
 
 export class HeartbeatMonitor {
   private store: AgentStore;
@@ -3708,26 +3738,187 @@ export class HeartbeatMonitor {
    * @param runId - The run ID to complete
    * @param result - Execution results
    */
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Steps 3-4):
+  The terminal close of a heartbeat run is the write that DECIDES whether a reviewer lane looks busy. Before
+  this card a `write CONNECTION_ENDED` during that close propagated out of `completeRun`, and the caller's
+  safety net — `getRunDetail` + a second `completeRun` — died on the same dead connection, so the `agent_runs`
+  row kept `ended_at IS NULL` and every later reader kept calling the lane busy. Measured: 134 such rows over
+  four days, oldest 3.7 days, all of them `source = "timer"` and `result_json = {}` (created and never
+  reached); 61 reviewer ticks in one 24 h window, at most one live.
+
+  The closure is now DEFERRED, not lost: the same result the caller asked for is retried a bounded number of
+  times, and the row is not touched again by anyone but the retry and the existing stuck-run sweeper. A
+  transport drop returns normally here because the caller's `getRunDetail` would only read the same stale row
+  and could not act on it; a non-transport error is rethrown untouched.
+  */
   async completeRun(
     agentId: string,
     runId: string,
-    result: {
-      status: "completed" | "failed" | "terminated";
-      exitCode?: number;
-      sessionIdAfter?: string;
-      usageJson?: { inputTokens: number; outputTokens: number; cachedTokens: number; cacheWriteTokens: number };
-      resultJson?: Record<string, unknown>;
-      stdoutExcerpt?: string;
-      stderrExcerpt?: string;
-      /*
-      FNXC:AgentHeartbeat 2026-07-12-20:10:
-      Failure classification (recoverable vs unrecoverable park, FN-7835/FN-7859) must run on the provider error MESSAGE, never on a stack-bearing detail string: stack frames contain classifier-triggering identifiers — e.g. `at withRateLimitRetry (.../rate-limit-retry.ts)` matches the usage-limit /rate[_\s]?limit/ pattern and would misclassify EVERY failed heartbeat as usage-limit/unrecoverable. `stderrExcerpt` keeps the full detail for run-detail observability; `errorMessage` (message-only) drives classification and `agent.lastError`.
-      */
-      /** Message-only failure text used for error classification and agent.lastError; falls back to stderrExcerpt. */
-      errorMessage?: string;
-      /** When true, preserve current agent state instead of forcing a terminal transition. */
-      skipStateTransition?: boolean;
+    result: HeartbeatRunCompletion,
+  ): Promise<void> {
+    try {
+      await this.completeRunInner(agentId, runId, result);
+    } catch (error) {
+      const drop = reportStoreDrop({ store: this.taskStore ?? null, lane: "heartbeat-close", error, target: agentId });
+      if (!drop.isTransport) throw error;
+      this.deferRunClosure(agentId, runId, result, drop);
     }
+  }
+
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+  A terminal close whose write died on a dropped connection is owed, not forgiven. The pending registry holds
+  the CALLER'S OWN result so a retry closes the row with what was decided then, never with something invented
+  later. Bounded by `RUN_CLOSURE_MAX_ATTEMPTS`: past that the entry is released and the existing stuck-run
+  sweeper owns the row — an unbounded retry would make this lane a second reaper that never admits defeat.
+  */
+  private readonly pendingRunClosures = new Map<string, {
+    agentId: string;
+    runId: string;
+    result: HeartbeatRunCompletion;
+    attempts: number;
+    firstAtMs: number;
+    timer?: ReturnType<typeof setTimeout>;
+  }>();
+  static readonly RUN_CLOSURE_MAX_ATTEMPTS = 3;
+  static readonly RUN_CLOSURE_RETRY_MS = 5_000;
+
+  /** Records a deferred closure, emits the one row that proves it was deferred, and arms the bounded retry. */
+  private deferRunClosure(agentId: string, runId: string, result: HeartbeatRunCompletion, drop: StoreDropVerdict): void {
+    const existing = this.pendingRunClosures.get(runId);
+    const entry = existing
+      ? { ...existing, attempts: existing.attempts + 1 }
+      : { agentId, runId, result, attempts: 1, firstAtMs: Date.now() };
+    this.pendingRunClosures.set(runId, entry);
+    const exhausted = entry.attempts >= HeartbeatMonitor.RUN_CLOSURE_MAX_ATTEMPTS;
+    heartbeatLog.warn(
+      `heartbeat-run-closure-deferred agentId=${agentId} runId=${runId} attempt=${entry.attempts}`
+      + ` maxAttempts=${HeartbeatMonitor.RUN_CLOSURE_MAX_ATTEMPTS} token=${drop.dropToken ?? "unknown"}`
+      + ` burst=${drop.dropBurstCount}`
+      + (exhausted ? " — retry budget spent, leaving the row to the stuck-run sweeper" : ""),
+    );
+    void emitBoundedRunAudit(this.taskStore ?? null, {
+      agentId: "agent-heartbeat",
+      runId: generateSyntheticRunId("heartbeat-run-closure", `${agentId}:${runId}`),
+      domain: "database",
+      mutationType: "agent:heartbeat-run-closure-deferred",
+      target: agentId,
+      metadata: {
+        agentId,
+        runId,
+        attempt: entry.attempts,
+        ageMs: Date.now() - entry.firstAtMs,
+        outcome: "deferred",
+      },
+    });
+    if (exhausted) {
+      // The bound is spent: release the entry so this lane stops retrying, and say so above. The row stays
+      // exactly as it is, which is what the existing stuck-run sweeper is for.
+      this.forgetRunClosure(runId);
+      return;
+    }
+    if (entry.timer) return; // a retry is already armed for this debt
+    const timer = setTimeout(() => {
+      void this.retryPendingRunClosure(runId, "timer");
+    }, HeartbeatMonitor.RUN_CLOSURE_RETRY_MS);
+    timer.unref?.();
+    entry.timer = timer;
+  }
+
+  /**
+   * Re-issues a deferred closure. Three verdicts, all recorded: the row was already terminal by someone else
+   * (`dropped-already-terminal`), this retry closed it (`drained`), or the write died again and the entry stays
+   * pending until its bound is spent (`deferred`, from `deferRunClosure`).
+   */
+  async retryPendingRunClosure(runId: string, source: "timer" | "reap"): Promise<void> {
+    const entry = this.pendingRunClosures.get(runId);
+    if (!entry) return;
+    try {
+      const detail = await this.store.getRunDetail(entry.agentId, runId);
+      if (detail && (detail.status === "completed" || detail.status === "failed" || detail.status === "terminated")) {
+        this.forgetRunClosure(runId);
+        void emitBoundedRunAudit(this.taskStore ?? null, {
+          agentId: "agent-heartbeat",
+          runId: generateSyntheticRunId("heartbeat-run-closure", `${entry.agentId}:${runId}`),
+          domain: "database",
+          mutationType: "agent:heartbeat-run-closure-deferred",
+          target: entry.agentId,
+          metadata: {
+            agentId: entry.agentId,
+            runId,
+            attempt: entry.attempts,
+            ageMs: Date.now() - entry.firstAtMs,
+            outcome: "dropped-already-terminal",
+          },
+        });
+        return;
+      }
+      await this.completeRunInner(entry.agentId, runId, entry.result);
+      this.forgetRunClosure(runId);
+      void emitBoundedRunAudit(this.taskStore ?? null, {
+        agentId: "agent-heartbeat",
+        runId: generateSyntheticRunId("heartbeat-run-closure", `${entry.agentId}:${runId}`),
+        domain: "database",
+        mutationType: "agent:heartbeat-run-closure-deferred",
+        target: entry.agentId,
+        metadata: {
+          agentId: entry.agentId,
+          runId,
+          attempt: entry.attempts,
+          ageMs: Date.now() - entry.firstAtMs,
+          outcome: "drained",
+        },
+      });
+    } catch (error) {
+      const drop = reportStoreDrop({
+        store: this.taskStore ?? null,
+        lane: "heartbeat-close",
+        error,
+        target: entry.agentId,
+      });
+      if (!drop.isTransport) {
+        // Not a transport failure: the retry cannot fix it, and the lane must stay loud.
+        heartbeatLog.warn(`heartbeat-run-closure-retry failed agentId=${entry.agentId} runId=${runId} source=${source}: ${error instanceof Error ? error.message : String(error)}`);
+        this.forgetRunClosure(runId);
+        return;
+      }
+      this.deferRunClosure(entry.agentId, runId, entry.result, drop);
+    }
+  }
+
+  /** Number of closures this process currently owes. Exposed for the liveness test and the reap hook. */
+  get pendingRunClosureCount(): number {
+    return this.pendingRunClosures.size;
+  }
+
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+  The two halves of a deferred closure live in two classes: the close is authored by `HeartbeatMonitor`, while
+  the stale-run reap that would otherwise race it lives in `HeartbeatTriggerScheduler`. The scheduler therefore
+  reads the registry through THIS interface rather than a second map — a second map is how two owners end up
+  writing one run row.
+  */
+  hasPendingRunClosure(runId: string): boolean {
+    return this.pendingRunClosures.has(runId);
+  }
+
+  /** Drain an owed closure before the reap decides anything. No-op when nothing is owed for that run. */
+  async drainPendingRunClosure(runId: string): Promise<void> {
+    if (!this.pendingRunClosures.has(runId)) return;
+    await this.retryPendingRunClosure(runId, "reap");
+  }
+
+  private forgetRunClosure(runId: string): void {
+    const entry = this.pendingRunClosures.get(runId);
+    if (entry?.timer) clearTimeout(entry.timer);
+    this.pendingRunClosures.delete(runId);
+  }
+
+  private async completeRunInner(
+    agentId: string,
+    runId: string,
+    result: HeartbeatRunCompletion,
   ): Promise<void> {
     /*
     FNXC:RunLogTerminalFence 2026-11-25-14:22 (RUFU-524):
@@ -9581,6 +9772,7 @@ export class HeartbeatTriggerScheduler {
    * hosts on one database fight over every agent (see the module's own note).
    */
   private classifyRunOwner: (run: AgentHeartbeatRun) => HeartbeatRunOwnerVerdict;
+  private runClosures?: Pick<HeartbeatMonitor, "hasPendingRunClosure" | "drainPendingRunClosure">;
   private timers: Map<string, AgentTimer> = new Map();
   private errorRecoveryLimit = MAX_HEARTBEAT_ERROR_RECOVERY_ATTEMPTS;
   private pendingAssignments: Map<string, PendingAssignment> = new Map();
@@ -9744,6 +9936,14 @@ export class HeartbeatTriggerScheduler {
      * release, whose ordering no store-side guard can settle); see the accessor's JSDoc for the shape.
      */
     hasLiveHeartbeatSession?: (agentId: string, exceptRunId?: string) => boolean;
+    /*
+    /*
+    FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+    The monitor's deferred-closure registry, wired by `in-process-runtime`. Unwired in a test the reap simply
+    has nothing to drain, which is the pre-RUFU-1196 behavior; the drain path itself is covered by
+    `heartbeat-run-closure-deferral.test.ts`.
+    */
+    runClosures?: Pick<HeartbeatMonitor, "hasPendingRunClosure" | "drainPendingRunClosure">;
   }) {
     this.store = store;
     this.callback = callback;
@@ -9755,6 +9955,10 @@ export class HeartbeatTriggerScheduler {
     this.hasLiveHeartbeatSession = options?.hasLiveHeartbeatSession ?? UNWIRED_LIVE_SESSION_ADMISSION;
     this.classifyRunOwner = options?.classifyRunOwner
       ?? ((run) => classifyHeartbeatRunOwner(run, options?.runOwnerDeps));
+    /*
+    FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4): see the constructor option. */
+    this.runClosures = options?.runClosures;
+
   }
 
   /**
@@ -10890,6 +11094,27 @@ export class HeartbeatTriggerScheduler {
       return { reaped: false, elapsedMs: Number.NaN, thresholdMs: Number.NaN };
     }
 
+    /*
+    FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+    A run this process owes a deferred closure for is NOT an orphan to be reaped — the close is in flight, just
+    not yet durable. Drain the owed closure BEFORE any reap decision is computed, so the reaper and the retry
+    cannot both write the same row. If the drain lands, the caller's own staleness arithmetic no longer applies
+    to a terminal row and no reap is issued; if it cannot land, the reap proceeds exactly as it did before, so a
+    closure whose retry budget was spent is still reclaimed by the existing path.
+    */
+    if (this.runClosures?.hasPendingRunClosure(activeRun.id)) {
+      await this.runClosures.drainPendingRunClosure(activeRun.id);
+      if (!this.runClosures.hasPendingRunClosure(activeRun.id)) {
+        const settled = await this.store.getRunDetail(agent.id, activeRun.id).catch(() => null);
+        if (settled && (settled.status === "completed" || settled.status === "failed" || settled.status === "terminated")) {
+          heartbeatLog.log(
+            `Heartbeat stale-run reap skipped reason=pending-closure-drained agentId=${agent.id} runId=${activeRun.id} source=${reason}`,
+          );
+          return { reaped: false, elapsedMs: getHeartbeatAgeMs(agent), thresholdMs: this.getActiveRunStaleThresholdMs(agent, staleMultiplier) };
+        }
+      }
+    }
+
     const thresholdMs = this.getActiveRunStaleThresholdMs(agent, staleMultiplier);
     const elapsedMs = getHeartbeatAgeMs(agent);
     /*
@@ -11519,6 +11744,28 @@ export class HeartbeatTriggerScheduler {
         ...(fresherSignal ? { fresherSignal } : {}),
       });
     } catch (err) {
+      /*
+      FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 3):
+      This catch used to print one undifferentiated `Timer tick error` line, which is how a dropped database
+      connection read as a broken lane: the 2026-12-02 17:31:33Z burst killed 60-second heartbeat runs for six
+      agents at once, and each death left a `running` row with `ended_at IS NULL` that later readers counted as
+      "the reviewer is busy". The tick now says which of the two it was. A transport drop is logged as a
+      degraded tick — the lane is healthy, the store is not, and the next interval is a fresh attempt — because
+      a transient connection state is not the durable `error` the RUFU-286 ladder parks on. Nothing here calls
+      `completeRun`: a close issued over the same dead connection is the failure being removed. The run this
+      tick created is closed by `executeHeartbeat`'s own tail, and if THAT close dropped, the pending-closure
+      registry above already owes it.
+      */
+      const drop = reportStoreDrop({ store: this.taskStore ?? null, lane: "heartbeat-tick", error: err, target: agentId });
+      if (drop.isTransport) {
+        heartbeatLog.warn(
+          `heartbeat-tick-degraded agentId=${agentId} token=${drop.dropToken ?? "unknown"}`
+          + ` syscall=${drop.syscall ?? "unknown"} burst=${drop.dropBurstCount}`
+          + ` lagMaxMs=${drop.lagMaxMs ?? "unmeasured"}`
+          + ` — transient store drop, next interval is a fresh attempt`,
+        );
+        return;
+      }
       heartbeatLog.error(`Timer tick error for ${agentId}: ${err instanceof Error ? err.message : err}`);
     }
   }

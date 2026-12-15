@@ -2777,6 +2777,10 @@ export class InProcessRuntime
       if (this.agentStore) {
         this.triggerScheduler = new HeartbeatTriggerScheduler(
           this.agentStore,
+          /* FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4): the callback argument position is
+             unchanged; the monitor's deferred-closure registry is passed as an option below so the stale-run
+             reap drains an owed closure before it decides to reap the same run. */
+
           async (agentId, source, context: WakeContext) => {
             if (!this.heartbeatMonitor) return;
 
@@ -2842,6 +2846,12 @@ export class InProcessRuntime
             host. Wired here beside `shouldSuppressTimerWake` because the monitor owns the pending-run ledger
             and this is the only place both objects are in scope.
             */
+            /*
+            FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+            One registry, two readers. The monitor authors a deferred closure when the terminal write drops;
+            the reap drains it before deciding, so a run whose close is in flight is never also reaped.
+            */
+            runClosures: this.heartbeatMonitor ?? undefined,
             hasInProcessHeartbeatSession: (agentId, runId) =>
               this.heartbeatMonitor?.hasInProcessHeartbeatRun(agentId, runId) ?? false,
             /*

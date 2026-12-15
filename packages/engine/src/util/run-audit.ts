@@ -2803,6 +2803,24 @@ export type FilesystemMutationType =
   | "binary:install-denied"
   | "worktree:copy-file"
   | "worktree:copy-file-skipped"
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+  `db:connection-drop-observed` records ONE store-transport drop at the lane that caught it, with the measured
+  discriminators that decide who closed the socket. Metadata is ids/counts/fixed enums only: `lane`, `token`,
+  `syscall`, `lagMaxMs`, `driftMaxMs`, `dropBurstCount`, `gapSincePreviousDropMs`, `elapsedInPassMs`,
+  `idleTimeoutConfiguredSeconds`. SQL text, host:port, connection strings, and error prose are unrepresentable
+  by construction — the token comes from a closed set in `@fusion/core`, not from the message. A cancelled
+  advisory-lock wait (`55P03`) is a DIFFERENT class and is never emitted here. Prose-documented in
+  `docs/run-audit.md`, deliberately outside the curated delivery-pipeline catalogue.
+
+  `agent:heartbeat-run-closure-deferred` records that a heartbeat run's terminal close failed and the closure
+  was handed to the bounded pending-closure registry instead of being lost. Metadata: `agentId`, `runId`,
+  `attempt`, `ageMs`, `outcome` from `deferred`/`drained`/`dropped-already-terminal` only. Also
+  prose-documented and catalogue-excluded. Both events use the FN-9175 bounded seam, so telemetry can never
+  alter the drop handling or the close it reports.
+  */
+  | "db:connection-drop-observed"
+  | "agent:heartbeat-run-closure-deferred"
   | (typeof SECRET_MUTATION_TYPES)[number];
 
 export type SandboxMutationType = "sandbox:prepare" | "sandbox:run" | "sandbox:failure" | "sandbox:fallback";

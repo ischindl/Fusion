@@ -98,6 +98,13 @@ partition (1) and the Plan Review capacity-boundary exemption (6) — and passes
 conditional seeds; the census lives in `workflows/claim-liveness.ts`, which is the only place that count
 is stated. One question, one row, one opinion. */
 import { workItemClaimOccupancyWindows } from "../workflows/claim-liveness.js";
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+The sweep's two drop arms share the one classifier and the one emitter with every other store lane, so a
+`write CONNECTION_ENDED` means the same thing here as it does in a heartbeat tick. See
+`observability/store-drop-observation.ts` for what the row may and may not carry.
+*/
+import { reportStoreDrop } from "../observability/store-drop-observation.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { schedulerLog } from "../logger.js";
@@ -573,6 +580,17 @@ export interface HoldReleaseResult {
   preambleBeforeBoardRead?: boolean;
   /** Cards moved to the front of this pass because a truncated pass never evaluated them (RUFU-698). */
   rotatedDeferredCount?: number;
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+  How many candidates this pass refused to guess about because their store read died on a dropped connection,
+  and what the first drop reported (a closed token from core's set, never error prose). Printed as its own
+  `store-degraded=N` field and absent at zero, in the style of `armed-first`: a pass with no drop must look
+  byte-identical to every pre-RUFU-1196 pass.
+  */
+  /** Candidates left unevaluated this pass because their store read hit a dropped connection. */
+  storeDegradedCount?: number;
+  /** Closed transport token of the first drop this pass saw, when it saw one. */
+  storeDropToken?: string;
   /**
    * Cards placed in the armed front partition this pass (RUFU-807) — continuation-backed cards whose
    * release is already armed, ordered ahead of the queue because their wait has a definite deadline.
@@ -2591,9 +2609,27 @@ export async function runHoldReleaseSweep(
     return { released: [], held: [], skippedConcurrent: true };
   }
   inFlightSweepProjects.add(projectKey);
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+  Declared OUTSIDE the pass `try` because both drop arms write them and the outer catch reads them after the
+  `try` body is gone: `storeDegradedCount` is how many candidates this pass refused to guess about,
+  `firstDropToken` is what the first drop actually said, and `passResult` ALIASES the live result object so a
+  pass aborted mid-flight still reports the releases it had already committed. Without that alias the partial
+  return could only claim zero releases while the board had already moved cards — the count an operator needs
+  to know whether this pass did anything at all.
+  */
+  let storeDegradedCount = 0;
+  let firstDropToken: string | null = null;
+  let passResult: HoldReleaseResult | null = null;
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+  `sweepStartedMs` moved above the pass `try` so the outer drop arm can state how far into the pass the drop
+  landed. Same value, one read of the clock — only its scope grew.
+  */
+  const sweepStartedMs = deps.now();
   try {
     const result: HoldReleaseResult = { released: [], held: [] };
-    const sweepStartedMs = deps.now();
+    passResult = result;
     const budgetMs = deps.budgetMs ?? SWEEP_BUDGET_MS;
     const prefetchAllowanceMs = deps.prefetchAllowanceMs ?? PREFETCH_ALLOWANCE_MS;
     /*
@@ -3207,185 +3243,229 @@ export async function runHoldReleaseSweep(
     */
     let drainedEntries: ReleaseQueueEntry[] = [];
     for (let index = 0; index < tasksForReleaseEvaluation.length; index += 1) {
+      /*
+      FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+      One candidate's store read dying with a dropped connection used to abort the WHOLE pass: the throw
+      escaped the loop, escaped the inner `try` (which had only a `finally`), reached the scheduler's single
+      sweep catch, and every release this pass had already committed became invisible because the
+      `for (const taskId of result.released)` dispatch loop sits AFTER that catch. A `write CONNECTION_ENDED
+      127.0.0.1:54321` burst therefore cost the queue its whole turn while looking like a sweep bug.
+
+      A transport drop is now a DEGRADED CANDIDATE, not a failed pass: this card is left held with a named
+      reason and the loop continues to the next one. An error that is NOT a transport drop (a lock timeout,
+      a constraint violation, a programming fault) is rethrown untouched — swallowing one into "degraded"
+      would hide the holder the operator is hunting, and RUFU-1235/RUFU-496 own that seam.
+
+      Honest scope: every store read in THIS body is individually guarded today (a failing selection, IR,
+      handoff-marker, or refusal-log read already resolves to a held reason of its own), so this arm is
+      defense-in-depth for the next unguarded read added here. The arm that the incident actually reached is
+      the pass-level one below, whose read (`store.getSettings()`) has no guard; that is the arm
+      `hold-release-sweep-store-drop.test.ts` proves.
+      */
+      /*
+      FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+      The expiry check and the queue lookup sit OUTSIDE the drop arm: neither touches the store, and the catch
+      below must be able to name the candidate it refused. Hoisting them inside the `try` would have made the
+      catch's own card id unrepresentable.
+      */
       if (expired()) { breakIndex = index; break; }
       const task = tasksForReleaseEvaluation[index]!;
-      /*
-      FNXC:PlanPremises 2026-09-16-04:08 (RUFU-246) + FNXC:WorkflowIrHoist 2026-11-08-06:00 (RUFU-871):
-      Paused, backed-off, and premise-exhausted cards are skipped before any IR resolution — a parked card
-      draws no workflow read, no PROMPT.md read (`reads(prompts=…)` stays flat), no premise evaluation, no
-      reservation, no refusal log, and no audit row on later passes — and it is deliberately NOT marked
-      evaluated, because it was not. Those conditions now live in the ONE predicate the hoisted prefetch
-      also consults, which is what keeps the skip ahead of the IR read after resolution moved out of this
-      loop. The `expired()` check below stays where it was, so truncation still breaks at the same card.
-      */
-      if (sweepSkipsCardBeforeIrResolution(task, deps.now())) continue;
-      if (expired()) { breakIndex = index; break; }
-      const irStartedMs = deps.now();
-      // Sync cache hit first (see the hoist above); the awaited resolver stays the fallback for every
-      // card the cache cannot answer, unchanged in both behaviour and attribution.
-      const ir = cachedWorkflowIr(task.id) ?? await resolveWorkflowIrForTask(resolverStore, task.id, irCache, selectionCache);
-      irResolveMs += deps.now() - irStartedMs;
-      if (!isHeldTask(ir, task)) { evaluatedTaskIds.add(task.id); continue; }
-      /*
-      FNXC:HoldReleaseAttribution 2026-09-09-23:25 (RUFU-209):
-      The release-config decision — hold-kind resolution, manual/external-event short-circuit,
-      timer deadline, dependency gate, capacity pre-check — was previously unmeasured, so when it
-      dominated, `evaluate`'s residual blamed an anonymous number. It is now one net bucket:
-      nested measured phases (dependency, handoff) are subtracted from it, keeping the summary's
-      buckets disjoint. The `continue`/`break` control flow became a tagged return consumed
-      immediately below; the release decisions themselves are byte-identical.
-      */
-      const decision = await pass.net("release-config", async (): Promise<
-        { kind: "skip" } | { kind: "budget-break"; at: number } | { kind: "proceed"; target: string; release: string }
-      > => {
-        const column = findColumn(ir, task.column);
-        const holdConfig = column ? resolveHoldConfig(column) : undefined;
-        if (!column || !holdConfig) { evaluatedTaskIds.add(task.id); return { kind: "skip" };
-        }
-        counters.heldCandidates += 1;
-        const release = typeof holdConfig.release === "string" ? holdConfig.release : "manual";
-        if (release === "manual" || release === "external-event") {
-          trackHeld(task.id, `${release}-only`, deps.now()); result.held.push({ taskId: task.id, reason: `${release}-only` }); evaluatedTaskIds.add(task.id); return { kind: "skip" };
-        }
-        let shouldRelease = false;
-        if (release === "timer") {
-          const deadline = resolveTimerDeadline(holdConfig, task);
-          shouldRelease = deadline !== undefined && deps.now() >= deadline;
-          if (!shouldRelease) { trackHeld(task.id, "timer-not-elapsed", deps.now()); result.held.push({ taskId: task.id, reason: "timer-not-elapsed" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
-        } else if (release === "dependency") {
-          const evaluation = await evaluateDependenciesPhase(ctx, task, allTasks);
-          if (evaluation.truncated) { result.held.push({ taskId: task.id, reason: "sweep-budget-exhausted" }); return { kind: "budget-break", at: index + 1 }; }
-          if (!evaluation.satisfied) { trackHeld(task.id, "deps-unsatisfied", deps.now()); result.held.push({ taskId: task.id, reason: "deps-unsatisfied" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
-          shouldRelease = true;
-        } else if (release === "capacity") {
-          const capacityTarget = resolveReleaseTarget(ir, task.column, true);
-          if (!capacityTarget) { trackHeld(task.id, "no-downstream-capacity-column", deps.now()); result.held.push({ taskId: task.id, reason: "no-downstream-capacity-column" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
-          /*
-          FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
-          Record the boundary as soon as it is known, not only on the arm that proceeds. The marker writer
-          reads this map, and a `downstream-full` refusal that resolved its target column and then returned
-          `skip` would otherwise publish `toColumn: "none"` next to occupancy facts that name that same
-          column — the marker contradicting its own evidence. `no-downstream-capacity-column` stays `none`,
-          because there the boundary genuinely does not exist.
-          */
-          targetByTaskId.set(task.id, capacityTarget);
-          const capacity = resolveColumnCapacity(ir, capacityTarget, settings);
-          if (capacity.hasCapacity && Number.isFinite(capacity.limit)) {
-            const workflowId = resolveCapacityPoolId(effectiveWorkflowIdByTask.get(task.id));
-            const occupants = countCapacitySlot(allTasks, effectiveWorkflowIdByTask, new Set(resolveWipBudgetColumns(ir, capacityTarget)), workflowId, capacity.countPending);
-            capacityFactsByTaskId.set(task.id, { poolId: workflowId, occupants, limit: capacity.limit });
-            if (occupants >= capacity.limit) { trackHeld(task.id, "downstream-full", deps.now()); result.held.push({ taskId: task.id, reason: "downstream-full" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
-          }
-          /*
-          FNXC:WipAdmissionParkCooldown 2026-11-19-21:20 (RUFU-558):
-          The read-back this sweep never had. A card the expensive leg refused — the readiness probes,
-          `reserveSlot`, the in-transaction move — within the current refresh floor, by the one arm that has
-          no cheap live re-check, is re-paid for that refusal every ~15 s pass otherwise. Unlike
-          `downstream-full`, which the in-memory lane sample above re-derives every pass for free, this
-          verdict only exists as the residue of an attempt, so the pass carries the refusal it already
-          measured instead of paying to rediscover it.
-
-          Placement is load-bearing in both directions: AFTER the `downstream-full` sample and its
-          `capacityFactsByTaskId.set` so (i) a pool that just freed still releases the card THIS pass
-          (RUFU-393's fairness contract, owned by `hold-release-capacity-release-crosses.test.ts`) and (ii)
-          the episode refreshed by the publish pass below keeps THIS pass's real pool sample rather than a
-          stale one (RUFU-372); and BEFORE `evaluateCapacityHoldReadiness` so the reads are actually saved.
-
-          FNXC:WipAdmissionParkCooldown 2026-11-22-05:18 (RUFU-558):
-          Two axes, one predicate. The CLASS comes from this sweep's own held reason (`heldSince`, the arm
-          that actually refused), not from the episode's gate code: `moreSpecificWipAdmissionGate` sharpens
-          that label upward only and ranks `move-rejected-or-no-slot` below `downstream-full` /
-          `column-capacity`, so any card that ever reported a rank-4 label would keep it and never be skipped
-          - inert on the ~60-of-138 measured population. The WHEN stays the episode's own refresh clock, the
-          same `lastAt` freshness test `wipAdmissionParkDefersGraphEntry` already applies, because
-          `heldSince.sinceMs` never moves while the reason holds and an age from a start that never moves
-          stops bounding one floor in. Reporting the CARRIED reason (not a new one) and calling no `trackHeld`
-          here keeps `sinceMs` = the real wait, so the summary's `longest held` and the release log line stay
-          truthful, and no new held reason enters `SWEEP_ARM_TO_PARK_CODE`. Fail-open: no clock entry - a
-          fresh card, or the first pass after an engine restart, since the map is process-local while the
-          episode is durable - evaluates the card exactly as before, which is why this adds no durable state
-          and no migration.
-          */
-          const carried = heldSince.get(task.id)?.reason;
-          if (carried !== undefined && wipAdmissionReleaseAttemptIsCooling(task, carried, deps.now())) {
-            result.held.push({ taskId: task.id, reason: carried });
-            evaluatedTaskIds.add(task.id);
-            return { kind: "skip" };
-          }
-          shouldRelease = true;
-        }
-        if (!shouldRelease) { evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
-        const target = resolveReleaseTarget(ir, task.column, release === "capacity");
-        if (!target) { trackHeld(task.id, "no-release-target", deps.now()); result.held.push({ taskId: task.id, reason: "no-release-target" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
-        targetByTaskId.set(task.id, target);
-        return { kind: "proceed", target, release };
-      });
-      if (decision.kind === "skip") continue;
-      if (decision.kind === "budget-break") { breakIndex = decision.at; break; }
-      const { target, release } = decision;
-      /*
-      FNXC:WorkflowScheduling 2026-08-28-21:24:
-      The automatic sweep records readiness as a held reason and never calls the refusal-producing release path for a card nobody requested to start. Explicit promote and external-event requests still reach `issueRelease`, where FN-7648 records their durable refusal.
-      */
-      const readiness = await evaluateCapacityHoldReadiness(store, deps, task, ir, target, pass);
-      if (!readiness.releasable) {
-        const reason = readiness.kind === "awaiting-planning"
-          ? `awaiting-planning:${readiness.reason}`
-          : "awaiting-approval";
-        trackHeld(task.id, reason, deps.now());
-        result.held.push({ taskId: task.id, reason });
-        evaluatedTaskIds.add(task.id);
-        continue;
-      }
-      // Once issueRelease starts it must complete: it may own a reservation and move transaction.
-      if (expired()) { breakIndex = index; break; }
-      const releaseResult = await issueRelease(store, deps, task, target, ir, { pass, readinessAlreadyVerified: true });
-      if (releaseResult.released) { const waitedMs = deps.now() - (heldSince.get(task.id)?.sinceMs ?? deps.now()); heldSince.delete(task.id); schedulerLog.log(`Hold release for ${task.id} → ${target} after ${waitedMs}ms held (release=${release})`); result.released.push(task.id); }
-      else {
+      try {
         /*
-        FNXC:WipAdmissionHeldReason 2026-11-20-22:52 (RUFU-758):
-        The refusal identity this line records is the one the release call actually returned. Until now this
-        branch threw it away: `IssueReleaseResult.rejection` is a closed, reason-bearing vocabulary
-        (`unplanned-for-execution`, `plan-premise-stale` / `-invalid` / `-unavailable` / `-exhausted`,
-        `source-changed`) and the sweep forwarded one of its forms (`awaiting-planning:<reason>`) five lines
-        above, so the identity was available at precisely the line that discarded it. Every premise refusal
-        therefore reached the card as "move-rejected-or-no-slot", the one label meaning "a slot was found but
-        the move was refused" - a claim that is FALSE for these cards, because the plan-premise door inside
-        `issueRelease` sits in the `targetIsProcessing` arm and runs BEFORE any reservation is taken. That
-        misattribution is what made RUFU-757's two red cases read as "the capacity sweep releases nothing
-        while live_exec=0" when the release call had refused the card before touching the move.
-
-        `move-rejected-or-no-slot` is now the fallback for CODELESS refusals only, and those are exactly three
-        shapes: no reservable slot (`reserveSlot` returned null), the in-transaction capacity-exhausted
-        transition (`TransitionRejectionError`, the lost in-txn race), and the plain not-moved case where the
-        live row under the move lock had paused, left the source column, was blocked on approval, or failed
-        its reservation's admission validation. It is NOT a capacity fallback and it deliberately does not
-        copy what the sibling surfaces (`admitTaskToWip`, `promoteHeldTask`, `releaseHeldTaskByEvent`) do -
-        they synthesize `capacity-exhausted-or-no-slot` as their own answer to a caller who demanded a
-        reason; the sweep's caller is the publication loop, which reads the reason as-is.
-
-        This string is not test-only text. The same value goes to `trackHeld` (the held-since clock, which
-        restarts on a reason CHANGE - intended semantics, unchanged here) AND, identically, onto
-        `result.held`, which the publication loop at the end of this pass feeds to
-        `publishWipAdmissionHold`. That publication resolves the reason through the explicit refusal-to-gate
-        map in `wip-admission-park.ts`, so the reason names the gate on the card's badge, its History line and
-        its bounded record too. Divergence between the two writes below is the bug class this branch is about,
-        which is why ONE derived value is passed to both.
+        FNXC:PlanPremises 2026-09-16-04:08 (RUFU-246) + FNXC:WorkflowIrHoist 2026-11-08-06:00 (RUFU-871):
+        Paused, backed-off, and premise-exhausted cards are skipped before any IR resolution — a parked card
+        draws no workflow read, no PROMPT.md read (`reads(prompts=…)` stays flat), no premise evaluation, no
+        reservation, no refusal log, and no audit row on later passes — and it is deliberately NOT marked
+        evaluated, because it was not. Those conditions now live in the ONE predicate the hoisted prefetch
+        also consults, which is what keeps the skip ahead of the IR read after resolution moved out of this
+        loop. The `expired()` check below stays where it was, so truncation still breaks at the same card.
         */
+        if (sweepSkipsCardBeforeIrResolution(task, deps.now())) continue;
+        if (expired()) { breakIndex = index; break; }
+        const irStartedMs = deps.now();
+        // Sync cache hit first (see the hoist above); the awaited resolver stays the fallback for every
+        // card the cache cannot answer, unchanged in both behaviour and attribution.
+        const ir = cachedWorkflowIr(task.id) ?? await resolveWorkflowIrForTask(resolverStore, task.id, irCache, selectionCache);
+        irResolveMs += deps.now() - irStartedMs;
+        if (!isHeldTask(ir, task)) { evaluatedTaskIds.add(task.id); continue; }
         /*
-        FNXC:WipRefusalAttribution 2026-11-22-07:42 (RUFU-1059, resolved onto RUFU-758 at rebase):
-        Two identities now travel on one refusal and both are honest, so both are read. `rejection` is the
-        release primitive's own reason-bearing code (RUFU-758's premise arm); `refusal` is the gate the
-        reservation seam named (`WipReservationRefusal`, this card). The named gate wins because it can also
-        carry holders; a rejection code still wins over the codeless fallback, and
-        `move-rejected-or-no-slot` keeps its exact original claim: nothing named itself.
+        FNXC:HoldReleaseAttribution 2026-09-09-23:25 (RUFU-209):
+        The release-config decision — hold-kind resolution, manual/external-event short-circuit,
+        timer deadline, dependency gate, capacity pre-check — was previously unmeasured, so when it
+        dominated, `evaluate`'s residual blamed an anonymous number. It is now one net bucket:
+        nested measured phases (dependency, handoff) are subtracted from it, keeping the summary's
+        buckets disjoint. The `continue`/`break` control flow became a tagged return consumed
+        immediately below; the release decisions themselves are byte-identical.
         */
-        const heldReason = releaseResult.refusal
-          ? wipRefusalHeldReason(releaseResult.refusal.gate)
-          : releaseResult.rejection ?? "move-rejected-or-no-slot";
-        if (releaseResult.refusal) refusalVerdictsByTaskId.set(task.id, releaseResult.refusal);
-        trackHeld(task.id, heldReason, deps.now());
-        result.held.push({ taskId: task.id, reason: heldReason });
+        const decision = await pass.net("release-config", async (): Promise<
+          { kind: "skip" } | { kind: "budget-break"; at: number } | { kind: "proceed"; target: string; release: string }
+        > => {
+          const column = findColumn(ir, task.column);
+          const holdConfig = column ? resolveHoldConfig(column) : undefined;
+          if (!column || !holdConfig) { evaluatedTaskIds.add(task.id); return { kind: "skip" };
+          }
+          counters.heldCandidates += 1;
+          const release = typeof holdConfig.release === "string" ? holdConfig.release : "manual";
+          if (release === "manual" || release === "external-event") {
+            trackHeld(task.id, `${release}-only`, deps.now()); result.held.push({ taskId: task.id, reason: `${release}-only` }); evaluatedTaskIds.add(task.id); return { kind: "skip" };
+          }
+          let shouldRelease = false;
+          if (release === "timer") {
+            const deadline = resolveTimerDeadline(holdConfig, task);
+            shouldRelease = deadline !== undefined && deps.now() >= deadline;
+            if (!shouldRelease) { trackHeld(task.id, "timer-not-elapsed", deps.now()); result.held.push({ taskId: task.id, reason: "timer-not-elapsed" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+          } else if (release === "dependency") {
+            const evaluation = await evaluateDependenciesPhase(ctx, task, allTasks);
+            if (evaluation.truncated) { result.held.push({ taskId: task.id, reason: "sweep-budget-exhausted" }); return { kind: "budget-break", at: index + 1 }; }
+            if (!evaluation.satisfied) { trackHeld(task.id, "deps-unsatisfied", deps.now()); result.held.push({ taskId: task.id, reason: "deps-unsatisfied" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+            shouldRelease = true;
+          } else if (release === "capacity") {
+            const capacityTarget = resolveReleaseTarget(ir, task.column, true);
+            if (!capacityTarget) { trackHeld(task.id, "no-downstream-capacity-column", deps.now()); result.held.push({ taskId: task.id, reason: "no-downstream-capacity-column" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+            /*
+            FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
+            Record the boundary as soon as it is known, not only on the arm that proceeds. The marker writer
+            reads this map, and a `downstream-full` refusal that resolved its target column and then returned
+            `skip` would otherwise publish `toColumn: "none"` next to occupancy facts that name that same
+            column — the marker contradicting its own evidence. `no-downstream-capacity-column` stays `none`,
+            because there the boundary genuinely does not exist.
+            */
+            targetByTaskId.set(task.id, capacityTarget);
+            const capacity = resolveColumnCapacity(ir, capacityTarget, settings);
+            if (capacity.hasCapacity && Number.isFinite(capacity.limit)) {
+              const workflowId = resolveCapacityPoolId(effectiveWorkflowIdByTask.get(task.id));
+              const occupants = countCapacitySlot(allTasks, effectiveWorkflowIdByTask, new Set(resolveWipBudgetColumns(ir, capacityTarget)), workflowId, capacity.countPending);
+              capacityFactsByTaskId.set(task.id, { poolId: workflowId, occupants, limit: capacity.limit });
+              if (occupants >= capacity.limit) { trackHeld(task.id, "downstream-full", deps.now()); result.held.push({ taskId: task.id, reason: "downstream-full" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+            }
+            /*
+            FNXC:WipAdmissionParkCooldown 2026-11-19-21:20 (RUFU-558):
+            The read-back this sweep never had. A card the expensive leg refused — the readiness probes,
+            `reserveSlot`, the in-transaction move — within the current refresh floor, by the one arm that has
+            no cheap live re-check, is re-paid for that refusal every ~15 s pass otherwise. Unlike
+            `downstream-full`, which the in-memory lane sample above re-derives every pass for free, this
+            verdict only exists as the residue of an attempt, so the pass carries the refusal it already
+            measured instead of paying to rediscover it.
+  
+            Placement is load-bearing in both directions: AFTER the `downstream-full` sample and its
+            `capacityFactsByTaskId.set` so (i) a pool that just freed still releases the card THIS pass
+            (RUFU-393's fairness contract, owned by `hold-release-capacity-release-crosses.test.ts`) and (ii)
+            the episode refreshed by the publish pass below keeps THIS pass's real pool sample rather than a
+            stale one (RUFU-372); and BEFORE `evaluateCapacityHoldReadiness` so the reads are actually saved.
+  
+            FNXC:WipAdmissionParkCooldown 2026-11-22-05:18 (RUFU-558):
+            Two axes, one predicate. The CLASS comes from this sweep's own held reason (`heldSince`, the arm
+            that actually refused), not from the episode's gate code: `moreSpecificWipAdmissionGate` sharpens
+            that label upward only and ranks `move-rejected-or-no-slot` below `downstream-full` /
+            `column-capacity`, so any card that ever reported a rank-4 label would keep it and never be skipped
+            - inert on the ~60-of-138 measured population. The WHEN stays the episode's own refresh clock, the
+            same `lastAt` freshness test `wipAdmissionParkDefersGraphEntry` already applies, because
+            `heldSince.sinceMs` never moves while the reason holds and an age from a start that never moves
+            stops bounding one floor in. Reporting the CARRIED reason (not a new one) and calling no `trackHeld`
+            here keeps `sinceMs` = the real wait, so the summary's `longest held` and the release log line stay
+            truthful, and no new held reason enters `SWEEP_ARM_TO_PARK_CODE`. Fail-open: no clock entry - a
+            fresh card, or the first pass after an engine restart, since the map is process-local while the
+            episode is durable - evaluates the card exactly as before, which is why this adds no durable state
+            and no migration.
+            */
+            const carried = heldSince.get(task.id)?.reason;
+            if (carried !== undefined && wipAdmissionReleaseAttemptIsCooling(task, carried, deps.now())) {
+              result.held.push({ taskId: task.id, reason: carried });
+              evaluatedTaskIds.add(task.id);
+              return { kind: "skip" };
+            }
+            shouldRelease = true;
+          }
+          if (!shouldRelease) { evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+          const target = resolveReleaseTarget(ir, task.column, release === "capacity");
+          if (!target) { trackHeld(task.id, "no-release-target", deps.now()); result.held.push({ taskId: task.id, reason: "no-release-target" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+          targetByTaskId.set(task.id, target);
+          return { kind: "proceed", target, release };
+        });
+        if (decision.kind === "skip") continue;
+        if (decision.kind === "budget-break") { breakIndex = decision.at; break; }
+        const { target, release } = decision;
+        /*
+        FNXC:WorkflowScheduling 2026-08-28-21:24:
+        The automatic sweep records readiness as a held reason and never calls the refusal-producing release path for a card nobody requested to start. Explicit promote and external-event requests still reach `issueRelease`, where FN-7648 records their durable refusal.
+        */
+        const readiness = await evaluateCapacityHoldReadiness(store, deps, task, ir, target, pass);
+        if (!readiness.releasable) {
+          const reason = readiness.kind === "awaiting-planning"
+            ? `awaiting-planning:${readiness.reason}`
+            : "awaiting-approval";
+          trackHeld(task.id, reason, deps.now());
+          result.held.push({ taskId: task.id, reason });
+          evaluatedTaskIds.add(task.id);
+          continue;
+        }
+        // Once issueRelease starts it must complete: it may own a reservation and move transaction.
+        if (expired()) { breakIndex = index; break; }
+        const releaseResult = await issueRelease(store, deps, task, target, ir, { pass, readinessAlreadyVerified: true });
+        if (releaseResult.released) { const waitedMs = deps.now() - (heldSince.get(task.id)?.sinceMs ?? deps.now()); heldSince.delete(task.id); schedulerLog.log(`Hold release for ${task.id} → ${target} after ${waitedMs}ms held (release=${release})`); result.released.push(task.id); }
+        else {
+          /*
+          FNXC:WipAdmissionHeldReason 2026-11-20-22:52 (RUFU-758):
+          The refusal identity this line records is the one the release call actually returned. Until now this
+          branch threw it away: `IssueReleaseResult.rejection` is a closed, reason-bearing vocabulary
+          (`unplanned-for-execution`, `plan-premise-stale` / `-invalid` / `-unavailable` / `-exhausted`,
+          `source-changed`) and the sweep forwarded one of its forms (`awaiting-planning:<reason>`) five lines
+          above, so the identity was available at precisely the line that discarded it. Every premise refusal
+          therefore reached the card as "move-rejected-or-no-slot", the one label meaning "a slot was found but
+          the move was refused" - a claim that is FALSE for these cards, because the plan-premise door inside
+          `issueRelease` sits in the `targetIsProcessing` arm and runs BEFORE any reservation is taken. That
+          misattribution is what made RUFU-757's two red cases read as "the capacity sweep releases nothing
+          while live_exec=0" when the release call had refused the card before touching the move.
+  
+          `move-rejected-or-no-slot` is now the fallback for CODELESS refusals only, and those are exactly three
+          shapes: no reservable slot (`reserveSlot` returned null), the in-transaction capacity-exhausted
+          transition (`TransitionRejectionError`, the lost in-txn race), and the plain not-moved case where the
+          live row under the move lock had paused, left the source column, was blocked on approval, or failed
+          its reservation's admission validation. It is NOT a capacity fallback and it deliberately does not
+          copy what the sibling surfaces (`admitTaskToWip`, `promoteHeldTask`, `releaseHeldTaskByEvent`) do -
+          they synthesize `capacity-exhausted-or-no-slot` as their own answer to a caller who demanded a
+          reason; the sweep's caller is the publication loop, which reads the reason as-is.
+  
+          This string is not test-only text. The same value goes to `trackHeld` (the held-since clock, which
+          restarts on a reason CHANGE - intended semantics, unchanged here) AND, identically, onto
+          `result.held`, which the publication loop at the end of this pass feeds to
+          `publishWipAdmissionHold`. That publication resolves the reason through the explicit refusal-to-gate
+          map in `wip-admission-park.ts`, so the reason names the gate on the card's badge, its History line and
+          its bounded record too. Divergence between the two writes below is the bug class this branch is about,
+          which is why ONE derived value is passed to both.
+          */
+          /*
+          FNXC:WipRefusalAttribution 2026-11-22-07:42 (RUFU-1059, resolved onto RUFU-758 at rebase):
+          Two identities now travel on one refusal and both are honest, so both are read. `rejection` is the
+          release primitive's own reason-bearing code (RUFU-758's premise arm); `refusal` is the gate the
+          reservation seam named (`WipReservationRefusal`, this card). The named gate wins because it can also
+          carry holders; a rejection code still wins over the codeless fallback, and
+          `move-rejected-or-no-slot` keeps its exact original claim: nothing named itself.
+          */
+          const heldReason = releaseResult.refusal
+            ? wipRefusalHeldReason(releaseResult.refusal.gate)
+            : releaseResult.rejection ?? "move-rejected-or-no-slot";
+          if (releaseResult.refusal) refusalVerdictsByTaskId.set(task.id, releaseResult.refusal);
+          trackHeld(task.id, heldReason, deps.now());
+          result.held.push({ taskId: task.id, reason: heldReason });
+        }
+      } catch (candidateError) {
+        const drop = reportStoreDrop({
+          store,
+          lane: "hold-release",
+          error: candidateError,
+          elapsedInPassMs: deps.now() - sweepStartedMs,
+        });
+        if (!drop.isTransport) throw candidateError;
+        storeDegradedCount += 1;
+        if (firstDropToken === null) firstDropToken = drop.dropToken ?? "unknown";
+        trackHeld(task.id, "store-transport-drop", deps.now());
+        result.held.push({ taskId: task.id, reason: "store-transport-drop" });
+        schedulerLog.warn(
+          `[hold-release] candidate ${task.id} hit a store transport drop `
+          + `(${drop.dropToken ?? "unknown"}/${drop.syscall ?? "unknown"}, burst ${drop.dropBurstCount}); `
+          + 'the pass continues with the next candidate',
+        );
       }
       evaluatedTaskIds.add(task.id);
     }
@@ -3916,7 +3996,22 @@ export async function runHoldReleaseSweep(
       (result.neverEvaluatedAnnouncedCount ? `, never-evaluated-announced=${result.neverEvaluatedAnnouncedCount}` : "");
     const neverEvaluatedResolvedField = (): string =>
       (result.neverEvaluatedResolvedCount ? `, never-evaluated-resolved=${result.neverEvaluatedResolvedCount}` : "");
-    const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate ${evaluateMs}ms over ${allTasks.length} tasks${phasesSummary(evaluateMs)})${slotFields()}${prefetchFields()}${armedField()}${starvedField()}${oldestDeferredField()}${rotationField()}${fairnessQueueField()}${fairnessAdvancedField()}${fairnessDroppedField()}${neverEvaluatedField()}${neverEvaluatedResolvedField()}, released=${result.released.length}, held=${result.held.length}`
+    /*
+    FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+    Its OWN field, printed only when non-zero, outside the reconciling parenthesis — the same shape
+    `armed-first` and `starved-armed` use. `held=(\d+)` and `released=(\d+)` are asserted anchors in
+    `hold-release-sweep-budget-fit.test.ts`; `store-degraded=` shares no substring with either.
+
+    FNXC:StoreTransportFailure 2026-12-14-01:52 (RUFU-1196 Code Review):
+    This field reads the LOCAL closures, not `result.storeDegradedCount`: the result fields are only
+    assigned by `withStoreDropFields` at the RETURN, which runs AFTER this summary has already been
+    built and logged, so reading them made the field dead code that could never print. The local
+    `storeDegradedCount` is incremented in the candidate catch and the pass-level catch before this
+    line is reached on the non-abort path, which is the count the summary is supposed to carry.
+    */
+    const storeDropField = (): string =>
+      (storeDegradedCount > 0 ? `, store-degraded=${storeDegradedCount}` : "");
+    const summary = `Hold-release sweep: project=${projectKey}: ${sweepMs}ms (prefetch ${prefetchMs}ms, ir-resolve ${irResolveMs}ms, evaluate ${evaluateMs}ms over ${allTasks.length} tasks${phasesSummary(evaluateMs)})${slotFields()}${prefetchFields()}${armedField()}${starvedField()}${oldestDeferredField()}${rotationField()}${fairnessQueueField()}${fairnessAdvancedField()}${fairnessDroppedField()}${neverEvaluatedField()}${neverEvaluatedResolvedField()}${storeDropField()}, released=${result.released.length}, held=${result.held.length}`
       + (result.budgetTruncated ? `, budget-truncated unevaluated=${result.unevaluatedCount ?? 0}` : "")
       + (sweepMs > totalWindowMs ? `, budgetOverrunMs=${sweepMs - totalWindowMs}` : "")
       + `, reads(settings=${counters.settings}, tasks=${counters.tasks}, batchSelections=${counters.batchSelections}, selections=${counters.selections}, definitions=${counters.definitions}, handoffMarkers=${counters.handoffMarkers}, prompts=${counters.prompts}, workItems=${counters.workItems}, evalSettings=${counters.evalSettings})`
@@ -3978,10 +4073,57 @@ export async function runHoldReleaseSweep(
     }
     const stillHeld = new Set(result.held.map((held) => held.taskId));
     for (const taskId of [...heldSince.keys()]) if (evaluatedTaskIds.has(taskId) && !stillHeld.has(taskId)) heldSince.delete(taskId);
-    return result;
+    return withStoreDropFields(result, storeDegradedCount, firstDropToken);
+  }
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+  The pass-level arm. A drop that lands OUTSIDE a candidate (the settings read that sets the post-loop bound,
+  a prefetch, a post-loop announcement) still aborts everything after it, so this arm converts the abort into
+  the partial result the pass had already earned. The ordering fact this exists over: `scheduler.ts` dispatches
+  `for (const taskId of result.released)` AFTER its single `catch` that prints
+  "Hold/release sweep failed:", so a throw here discards already-committed releases and the card waits a
+  full poll for nothing. A non-transport error is rethrown untouched — the scheduler still sees a real sweep
+  failure, because absorbing a lock timeout or a programming fault would hide the holder being hunted.
+  */
+  catch (passError) {
+    const drop = reportStoreDrop({
+      store,
+      lane: "hold-release",
+      error: passError,
+      elapsedInPassMs: deps.now() - sweepStartedMs,
+    });
+    if (!drop.isTransport) throw passError;
+    storeDegradedCount += 1;
+    if (firstDropToken === null) firstDropToken = drop.dropToken ?? "unknown";
+    const committed = passResult?.released.length ?? 0;
+    schedulerLog.warn(
+      `[hold-release] pass aborted by a store transport drop `
+      + `(${drop.dropToken ?? "unknown"}/${drop.syscall ?? "unknown"}, burst ${drop.dropBurstCount}) `
+      + `with ${committed} committed release(s); returning the partial result so those releases are still dispatched this tick`,
+    );
+    return withStoreDropFields(passResult ?? { released: [], held: [] }, storeDegradedCount, firstDropToken);
   } finally {
     inFlightSweepProjects.delete(projectKey);
   }
+}
+
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+The two drop fields ride the result only when non-zero, in the RUFU-807/RUFU-1064 style: a sweep that saw no
+drop returns the byte-identical object it always did, so every existing assertion over `HoldReleaseResult`
+stays a real test of the old contract rather than a test of my addition.
+*/
+function withStoreDropFields(
+  result: HoldReleaseResult,
+  storeDegradedCount: number,
+  firstDropToken: string | null,
+): HoldReleaseResult {
+  if (storeDegradedCount <= 0) return result;
+  return {
+    ...result,
+    storeDegradedCount,
+    ...(firstDropToken ? { storeDropToken: firstDropToken } : {}),
+  };
 }
 /*
 FNXC:LifecycleColumnCensus 2026-11-06-14:05 (RUFU-546 — census dispositions; both remaining

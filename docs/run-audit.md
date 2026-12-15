@@ -1995,6 +1995,84 @@ SELECT metadata->>'scanned' AS scanned, metadata->>'cardsWithFindings' AS cards_
  ORDER BY timestamp DESC;
 ```
 
+## Store transport drops (RUFU-1196)
+
+A dropped PostgreSQL connection is a transient transport state, not a lifecycle defect, and it is now recorded
+wherever it is caught instead of only being printed. Two events carry it, both through the FN-9175 bounded seam,
+both deliberately OUTSIDE the curated delivery-pipeline catalogue (the same placement `runtime:heap-ceiling`
+uses), because a drop is an infrastructure fact and not a step in a card's delivery.
+
+### `db:connection-drop-observed`
+
+Written by `reportStoreDrop` (`packages/engine/src/observability/store-drop-observation.ts`) — the ONE emitter,
+shared by the hold/release sweep, the heartbeat tick, the heartbeat run close, and the review dispatcher's busy
+probe. One row per caught drop, at the lane that caught it.
+
+Metadata is closed by construction:
+
+| key | meaning |
+| --- | --- |
+| `lane` | `hold-release` \| `heartbeat-tick` \| `heartbeat-close` \| `review-dispatch` \| `plan-poll` \| `mission-loop` \| `notify-wedge` \| `other` |
+| `token` | one of core's `STORE_TRANSPORT_TOKENS` — never derived from the message text |
+| `syscall` | `write` \| `read` \| `connect` \| `unknown` |
+| `lagMaxMs`, `driftMaxMs` | the event-loop witness at the moment of the drop; `null` means NO window had been measured yet, which is a different fact from `0` (the loop stayed responsive) |
+| `dropBurstCount` | drops this process has seen inside the current 2 s burst window |
+| `gapSincePreviousDropMs` | ms since the previous drop, `null` on the first |
+| `elapsedInPassMs` | how far into the current pass the drop landed, when the lane measures a pass |
+| `idleTimeoutConfiguredSeconds` | the pool's idle window, mirrored from `DEFAULT_IDLE_TIMEOUT_SECONDS` and pinned to it by value equality in `store-transport-drop.pg.test.ts` |
+
+What is NEVER recorded: SQL text, `host:port`, connection strings, and error prose. The incident's own line was
+`write CONNECTION_ENDED 127.0.0.1:54321`, and the only durable truth worth keeping from it is the token
+(`CONNECTION_ENDED`) and the syscall (`write`) — both from a closed set, neither by substring of the message.
+
+One naming asymmetry is deliberate and will look like a mistake: the audit metadata key is `token`, while the
+in-memory verdict field and every LOG line spell it `dropToken`. `check-bearer-token-sink.mjs` rule R1 cannot tell
+a `drop.token` interpolation inside a logger call apart from a credential, and it is right to refuse that
+ambiguity — an audit metadata object is not a log stream, so the documented row shape keeps the short name and
+only the log sinks carry the long one.
+
+The classifier's negative arm is the part that keeps this event trustworthy: a cancelled advisory-lock wait
+(`55P03`, `canceling statement due to lock timeout`, `SchemaMutationLockTimeoutError`) is NOT a drop, because
+that statement reached the server and the server cancelled the wait. Its owner is
+`SchemaMutationLockTimeoutError` (RUFU-1235/RUFU-496), and it stays loud. Folding the two classes into one would
+make every lock refusal look like an outage and would hide the holder an operator is hunting.
+
+### `agent:heartbeat-run-closure-deferred`
+
+Written when a heartbeat run's terminal close failed on a drop and the closure was handed to the bounded pending
+registry instead of being lost. Metadata: `agentId`, `runId`, `attempt`, `ageMs`, and `outcome` from exactly
+three values — `deferred` (the close dropped; the debt is armed), `drained` (a retry landed the same result),
+`dropped-already-terminal` (another writer had already settled the row, so the debt is released and that verdict
+is left untouched). The registry is bounded at 3 attempts; past that the row is left to the existing stuck-run
+sweeper and no further retry is armed.
+
+### Querying it
+
+Both events use synthetic run ids under the synthetic `agentId` of the emitting lane, so no board surface reads
+them and no durable-agent heartbeat run resolves them:
+
+```sql
+SELECT metadata->>'lane' AS lane,
+       metadata->>'token' AS token,
+       count(*),
+       max((metadata->>'dropBurstCount')::int) AS widest_burst,
+       max((metadata->>'lagMaxMs')::int)       AS worst_lag_ms
+FROM   run_audit_events
+WHERE  mutation_type = 'db:connection-drop-observed'
+  AND  created_at > now() - interval '24 hours'
+GROUP  BY 1, 2
+ORDER  BY 3 DESC;
+
+SELECT metadata->>'outcome' AS outcome, count(*), max((metadata->>'attempt')::int) AS max_attempt
+FROM   run_audit_events
+WHERE  mutation_type = 'agent:heartbeat-run-closure-deferred'
+GROUP  BY 1;
+```
+
+The `lane`/`token` pair is the successor to the log grep that found this defect (`grep -oE
+"(CONNECTION_DESTROYED|CONNECTION_ENDED)" | sort | uniq -c`), which stays the right way to count the BURST
+shape; the row is the way to ask which lane lost work and whether the process was stalled when it happened.
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

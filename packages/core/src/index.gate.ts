@@ -4469,3 +4469,30 @@ export {
   unregisterPlanningLifecycleSession,
   withPlanningLifecycleAdvisoryLocks,
 } from "./postgres/index.js";
+
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+Both symbols are on the gate barrel deliberately: the RUFU-453 lesson is that a symbol absent from
+`index.gate.ts` binds as `undefined` in the engine-core gate project and every caller that swallows the error
+loses its row silently. These two are pure functions over their own arguments, so the gate graph needs no more
+than the full barrel does.
+*/
+export {
+  STORE_TRANSPORT_TOKENS,
+  classifyStoreTransportFailure,
+  isStoreTransportFailure,
+  type StoreTransportFailureMatch,
+  type StoreTransportSyscall,
+  type StoreTransportToken,
+} from "./postgres/transport-failure.js";
+export {
+  startEventLoopLagMonitor,
+  readEventLoopLagSample,
+  resetEventLoopLagMonitorForTests,
+  observeStoreDropGap,
+  type EventLoopLagSample,
+  type EventLoopLagHistogram,
+  type EventLoopLagMonitorOptions,
+  type StoreDropGapObservation,
+} from "./process/event-loop-lag.js";
+export { DEFAULT_IDLE_TIMEOUT_LABEL_SECONDS } from "./postgres/transport-failure.js";

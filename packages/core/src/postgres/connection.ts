@@ -79,7 +79,15 @@ export const FUSION_PG_POOL_MAX_ENV = "FUSION_PG_POOL_MAX";
 const MIN_POOL_MAX = 1;
 const MAX_POOL_MAX = 500;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS = 10;
-const DEFAULT_IDLE_TIMEOUT_SECONDS = 20;
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
+`export` added; the VALUE is unchanged and stays unchanged on purpose (RUFU-1196 forbids touching pool
+configuration). The drop-observation drift guard in
+`packages/core/src/__tests__/postgres/store-transport-drop.pg.test.ts` compares the audit label against THIS
+constant, so the label cannot drift into claiming an idle window the pool does not use. Exporting a constant is
+a visibility change, not a transport-semantics change.
+*/
+export const DEFAULT_IDLE_TIMEOUT_SECONDS = 20;
 
 /*
 FNXC:ProjectIsolationGucContract 2026-11-23-05:51 (RUFU-930):

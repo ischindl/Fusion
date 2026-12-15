@@ -71,6 +71,16 @@ concurrent attempt a no-op.
 
 const log = createLogger("ReviewDispatchSweep");
 
+/*
+FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+The shared store-drop classifier: the review dispatcher, the scheduler sweep, and the heartbeat lane ask one
+question about a caught error and must get one answer. `EMPTY_UNREADABLE` keeps `resolveReviewSlot` allocation
+free on the overwhelmingly common tick where no probe failed.
+*/
+import { reportStoreDrop } from "../observability/store-drop-observation.js";
+
+const EMPTY_UNREADABLE: ReadonlySet<string> = new Set<string>();
+
 /**
  * FNXC:ReviewDispatch 2026-10-02-16:40: how often one project's reviewer-configuration gap may repeat. Five
  * minutes keeps a genuine gap visible (~60 lines/day/project) without drowning the per-card outcome lines.
@@ -565,15 +575,45 @@ export function resolveReviewSlot(input: {
   taskId: string;
   /** Reviewers whose refusal is on record for this card; never offered the card again this tick. */
   declined?: ReadonlySet<string>;
-}): { chosen: Agent | null; free: Agent | null; activeRun: AgentHeartbeatRun | null } {
+  /**
+   * Reviewers whose busy verdict this tick could NOT be read (a store-transport drop, RUFU-1196). Unknown is
+   * its own state: such a lane is neither free nor provably busy, so it is offered nothing and is never the
+   * evidence behind a `reviewer-busy` verdict.
+   */
+  unreadable?: ReadonlySet<string>;
+}): {
+  chosen: Agent | null;
+  free: Agent | null;
+  activeRun: AgentHeartbeatRun | null;
+  /**
+   * True when nothing could be dispatched AND at least one unallocated lane's verdict is unknown — the caller
+   * must wait rather than call the pool busy. A pool with one readable busy lane and one unreadable lane is NOT
+   * "all reviewers busy": the unknown half is exactly the half that might be free.
+   */
+  probeUnreadable: boolean;
+} {
+  const unreadable = input.unreadable ?? EMPTY_UNREADABLE;
   const routable = input.declined
     ? input.pool.filter((agent) => !input.declined!.has(agent.id))
     : input.pool;
   const onThisCard = input.pool.find((agent) => input.busyRunByReviewer.get(agent.id)?.taskId === input.taskId) ?? null;
-  const free = routable.find((agent) => !input.allocatedThisTick.has(agent.id) && !input.busyRunByReviewer.get(agent.id)) ?? null;
-  const chosen = onThisCard ?? free ?? routable.find((agent) => input.busyRunByReviewer.get(agent.id)) ?? null;
+  const free = routable.find((agent) =>
+    !input.allocatedThisTick.has(agent.id)
+    && !unreadable.has(agent.id)
+    && !input.busyRunByReviewer.get(agent.id)) ?? null;
+  const chosen = onThisCard ?? free ?? routable.find((agent) =>
+    !unreadable.has(agent.id) && input.busyRunByReviewer.get(agent.id)) ?? null;
   const busyRun = chosen ? input.busyRunByReviewer.get(chosen.id) ?? null : null;
-  return { chosen, free, activeRun: free && !onThisCard ? null : busyRun };
+  /*
+  FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+  The unreadable flag answers "would this tick have had a reviewer if the verdict had been readable?" — only
+  then is the drop the CAUSE of the non-dispatch. A pool where every readable verdict genuinely says busy is
+  reported honestly as busy, because the operator's remedy there is a capacity decision, not a store repair.
+  */
+  const probeUnreadable = free === null
+    && onThisCard === null
+    && routable.some((agent) => unreadable.has(agent.id) && !input.allocatedThisTick.has(agent.id));
+  return { chosen, free, activeRun: free && !onThisCard ? null : busyRun, probeUnreadable };
 }
 
 /*
@@ -783,6 +823,16 @@ export class ReviewDispatchSweep {
       clearReviewDispatchDeclineSignature(this.projectId);
     }
     const busyRunByReviewer = new Map<string, AgentHeartbeatRun | null>();
+    /*
+    FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+    Lanes whose busy verdict this tick could not be read. The set is the difference between an honest "unknown"
+    and the two lies available without it: a missing map entry reads as FREE and starts a second reviewer
+    session on a lane that is working, while a swallowed error recorded as busy keeps the card waiting behind a
+    reviewer that is idle. Measured on the production board: 134 `agent_runs` rows with `ended_at IS NULL` over
+    four days, 61 reviewer ticks in one 24 h window at most one live — a lane that reported busy while it was
+    doing nothing, and this sweep was the reader that kept believing it.
+    */
+    const unreadableReviewers = new Set<string>();
     const policyByReviewer = new Map<string, string>();
     /*
     FNXC:LaneCapabilityWake 2026-10-22-16:04 (RUFU-766):
@@ -796,7 +846,30 @@ export class ReviewDispatchSweep {
     */
     const reviewCapableByReviewer = new Map<string, boolean>();
     for (const reviewer of pool) {
-      busyRunByReviewer.set(reviewer.id, await this.options.agentStore.getActiveHeartbeatRun(reviewer.id));
+      /*
+      FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+      The busy probe is a store read like any other. On a transport drop the lane is recorded as UNREADABLE and
+      the sweep keeps going for every other reviewer; any other error keeps its old loud behavior, because a
+      reviewer-slot refusal read from a lock timeout would be recorded as an outage (RUFU-1235/RUFU-496 own that
+      class) and a programming fault must not become a wait.
+      */
+      try {
+        busyRunByReviewer.set(reviewer.id, await this.options.agentStore.getActiveHeartbeatRun(reviewer.id));
+      } catch (busyProbeError) {
+        const drop = reportStoreDrop({
+          store: this.options.store,
+          lane: "review-dispatch",
+          error: busyProbeError,
+          target: reviewer.id,
+        });
+        if (!drop.isTransport) throw busyProbeError;
+        unreadableReviewers.add(reviewer.id);
+        log.warn(
+          `${this.projectTag}reviewer-busy-probe-unreadable reviewer=${reviewer.id}`
+          + ` token=${drop.dropToken ?? "unknown"} burst=${drop.dropBurstCount} lagMaxMs=${drop.lagMaxMs ?? "unmeasured"}`
+          + ' — verdict unknown, neither dispatched onto nor counted busy this tick',
+        );
+      }
       policyByReviewer.set(reviewer.id, laneCapabilityDeclinePolicy(reviewer));
       reviewCapableByReviewer.set(reviewer.id, hasWorkflowRoleCapability(reviewer, "reviewer"));
     }
@@ -867,13 +940,28 @@ export class ReviewDispatchSweep {
         */
         codeReviewWaiverSatisfied = false;
       }
-      const { free, activeRun } = resolveReviewSlot({
+      const { free, activeRun, probeUnreadable } = resolveReviewSlot({
         pool,
         busyRunByReviewer,
         allocatedThisTick,
         taskId: candidate.task.id,
         declined,
+        unreadable: unreadableReviewers,
       });
+      /*
+      FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196 Step 4):
+      The drop, not the reviewer, is what stopped this dispatch — so the card is LEFT WHERE IT IS for one tick.
+      Classifying it here would call `skip("reviewer-busy")` on a verdict the sweep never read, and the
+      `reviewer-busy` decline record tells the operator to add reviewer capacity when the store dropped a
+      connection. Nothing is recorded against the card: no attempt burn, no decline signature, no History line.
+      */
+      if (!free && probeUnreadable) {
+        log.warn(
+          `${this.projectTag}review-dispatch-deferred-store-probe task=${candidate.task.id}`
+          + ` unreadableReviewers=${unreadableReviewers.size} — no verdict, no dispatch, no decline record`,
+        );
+        continue;
+      }
       const classify = (rowList: ReviewerRunRow[]) => classifyReviewCard({
         task: candidate.task,
         rows: rowList,
