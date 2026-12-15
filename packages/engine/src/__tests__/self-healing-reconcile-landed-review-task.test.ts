@@ -120,6 +120,9 @@ function managerWithStubs(
   overrides: {
     isBranchTipMisboundToTask?: unknown;
     hasUnlandedTaskOwnedContent?: unknown;
+    /** RUFU-878: the contribution seam is injectable like `classifyEmptyLandEvidence`; left unstubbed
+     *  by default so existing fixture semantics are unchanged (the stubbed helpers above never reach it). */
+    branchContribution?: unknown;
     isTaskActive?: (taskId: string) => boolean;
   } = {},
 ) {
@@ -129,6 +132,7 @@ function managerWithStubs(
       overrides.isBranchTipMisboundToTask ??
       vi.fn(async () => ({ misbound: false, branchMissing: true, branchTip: "", landed: { sha: "abc123", strategy: "trailer" } })),
     hasUnlandedTaskOwnedContent: overrides.hasUnlandedTaskOwnedContent ?? vi.fn(async () => false),
+    ...(overrides.branchContribution !== undefined ? { branchContribution: overrides.branchContribution } : {}),
     resolveSelfHealingMergeTarget: vi.fn(async () => ({ branch: "main" })),
     recordSelfHealingBranchGroupMemberLanding: vi.fn(async () => undefined),
     moveToCompleteLaneAfterLandedCleanup: vi.fn(async (task: Task, completeLane: string) => ({ ...task, column: completeLane })),
@@ -1053,5 +1057,207 @@ describe("reconcileLandedReviewTask — singular engine-stall-park admission (RU
     await expect(manager.reconcileLandedReviewTask("RUFU-403", { source: "self-healing" }))
       .resolves.toEqual({ outcome: "raced", reason: "task-state-changed" });
     expect(tasks.get("RUFU-403")).toMatchObject({ paused: true, pausedReason: "operator-hold", status: "failed" });
+  });
+});
+
+/*
+FNXC:LandedReviewReconcile 2026-12-15-12:05 (RUFU-878):
+A card whose work landed via squash cannot be closed by reconcile in EITHER branch shape today.
+Shape A (stale branch, main a superset) refuses `branch-has-unlanded-content` because the two-dot
+endpoint diff reads main's newer fixes as this branch's own contribution. Shape B (branch reset onto
+the target tip) refuses `foreign-ownership` because the tip is another card's squash commit. These
+fixtures drive the real fence and the real sweep through real git (no mocked git) so the red shapes
+are the measured ones, and the anti-regression trio pins the refusals that must survive the fix.
+*/
+
+/** Manager over a REAL git repo: git-evidence seams stay real, finalization seams are stubbed. */
+function repoManager(store: TaskStore, rootDir: string) {
+  const manager = new SelfHealingManager(store, { rootDir });
+  Object.assign(manager, {
+    resolveSelfHealingMergeTarget: vi.fn(async () => ({ branch: "main", source: "task" })),
+    recordSelfHealingBranchGroupMemberLanding: vi.fn(async () => undefined),
+    moveToCompleteLaneAfterLandedCleanup: vi.fn(async (task: Task, completeLane: string) => ({ ...task, column: completeLane })),
+    emitTaskMerged: vi.fn(),
+    reconcileCompletedTask: vi.fn(async () => undefined),
+  });
+  return manager;
+}
+
+/**
+ * Shape A: main holds the squash landing of the card's work plus one newer unrelated commit, so main
+ * is a strict superset; the branch keeps the pre-squash commits (an older-era `a.ts` whose FINAL
+ * content matches main's, plus an add/add file identical to main's). The branch never modifies, after
+ * divergence, any file main modified differently — that is the measured shape and the classifier's
+ * known limit. A merge of the branch into main reproduces main's own tree.
+ */
+function shapeARepo(): string {
+  const repo = mkdtempSync(path.join(os.tmpdir(), "fn-878a-"));
+  git(repo, "git init -b main");
+  git(repo, 'git config user.email "test@example.com"');
+  git(repo, 'git config user.name "Test"');
+  git(repo, "git commit --allow-empty -m init");
+  git(repo, "git checkout -b fusion/rufu-878a");
+  writeFileSync(path.join(repo, "a.ts"), "old content\n");
+  git(repo, "git add a.ts && git commit -m 'feat(FN-9304): pre-squash a.ts' -m 'Fusion-Task-Id: FN-9304'");
+  writeFileSync(path.join(repo, "shared.txt"), "shared\n");
+  git(repo, "git add shared.txt && git commit -m 'feat(FN-9304): shared file' -m 'Fusion-Task-Id: FN-9304'");
+  git(repo, "git checkout main");
+  writeFileSync(path.join(repo, "a.ts"), "old content\n");
+  writeFileSync(path.join(repo, "shared.txt"), "shared\n");
+  git(repo, "git add -A && git commit -m 'external squash landing' -m 'Fusion-Task-Id: FN-9304'");
+  writeFileSync(path.join(repo, "newer.txt"), "newer unrelated work\n");
+  git(repo, "git add newer.txt && git commit -m 'unrelated newer commit'");
+  return repo;
+}
+
+/**
+ * Shape B: the branch was reset hard onto main, so zero commits are over main and the trees are
+ * identical; main's tip carries ANOTHER card's trailer (RUFU-381) while an earlier main commit
+ * carries this card's own landed trailer.
+ */
+function shapeBRepo(): string {
+  const repo = mkdtempSync(path.join(os.tmpdir(), "fn-878b-"));
+  git(repo, "git init -b main");
+  git(repo, 'git config user.email "test@example.com"');
+  git(repo, 'git config user.name "Test"');
+  git(repo, "git commit --allow-empty -m init");
+  writeFileSync(path.join(repo, "landed.txt"), "landed\n");
+  git(repo, "git add landed.txt && git commit -m 'feat(FN-9304): landed content' -m 'Fusion-Task-Id: FN-9304'");
+  writeFileSync(path.join(repo, "foreign.txt"), "foreign\n");
+  git(repo, "git add foreign.txt && git commit -m 'feat(RUFU-381): foreign landing' -m 'Fusion-Task-Id: RUFU-381'");
+  git(repo, "git branch fusion/rufu-878b");
+  return repo;
+}
+
+describe("RUFU-878 squash-landed reconcile shapes (real git)", () => {
+  itIfGit("Shape A: reconciles a stale squash-landed branch whose merge reproduces the target tree", async () => {
+    const repo = shapeARepo();
+    try {
+      const { store, tasks } = storeWithTask(baseTask({ branch: "fusion/rufu-878a" }));
+      const manager = repoManager(store, repo);
+
+      const result = await manager.reconcileLandedReviewTask("FN-9304", { source: "manual" });
+
+      expect(result).toMatchObject({ outcome: "reconciled", baseBranch: "main" });
+      expect(tasks.get("FN-9304")).toMatchObject({ mergeDetails: { mergeConfirmed: true }, branch: null });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("Shape B: reconciles an at-integration-tip card instead of refusing foreign-ownership", async () => {
+    const repo = shapeBRepo();
+    try {
+      const { store, tasks } = storeWithTask(baseTask({ branch: "fusion/rufu-878b" }));
+      const manager = repoManager(store, repo);
+
+      const result = await manager.reconcileLandedReviewTask("FN-9304", { source: "manual" });
+
+      expect(result).toMatchObject({ outcome: "reconciled", baseBranch: "main" });
+      expect(tasks.get("FN-9304")).toMatchObject({ mergeDetails: { mergeConfirmed: true }, branch: null });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it("Shape B sweep: routes an at-tip foreign-rejected card into the fence, not the foreign-candidate rejection", async () => {
+    const { store } = storeWithTask(baseTask({ id: "FN-878B", branch: "fusion/rufu-878b" }));
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+    const rejectSpy = vi.fn(async () => undefined);
+    const reconcileSpy = vi.fn(async () => ({ outcome: "reconciled" as const, sha: "abc123", strategy: "trailer" as const, baseBranch: "main" }));
+    Object.assign(manager, {
+      isBranchTipMisboundToTask: vi.fn(async () => ({
+        misbound: false, branchMissing: false, branchTip: "tip", landed: null,
+        rejection: { reason: "foreign-task-tip" as const, owner: "RUFU-381" },
+      })),
+      branchContribution: vi.fn(async () => ({ contribution: "none" as const, basis: "at-integration-tip" as const })),
+      rejectForeignAlreadyMergedCandidate: rejectSpy,
+      reconcileLandedReviewTask: reconcileSpy,
+      resolveSelfHealingMergeTarget: vi.fn(async () => ({ branch: "main", source: "task" })),
+    });
+
+    await manager.recoverBranchMisboundInReviewTasks();
+
+    expect(reconcileSpy).toHaveBeenCalledWith("FN-878B", { source: "self-healing", requireAutoMergeEligible: true });
+    expect(rejectSpy).not.toHaveBeenCalled();
+  });
+
+  it("Shape B sweep: a genuine misbind at an unlanded foreign tip still reaches the foreign-candidate rejection", async () => {
+    const { store } = storeWithTask(baseTask({ id: "FN-878M", branch: "fusion/rufu-878m" }));
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+    const rejectSpy = vi.fn(async () => undefined);
+    const reconcileSpy = vi.fn(async () => ({ outcome: "reconciled" as const, sha: "abc123", strategy: "trailer" as const, baseBranch: "main" }));
+    Object.assign(manager, {
+      isBranchTipMisboundToTask: vi.fn(async () => ({
+        misbound: false, branchMissing: false, branchTip: "tip", landed: null,
+        rejection: { reason: "foreign-task-tip" as const, owner: "RUFU-381" },
+      })),
+      branchContribution: vi.fn(async () => ({ contribution: "present" as const })),
+      rejectForeignAlreadyMergedCandidate: rejectSpy,
+      reconcileLandedReviewTask: reconcileSpy,
+      resolveSelfHealingMergeTarget: vi.fn(async () => ({ branch: "main", source: "task" })),
+    });
+
+    await manager.recoverBranchMisboundInReviewTasks();
+
+    expect(rejectSpy).toHaveBeenCalled();
+    expect(reconcileSpy).not.toHaveBeenCalled();
+  });
+
+  itIfGit("anti-regression: a real task-owned unlanded suffix still refuses branch-has-unlanded-content", async () => {
+    const repo = shapeARepo();
+    try {
+      git(repo, "git checkout fusion/rufu-878a");
+      writeFileSync(path.join(repo, "suffix.txt"), "unlanded\n");
+      git(repo, "git add suffix.txt && git commit -m 'feat(FN-9304): unlanded suffix' -m 'Fusion-Task-Id: FN-9304'");
+      const { store } = storeWithTask(baseTask({ branch: "fusion/rufu-878a" }));
+      const manager = repoManager(store, repo);
+
+      await expect(manager.reconcileLandedReviewTask("FN-9304", { source: "manual" })).resolves.toEqual({
+        outcome: "ineligible",
+        reason: "branch-has-unlanded-content",
+      });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("anti-regression: a conflicting merge still refuses branch-has-unlanded-content", async () => {
+    const repo = shapeARepo();
+    try {
+      git(repo, "git checkout fusion/rufu-878a");
+      writeFileSync(path.join(repo, "a.ts"), "branch-only divergent content\n");
+      git(repo, "git add a.ts && git commit -m 'feat(FN-9304): divergent edit' -m 'Fusion-Task-Id: FN-9304'");
+      const { store } = storeWithTask(baseTask({ branch: "fusion/rufu-878a" }));
+      const manager = repoManager(store, repo);
+
+      await expect(manager.reconcileLandedReviewTask("FN-9304", { source: "manual" })).resolves.toEqual({
+        outcome: "ineligible",
+        reason: "branch-has-unlanded-content",
+      });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("anti-regression (RUFU-702 direction): an at-tip card with no owned landed commit stays not-landed", async () => {
+    const repo = mkdtempSync(path.join(os.tmpdir(), "fn-878n-"));
+    try {
+      git(repo, "git init -b main");
+      git(repo, 'git config user.email "test@example.com"');
+      git(repo, 'git config user.name "Test"');
+      git(repo, "git commit --allow-empty -m init");
+      writeFileSync(path.join(repo, "foreign.txt"), "foreign\n");
+      git(repo, "git add foreign.txt && git commit -m 'feat(RUFU-381): foreign landing' -m 'Fusion-Task-Id: RUFU-381'");
+      git(repo, "git branch fusion/rufu-878n");
+      const { store } = storeWithTask(baseTask({ branch: "fusion/rufu-878n" }));
+      const manager = repoManager(store, repo);
+
+      await expect(manager.reconcileLandedReviewTask("FN-9304", { source: "manual" })).resolves.toMatchObject({
+        outcome: "not-landed",
+      });
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

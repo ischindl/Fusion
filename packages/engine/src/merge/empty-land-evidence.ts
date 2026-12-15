@@ -143,8 +143,12 @@ function parseShortstat(output: string): { filesChanged: number; insertions: num
   };
 }
 
-/** Refs reach git as argv entries (never a shell string), but refuse obviously hostile names anyway. */
-function isPlausibleRefName(value: string): boolean {
+/** Refs reach git as argv entries (never a shell string), but refuse obviously hostile names anyway.
+ *
+ * FNXC:BranchContribution 2026-12-15-12:20 (RUFU-878): exported (was module-private) so the new
+ * branch-contribution classifier reuses this ONE guard instead of duplicating it; the predicate and
+ * its byte semantics are unchanged for the empty-land classifier that already consumes it. */
+export function isPlausibleRefName(value: string): boolean {
   return value.length > 0 && value.length <= 255 && /^[A-Za-z0-9][A-Za-z0-9._/\-[{}]*$/.test(value) && !value.includes("..");
 }
 

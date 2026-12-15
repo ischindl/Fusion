@@ -41,6 +41,7 @@ import {
   commitPredatesTaskBirth,
   taskBirthMs,
 } from "./merge/commit-trailer-evidence.js";
+import { classifyBranchContribution, type BranchContributionResult } from "./merge/branch-contribution.js";
 /* RUFU-293: the empty-land evidence gate is ONE classifier shared with the merge lane. The alias
    keeps the module function addressable next to the protected override seam below. */
 import {
@@ -1158,6 +1159,22 @@ export abstract class SelfHealingGitEvidence {
     lineageId?: string;
   }): Promise<boolean> {
     /*
+    FNXC:LandedReviewReconcile 2026-12-15-12:01 (RUFU-878):
+    main ahead of a stale branch makes the symmetric endpoint diff below report the whole world's
+    newer work as this branch's contribution: older file versions on the branch are not unlanded
+    work, they are older versions (measured on RUFU-450: the branch's stale copies read as content
+    the card still owed). Only a merge simulation answers what genuinely remains to deliver, so the
+    contribution classifier asks that question FIRST and `none` is the only verdict that short-circuits.
+    `present` and `unknown` — including a throwing seam — fall through to today's symmetric diff plus
+    trailer scan, byte-identical, so a broken or hostile read keeps the conservative refusal.
+    */
+    try {
+      const contribution = await this.branchContribution({ branch: input.branch, baseBranch: input.baseBranch });
+      if (contribution.contribution === "none") return false;
+    } catch {
+      // A broken contribution read must not change the verdict: fall through to the scan below.
+    }
+    /*
     FNXC:LandedReviewReconciliation 2026-09-20-02:40:
     An external squash retains the original task commits in `base..branch`, even
     though the aggregate branch tree is already on the target. Check aggregate
@@ -1185,6 +1202,25 @@ export abstract class SelfHealingGitEvidence {
       }
     }
     return false;
+  }
+
+  /**
+   * FNXC:LandedReviewReconcile 2026-12-15-12:01 (RUFU-878):
+   * The contribution seam: ONE read-only answer to "what would this branch actually change if it
+   * were merged into the target", bound to the repo root like the empty-land seam above. It exists
+   * as a protected method so fixture tests inject verdicts without shelling real git, and it never
+   * throws: a measurement loss resolves `unknown` inside the classifier and callers keep their
+   * conservative path.
+   */
+  protected async branchContribution(input: {
+    branch: string;
+    baseBranch: string;
+  }): Promise<BranchContributionResult> {
+    return classifyBranchContribution({
+      branch: input.branch,
+      baseBranch: input.baseBranch,
+      exec: execEmptyLandGit(this.options.rootDir),
+    });
   }
 
   /**

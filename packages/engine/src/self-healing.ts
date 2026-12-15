@@ -30864,8 +30864,40 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     if (!branch) return { outcome: "ineligible", reason: "no-branch-recorded" };
     const mergeTarget = await this.resolveSelfHealingMergeTarget(task, settings, "reconcile-absent-branch");
     const check = await this.isBranchTipMisboundToTask({ branch, taskId: task.id, lineageId: task.lineageId, baseBranch: mergeTarget.branch });
-    if (check.rejection) return { outcome: "ineligible", reason: "foreign-ownership" };
-    if (!check.landed) {
+    /*
+    FNXC:LandedReviewReconcile 2026-12-15-12:50 (RUFU-878):
+    A harmful misbind points at another card's work that is NOT integrated, so it has commits over
+    the target or a differing tree and is still refused below. A branch whose tree equals the target
+    tip (zero commits over it plus an identical tree) has nothing left to attribute: that is not a
+    foreign branch, it is an already-delivered one. Only that shape suppresses the foreign-ownership
+    refusal, and the question is asked only INSIDE the existing rejection arm, so the non-rejected
+    path adds no git call, every fence test that stubs the misbound predicate stays green without
+    also stubbing the new seam, and the read fails closed: a throwing contribution seam resolves
+    `unknown` and today's refusal stands byte-for-byte.
+
+    The delivery proof stays mandatory (RUFU-702's direction): a rejected check carries
+    `landed: null` because the misbound predicate never runs the detector after a rejection, so the
+    suppressed shape re-derives the proof through the SAME rootDir-bound protected seam its
+    non-rejected path uses — never the free function, whose gateway injects the project namespace a
+    foreign-project refusal needs. A null proof still falls into the existing discharge/`not-landed`
+    path, so a card with no owned commit on the target is never finalized.
+    */
+    let landed = check.landed;
+    if (check.rejection) {
+      const contribution = await this.branchContribution({ branch, baseBranch: mergeTarget.branch })
+        .catch(() => ({ contribution: "unknown" as const }));
+      if (contribution.contribution !== "none" || contribution.basis !== "at-integration-tip") {
+        return { outcome: "ineligible", reason: "foreign-ownership" };
+      }
+      landed = await this.findAlreadyMergedTaskCommit({
+        taskId: task.id,
+        lineageId: task.lineageId,
+        repoDir: this.options.rootDir,
+        baseBranch: mergeTarget.branch,
+        taskBranch: branch,
+      });
+    }
+    if (!landed) {
       /*
       FNXC:ZeroCommitEmptyInputContentProof 2026-11-03-18:35 (RUFU-384):
       The refusal below is correct for every card that was supposed to leave a commit behind, and it is the
@@ -30922,7 +30954,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     const stallParkAdmitted = task.paused === true && isEngineAuthoredInReviewStallPark(task);
     const fingerprintOf = (current: Task) => JSON.stringify({ column: current.column, status: current.status ?? null, paused: !!current.paused, userPaused: !!current.userPaused, branch: current.branch ?? null, mergeConfirmed: !!current.mergeDetails?.mergeConfirmed, checkoutRunId: current.checkoutRunId ?? null, checkoutLeaseRenewedAt: current.checkoutLeaseRenewedAt ?? null, enabledWorkflowSteps: current.enabledWorkflowSteps ?? [], steps: current.steps ?? [], workflowStepResults: current.workflowStepResults ?? [], pausedReason: current.pausedReason ?? null });
     const fingerprint = fingerprintOf(task);
-    const mergeDetails: MergeDetails = { commitSha: check.landed.sha, mergedAt: new Date().toISOString(), mergeConfirmed: true, prNumber: getPrimaryPrInfo(task)?.number, mergeTargetBranch: mergeTarget.branch, mergeTargetSource: mergeTarget.source };
+    const mergeDetails: MergeDetails = { commitSha: landed.sha, mergedAt: new Date().toISOString(), mergeConfirmed: true, prNumber: getPrimaryPrInfo(task)?.number, mergeTargetBranch: mergeTarget.branch, mergeTargetSource: mergeTarget.source };
     let committed = false;
     const commitIfCurrent = (current: Task) => {
       if (fingerprintOf(current) !== fingerprint) return null;
@@ -30959,15 +30991,15 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     // arm must not announce a merge, spend its cleanup, or count a recovery it did not perform.
     if (movedTask === null) return { outcome: "ineligible", reason: "landing-proof-unproven" };
     this.emitTaskMerged(movedTask, { mergeConfirmed: true });
-    await this.store.logEntry(task.id, `Auto-reconciled: absent branch with landed content on ${mergeTarget.branch} at ${check.landed.sha.slice(0, 8)} via ${check.landed.strategy}`);
+    await this.store.logEntry(task.id, `Auto-reconciled: absent branch with landed content on ${mergeTarget.branch} at ${landed.sha.slice(0, 8)} via ${landed.strategy}`);
     await this.reconcileCompletedTask(task.id, { worktreeHint: task.worktree ?? undefined });
     /*
     FNXC:RunAudit 2026-09-17-06:00 (FN-9304):
     Reconciliation telemetry uses the FN-9175 bounded seam after the CAS mutation lands. An absent,
     throwing, rejecting, hanging, or late audit sink must never alter or wedge card finalization.
     */
-    await emitBoundedRunAudit(this.store, { taskId: task.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-absent-branch", task.id), domain: "database", mutationType: "task:reconcile-absent-branch-landed", target: task.id, metadata: { taskId: task.id, source: options.source, branch, baseBranch: mergeTarget.branch, mergeSha: check.landed.sha, mergeStrategy: check.landed.strategy, ownershipProof: "trailer" } }, { log });
-    return { outcome: "reconciled", sha: check.landed.sha, strategy: check.landed.strategy, baseBranch: mergeTarget.branch };
+    await emitBoundedRunAudit(this.store, { taskId: task.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-absent-branch", task.id), domain: "database", mutationType: "task:reconcile-absent-branch-landed", target: task.id, metadata: { taskId: task.id, source: options.source, branch, baseBranch: mergeTarget.branch, mergeSha: landed.sha, mergeStrategy: landed.strategy, ownershipProof: "trailer" } }, { log });
+    return { outcome: "reconciled", sha: landed.sha, strategy: landed.strategy, baseBranch: mergeTarget.branch };
   }
 
   /*
@@ -31623,6 +31655,39 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     };
   }
 
+  /**
+   * FNXC:LandedReviewReconcile 2026-12-15-13:05 (RUFU-878):
+   * ONE result-handling contract for a `reconcileLandedReviewTask` call made from the misbound sweep,
+   * shared by the branchMissing arm and the at-tip rejection routing so the two can never drift:
+   * the same success tally (`reconciled`, `resumed`, `workspace-discharged`, `zero-commit-discharged`,
+   * `workspace-delivery-closed`), the same `already-complete` silence, and for any other refusal the
+   * same deduped `task:reconcile-absent-branch-unproven` row over the existing reason vocabulary and
+   * its `${task.id}:${reason}` key, marked only when the audit outcome is `recorded`. The approval
+   * carrier keys are spread, never defaulted (RUFU-1097/RUFU-372's honest-absence rule): a refusal
+   * that named no gate writes exactly the metadata it wrote before. Returns true when the result
+   * counts as a recovery in this pass.
+   */
+  private async settleAbsentBranchReconcileResult(
+    task: Task,
+    result: LandedReviewReconcileResult,
+    baseBranch: string,
+  ): Promise<boolean> {
+    if (result.outcome === "reconciled" || result.outcome === "resumed" || result.outcome === "workspace-discharged" || result.outcome === "zero-commit-discharged" || result.outcome === "workspace-delivery-closed") return true;
+    if (result.outcome === "already-complete") return false;
+    const reason = result.outcome === "not-landed" ? "not-landed" : result.reason;
+    const key = `${task.id}:${reason}`;
+    if (!this.absentBranchUnprovenAuditKeys.has(key)) {
+      const approvalDetail = result.outcome === "ineligible" ? result.approvalDetail : undefined;
+      const audit = await emitBoundedRunAuditWithOutcome(this.store, {
+        taskId: task.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-absent-branch", task.id), domain: "database", mutationType: "task:reconcile-absent-branch-unproven", target: task.id,
+        metadata: { taskId: task.id, source: "self-healing", branch: task.branch, baseBranch, reason, ...(approvalDetail ?? {}) },
+      }, { log });
+      if (audit.outcome === "recorded") this.absentBranchUnprovenAuditKeys.add(key);
+    }
+    log.debug(`recoverBranchMisboundInReviewTasks: absent branch for ${task.id} was not reconciled (${reason})`);
+    return false;
+  }
+
   async recoverBranchMisboundInReviewTasks(): Promise<number> {
     try {
       const settings = await this.store.getSettings();
@@ -31704,56 +31769,40 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             Post-merge cleanup removes branches normally. Classify it, then finalize only with
             ownership-anchored base proof and a passing liveness fence; unproven cards stay quiet
             rather than re-emitting the historical rev-parse warning every maintenance cycle.
+
+            FNXC:LandedReviewReconcile 2026-12-15-13:05 (RUFU-878):
+            The result handling below moved verbatim into `settleAbsentBranchReconcileResult` so the
+            at-tip rejection routing shares ONE contract with this arm (tally, `already-complete`
+            silence, deduped `-unproven` row, `recorded`-only key marking). The historical notes it
+            carries live in that method's docblock: RUFU-306 (a re-seeded gate is an action, not a
+            refusal), RUFU-357/RUFU-384 (discharges join the tally, and RUFU-365's card sat in this
+            very else branch emitting `not-landed` every pass forever), and RUFU-1097 (the approval
+            carrier rides the same row; keys spread, never defaulted).
             */
             const result = await this.reconcileLandedReviewTask(task.id, { source: "self-healing", requireAutoMergeEligible: true });
-            /*
-            FNXC:UnrunPostMergeGateRecovery 2026-09-25-15:35 (RUFU-306): a re-seeded post-merge gate is
-            an ACTION taken on the card, not an unproven refusal, and it already carries its own audit
-            event. Classifying it as `reconcile-absent-branch-unproven` would make the sweep look like
-            it is failing on cards it actually repaired. Upstream FN-9442 counts that same action in the
-            sweep's recovered tally, so the tally and the audit exclusion travel together.
-            */
-            if (result.outcome === "reconciled" || result.outcome === "resumed" || result.outcome === "workspace-discharged" || result.outcome === "zero-commit-discharged" || result.outcome === "workspace-delivery-closed") recovered++;
-            /*
-            FNXC:WorkspaceLandedReconcile 2026-11-01-08:27 (RUFU-357):
-            The tally learns the new success arm so a future automatic admission can never under-count a
-            discharge as a refusal. The sweep's own workspace `continue` above still makes this arm
-            unreachable for workspace cards TODAY — the widening is exhaustiveness, not admission.
-
-            FNXC:ZeroCommitEmptyInputContentProof 2026-11-03-18:35 (RUFU-384):
-            Same rule for the singular commit-free discharge, and its mirror is the point: RUFU-365's card sat
-            in this very `else` branch, emitting `task:reconcile-absent-branch-unproven` with `reason:
-            "not-landed"` on every pass forever. A discharge is an action, so it joins the tally and the `-unproven`
-            row simply stops being written for it — which is all "change no FN-9304 audit taxonomy" asks of this arm.
-            Adding the outcome above is sufficient: the union narrows through this `if`, so the emit branch below
-            never sees a discharged arm (and could not read `reason` off one — a discharge carries `basis`).
-            */
-            else if (result.outcome !== "already-complete") {
-              const reason = result.outcome === "not-landed" ? "not-landed" : result.reason;
-              const key = `${task.id}:${reason}`;
-              if (!this.absentBranchUnprovenAuditKeys.has(key)) {
-                /*
-                FNXC:ApprovalRefusalCarrier 2026-11-21-14:30 (RUFU-1097):
-                The gate half of an approval refusal rides this row too, so the audit surface, the card's
-                History line and `fn task reconcile` quote ONE measurement rather than three. The keys are
-                spread, never defaulted: a refusal that named no gate writes exactly the metadata it wrote
-                before, because an absent key means "this refusal names no gate" while `gateStatus: null`
-                would mean "the gate has no row" — two different claims, and RUFU-372's honest-absence rule
-                is the reason they stay distinct. Every value is an id or a closed-enum token; the door's
-                refusal sentence stays out of metadata by convention and lives on the History line.
-                */
-                const approvalDetail = result.outcome === "ineligible" ? result.approvalDetail : undefined;
-                const audit = await emitBoundedRunAuditWithOutcome(this.store, {
-                  taskId: task.id, agentId: "self-healing", runId: generateSyntheticRunId("reconcile-absent-branch", task.id), domain: "database", mutationType: "task:reconcile-absent-branch-unproven", target: task.id,
-                  metadata: { taskId: task.id, source: "self-healing", branch, baseBranch, reason, ...(approvalDetail ?? {}) },
-                }, { log });
-                if (audit.outcome === "recorded") this.absentBranchUnprovenAuditKeys.add(key);
-              }
-              log.debug(`recoverBranchMisboundInReviewTasks: absent branch for ${task.id} was not reconciled (${reason})`);
-            }
+            if (await this.settleAbsentBranchReconcileResult(task, result, baseBranch)) recovered++;
             continue;
           }
           if (check.rejection) {
+            /*
+            FNXC:LandedReviewReconcile 2026-12-15-13:05 (RUFU-878):
+            An at-tip card (zero commits over the target plus an identical tree) is not a foreign
+            candidate: it has nothing left to attribute, and the foreign-candidate rejection re-
+            announced it on every pass forever with no path to finalize (measured on RUFU-450 Shape B).
+            That ONE shape routes through the shared fence — which re-derives everything itself,
+            including the mandatory landed-commit proof — and settles the result exactly as the
+            branchMissing arm does. Every other rejection, including a genuine misbind at another
+            card's unlanded tip, keeps `rejectForeignAlreadyMergedCandidate` unchanged; the RUFU-403
+            stall-park arm below fires only on `!check.misbound` and is unaffected, and the silent
+            `if (!check.misbound || !check.landed) continue;` below belongs to RUFU-598, untouched.
+            */
+            const contribution = await this.branchContribution({ branch, baseBranch })
+              .catch(() => ({ contribution: "unknown" as const }));
+            if (contribution.contribution === "none" && contribution.basis === "at-integration-tip") {
+              const result = await this.reconcileLandedReviewTask(task.id, { source: "self-healing", requireAutoMergeEligible: true });
+              if (await this.settleAbsentBranchReconcileResult(task, result, baseBranch)) recovered++;
+              continue;
+            }
             await this.rejectForeignAlreadyMergedCandidate({
               task,
               candidateSha: check.branchTip,
