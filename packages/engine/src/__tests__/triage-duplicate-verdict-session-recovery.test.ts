@@ -79,9 +79,18 @@ throw into its own catch and silently return false, so the recovery looked absen
 been swallowed. Model the real hybrid-storage behaviour: a persisted `prompt` lands in
 `.fusion/tasks/<id>/PROMPT.md`, which is the file contract this test asserts.
 */
+/*
+FNXC:DuplicateIntake 2026-12-13-07:15 (RUFU-1082):
+The planning-lifecycle lock primitive RETURNS its callback's result (TaskStore.withPlanningLifecycleLock,
+store.ts: `return await fn()`), and the planning claim gate (FN-299, claimPlanningStateUnlessDispatchClaimed)
+consumes that returned boolean to decide whether the card is still claimable. This fake used to `await fn()`
+and drop the result, so the claim read `undefined`, took the skip branch, and specifyTask returned before
+either recovery arm ran - a lying fixture, not a product bug. Every other engine store fake models the same
+result-returning contract; this one must too.
+*/
 function createStore(task: Task, rootDir: string): TaskStore {
   return {
-    withPlanningLifecycleLock: vi.fn(async (_id: string, fn: () => Promise<void>) => { await fn(); }),
+    withPlanningLifecycleLock: vi.fn(async (_id: string, fn: () => Promise<unknown>) => await fn()),
     withTaskLock: vi.fn(async (_id: string, fn: () => Promise<unknown>) => await fn()),
     isBackendMode: vi.fn().mockReturnValue(false),
     updateTaskUnlocked: vi.fn(async (id: string, patch: Record<string, unknown>) => {

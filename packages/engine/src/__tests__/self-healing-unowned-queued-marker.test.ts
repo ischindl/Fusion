@@ -37,7 +37,10 @@ import { PLANNING_ADMISSION_STALL_DEFAULT_MS, resolvePlanningLanes } from "../pl
 
 // Only silence the scheduler's output; `createLogger` is used by transitively imported modules, so the mock
 // has to keep the rest of the module intact (the shape the sibling planning sweep's file uses).
-vi.mock(import("../logger.js"), async (importOriginal) => ({
+// FNXC:ViMockSpecifiers 2026-12-13-07:20 (RUFU-1082): plain string specifier replaces the
+// `import("../logger.js")` form the vi-mock-specifiers-resolve guard flags as
+// unresolvable-by-inspection; same module, repo-dominant idiom.
+vi.mock("../logger.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../logger.js")>()),
   schedulerLog: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));

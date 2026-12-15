@@ -51,7 +51,11 @@ import {
 
 // Only silence the scheduler's output; `createLogger` is used by transitively imported modules
 // (worktrunk-installer et al.), so the mock has to keep the rest of the module intact.
-vi.mock(import("../logger.js"), async (importOriginal) => ({
+// FNXC:ViMockSpecifiers 2026-12-13-07:20 (RUFU-1082): the guard ratchet in
+// vi-mock-specifiers-resolve.test.ts flags `vi.mock(import("../logger.js"))` as
+// unresolvable-by-inspection; the plain string specifier is the repo-dominant idiom and
+// resolves to the same module.
+vi.mock("../logger.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../logger.js")>()),
   schedulerLog: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));

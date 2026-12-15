@@ -11,8 +11,7 @@ import type { Task, TaskDetail, WorkflowIr, WorkflowIrNode, WorkflowStepResult }
 import { describe, expect, it, vi } from "vitest";
 import { evaluateUnplannedForExecution } from "../execution/hold-release.js";
 import { requestPreMergeOptionalStepFix } from "../executor/request-pre-merge-optional-step-fix.js";
-import { WorkflowGraphExecutor } from "../workflows/workflow-graph-executor.js";
-import type { WorkflowNodeResult } from "../workflows/workflow-node-handler.js";
+import { WorkflowGraphExecutor, type WorkflowNodeResult } from "../workflows/workflow-graph-executor.js";
 import {
   createPlanReviewApprovedState,
   createPlanReviewRevisedState,
