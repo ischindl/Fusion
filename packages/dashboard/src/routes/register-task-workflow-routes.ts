@@ -61,7 +61,6 @@ import type {
 import {
   COLUMNS,
   THINKING_LEVELS,
-  VALID_TRANSITIONS,
   computeContentFingerprint,
   isColumn,
   REPO_OVERRIDE_RE,
@@ -198,6 +197,11 @@ import {
   unknown identity omits the trailer instead of throwing.
   */
   resolveProjectNamespace,
+  /*
+  FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274): the shared replan-column resolver the
+  engine's own replan seam uses. The spec-revision route must NOT keep a second destination opinion.
+  */
+  resolveReplanTargetColumn,
 } from "@fusion/engine";
 import { buildBoardWorkflowsPayload, resolveBoardColumnFlags } from "./board-workflows.js";
 import {
@@ -491,7 +495,10 @@ async function resolveReboundColumnForTask(store: TaskStore, taskId: string): Pr
 
 /*
 FNXC:PlanApproval 2026-08-28-11:39:
-Spec revision resolves intake as the conservative rehome target for cards outside planning or workflows that cannot declare placement. A card already where its workflow plans remains in place so `needs-replan` stays visible to hold-column triage rediscovery.
+Spec revision used to resolve intake as its conservative rehome target. FNXC:SpecReviseClaimability
+2026-12-15-18:45 (RUFU-1274) moved that decision to the shared `resolveReplanTargetColumn` (the same
+resolver the engine's replan seam uses); this intake-first ladder now serves only the stranded-refinement
+routes, which legitimately ask "which column does this workflow intake in".
 */
 async function resolveIntakeColumnForTask(store: TaskStore, taskId: string): Promise<string> {
   try {
@@ -7299,6 +7306,14 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         implementation. The card stays in its planning/hold role and keeps the per-card requirement,
         so even a regenerated, byte-identical plan must be decided again: retiring the review result
         starts a new episode, which is what invalidates the old decision.
+
+        FNXC:SpecReviseClaimability 2026-12-15-20:55 (RUFU-1274) re-measured the "stays in its
+        planning/hold role" assumption against the shared resolver: the handler's precondition
+        proves task.column is an intake or hold column of the card's own workflow (plus the
+        exhausted-review node column only for the cap-rejection retry), and a human-approval card
+        reaches awaiting-approval only after its planning node ran, so the column it is rejected
+        from is the workflow's planning lane — the same lane the resolver names for every built-in
+        workflow. The proof is recorded in the task document `approve-plan-reject-verdict`.
         */
         if (isHumanPlanApprovalEnabled(task)) {
           const admitted = admitHumanPlanDecision(task, "rejected", rejectionInput);
@@ -7345,12 +7360,25 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           // Preserve the conservative legacy rehome when workflow placement cannot be resolved.
         }
 
-        if (!plansInCurrentColumn && task.column !== intakeColumn) {
+        /*
+         * FNXC:SpecReviseClaimability 2026-12-15-20:55 (RUFU-1274):
+         * The legacy rejection arm used to rehome to the intake-first ladder's answer (or a
+         * hardcoded `triage` for column-less workflows). The destination now comes from the SAME
+         * shared resolver the spec-revision route and the engine's replan seam use, so a rejected
+         * card can never be parked in a column its own workflow does not declare. When the
+         * workflow cannot place a replanning column at all (a column-less v1 IR), the card stays
+         * in its accepted planning/hold column instead of being rehomed to an undeclared `triage`:
+         * the handler's precondition already proved the card stands in a lane triage scans.
+         */
+        const replanColumn = await resolveReplanTargetColumn(scopedStore, task.id);
+        if (!plansInCurrentColumn && task.column !== intakeColumn && replanColumn && task.column !== replanColumn) {
           /*
            * FNXC:PlanApproval 2026-08-28-11:39:
-           * Regenerate in place when the workflow plans in the current column. Blindly moving a held Coding (Ideas) task to its autoTriage:false intake leaves the cleared plan where triage will never re-plan it; unresolved or v1 workflows still conservatively rehome to intake.
+           * Regenerate in place when the workflow plans in the current column. A card outside its
+           * planning lane moves to the DECLARED replanning lane (shared resolver) so the cleared
+           * plan is regenerated where a planning claimant scans.
            */
-          await scopedStore.moveTask(task.id, intakeColumn, {
+          await scopedStore.moveTask(task.id, replanColumn, {
             preserveStatus: true,
             workflowMoveSource: "plan-approval",
           });
@@ -8271,6 +8299,13 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
   });
 
   // Request AI revision of task spec
+  /*
+  FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+  Machine code for the named refusal when the task's workflow declares no replanning column. It rides
+  the response body AND the card's history line so an operator reading either surface can query the
+  same token.
+  */
+  const SPEC_REVISION_NO_PLANNING_COLUMN_CODE = "spec-revision-no-planning-column";
   router.post("/tasks/:id/spec/revise", async (req, res) => {
     try {
       const { store: scopedStore } = await getProjectContext(req);
@@ -8288,95 +8323,104 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       // Get current task state
       const task = await scopedStore.getTask(req.params.id);
 
-      const respecifyTarget = await resolveIntakeColumnForTask(scopedStore, task.id);
-      let plansInCurrentColumn = false;
-      try {
-        plansInCurrentColumn = workflowPlansInColumn(
-          await resolveWorkflowIrForTask(scopedStore, task.id),
-          task.column,
-        );
-      } catch {
-        // Preserve the conservative legacy move-to-intake behavior when placement is unreadable.
-      }
-
       /*
-      FNXC:PlanApproval 2026-08-28-11:39:
-      Respecify stays in place when the workflow plans in the current column. Coding (Ideas) parks manual approval in hold column `todo`, while its `ideas` intake has autoTriage:false; moving a needs-replan card there bypasses triage's hold-column rediscovery and silently strands it. Cards outside planning and v1 workflows still use the existing intake move.
+      FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+      Three predicates used to disagree about where a card replans: `workflowPlansInColumn` ("a
+      planning node is drawn in this column"), `resolveIntakeColumnForTask` (an intake-first ladder),
+      and `resolveReplanTargetColumn` (where the engine would replan this card - the lane triage
+      actually scans). A card the route parked in place was not necessarily in a lane any claimant
+      scans, and the intake-first resolver could park one in an `autoTriage: false` intake that
+      `isAtIntakeColumn` refuses by rule. ONE resolver now decides, and its answer is MEASURED:
+      in place only when the card provably stands at the resolved replanning column, moved there
+      user-sourced otherwise, and refused with a named code when the workflow declares no replanning
+      column. The revision round ends in planner work or a named counted result - a silent return is
+      forbidden on every branch.
       */
-      if (task.column === respecifyTarget || plansInCurrentColumn) {
-        // Log the revision request
-        await scopedStore.logEntry(task.id, "AI spec revision requested", feedback);
-
+      const replanColumn = await resolveReplanTargetColumn(scopedStore, task.id);
+      if (!replanColumn) {
         /*
-        FNXC:PlanReviewSupersession 2026-08-28-06:24:
-        A preserved plan is revision source, never current approval evidence. Clear the prior
-        approval carriers together so unchanged text cannot bypass re-planning or re-approval.
+        Refuse BEFORE mutating: the feedback line is still recorded (it is the request itself), the
+        refusal is a NAMED history line carrying the same machine code as the response, and status,
+        approval carriers and PROMPT.md stay untouched. Parking a needs-replan card in a column its
+        own workflow does not declare is the silent-strand this arm exists to prevent.
         */
-        if (preservePlan === true) {
-          const supersededAt = new Date().toISOString();
-          await scopedStore.updateTask(task.id, buildPreservedPlanRespecifyPatch(task, supersededAt));
-        } else {
-          // Remove the existing spec so replanning starts from the task
-          // description and feedback rather than revising stale PROMPT.md content.
-          const { rm } = await import("node:fs/promises");
-          const { join } = await import("node:path");
-          const promptPath = join(scopedStore.getRootDir(), ".fusion", "tasks", task.id, "PROMPT.md");
-          await rm(promptPath, { force: true });
-
-          // Update status to indicate needs replanning
-          await scopedStore.updateTask(task.id, { status: "needs-replan" });
-        }
-
-        const updated = await scopedStore.getTask(task.id);
-        res.json(updated);
-        return;
-      }
-
-      // Check if task can transition to triage
-      // #1403: task.column is ColumnId; VALID_TRANSITIONS is keyed by the legacy
-      // closed union. A non-legacy custom column id has no legacy transition row,
-      // so it correctly resolves to "cannot transition" here.
-      /*
-      FNXC:WorkflowColumns 2026-07-19-02:40 (U12 / R2):
-      `VALID_TRANSITIONS` is keyed by the closed legacy enum, so `isColumn(task.column)` was false
-      for every workflow-defined column and spec revision was unreachable on a custom board —
-      rejected with "Move task to 'todo' or 'in-progress' first", naming columns that workflow may
-      not have. Custom workflow columns are always eligible: the already-at-intake case returned
-      above, and the workflow itself declares the intake column we send the card to, so there is
-      no legacy table to consult. Legacy columns keep the legacy table.
-      */
-      const canTransition =
-        !isColumn(task.column) || VALID_TRANSITIONS[task.column].includes("triage");
-      if (!canTransition) {
-        throw badRequest(
-          `Cannot request spec revision for tasks in '${task.column}' column.`,
+        await scopedStore.logEntry(task.id, "AI spec revision requested", feedback);
+        await scopedStore.logEntry(
+          task.id,
+          `Spec revision refused - ${SPEC_REVISION_NO_PLANNING_COLUMN_CODE}`,
+          `The workflow for this card declares no replanning column (no triage/todo lane and no intake/hold role); the request was not applied and the card remains in '${task.column}'.`,
+        );
+        throw new ApiError(
+          409,
+          `${SPEC_REVISION_NO_PLANNING_COLUMN_CODE}: the workflow for this card declares no replanning column; the card remains in '${task.column}'`,
+          { code: SPEC_REVISION_NO_PLANNING_COLUMN_CODE },
         );
       }
 
       // Log the revision request
       await scopedStore.logEntry(task.id, "AI spec revision requested", feedback);
 
-      // Move to triage for replanning
-      const moved = await scopedStore.moveTask(task.id, respecifyTarget);
-
-      if (preservePlan === true) {
-        const supersededAt = new Date().toISOString();
-        const updated = await scopedStore.updateTask(task.id, buildPreservedPlanRespecifyPatch(moved, supersededAt));
-        res.json(updated);
-        return;
+      if (task.column !== replanColumn) {
+        /*
+        FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+        User-sourced move, the same shape `/tasks/:id/spec/rebuild` already uses. `moveSource: "user"`
+        keeps the move outside the engine-only lifecycle direction guards (F1/F2/F5 refuse only
+        engine/scheduler sources - see `evaluateLifecycleDirectionPostcondition`), and
+        `recoveryRehome` skips the adjacency check so the card can reach its DECLARED replanning
+        lane from any source column. Capacity and the structural unknown-column guard still apply,
+        and a refusal throws - it is never silently swallowed. The pre-fix bare move carried no
+        moveSource and its legacy `canTransition` pre-check hardcoded the "triage" destination.
+        */
+        await scopedStore.moveTask(task.id, replanColumn, {
+          moveSource: "user",
+          recoveryRehome: true,
+        });
       }
 
-      // Remove the existing spec so replanning starts from the task
-      // description and feedback rather than revising stale PROMPT.md content.
-      const { rm } = await import("node:fs/promises");
-      const { join } = await import("node:path");
-      const promptPath = join(scopedStore.getRootDir(), ".fusion", "tasks", task.id, "PROMPT.md");
-      await rm(promptPath, { force: true });
+      if (preservePlan !== true) {
+        // Remove the existing spec so replanning starts from the task
+        // description and feedback rather than revising stale PROMPT.md content.
+        const { rm } = await import("node:fs/promises");
+        const { join } = await import("node:path");
+        const promptPath = join(scopedStore.getRootDir(), ".fusion", "tasks", task.id, "PROMPT.md");
+        await rm(promptPath, { force: true });
+      }
 
-      // Update status to indicate needs replanning
-      await scopedStore.updateTask(task.id, { status: "needs-replan" });
+      /*
+      FNXC:PlanReviewSupersession 2026-12-15-18:45 (RUFU-1274):
+      BOTH arms route through the same shared helper, so the two branches can no longer disagree
+      about supersession: a preserved plan is revision source, never current approval evidence.
+      The pre-fix non-preserve arm patched a bare `{ status: "needs-replan" }` and left
+      `approvedPlanFingerprint` / `awaitingApprovalReason` / plan-review evidence standing, which is
+      why every looping card measured a truthy fingerprint without a regenerated plan.
+      */
+      const supersededAt = new Date().toISOString();
+      await scopedStore.updateTask(task.id, buildPreservedPlanRespecifyPatch(task, supersededAt));
 
-      res.json(moved);
+      /*
+      FNXC:WorkflowReplan 2026-12-15-18:45 (RUFU-1274):
+      Respond from the persisted row, re-read after the move/patch (the `/spec/rebuild` contract),
+      and NAME the measured outcome: the handoff line when the card stands at the resolved
+      replanning column, or a named refusal line when a move that should have landed did not. The
+      handoff line carries neither `attempt N/` nor `Workflow revision key:` - an operator-initiated
+      revision never charges or cheats the plan-review ledger (that grammar is the counter grammar).
+      */
+      const updated = await scopedStore.getTask(task.id);
+      if (updated.column === replanColumn) {
+        await scopedStore.logEntry(
+          task.id,
+          `Spec revision queued for replanning in '${updated.column}'`,
+          preservePlan === true
+            ? "The preserved plan is the revision source; approval carriers were cleared and a regenerated plan must be approved again."
+            : "The stale spec was removed; replanning starts from the task description and the revision feedback.",
+        );
+      } else {
+        await scopedStore.logEntry(
+          task.id,
+          `Spec revision did not reach planning lane '${replanColumn}' - card remains in '${updated.column}' (move refused)`,
+        );
+      }
+      res.json(updated);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;

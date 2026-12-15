@@ -465,6 +465,14 @@ export {
   type FileScopeOverlapBlockerReport,
   type FileScopeOverlapBlockerStore,
 } from "./execution/file-scope-overlap-report.js";
+/*
+FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+The dashboard's `/tasks/:id/spec/revise` route must decide "where does this card replan" with the
+SAME resolver the engine's replan seam uses, so a card the route serves in place is provably in a
+lane a planning claimant scans. Exported (not copied into the route or core) because a second
+resolver is the defect this card removes.
+*/
+export { resolveReplanTargetColumn } from "./execution/replan-target.js";
 export {
   claimDueWorkflowWorkItem,
   type ClaimWorkflowWorkOptions,

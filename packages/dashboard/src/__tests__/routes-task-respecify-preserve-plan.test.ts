@@ -131,7 +131,7 @@ describe("POST /tasks/:id/spec/revise preservePlan", () => {
     expect(store.logEntry).toHaveBeenCalledWith("FN-212", "AI spec revision requested", "Change the acceptance criteria");
   });
 
-  it("moves a non-intake task to intake and applies the same invalidation", async () => {
+  it("moves a non-intake task to the resolved replanning column user-sourced and applies the same invalidation", async () => {
     const { promptPath, row, store, app } = await setup({ column: "building" });
 
     const response = await performRequest(app, "POST", "/api/tasks/FN-212/spec/revise", JSON.stringify({
@@ -140,7 +140,15 @@ describe("POST /tasks/:id/spec/revise preservePlan", () => {
     }), { "Content-Type": "application/json" });
 
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-212", "planning");
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+    The move is user-sourced (the `/spec/rebuild` shape) so the engine-only lifecycle direction
+    guards stay out of an operator's own move, and recoveryRehome lets the card reach its declared
+    replanning lane from any source column. The pre-fix bare `moveTask(id, column)` call is gone.
+    */
+    expect(store.moveTask).toHaveBeenCalledWith("FN-212", "planning", expect.objectContaining({
+      moveSource: "user",
+    }));
     expect(row).toMatchObject({ column: "planning", status: "needs-replan", approvedPlanFingerprint: null, awaitingApprovalReason: null });
     await expect(readFile(promptPath, "utf8")).resolves.toContain("# Existing plan");
   });
@@ -158,7 +166,7 @@ describe("POST /tasks/:id/spec/revise preservePlan", () => {
     expect(row.awaitingApprovalReason).toBeNull();
   });
 
-  it("keeps the legacy destructive route behavior when preservePlan is absent", async () => {
+  it("removes the stale spec AND clears the approval carriers when preservePlan is absent", async () => {
     const { promptPath, row, store, app } = await setup();
 
     const response = await performRequest(app, "POST", "/api/tasks/FN-212/spec/revise", JSON.stringify({
@@ -167,9 +175,22 @@ describe("POST /tasks/:id/spec/revise preservePlan", () => {
 
     expect(response.status).toBe(200);
     await expect(readFile(promptPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+    This test previously pinned the defect: the non-preserve arm patched a bare
+    `{ status: "needs-replan" }` and left the approval carriers standing, so a looping card kept
+    reading as approved without a regenerated plan. Both arms now route through the same shared
+    supersession helper, so the destructive arm clears the carriers too.
+    */
     expect(row.status).toBe("needs-replan");
-    expect(row.approvedPlanFingerprint).toBe("approved-fingerprint");
-    expect(store.updateTask).toHaveBeenCalledWith("FN-212", { status: "needs-replan" });
+    expect(row.approvedPlanFingerprint).toBeNull();
+    expect(row.awaitingApprovalReason).toBeNull();
+    expect(row.workflowStepResults?.[0]).toMatchObject({ supersededReason: "respecify" });
+    expect(store.updateTask).toHaveBeenCalledWith("FN-212", expect.objectContaining({
+      status: "needs-replan",
+      approvedPlanFingerprint: null,
+      awaitingApprovalReason: null,
+    }));
   });
 
   it("rejects a non-boolean preservePlan value", async () => {

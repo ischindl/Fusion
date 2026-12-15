@@ -165,10 +165,26 @@ describe("plan approval on a split intake and hold workflow", () => {
     expect(response.status).toBe(200);
     expect(store.moveTask).not.toHaveBeenCalled();
     expect(existsSync(promptPath)).toBe(false);
-    expect(store.updateTask).toHaveBeenCalledWith("FN-228", { status: "needs-replan" });
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-20:25 (RUFU-1274):
+    The destructive arm now clears the approval carriers through the SAME shared respecify helper as
+    the preserve arm, so the patch is the full needs-replan patch. The pre-fix bare
+    `{ status: "needs-replan" }` left `approvedPlanFingerprint` / `awaitingApprovalReason` /
+    plan-review evidence standing, which is the silent-strand this card removes.
+    */
+    expect(store.updateTask).toHaveBeenCalledWith("FN-228", expect.objectContaining({
+      status: "needs-replan",
+      approvedPlanFingerprint: null,
+      awaitingApprovalReason: null,
+    }));
+    const destructivePatch = vi.mocked(store.updateTask).mock.calls.at(-1)?.[1];
+    expect(destructivePatch?.workflowStepResults?.[0]).toMatchObject({
+      workflowStepId: "plan-review",
+      supersededReason: "respecify",
+    });
   });
 
-  it("still moves respecify from an implementation column to intake", async () => {
+  it("moves respecify from an implementation column to the workflow's planning column", async () => {
     const { store } = createStore({ row: task({ column: "in-progress", status: "failed" }) });
 
     const response = await post(store, "/api/tasks/FN-228/spec/revise", {
@@ -177,31 +193,60 @@ describe("plan approval on a split intake and hold workflow", () => {
     });
 
     expect(response.status).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-228", "ideas");
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-20:25 (RUFU-1274):
+    The destination is the SHARED resolver's answer, not an intake-first guess. This workflow declares
+    `todo` as its hold/planning lane (the planning, plan-review and plan-replan nodes all live there)
+    and `ideas` as a manual-capture intake (`autoTriage: false`) that no claimant scans. The pre-fix
+    route moved the card to `ideas` - parking it where nothing would ever replan it. The resolver
+    checks `triage`, then `todo`, then roles, so `todo` wins here; the move carries the user-sourced
+    shape so it can cross from an implementation column into the declared planning lane.
+    */
+    expect(store.moveTask).toHaveBeenCalledWith("FN-228", "todo", {
+      moveSource: "user",
+      recoveryRehome: true,
+    });
   });
 
-  it("moves respecify to intake when a v1 workflow cannot declare planning placement", async () => {
-    const { store } = createStore({ row: task({ column: "todo", status: "failed" }), ir: V1_IR });
+  it("refuses respecify with the named code when a v1 workflow declares no planning column", async () => {
+    const { store, promptPath } = createStore({ row: task({ column: "todo", status: "failed" }), ir: V1_IR });
 
     const response = await post(store, "/api/tasks/FN-228/spec/revise", {
       feedback: "Rework the legacy plan",
       preservePlan: true,
     });
 
-    expect(response.status).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-228", "triage");
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-20:25 (RUFU-1274):
+    A column-less v1 IR declares no replanning column, so the shared resolver answers `undefined` and
+    the route REFUSES with the stable machine code instead of moving the card to a column its own
+    workflow does not declare (the pre-fix route hardcoded a `triage` destination here). Zero mutation:
+    no move, no needs-replan patch, PROMPT.md untouched; the feedback line and a named refusal line
+    are still recorded so the round ends in a counted result, never a silent return.
+    */
+    expect(response.status).toBe(409);
+    expect(JSON.stringify(response.body)).toContain("spec-revision-no-planning-column");
+    expect(store.moveTask).not.toHaveBeenCalled();
+    expect(store.updateTask).not.toHaveBeenCalled();
+    expect(existsSync(promptPath)).toBe(true);
+    expect(store.logEntry).toHaveBeenCalledWith("FN-228", "AI spec revision requested", "Rework the legacy plan");
+    expect(vi.mocked(store.logEntry).mock.calls.some((call) => String(call[1]).includes("spec-revision-no-planning-column"))).toBe(true);
   });
 
-  it("moves rejection to intake when a v1 workflow cannot declare planning placement", async () => {
+  it("keeps a v1 rejection in place when the workflow cannot declare a replanning column", async () => {
     const { store } = createStore({ ir: V1_IR });
 
     const response = await post(store, "/api/tasks/FN-228/reject-plan");
 
     expect(response.status).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-228", "triage", {
-      preserveStatus: true,
-      workflowMoveSource: "plan-approval",
-    });
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-20:55 (RUFU-1274):
+    The legacy rejection arm used to rehome to a hardcoded `triage` destination for column-less v1
+    IRs — a column the workflow does not declare. The shared resolver now answers `undefined` for a
+    column-less IR and the card STAYS in its accepted planning/hold column (the handler's
+    precondition already proved it stands in a lane triage scans), so no move is performed.
+    */
+    expect(store.moveTask).not.toHaveBeenCalled();
   });
 
   it.each(["approve-plan", "reject-plan"])("refuses %s outside the planning lane", async (route) => {

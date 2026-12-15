@@ -551,6 +551,14 @@ async function requestPreMergeOptionalStepFixInner(
     in an undeclared "triage" column, which the board rendered back in the intake lane.
     */
     const replanColumn = await resolveReplanTargetColumn(deps.store, taskId);
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-19:43 (RUFU-1274):
+    The pre-move lines below state INTENT, never a completed move. The seam used to write
+    `moved to '<replanColumn>'` BEFORE the move ran and ignore what the move achieved
+    (K2's measured shape: log claimed "moved to 'triage'", column was still 'todo').
+    Both branches now say `replanning in '<replanColumn>'`, and the post-move measurement
+    below writes exactly one NAMED line when the card did not actually reach that column.
+    */
     if (planReviewRoundUnbilled) {
       /*
       FNXC:PlanReviewTwoLedgers 2026-11-30-07:18 (RUFU-954):
@@ -569,7 +577,7 @@ async function requestPreMergeOptionalStepFixInner(
         taskId,
         liveTask.column === replanColumn
           ? `Plan Review replanned an unchanged plan artifact — task stays in '${replanColumn}' with no revision turn billed`
-          : `Plan Review replanned an unchanged plan artifact — moved to '${replanColumn}' with no revision turn billed`,
+          : `Plan Review replanned an unchanged plan artifact — replanning in '${replanColumn}' with no revision turn billed`,
         `Plan Review rejected the same plan artifact bytes (${matchingProjection?.planReviewArtifactFingerprint ?? "unknown"}) as the previous round, so this round consumed no revision turn on either ledger. The planner still receives this round, and only the replan ceiling can park the card.\nLatest Plan Review feedback:\n${feedback}`,
         deps.getRunContextFor(taskId),
       );
@@ -578,7 +586,7 @@ async function requestPreMergeOptionalStepFixInner(
         taskId,
         liveTask.column === replanColumn
           ? `Plan Review requested a plan revision — task stays in '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`
-          : `Plan Review requested a plan revision — moved to '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`,
+          : `Plan Review requested a plan revision — replanning in '${replanColumn}' (attempt ${nextCount}/${budgetLabel})`,
         optionalStepRevisionLogOutcome(feedback, revisionKey),
         deps.getRunContextFor(taskId),
       );
@@ -597,6 +605,28 @@ async function requestPreMergeOptionalStepFixInner(
       }
     } finally {
       deps.workflowLifecycleMovesInFlight.delete(taskId);
+    }
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-19:43 (RUFU-1274):
+    K2's measured sub-path. After the move the live row is read, and ONLY when its column is not
+    the resolved replanning column, exactly ONE named line states the measured column and the
+    refusal class. The line carries neither `attempt <digits>/` nor `Workflow revision key:` —
+    the counter grammar is untouched, so a refused move bills the round exactly once (the marker
+    line above, written before the move, still advances the ceiling and the absolute cap of 8
+    stays reachable) and the extra line cannot charge either ledger. A card that reached the
+    column needs no line here: its round ends in planner work, visible on the row itself.
+    */
+    const measured = await deps.store.getTask(taskId).catch(() => undefined);
+    const measuredColumn = measured?.column;
+    if (replanColumn === undefined || measuredColumn !== replanColumn) {
+      await deps.store.logEntry(
+        taskId,
+        replanColumn === undefined
+          ? `Plan Review spec revision did not reach a planning lane — card remains in '${measuredColumn ?? "unknown"}' (workflow declares no replanning column)`
+          : `Plan Review spec revision did not reach planning lane '${replanColumn}' — card remains in '${measuredColumn ?? "unknown"}' (replan move refused)`,
+        `The replan move toward '${replanColumn ?? "an unresolved lane"}' did not land; the round was billed by the marker line above and the card stays visible where it stands. A planning claimant or the plan-review ceiling must resolve it.`,
+        deps.getRunContextFor(taskId),
+      );
     }
     await deps.store.updateTask(taskId, {
       status: "needs-replan",

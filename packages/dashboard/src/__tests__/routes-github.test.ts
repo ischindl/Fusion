@@ -167,6 +167,15 @@ vi.mock("@fusion/engine", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@fusion/engine")>();
   return createEngineMock({
   resumeApprovedPlanReviewHandoff: vi.fn(actual.resumeApprovedPlanReviewHandoff),
+  /*
+  FNXC:SpecReviseClaimability 2026-12-15-20:20 (RUFU-1274):
+  The spec/revise route now resolves its replanning column through the SHARED engine resolver
+  (`resolveReplanTargetColumn`). The wholesale engine mock's Proxy fallback would otherwise hand the
+  route a bare `vi.fn()` returning undefined, turning every served revision into the named 409 refusal.
+  Wire the REAL resolver: the mock store has no workflow-selection reads, so the resolver falls through
+  to the default coding IR and answers `todo` - the same column these fixtures already expect.
+  */
+  resolveReplanTargetColumn: vi.fn(actual.resolveReplanTargetColumn),
   createFnAgent: vi.fn(async (options?: { onText?: (delta: string) => void }) => ({
     session: {
       state: {
@@ -2205,7 +2214,17 @@ describe("POST /tasks/:id/spec/revise", () => {
       */
       expect(store.moveTask).not.toHaveBeenCalled();
       expect(existsSync(join(taskDir, "PROMPT.md"))).toBe(false);
-      expect(store.updateTask).toHaveBeenCalledWith("FN-001", { status: "needs-replan" });
+      /*
+      FNXC:SpecReviseClaimability 2026-12-15-20:20 (RUFU-1274):
+      The in-place arm now clears the approval carriers through the shared respecify helper, so the
+      patch is the full needs-replan patch, not a bare status. objectContaining keeps the assertion
+      on the contract (status + cleared carriers) without pinning the superseded-results projection.
+      */
+      expect(store.updateTask).toHaveBeenCalledWith("FN-001", expect.objectContaining({
+        status: "needs-replan",
+        approvedPlanFingerprint: null,
+        awaitingApprovalReason: null,
+      }));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -2215,7 +2234,14 @@ describe("POST /tasks/:id/spec/revise", () => {
     const inProgressTask = { ...FAKE_TASK_DETAIL, column: "in-progress" as const };
     const movedTask = { ...FAKE_TASK_DETAIL, column: "todo" as const };
 
-    (store.getTask as ReturnType<typeof vi.fn>).mockResolvedValue(inProgressTask);
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-20:20 (RUFU-1274):
+    The route re-reads the task after the move to MEASURE the outcome, so the first getTask answer is
+    the pre-move row and the re-read answer is the moved row - the same sequence a real store gives.
+    */
+    (store.getTask as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(inProgressTask)
+      .mockResolvedValue(movedTask);
     (store.moveTask as ReturnType<typeof vi.fn>).mockResolvedValue(movedTask);
     (store.updateTask as ReturnType<typeof vi.fn>).mockResolvedValue(movedTask);
 
@@ -2228,7 +2254,12 @@ describe("POST /tasks/:id/spec/revise", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo");
+    // FNXC:SpecReviseClaimability: the move is user-sourced with recovery rehome so it can reach the
+    // DECLARED replanning lane from any source column (the /spec/rebuild shape).
+    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo", {
+      moveSource: "user",
+      recoveryRehome: true,
+    });
   });
 
   it("allows spec revision for task already in triage", async () => {
@@ -2262,7 +2293,12 @@ describe("POST /tasks/:id/spec/revise", () => {
       );
       expect(store.moveTask).not.toHaveBeenCalled();
       expect(existsSync(join(taskDir, "PROMPT.md"))).toBe(false);
-      expect(store.updateTask).toHaveBeenCalledWith("FN-001", { status: "needs-replan" });
+      // FNXC:SpecReviseClaimability 2026-12-15-20:20: full needs-replan patch with cleared carriers.
+      expect(store.updateTask).toHaveBeenCalledWith("FN-001", expect.objectContaining({
+        status: "needs-replan",
+        approvedPlanFingerprint: null,
+        awaitingApprovalReason: null,
+      }));
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
@@ -2271,7 +2307,10 @@ describe("POST /tasks/:id/spec/revise", () => {
   it("allows spec revision when task is in in-review (in-review can transition to triage)", async () => {
     const inReviewTask = { ...FAKE_TASK_DETAIL, column: "in-review" as const };
     const movedTask = { ...FAKE_TASK_DETAIL, column: "todo" as const };
-    (store.getTask as ReturnType<typeof vi.fn>).mockResolvedValue(inReviewTask);
+    // FNXC:SpecReviseClaimability 2026-12-15-20:20: pre-move read, then the post-move re-read.
+    (store.getTask as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(inReviewTask)
+      .mockResolvedValue(movedTask);
     (store.moveTask as ReturnType<typeof vi.fn>).mockResolvedValue(movedTask);
     (store.updateTask as ReturnType<typeof vi.fn>).mockResolvedValue(movedTask);
 
@@ -2284,14 +2323,24 @@ describe("POST /tasks/:id/spec/revise", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo");
-    expect(store.updateTask).toHaveBeenCalledWith("FN-001", { status: "needs-replan" });
+    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo", {
+      moveSource: "user",
+      recoveryRehome: true,
+    });
+    expect(store.updateTask).toHaveBeenCalledWith("FN-001", expect.objectContaining({
+      status: "needs-replan",
+      approvedPlanFingerprint: null,
+      awaitingApprovalReason: null,
+    }));
   });
 
   it("allows spec revision when task is in done (done can transition to triage)", async () => {
     const doneTask = { ...FAKE_TASK_DETAIL, column: "done" as const };
     const movedTask = { ...FAKE_TASK_DETAIL, column: "todo" as const };
-    (store.getTask as ReturnType<typeof vi.fn>).mockResolvedValue(doneTask);
+    // FNXC:SpecReviseClaimability 2026-12-15-20:20: pre-move read, then the post-move re-read.
+    (store.getTask as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(doneTask)
+      .mockResolvedValue(movedTask);
     (store.moveTask as ReturnType<typeof vi.fn>).mockResolvedValue(movedTask);
     (store.updateTask as ReturnType<typeof vi.fn>).mockResolvedValue(movedTask);
 
@@ -2304,7 +2353,10 @@ describe("POST /tasks/:id/spec/revise", () => {
     );
 
     expect(res.status).toBe(200);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo");
+    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo", {
+      moveSource: "user",
+      recoveryRehome: true,
+    });
   });
 
   it("returns 400 when feedback is missing", async () => {
@@ -2438,9 +2490,19 @@ describe("POST /tasks/:id/spec/revise", () => {
       { "Content-Type": "application/json" }
     );
 
-    expect(store.logEntry).toHaveBeenCalledTimes(2);
+    /*
+    FNXC:SpecReviseClaimability 2026-12-15-20:20 (RUFU-1274):
+    Each served request now writes TWO lines: the revision feedback line plus the named handoff line
+    that measures the outcome. Two requests therefore produce four entries, and the feedback lines
+    stay at odd positions. The handoff line is asserted once so the count is not a bare total.
+    */
+    expect(store.logEntry).toHaveBeenCalledTimes(4);
     expect(store.logEntry).toHaveBeenNthCalledWith(1, "FN-001", "AI spec revision requested", "First feedback");
-    expect(store.logEntry).toHaveBeenNthCalledWith(2, "FN-001", "AI spec revision requested", "Second feedback");
+    expect(store.logEntry).toHaveBeenNthCalledWith(2, "FN-001", "Spec revision queued for replanning in 'todo'",
+      "The stale spec was removed; replanning starts from the task description and the revision feedback.");
+    expect(store.logEntry).toHaveBeenNthCalledWith(3, "FN-001", "AI spec revision requested", "Second feedback");
+    expect(store.logEntry).toHaveBeenNthCalledWith(4, "FN-001", "Spec revision queued for replanning in 'todo'",
+      "The stale spec was removed; replanning starts from the task description and the revision feedback.");
   });
 });
 

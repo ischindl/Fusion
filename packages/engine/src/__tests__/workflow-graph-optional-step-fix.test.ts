@@ -2,6 +2,7 @@ import "./executor-test-helpers.js";
 import {
   ABSOLUTE_MAX_AUTOMATIC_REVIEW_REVISIONS,
   DEFAULT_MAX_POST_REVIEW_FIXES,
+  TransitionRejectionError,
 } from "@fusion/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -419,7 +420,7 @@ describe("TaskExecutor pre-merge optional-step fix seam", () => {
       replan with the right attempt/budget — while the destination column stays pinned by the
       `moveTask` assertion in this same test.
       */
-      expect.stringMatching(/^Plan Review requested a plan revision — moved to '\S+' \(attempt 1\/unbounded \(absolute cap 8\)\)$/),
+      expect.stringMatching(/^Plan Review requested a plan revision — replanning in '\S+' \(attempt 1\/unbounded \(absolute cap 8\)\)$/),
       expect.stringContaining("PROMPT.md is missing the new workflow-order requirement"),
       undefined,
     );
@@ -439,6 +440,72 @@ describe("TaskExecutor pre-merge optional-step fix seam", () => {
       graphResumeRetryCount: 0,
     }, undefined);
     expect((executor as any).pausedAborted.has("FN-7066")).toBe(false);
+  });
+
+  /*
+  FNXC:SpecReviseClaimability 2026-12-15-18:45 (RUFU-1274):
+  K2's measured sub-path: the seam used to write `moved to '<column>'` BEFORE the move ran and ignore
+  what the move achieved (measured on the stash board: log claimed "moved to 'triage'", column was
+  still 'todo'). The round must still bill (so the absolute cap of 8 stays reachable), no produced
+  line may claim a move it did not perform, and a refused move yields exactly one NAMED measured line
+  that carries neither counter marker.
+  */
+  it("measures a refused replan move and names it instead of claiming a completed move", async () => {
+    const store = createMockStore();
+    const liveTask = task({ postReviewFixCount: 0, column: "in-progress", status: null });
+    store.getTask.mockResolvedValue(liveTask);
+    store.getSettings.mockResolvedValue({ maxPostReviewFixes: 3 });
+    store.moveTask.mockRejectedValue(new TransitionRejectionError(
+      {
+        code: "capacity-exhausted",
+        messageKey: "transition.rejected.capacityExhausted",
+        retryable: true,
+        detail: "Column 'todo' is at capacity (5/5)",
+        capacity: { column: "todo", occupants: 5, limit: 5 },
+      },
+      "Cannot move FN-7066 to 'todo': Column 'todo' is at capacity (5/5)",
+    ));
+    const executor = new TaskExecutor(store, "/tmp/test");
+
+    await expect((executor as any).requestPreMergeOptionalStepFix(liveTask.id, liveTask, {
+      stepName: "Plan Review",
+      feedback: "tighten the acceptance criteria",
+      phase: "pre-merge" as const,
+      status: "failed" as const,
+      verdict: "REVISE" as const,
+      nodeId: "plan-review",
+    })).resolves.toBe(true);
+
+    // The round still bills: exactly one attempt marker, so the ceiling keeps advancing.
+    const markerCalls = store.logEntry.mock.calls.filter(
+      ([, action]) => typeof action === "string" && /attempt \d+\//.test(action),
+    );
+    expect(markerCalls).toHaveLength(1);
+    // No produced line may claim a completed move it did not perform.
+    for (const [, action] of store.logEntry.mock.calls) {
+      expect(String(action)).not.toContain("moved to");
+    }
+    // Exactly one named measured line states the resolved lane and the measured column.
+    const namedLines = store.logEntry.mock.calls.filter(
+      ([, action]) => typeof action === "string" && action.includes("did not reach planning lane"),
+    );
+    expect(namedLines).toHaveLength(1);
+    expect(String(namedLines[0][1])).toContain("'todo'");
+    expect(String(namedLines[0][1])).toContain("'in-progress'");
+    // The named line carries neither counter marker, so it cannot double-charge either ledger.
+    expect(String(namedLines[0][2] ?? "")).not.toMatch(/attempt \d+\//);
+    expect(String(namedLines[0][2] ?? "")).not.toContain("Workflow revision key:");
+    expect(String(namedLines[0][1])).not.toMatch(/attempt \d+\//);
+    // Counter authority: the real counter over the produced lines sees exactly ONE round.
+    expect(revisionLedgerCount([], store.logEntry.mock.calls)).toBe(1);
+    // The round still terminates in the needs-replan state for the claimants that can see it.
+    expect(store.updateTask).toHaveBeenCalledWith("FN-7066", {
+      status: "needs-replan",
+      error: null,
+      recoveryRetryCount: null,
+      nextRecoveryAt: null,
+      graphResumeRetryCount: 0,
+    }, undefined);
   });
 
   it("replans a standalone Plan Review REVISE with the default project-Off settings", async () => {
@@ -684,7 +751,7 @@ describe("TaskExecutor pre-merge optional-step fix seam", () => {
     expect(store.logEntry).toHaveBeenCalledWith(
       "FN-7066",
       // Same interpolated-column reason as above; the attempt counter is what matters here.
-      expect.stringMatching(/^Plan Review requested a plan revision — moved to '\S+' \(attempt 8\/unbounded \(absolute cap 8\)\)$/),
+      expect.stringMatching(/^Plan Review requested a plan revision — replanning in '\S+' \(attempt 8\/unbounded \(absolute cap 8\)\)$/),
       expect.anything(),
       undefined,
     );
