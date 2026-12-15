@@ -171,6 +171,43 @@ describe("repo .gitignore snapshot-baseline negation (AC2)", () => {
   });
 });
 
+/*
+ * FNXC:RepoScratchHygiene 2026-12-14-03:15 (RUFU-1159):
+ * Hazard-seam witness for the root scratch rules this card added. The pre-RUFU-1179 shape was silent
+ * content loss: a tracked file later matched by an ignore rule had its staged modification unstaged by
+ * `filterStagedGitignoredPaths` (check-ignore --no-index cannot see the tracked/untracked difference).
+ * The landed guard protects tracked paths, so this case asserts the protection at THIS card's rule
+ * shape (root-anchored /.up.patch and /artifacts/): a tracked file's staged modification is kept, while
+ * a NEWLY force-added ignored scratch path is still dropped. It exists so the repository-level
+ * "no rule matches a tracked path beyond the recorded baseline" assertion in
+ * packages/cli/src/__tests__/root-scratch-hygiene.test.ts has a behavioral counterpart at the real seam.
+ */
+describe("filterStagedGitignoredPaths root scratch hazard seam (RUFU-1159)", () => {
+  it("keeps a tracked file matched by a root-anchored rule and drops newly force-added scratch", async () => {
+    const dir = mkRepo("/.up.patch\n/artifacts/\n");
+    // First commit of an ignore-matching path requires -f (untracked-and-ignored at first add).
+    writeFileSync(join(dir, ".up.patch"), "stale patch\n");
+    git(dir, "git add -f -- .up.patch");
+    git(dir, 'git commit -m "chore: tracked sync patch"');
+    const warnSpy = vi.spyOn(mergerLog, "warn").mockImplementation(() => undefined);
+
+    // The hazard shape: the tracked file is later matched by an ignore rule and its change is staged.
+    writeFileSync(join(dir, ".up.patch"), "updated patch\n");
+    git(dir, "git add .up.patch");
+    // A NEW ignored scratch path force-added in the same index must still be dropped.
+    mkdirSync(join(dir, "artifacts", "FN-1"), { recursive: true });
+    writeFileSync(join(dir, "artifacts", "FN-1", "shot.png"), "png\n");
+    git(dir, "git add -f -- artifacts/FN-1/shot.png");
+
+    const result = await filterStagedGitignoredPaths(dir, "RUFU-1159");
+    expect(result.unstaged).toEqual(["artifacts/FN-1/shot.png"]);
+    expect(result.remainingStaged).toBe(1);
+    expect(git(dir, "git diff --cached --name-only").trim()).toBe(".up.patch");
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('keeping tracked path ".up.patch"'));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('refusing to stage gitignored path "artifacts/FN-1/shot.png"'));
+  });
+});
+
 describe("filterStagedGitignoredPaths", () => {
   it("unstages forced .fusion task artifacts", async () => {
     const dir = mkRepo();

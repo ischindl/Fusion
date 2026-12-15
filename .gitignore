@@ -189,3 +189,41 @@ fusion-pg-*.dump
 # same incident class. Guard the pattern, not just the two named paths.
 *.orig
 *.rej
+
+# FNXC:RepoScratchHygiene 2026-12-14-03:06 (RUFU-1159):
+# Root scratch capture class. Every rule below is root-anchored or pattern-narrow, and every one prevents
+# the same measured harm: a bare `git add -A` in a lane or merge path (merger.ts finalise/amend sites,
+# merger-integration-worktree.ts, pr-conflict-resolver.ts, worktree-change-preservation.ts
+# --intent-to-add) stages anything untracked-and-unignored at the repo root. A stray root directory becomes
+# a 160000 gitlink in HEAD (FN-2152), a stray evidence file becomes committed junk that a later code review
+# blames on the live card (measured on RUFU-715: .up.patch, tracked since the fork re-base, cited as that
+# card's own scratch), and the tracked-ignored set grows. The defensive layer (filterStagedGitignoredPaths
+# gitlink/gitignore filters in merger.ts) stays untouched; these rules are the preventive layer. Do NOT
+# broaden any of them into a wildcard that reaches a tracked path: check-ignore --no-index in the merger's
+# staging guard cannot see the tracked/untracked difference, so a rule matching a tracked file silently
+# unstages its legitimate changes from every squash (measured: the .snap class, RUFU-1179).
+
+# Dead manual upstream-sync patch left at the root by a fork re-base session (blob carried through 7+ merge
+# commits, payload stale, no reader). Covers the merger/PR-resolver `git add -A` capture path and any fresh
+# sync session that recreates it. Untracked from the index in the sibling commit of this card.
+/.up.patch
+
+# Staging file list written by the completed 2026-09-22 upstream-sync session; no reader in packages,
+# scripts, or docs. Ignored against recurrence only; the tracked copy was removed in its own commit.
+/.i18n-stage-files.txt
+
+# Browser-smoke evidence captures (`*-browser.test.ts` specs write ../../artifacts/<TASK-ID>/ at runtime and
+# assert only their own freshly-written files). 107 evidence files were committed by merge/squash landings -
+# the exact FN-2152 capture mechanism. Root-anchored on purpose: deeper `artifacts` segments
+# (packages/engine/src/review-artifacts/, plugins/.../src/artifacts/) are product code and stay trackable.
+/artifacts/
+
+# Regenerable pytest output directory that lands at the root on any root-level pytest run and matches no
+# existing rule; never tracked, no reader.
+/.pytest_cache/
+
+# V8 heap snapshots (Heap.<timestamp>.<pid>.heapsnapshot) land in the profiled process's working directory;
+# provenance measured in docs/solutions/performance/dashboard-heap-growth-runbook.md. One was also hand-added
+# to a deploy worktree's local exclude file instead of fixing the class here. Not root-anchored because the
+# writing process's cwd can be a package directory; pattern is filename-unique, no tracked path matches it.
+Heap.*.heapsnapshot

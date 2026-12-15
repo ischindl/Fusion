@@ -477,6 +477,8 @@ and are never a rewrite target.
 
 Never force-add ignored artifacts (for example `git add -f .fusion/...`). Use task documents for findings/notes.
 
+Run scratch goes in the already-ignored `.tmp-*` root class or a task document, never a newly invented root name: bare `git add -A` staging sites (merger finalise/amend, integration worktree, PR conflict resolver, `--intent-to-add` preservation) capture anything untracked-and-unignored at the root, and committed root junk (see `.up.patch` and the tracked-and-ignored baseline, RUFU-1159) makes reviewers attribute trunk leftovers to the live card. The root-scratch ignore rules are narrow by construction — never broaden one into a wildcard that matches a still-tracked path (RUFU-1179 hazard). See `docs/solutions/developer-experience/root-scratch-trunk-junk.md`.
+
 ### File-Scope invariant on squash merges
 
 Every squash commit must overlap task `## File Scope` (unless scope is empty). Violations must fail with `FileScopeViolationError` and reset pre-squash state.
