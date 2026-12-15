@@ -4285,8 +4285,9 @@ And nothing automatic deletes a root `.git`: that is discarding a repository, wh
 decision. See `docs/solutions/architecture/workspace-root-is-not-a-git-repository-and-the-unreachable-gitlink-guard.md`
 for the invariant as delivered, and
 `docs/solutions/reliability/legacy-merge-lane-gitlink-guard-unreachable.md` for the measured merge-lane
-asymmetry this card records without changing: the product's only `160000` filter sits in the
-soft-deprecated legacy `aiMergeTask` body, while the live lane carries no gitlink handling at all.
+asymmetry and its landed resolution (RUFU-1365, operator decision A): the legacy `160000` filter still
+sits only in the soft-deprecated `aiMergeTask` body, but the live lane now discriminates gitlinks at its
+pre-land seam — declared submodule bumps land, undeclared `160000` entries are refused.
 
 ## A lane is judged by the repository it lives in (RUFU-847)
 

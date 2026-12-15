@@ -3,6 +3,8 @@ import { promisify } from "node:util";
 import type { Task, TaskStore } from "@fusion/core";
 import { resolveRepoDeclaredScope } from "../worktree/workspace-paths.js";
 import { createCommitRangeFilesReader, enforceSquashFileScopeInvariant, FileScopeViolationError } from "./merger-file-scope.js";
+import { classifyGitlinkEntries, UndeclaredGitlinkError } from "./merge-gitlink-discrimination.js";
+import { mergerLog } from "../logger.js";
 import type { RunAuditor } from "../util/run-audit.js";
 
 const execFileAsync = promisify(execFile);
@@ -29,6 +31,55 @@ the post-squash audit policy remains the shrinkage backstop.
 export async function enforceAiMergeSquashGates(params: { store: TaskStore; task: Task; taskId: string; mergeRoot: string; branch: string; tipSha: string; squashSha: string; audit: RunAuditor; log: (message: string) => Promise<void>; repoRel?: string; repoKeys?: readonly string[] }): Promise<void> {
   const resolver = params.repoRel ? resolveRepoDeclaredScopeTransform({ repoRel: params.repoRel, repoKeys: params.repoKeys ?? [] }) : undefined;
   const transform = resolver ? (scope: string[]) => resolver.transform(scope) : undefined;
+  /*
+  FNXC:MergeLaneGitlink 2026-12-15-10:48 (RUFU-1365, operator decision A):
+  The gitlink rule is unconditional - it is not a file-scope policy mode, so it runs
+  regardless of the merge trait's fileScope setting. Declared (`.gitmodules`-named) entries
+  pass through untouched with their member reachability logged; undeclared 160000 entries
+  are a verdict on the candidate itself and raise the typed refusal. A gitlink carried by
+  the branch is not repaired by rebuilding on a newer base, so - exactly like
+  FileScopeViolationError - the throw leaves the tip-advance rebuild arm untouched and the
+  clean room is reset here so a retry cannot re-select the rejected candidate.
+  */
+  try {
+    const gitlinks = await classifyGitlinkEntries({ mergeRoot: params.mergeRoot, tipSha: params.tipSha, squashSha: params.squashSha, taskId: params.taskId });
+    if (gitlinks.length > 0) {
+      const undeclared = gitlinks.filter((entry) => !entry.declared);
+      for (const entry of gitlinks.filter((item) => item.declared)) {
+        // Declared entries are never refused on reachability: an uninitialized submodule in
+        // a clean-room worktree reads `unknown`, and absence of evidence is not evidence of
+        // absence. Report the measurement; land the entry.
+        mergerLog.warn(`${params.taskId}: declared submodule gitlink "${entry.path}" recorded ${entry.sha.slice(0, 12)}; member reachability measured as "${entry.reachability}" (logged, not a refusal input)`);
+      }
+      if (undeclared.length > 0) {
+        throw new UndeclaredGitlinkError(params.taskId, undeclared.map((entry) => entry.path));
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof UndeclaredGitlinkError)) throw error;
+    /*
+    Same recovery contract as the FileScopeViolationError arm below: reset the clean room to
+    the integration tip, clean it, and drop the durable reconciliation record - the refusal
+    is a verdict on the candidate, and FN-090 made that record a second selector, so leaving
+    it would make each retry re-enter the gate on the same rejected squash. No board surface
+    reads run-audit, so the refusal is surfaced on the card through the existing logEntry seam.
+    Best effort: the violation is the caller's answer and must not be masked by a store failure.
+    */
+    await execFileAsync("git", ["reset", "--hard", params.tipSha], { cwd: params.mergeRoot });
+    await execFileAsync("git", ["clean", "-fd"], { cwd: params.mergeRoot });
+    try {
+      await params.store.updateTask(params.taskId, { aiMergeReviewReconciliation: null });
+    } catch {
+      // The clean-room reset already removed the HEAD-based selector; report the violation.
+    }
+    try {
+      await params.store.logEntry(params.taskId, error.message, "AiMerge");
+    } catch {
+      // Log delivery is best effort; the typed refusal is the caller's answer.
+    }
+    mergerLog.warn(`${params.taskId}: ${error.message}`);
+    throw error;
+  }
   try {
     await enforceSquashFileScopeInvariant({
       store: params.store,

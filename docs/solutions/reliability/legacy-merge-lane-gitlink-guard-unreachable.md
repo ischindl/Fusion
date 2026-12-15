@@ -9,6 +9,7 @@ applies_when:
   - "Reading or rewording `refusing to stage gitlink` in `packages/engine/src/merger.ts`"
   - "Deciding whether workspace landing can encounter a root-level gitlink entry"
   - "Reasoning about whether a nested repository or submodule is protected at land time"
+  - "Changing the pre-land gitlink discrimination in `packages/engine/src/merge/merge-gitlink-discrimination.ts`"
 resolution_type: forensic_record
 severity: low
 tags:
@@ -143,3 +144,53 @@ main...fusion/sane-N` on those three branches lists **zero** `160000` entries, s
 an ordinary file-only merge, and their blockers were RUFU-379 (empty member directories in the task
 worktree) and RUFU-519 (member evidence unreadable in the wrong object store). Do not reintroduce the
 blocked-root-land framing, and do not cite this guard as protecting a production land.
+
+## RUFU-1365 decision record (landed 2026-12-15, operator decision A)
+
+The follow-up card named above is RUFU-1365. The operator chose **option A** on 2026-12-15 (recorded
+in the card's `operator-decision` document): the live lane inherits the protection **with `.gitmodules`
+discrimination**, because one project (`test_banks`) works with submodules and must have its submodule
+bumps land correctly. Option B (publicly retire the rule) was explicitly rejected by the operator.
+
+What landed:
+
+- **The seam.** `enforceAiMergeSquashGates` (`packages/engine/src/merge/merger-ai-squash-gates.ts`) is
+  the single pre-land point both live land paths pass (fresh land and approved-candidate recovery), so
+  one rule covers both. A new module, `packages/engine/src/merge/merge-gitlink-discrimination.ts`,
+  lists the `160000` destination entries of the approved candidate range (`git diff --raw <tip>..<squash>`;
+  measured: the range form carries two mode fields and two SHAs per line, so the legacy index-form regex
+  does not port unchanged) and classifies each against the **squash tree's** `.gitmodules`.
+- **Declared entries pass through untouched.** Their member reachability is measured as a logged
+  tri-state - `reachable` (the member gitdir resolves the recorded commit), `proven-absent` (gitdir
+  exists, object does not), `unknown` (no member gitdir - the expected state in a clean-room worktree,
+  because `git worktree add` does not initialize submodules). `unknown` is never collapsed into a
+  refusal or into `proven-absent`: absence of evidence is not evidence of absence. Reachability is a
+  measurement, never a refusal input.
+- **Undeclared entries refuse.** No `.gitmodules`, or `.gitmodules` not naming the path (two distinct
+  states, both undeclared), raises `UndeclaredGitlinkError`: the integration ref never moves, the clean
+  room is reset to the tip, and the durable reconciliation record is dropped with the candidate, so a
+  retry cannot re-select it. The refusal names the check that ran (the `.gitmodules` declaration lookup)
+  and claims nothing about submodules it did not read. No new run-audit event was added; the refusal is
+  surfaced on the card through the existing `store.logEntry` seam because no board surface reads
+  run-audit.
+- **The legacy sentence no longer asserts an unread fact.** The unreachable guard in
+  `commitOrAmendMergeWithFixes` keeps unstaging every `160000` entry (its intent is unchanged) but its
+  warning now states that the legacy lane reads no `.gitmodules` and treats the entry as a likely
+  nested worktree, instead of claiming "project uses no submodules".
+
+Single-repository projects (no `160000` entry at all) are byte-identical: the classifier's range read
+returns an empty list and no gate consults anything else. Proven by
+`packages/engine/src/__tests__/merger-ai-gitlink-live-lane.test.ts`, which drives `runAiMerge` itself -
+never `aiMergeTask`, which no production merge dispatches - over real fixtures: undeclared-refusal,
+declared-submodule-landing, the file-scope answer for a gitlink-only bump outside a strict declared
+scope, the recovery-seam refusal, and the single-repo baseline.
+
+**Worktree-slot answer:** not measurable now, and not affected. The original `maxWorktrees=7` report
+concerned acquisition-side holders (RUFU-379's half); this change touches no worktree acquisition, so
+it frees zero slots by construction. The retracted "gitlink guard blocked root land" claim stays
+retracted.
+
+**Boundaries:** RUFU-379 (acquisition gitlink/HEAD mismatch) and RUFU-519 (member evidence identity)
+own the acquisition half; RUFU-528 owns the config-time root-shape refusal (`root-is-git-repository`),
+whose tested contract explicitly never reads `.gitmodules` - the merge-lane reader here is a different
+decision at a different seam and does not weaken that probe.

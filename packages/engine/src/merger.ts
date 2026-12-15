@@ -3708,8 +3708,11 @@ export async function commitOrAmendMergeWithFixes(
     // Allowlist = (already staged by squash) ∪ (unstaged ∩ fixModifiedFiles)
     // We also handle untracked files created by the fix agent.
     //
-    // FN-2152 still applies: the submodule-gitlink filter below removes any
-    // gitlinks that slip through (nested worktrees, etc.).
+    // FN-2152 still applies in shape, not in claim (RUFU-1365 reword):
+    // the unstage loop below removes gitlink entries that slip through (nested worktrees,
+    // etc.). This legacy body reads no .gitmodules, so it asserts no submodule fact; the
+    // submodule-aware discrimination lives in the live lane's pre-land seam
+    // (merge/merge-gitlink-discrimination.ts, RUFU-1365 operator decision A).
 
     // 1. Read currently-staged files (squash produced these) for diagnostic logging.
     const { stdout: squashStagedOut } = await execAsync("git diff --cached --name-only", {
@@ -3783,7 +3786,7 @@ export async function commitOrAmendMergeWithFixes(
       const match = line.match(/^:\d{6} 160000 [^\t]+\t(.+)$/);
       if (!match) continue;
       const path = match[1];
-      mergerLog.warn(`${taskId}: refusing to stage gitlink "${path}" (project uses no submodules — likely a nested worktree). Unstaging.`);
+      mergerLog.warn(`${taskId}: refusing to stage gitlink "${path}" (legacy lane supports no submodule declarations - it reads no .gitmodules - so a 160000 entry here is treated as a likely nested worktree). Unstaging.`);
       try {
         await execAsync(`git reset HEAD -- "${path}"`, { cwd: rootDir });
       } catch (err: unknown) {
