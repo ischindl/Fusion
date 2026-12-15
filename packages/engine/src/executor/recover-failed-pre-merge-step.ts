@@ -28,6 +28,7 @@ import {
   type ReviewRemediationNarratedDecline,
 } from "./review-remediation-refusal-text.js";
 import { isDefiniteEmptyCodeReviewRevise } from "./review-empty-content-close.js";
+import { isUnavailablePlanLockResult } from "../merge/pre-merge-gate-reseed.js";
 import {
   hasReviewRemediationAttemptForEpisode,
   reviewRemediationEpisodeIdentity,
@@ -168,6 +169,20 @@ export async function recoverFailedPreMergeWorkflowStepDetailed(
     }
     if (!target) {
       executorLog.warn(`${task.id}: no failed pre-merge workflow step to recover from`);
+      return { kind: "skipped" };
+    }
+    /*
+    FNXC:ReviewRecovery 2026-12-15-18:47:
+    RUFU-1487 re-lands the FN-9442 hunk that merge 4d7efff3bb declined: a deterministic spec-lock
+    failure (output/notes starting with PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, via the SAME
+    isUnavailablePlanLockResult predicate merge/pre-merge-gate-reseed.ts consults) is not a lost
+    dispatch and must never be sent back to implementation. The requester seam
+    (request-pre-merge-optional-step-fix.ts) already parks the card with the operator-corrective
+    error sentence, so this guard declines engine-log-only: the narrated decline enum carries no
+    plan-lock class, and a per-pass card line would duplicate the park's own explanation.
+    */
+    if (target.verdict === undefined && isUnavailablePlanLockResult(target)) {
+      executorLog.warn(`${liveTask.id}: failed pre-merge step recovery NOT scheduled for deterministic plan-lock failure — card parked by the remediation seam with an operator corrective. Card left in place.`);
       return { kind: "skipped" };
     }
 

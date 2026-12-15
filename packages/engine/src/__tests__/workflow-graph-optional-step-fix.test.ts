@@ -1171,6 +1171,14 @@ describe("TaskExecutor pre-merge optional-step fix seam", () => {
       findings,
       true,
       "reopen-trailing",
+      /*
+      FNXC:ReviewRecovery 2026-12-15-18:47:
+      RUFU-1487 re-point: the fenced reopen-options argument (expectedReviewEpisodeIdentity /
+      revisionKey) was added to this call by FN-315 (571ab66ac5) after this test was written
+      (963dba6f80), so the 11-argument expectation went stale. The behavioral claim is unchanged:
+      the PERSISTED structured findings must reach the implementer at the findings position.
+      */
+      expect.objectContaining({ revisionKey: "code-review", maxRevisions: 3 }),
     );
   });
 

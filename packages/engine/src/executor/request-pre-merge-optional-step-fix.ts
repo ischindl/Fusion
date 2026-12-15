@@ -45,6 +45,7 @@ import {
   resolveWorkflowIrForTask,
 } from "@fusion/core";
 import { mergeEffectiveSettings } from "../project/effective-settings.js";
+import { hasExhaustedNoVerdictRecovery, isUnavailablePlanLockResult } from "../merge/pre-merge-gate-reseed.js";
 import { moveTaskToReplanColumn, resolveReplanTargetColumn } from "../execution/replan-target.js";
 import { isNonPlanDefectPlanReviewFailure } from "../errors/transient-error-detector.js";
 import { parseRequiredArtifactMissingValue } from "../execution/required-workflow-artifacts.js";
@@ -258,14 +259,18 @@ export async function requestPreMergeOptionalStepFix(
   }) as typeof baseStore;
   const scopedDeps = { ...deps, store: watchedStore };
   let scheduled = false;
+  let superseded = false;
   try {
     scheduled = await requestPreMergeOptionalStepFixInner(scopedDeps, taskId, fallbackTask, info, options);
     return scheduled;
   } catch (err: unknown) {
-    if (err instanceof ClaimSupersededError) return false;
+    if (err instanceof ClaimSupersededError) {
+      superseded = true;
+      return false;
+    }
     throw err;
   } finally {
-    if (!scheduled && !narrated) {
+    if (!scheduled && !narrated && !superseded) {
       const gate = info.nodeId ?? info.stepName;
       const silentDecline = `Pre-merge remediation declined without explanation — no fix steps were produced for '${gate}'`;
       executorLog.warn(`${taskId}: ${silentDecline} (status=${info.status}, verdict=${info.verdict ?? "none"}, findings=${info.findings?.length ?? 0}, claimed=${Boolean(options.claim)})`);
@@ -347,6 +352,42 @@ async function requestPreMergeOptionalStepFixInner(
       nodeId: info.nodeId,
     });
     return true;
+  }
+  /*
+  FNXC:ReviewRecovery 2026-12-15-18:47:
+  RUFU-1487 re-lands the FN-9442 source hunk (upstream commit 7f111ff3fe) that merge 4d7efff3bb
+  declined: it kept the FN-9442 test hunks in workflow-graph-optional-step-fix.test.ts but dropped
+  the production hunks here and in recover-failed-pre-merge-step.ts. This branch restores the
+  deterministic spec-lock park contract — a Plan Review failure whose feedback carries
+  PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC (via the shared isUnavailablePlanLockResult predicate in
+  merge/pre-merge-gate-reseed.ts, the sibling restoration site) never replans or sends back; it
+  parks the card atomically with an operator-corrective error, and a race-lost park resolves
+  false with no narration. The wrapper's silent-decline observer learns the `superseded` marker so
+  a legitimately refused spec-lock park is not mislabeled an unexplained decline.
+  */
+  const failedResult = liveTask.workflowStepResults?.find((entry) => entry.workflowStepId === info.nodeId);
+  if (isUnavailablePlanLockResult({ output: info.feedback })
+    && (!failedResult || failedResult.status !== "failed" || failedResult.verdict !== undefined)) {
+    throw new ClaimSupersededError();
+  }
+  if (info.verdict === undefined && failedResult?.status === "failed" && failedResult.verdict === undefined
+    && (isUnavailablePlanLockResult(failedResult) || hasExhaustedNoVerdictRecovery(failedResult))) {
+    /* FNXC:ReviewRecovery 2026-10-04-02:24: Parser rejection and exhausted transport retries are not REVISE authority. Keep recovery in its current lane with a visible remedy. */
+    const error = `Review recovery stopped at '${info.nodeId ?? info.stepName}': ${failedResult.notes || failedResult.output || "no verdict after bounded recovery"} Correct the review input or provider failure before retrying.`;
+    if (liveTask.error !== error) {
+      const parked = await deps.store.updateTaskAtomic(taskId, (current) => {
+        const result = current.workflowStepResults?.find((entry) => entry.workflowStepId === failedResult.workflowStepId);
+        if (current.updatedAt !== liveTask.updatedAt || current.column !== liveTask.column
+          || current.paused || current.userPaused || current.deletedAt || current.mergeDetails?.mergeConfirmed
+          || !result || result.status !== "failed" || result.verdict !== undefined
+          || result.startedAt !== failedResult.startedAt || result.completedAt !== failedResult.completedAt
+          || result.output !== failedResult.output || result.notes !== failedResult.notes) return null;
+        return { status: "failed", error };
+      }, deps.getRunContextFor(taskId));
+      if (!parked) throw new ClaimSupersededError();
+      await deps.store.logEntry(taskId, error, undefined, deps.getRunContextFor(taskId));
+    }
+    return false;
   }
   const isPlanReview = info.nodeId === "plan-review" || info.stepName === "Plan Review";
   if (isPlanReview) {
