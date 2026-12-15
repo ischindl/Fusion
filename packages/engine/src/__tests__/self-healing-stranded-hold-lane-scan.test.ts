@@ -248,4 +248,55 @@ describe("stranded-hold sweep lane-scoped scan", () => {
     expect(field(lines[1], "resumedFrom")).toBe("3");
     expect(harness.handedOut[0]?.[0]).toBe("HOLD-3");
   });
+
+  /*
+  FNXC:StrandedHoldScanCost 2026-12-15-14:47 (RUFU-1359):
+  The motivating production line was `pages=0 readWithheld=true scanMs=96916` - a pass that spent its whole
+  bound BEFORE the first page read, with nothing in the line separating "the pre-loop wait ate it" from
+  "a page read ate it". `preLoopMs` names the wait on every pass; `carriedPageMs` names the page whose
+  measured cost carried the pass over the bound, and stays explicitly EMPTY when no page was carried.
+  */
+  it("names the pre-loop wait when the bound expires before the first page", async () => {
+    const harness: Harness = { calls: [], handedOut: [] };
+    let n = 0;
+    const manager = new SelfHealingManager(storeFor(board(), harness), {
+      rootDir: "/repo",
+      strandedHoldScanWallBoundMs: 1_000,
+      // First read is the scan start (0); every later read sees the bound already spent.
+      strandedHoldScanClock: () => (++n === 1 ? 0 : 100_000),
+    } as never);
+
+    await manager.reconcileStrandedHoldContinuations();
+
+    const line = summaries().at(-1)!;
+    expect(field(line, "preLoopMs")).toBe("100000");
+    // No page was ever read: the carried-page field is explicitly empty, not absent.
+    expect(line).toContain("carriedPageMs=");
+    expect(field(line, "carriedPageMs")).toBe("");
+    expect(field(line, "pages")).toBe("0");
+    expect(field(line, "readWithheld")).toBe("true");
+    expect(harness.calls.length).toBe(0);
+  });
+
+  it("names the page whose measured cost carried the pass over the bound", async () => {
+    const harness: Harness = { calls: [], handedOut: [] };
+    let pageMs = 0;
+    const manager = new SelfHealingManager(storeFor(board(), harness), {
+      rootDir: "/repo",
+      strandedHoldScanWallBoundMs: 1_000,
+      strandedHoldScanPageLimit: 2,
+      // The scan clock never moves: only the page-read clock prices the pass, so the carried page is
+      // unambiguously the 5 s read itself.
+      strandedHoldScanClock: () => 0,
+      strandedHoldPageReadClock: () => (pageMs += 5_000),
+    } as never);
+
+    await manager.reconcileStrandedHoldContinuations();
+
+    const line = summaries().at(-1)!;
+    expect(field(line, "carriedPageMs")).toBe("5000");
+    expect(field(line, "preLoopMs")).toBe("0");
+    expect(field(line, "readWithheld")).toBe("true");
+    expect(field(line, "pages")).toBe("1");
+  });
 });

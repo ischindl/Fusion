@@ -38,6 +38,13 @@ times.
 import { columnsWithFlag, declaresAnyLifecycleTrait } from "./workflows/workflow-lifecycle-traits.js";
 import { parseWorkflowIr } from "./workflows/workflow-ir.js";
 import type { TraitFlags } from "./workflows/trait-types.js";
+/*
+FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+The memo the read-only resolvers may opt into. It lives beside this module because it guards exactly
+one answer: the project lane vocabulary. The write guards below stay live and are pinned by
+`lane-vocabulary-consumer-split.test.ts`.
+*/
+import { buildLaneVocabularyMemoKey, resolveWithLaneVocabularyMemo } from "./lane-vocabulary-memo.js";
 
 /** The store surface this needs — deliberately narrow so callers can pass a fake. */
 export interface ProjectLaneVocabularyStore {
@@ -52,6 +59,14 @@ export interface ProjectLaneVocabularyStore {
   Absent method and throwing method are therefore the same case, and both are already covered.
   */
   listWorkflowDefinitions?: () => Promise<ReadonlyArray<{ ir?: unknown }>>;
+
+  /*
+  FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+  The epoch seam the memo validates its entries against. OPTIONAL and duck-typed for the same reason as
+  the method above: a narrowed store interface (and its fakes) must not be forced to widen, and a store
+  without the method stays on the TTL-only memo path rather than getting a permanent hit.
+  */
+  workflowDefinitionEpoch?: () => number;
 }
 
 /**
@@ -106,33 +121,48 @@ not move. So it changes nothing until a caller asks for it, and each caller asks
 export interface ProjectLaneResolutionOptions {
   /** Widen to every declared column when the project expresses no lifecycle trait at all. */
   untraitedProject?: "declared-columns";
+
+  /*
+  FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+  MEMO IS AN EXPLICIT OPT-IN, never the default: the default keeps the live-read contract byte-identical
+  for every caller that has not declared its staleness bounded. Only read-only consumers may take it -
+  callers whose answer filters a query or names lanes to scan. A consumer whose answer decides whether a
+  row moves, is hidden, or is refused MUST NOT pass this option; `resolveDeclaredArchivedLanes` has no
+  such parameter at all, and the consumer-split test fails a call site that opts in from a write guard.
+  */
+  memo?: "epoch-bound";
 }
 
-export async function resolveProjectColumnsForRoles(
-  store: ProjectLaneVocabularyStore,
-  roles: ReadonlyArray<keyof TraitFlags & string>,
-  options: ProjectLaneResolutionOptions = {},
-): Promise<ReadonlySet<string>> {
+/** The legacy-id floor for a role set: the answer an unreadable definition list degrades to. */
+function legacyColumnsForRoles(roles: ReadonlyArray<keyof TraitFlags & string>): Set<string> {
   const columns = new Set<string>();
-  /* Collected while walking the definitions so the widening needs no second read. */
-  const declaredColumnIds = new Set<string>();
-  let anyTraitExpressed = false;
   for (const role of roles) {
     for (const legacy of LEGACY_COLUMN_IDS_BY_ROLE[role] ?? []) columns.add(legacy);
   }
+  return columns;
+}
 
-  let definitions: ReadonlyArray<{ ir?: unknown }> = [];
-  if (typeof store.listWorkflowDefinitions !== "function") return columns;
-  try {
-    definitions = await store.listWorkflowDefinitions();
-  } catch {
-    /*
-    An unreadable definition LIST leaves the legacy ids alone — the behaviour a caller had before it
-    adopted this helper. Throwing here would turn a degraded workflow read into a failed sweep, which
-    is strictly worse than a sweep covering only the built-in lanes.
-    */
-    return columns;
+/*
+FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+THE STRICT VARIANT exists so the memo can tell "the read failed" from "the read answered". The public
+resolver keeps its contract of degrading to the legacy ids on an unreadable definition list, but a
+degraded answer must never be REMEMBERED: serving it for the whole TTL would poison the memo with a
+transient store failure. The strict variant throws on a missing method or a rejected read; the memo
+stores nothing when it throws, and the public wrapper degrades exactly as before.
+*/
+async function resolveColumnsForRolesStrict(
+  store: ProjectLaneVocabularyStore,
+  roles: ReadonlyArray<keyof TraitFlags & string>,
+  options: ProjectLaneResolutionOptions,
+): Promise<ReadonlySet<string>> {
+  if (typeof store.listWorkflowDefinitions !== "function") {
+    throw new Error("resolveProjectColumnsForRoles: this store cannot list workflow definitions");
   }
+  const columns = legacyColumnsForRoles(roles);
+  /* Collected while walking the definitions so the widening needs no second read. */
+  const declaredColumnIds = new Set<string>();
+  let anyTraitExpressed = false;
+  const definitions = await store.listWorkflowDefinitions();
 
   for (const definition of definitions) {
     /*
@@ -173,6 +203,40 @@ export async function resolveProjectColumnsForRoles(
   return columns;
 }
 
+export async function resolveProjectColumnsForRoles(
+  store: ProjectLaneVocabularyStore,
+  roles: ReadonlyArray<keyof TraitFlags & string>,
+  options: ProjectLaneResolutionOptions = {},
+): Promise<ReadonlySet<string>> {
+  if (options.memo === "epoch-bound") {
+    /*
+    The memoized path degrades to the SAME legacy floor as the live path when the resolution fails, and
+    the memo itself stores nothing for a failed resolution (see `resolveColumnsForRolesStrict`), so a
+    transient store failure costs one retry, not a five-second degraded answer.
+    */
+    try {
+      return await resolveWithLaneVocabularyMemo(
+        store,
+        buildLaneVocabularyMemoKey(roles, options),
+        () => resolveColumnsForRolesStrict(store, roles, options),
+      );
+    } catch {
+      return legacyColumnsForRoles(roles);
+    }
+  }
+  if (typeof store.listWorkflowDefinitions !== "function") return legacyColumnsForRoles(roles);
+  try {
+    return await resolveColumnsForRolesStrict(store, roles, options);
+  } catch {
+    /*
+    An unreadable definition LIST leaves the legacy ids alone — the behaviour a caller had before it
+    adopted this helper. Throwing here would turn a degraded workflow read into a failed sweep, which
+    is strictly worse than a sweep covering only the built-in lanes.
+    */
+    return legacyColumnsForRoles(roles);
+  }
+}
+
 /** The three traits that all mean "a card is in review"; see `isReviewColumnRole` for why it is a union. */
 export const REVIEW_ROLES = ["mergeOrchestration", "mergeBlocker", "humanReview"] as const;
 
@@ -199,9 +263,17 @@ refusing. That is the upstream-fixed bug class this restores, not a compile chor
 */
 export async function resolveArchivedLanes(
   store: ProjectLaneVocabularyStore,
+  /*
+  FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+  The optional second argument exists ONLY so a read-only caller (the `listTasks` hidden-lane filter and
+  the page reads that compose it) can pass `{ memo: "epoch-bound" }`. The `undefined`-on-throw contract
+  is unchanged: an unavailable vocabulary still answers undefined, and the consumers differ on purpose -
+  `listTasks` hides nothing, the archive drain declines to move.
+  */
+  options: { memo?: "epoch-bound" } = {},
 ): Promise<ReadonlySet<string> | undefined> {
   try {
-    return await resolveProjectColumnsForRoles(store, ["archived"]);
+    return await resolveProjectColumnsForRoles(store, ["archived"], options);
   } catch {
     return undefined;
   }
@@ -263,6 +335,16 @@ export const ARCHIVED_LANE_VOCABULARY_UNREADABLE =
 
 const LEGACY_ARCHIVED_LANE_IDS: readonly string[] = LEGACY_COLUMN_IDS_BY_ROLE.archived ?? [];
 
+/*
+FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+THIS RESOLVER HAS NO MEMO PARAMETER, ON PURPOSE, AND THE ABSENCE IS THE FEATURE. It answers "may I move
+this row out of the lane it is resting in?", so a memo that answered `archived=null` while the
+definition reader was up - or that kept a lane archived after it was renamed away out-of-process -
+would move or hide a card on a stale answer. RUFU-564 requires this gate to err toward "don't move",
+and the only honest err direction for a gate is a LIVE read on every call. `lane-vocabulary-consumer-split.test.ts`
+asserts the counter grows with calls here even after memoized readers have run, so the boundary cannot
+be crossed silently.
+*/
 export async function resolveDeclaredArchivedLanes(
   store: ProjectLaneVocabularyStore,
 ): Promise<ReadonlySet<string>> {

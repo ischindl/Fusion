@@ -8039,7 +8039,15 @@ export class ProjectEngine {
     roles: Parameters<typeof resolveProjectColumnsForRoles>[1],
     opts: { includeLog?: boolean; includeComments?: boolean } = {},
   ): Promise<Task[]> {
-    const columns = await resolveProjectColumnsForRoles(store, roles);
+    /*
+    FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+    The process's hottest whole-board reader (71 % of `listTasks` samples) resolved the lane vocabulary
+    from scratch on every call: three pool checkouts plus a full IR parse per custom definition, for a
+    `Set<string>` identical between calls. The columns here only SCOPE a read - every consumer decides
+    per card downstream - so the answer takes the epoch-bound memo. Write guards that decide a row move
+    stay live and are pinned by `lane-vocabulary-consumer-split.test.ts`.
+    */
+    const columns = await resolveProjectColumnsForRoles(store, roles, { memo: "epoch-bound" });
     const byId = new Map<string, Task>();
     const excludeLog = opts.includeLog !== true;
     // A declared read-set is a strict subset of today's row: naming every wide member except `comments`

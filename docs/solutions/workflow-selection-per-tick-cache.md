@@ -9,6 +9,7 @@ applies_when:
   - "Seeing Drizzle buildQueryFromSourceParams dominate a CPU profile (~70%) or runaway pg_stat idx_scan counts on a selection/config table"
   - "Adding any caller-owned per-pass cache to a hot engine loop"
   - "A dashboard or engine process grows its heap while latency stays fine, and the growth follows board size"
+  - "A read-only board consumer re-resolving the project lane vocabulary (or any epoch-invalidatable project answer) on every call"
 component: scheduler
 tags:
   - performance
@@ -193,3 +194,40 @@ batch from N singles — both leave the same entries behind.
 - Some loops must stay sequential for ordering (triage dispatch, auto-claim). Those got a batch pass and
   kept their sequential decision loop — batching the reads and racing the decisions are separate changes,
   and only the first is a read-shape fix.
+
+## The lane-vocabulary memo: the same shape, one axis out (RUFU-1359)
+
+Everything above caches answers whose lifetime is a **pass**. The project lane vocabulary — which columns
+carry which lifecycle trait — has a different lifetime: it changes only when a workflow definition changes,
+so a process-scoped memo bounded by the existing `workflowDefinitionEpoch()` seam is admissible where a
+per-pass cache would be thrown away every tick. Measured on this host's largest board, the per-call cost was
+three pool check-outs plus a full IR parse per definition, paid by EVERY `listTasks` and by every recovery
+sweep's pre-loop; a stranded-hold pass spent its entire 70 s wall bound on that bookkeeping and printed
+`pages=0 readWithheld=true scanMs=96916` — for three cards, read as "one expensive page".
+
+`packages/core/src/lane-vocabulary-memo.ts` is the memo: key = canonicalized roles × board-scoped variant,
+value = the resolved set plus `epoch` and `at`; hit rule = same key AND epoch unchanged AND within the 5 s
+TTL (`FUSION_LANE_VOCABULARY_MEMO_MS=0` is the kill-switch); named ceiling with oldest-`at` eviction;
+in-flight coalescing so a cold board fan-out performs ONE definition read; a rejected read is never stored.
+The epoch/TTL split is the honest envelope: an in-process definition write is seen at once (every write seam
+bumps the epoch, including the settings path that writes `enabledBuiltinWorkflowIds`); a write from ANOTHER
+process is seen within the TTL, because the epoch is process-local. The TTL is longer than any request-path
+burst it amortizes and shorter than the 45 s engine tick that consumes it.
+
+**The rule this card exists to make structural: a memoized vocabulary may never decide a row move.** The
+memo is opt-in (`{ memo: "epoch-bound" }`) and the split is enumerated on BOTH sides in code and pinned by
+`packages/core/src/__tests__/lane-vocabulary-consumer-split.test.ts`:
+
+- **Memo side** — consumers whose answer only filters a query or names lanes to scan, where staleness costs
+  one request hiding/scanning one lane too many or too few for ≤ 5 s: `listTasksImpl`'s hidden-lane filter,
+  the page/search/queue/completed/modified-since filters, the stranded-hold and planning-admission sweep
+  scopes, and `listTasksInLaneRoles`.
+- **Live side** — every guard whose answer decides whether a row moves, is hidden, or is refused:
+  `resolveDeclaredArchivedLanes` (RUFU-564: err toward "don't move"; it has no memo parameter at all),
+  the capacity/hold/move guards, the archive/delete/lifecycle surfaces, and the aggregators and
+  notification/action surfaces. A fourth file opting in without being classified fails the ratchet.
+
+The companion diagnostics half is in `docs/diagnostics.md` → Stranded-hold sweep counters: `preLoopMs=`
+names the wait before the first page on every pass, and `carriedPageMs=` names the page read that carried
+the pass across its wall bound (explicitly empty when none), so "the page is expensive" and "I never reached
+the page" can never again be confused from one printed line.

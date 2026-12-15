@@ -7,8 +7,10 @@ const { listWorkflowRows } = vi.hoisted(() => ({
 
 vi.mock("../async-stores/async-workflow-store.js", () => ({ listWorkflowRows }));
 
-import { readAllWorkflowDefinitionsImpl } from "../task-store/workflow-definitions.js";
+import { readAllWorkflowDefinitionsImpl, listWorkflowDefinitionsImpl } from "../task-store/workflow-definitions.js";
 import type { TaskStore } from "../store.js";
+import type { Settings } from "../types/settings/settings-scope.js";
+import type { WorkflowDefinition } from "../workflows/workflow-definition-types.js";
 import { BUILTIN_CODING_WORKFLOW_IR } from "../workflows/builtin-coding-workflow-ir.js";
 import { BUILTIN_WORKFLOWS } from "../workflows/builtin-workflows.js";
 import type { WorkflowRow } from "../async-stores/async-workflow-store.js";
@@ -92,5 +94,85 @@ describe("readAllWorkflowDefinitionsImpl", () => {
     ]);
 
     expect(sources.join("\n")).not.toContain("workflowDefinitionsCache");
+  });
+});
+
+/*
+FNXC:LaneVocabularyReadCost 2026-12-15-14:32 (RUFU-1359):
+`listWorkflowDefinitionsImpl` used to pay the serial secrets hop (`getSettings()`) on every call just to
+read one non-secret axis (`enabledBuiltinWorkflowIds`), and that call is the input the lane-vocabulary
+resolution walks. These spies pin the cheap seam AND the unchanged filtering semantics: enabled /
+disabled / plugin-gated / includeDisabledBuiltins all answer exactly what they answered before.
+`getWorkflowDefinitionImpl` was checked and reads no settings at all, so it needed no change.
+*/
+describe("listWorkflowDefinitionsImpl settings seam", () => {
+  function definition(id: string): WorkflowDefinition {
+    return { id, name: id, description: "", kind: "workflow", ir: BUILTIN_CODING_WORKFLOW_IR, layout: {}, createdAt: "", updatedAt: "" } as unknown as WorkflowDefinition;
+  }
+
+  function defsStore(options: {
+    enabledIds?: readonly string[];
+    settingsThrow?: boolean;
+    pluginInstalled?: boolean;
+  } = {}) {
+    const settings = { enabledBuiltinWorkflowIds: options.enabledIds } as unknown as Settings;
+    const getSettings = vi.fn(async () => {
+      if (options.settingsThrow) throw new Error("serial secrets hop unavailable");
+      return settings;
+    });
+    const getSettingsFast = vi.fn(async () => {
+      if (options.settingsThrow) throw new Error("settings unreadable");
+      return settings;
+    });
+    const store = {
+      readAllWorkflowDefinitions: async () => [
+        definition("builtin:coding"),
+        definition("builtin:quick-fix"),
+        definition("builtin:compound-engineering"),
+      ],
+      getSettings,
+      getSettingsFast,
+      isPluginInstalled: vi.fn(async () => options.pluginInstalled ?? false),
+    } as unknown as TaskStore;
+    return { store, getSettings, getSettingsFast };
+  }
+
+  it("reads the enabled-builtin axis through the fast seam and never the serial one", async () => {
+    const { store, getSettings, getSettingsFast } = defsStore({ enabledIds: ["builtin:quick-fix"] });
+
+    const listed = await listWorkflowDefinitionsImpl(store);
+
+    expect(getSettingsFast).toHaveBeenCalledTimes(1);
+    expect(getSettings).not.toHaveBeenCalled();
+    // Filtering is unchanged: only the enabled builtin survives (plus plugin-gated exclusion below).
+    expect(listed.map((wf) => wf.id)).toEqual(["builtin:quick-fix"]);
+  });
+
+  it("includeDisabledBuiltins skips the settings read entirely", async () => {
+    const { store, getSettings, getSettingsFast } = defsStore({ enabledIds: ["builtin:quick-fix"], pluginInstalled: true });
+
+    const listed = await listWorkflowDefinitionsImpl(store, { includeDisabledBuiltins: true });
+
+    expect(getSettingsFast).not.toHaveBeenCalled();
+    expect(getSettings).not.toHaveBeenCalled();
+    expect(listed.map((wf) => wf.id)).toEqual(["builtin:coding", "builtin:quick-fix", "builtin:compound-engineering"]);
+  });
+
+  it("plugin-gated builtins follow the installed-plugin answer, as before", async () => {
+    const absent = defsStore({ enabledIds: ["builtin:coding", "builtin:compound-engineering"], pluginInstalled: false });
+    expect((await listWorkflowDefinitionsImpl(absent.store)).map((wf) => wf.id)).toEqual(["builtin:coding"]);
+
+    const present = defsStore({ enabledIds: ["builtin:coding", "builtin:compound-engineering"], pluginInstalled: true });
+    expect((await listWorkflowDefinitionsImpl(present.store)).map((wf) => wf.id)).toEqual(["builtin:coding", "builtin:compound-engineering"]);
+  });
+
+  it("a settings read that throws degrades to no filter, as before", async () => {
+    const { store, getSettings } = defsStore({ settingsThrow: true });
+
+    const listed = await listWorkflowDefinitionsImpl(store);
+
+    // Degrade-to-unfiltered is the pre-existing contract; the serial seam must still never be touched.
+    expect(getSettings).not.toHaveBeenCalled();
+    expect(listed.map((wf) => wf.id)).toEqual(["builtin:coding", "builtin:quick-fix"]);
   });
 });

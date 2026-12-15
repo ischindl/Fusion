@@ -17533,8 +17533,19 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       let scanLanes: string[] = [];
       let laneScope: "planning" | "none" = "none";
       try {
+        /*
+        FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+        The pre-loop vocabulary read is the whole reason this sweep could report `pages=0
+        readWithheld=true scanMs=96916`: on the largest board the resolution alone (3 pool checkouts
+        behind a saturated connection layer, plus a full IR parse per definition) burned the pass's
+        entire wall bound before the first page. The answer only SCOPES a scan - the per-card classifier
+        below still decides every card from the card's own IR - so its failure direction is bounded and
+        it takes the epoch-bound memo. The memo's 5 s TTL is shorter than the 45 s engine tick, so no
+        pass an operator observes reads a vocabulary this memo served stale.
+        */
         const planningColumns = await resolveProjectColumnsForRoles(this.store, ["hold", "intake"], {
           untraitedProject: "declared-columns",
+          memo: "epoch-bound",
         });
         if (planningColumns && planningColumns.size > 0) {
           scanLanes = [...planningColumns];
@@ -17592,6 +17603,22 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           }),
         };
       };
+      /*
+      FNXC:StrandedHoldScanCost 2026-12-15-14:47 (RUFU-1359):
+      `scanMs` is the pass's TOTAL and cannot answer "where did the time go?": the motivating line on this
+      host was `pages=0 readWithheld=true scanMs=96916`, and nothing in the line separated "the pre-loop
+      wait (vocabulary resolution + settings) ate the pass" from "a page read ate the pass". `lastPageReadMs`
+      was printed nowhere, so the page price was unmeasurable after the fact. Two fields close the gap:
+      `preLoopMs` on EVERY pass (what the wait cost before the first page), and `carriedPageMs` naming the
+      page whose measured cost carried the pass to/past the bound - explicitly EMPTY when no page was
+      carried (the wait alone consumed the bound, or the pass completed).
+      `preLoopMs` is captured at the FIRST guard reading, not with an extra clock call here: nothing else
+      consumes the scan clock between the scan start and that point, so the capture is exactly the pre-loop
+      wait, and the injected clock (which existing bound-expiry tests tick per read) is not shifted by a tick.
+      */
+      let preLoopMs = 0;
+      let preLoopCaptured = false;
+      let carriedPageMs: number | null = null;
       for (;;) {
         /*
         FNXC:BoardReadExcludeLog 2026-10-12-22:48 (RUFU-615 tranche 7):
@@ -17608,9 +17635,21 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         did not finish the board) and the cursor is NOT advanced, so the withheld pass resumes at the card the
         next pass would otherwise have skipped past.
         */
-        if (scanNow() - scanStartedAt + lastPageReadMs >= scanWallBoundMs) {
+        const elapsedAtGuard = scanNow() - scanStartedAt;
+        if (!preLoopCaptured) {
+          preLoopMs = Math.max(0, elapsedAtGuard);
+          preLoopCaptured = true;
+        }
+        if (elapsedAtGuard + lastPageReadMs >= scanWallBoundMs) {
           scanTruncated = true;
           readWithheld = true;
+          /*
+          FNXC:StrandedHoldScanCost 2026-12-15-14:47 (RUFU-1359):
+          The guard priced the LAST page's measured duration - that page is what carried this pass to the
+          bound, so the summary line names it. When no page was ever read (the pre-loop wait alone consumed
+          the bound) nothing was carried and the field stays explicitly empty.
+          */
+          if (lastPageReadMs > 0) carriedPageMs = lastPageReadMs;
           /*
           The cursor is written HERE rather than by the shared tail because this `break` leaves the loop
           before it. Plain `offset`, not `offset + examined`: `offset` was already advanced past the pages this
@@ -17634,6 +17673,13 @@ durable record of "the automatic revival was spent here" stays distinguishable f
           ...(laneScope === "planning" ? { columns: scanLanes } : {}),
         });
         lastPageReadMs = Math.max(0, readNow() - pageReadStartedAt);
+        /*
+        FNXC:StrandedHoldScanCost 2026-12-15-14:47 (RUFU-1359):
+        The page just read is named when its ACTUAL cost took the pass to/past the bound - the guard above
+        priced the PREVIOUS page's duration, so a read that alone blows the bound would otherwise be named
+        only by the NEXT pass's withheld line.
+        */
+        if (elapsedAtGuard + lastPageReadMs >= scanWallBoundMs) carriedPageMs = lastPageReadMs;
         examinedOnPage = 0;
         await prefetchWorkflowSelections(this.store, tasks.map((entry) => entry.id), strandedHoldSelectionCache);
         for (const snapshot of tasks) {
@@ -17728,7 +17774,7 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       stays for the existing readers; `scan=` is the honest label.
       */
       const scanStatus = scanTruncated ? `stopped-at-budget:${this.strandedHoldScanCursor}` : "scan-complete";
-      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldBailArms ? ` (${strandedHoldBailArms})` : ""} bailArms=${strandedHoldBailArmCount} bailArmsShown=${Math.min(strandedHoldBailArmCount, 6)} truncated=${scanTruncated ? "true" : "false"} scan=${scanStatus} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt} laneScope=${laneScope} pageLimit=${pageLimit}${readWithheld ? " readWithheld=true" : ""}`);
+      log.log(`Stranded-hold sweep: project=${strandedHoldProjectId ?? "unknown"} pages=${strandedHoldPages} examined=${strandedHoldExamined} candidates=${strandedHoldCandidates} seeded=${repaired} silent-bails=${strandedHoldBailTotal}${strandedHoldBailArms ? ` (${strandedHoldBailArms})` : ""} bailArms=${strandedHoldBailArmCount} bailArmsShown=${Math.min(strandedHoldBailArmCount, 6)} truncated=${scanTruncated ? "true" : "false"} scan=${scanStatus} resumedFrom=${scanResumedFrom} scanMs=${Date.now() - scanStartedAt} preLoopMs=${preLoopMs} carriedPageMs=${carriedPageMs ?? ""} laneScope=${laneScope} pageLimit=${pageLimit}${readWithheld ? " readWithheld=true" : ""}`);
       return repaired;
     } catch (error) {
       log.warn(`reconcileStrandedHoldContinuations failed after pages=${strandedHoldPages} examined=${strandedHoldExamined} seeded=${repaired}: ${error instanceof Error ? error.message : String(error)}`);
@@ -25027,7 +25073,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       (the helper then answers with its legacy floor alone) degrades to under-naming rather than to erasing
       episodes named in an earlier healthy cycle.
       */
-      const plannableColumns = await resolveProjectColumnsForRoles(this.store, ["intake", "hold"]);
+      const plannableColumns = await resolveProjectColumnsForRoles(this.store, ["intake", "hold"], { memo: "epoch-bound" });
       const nameable = silentAged.filter((task) => plannableColumns.has(task.column));
 
       /*

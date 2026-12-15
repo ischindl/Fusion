@@ -1587,8 +1587,17 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
     claim ("no workflow archive role participates") was false on the upstream vocabulary and is deleted
     with it; the legacy id stays the fallback arm inside `resolveArchivedLanes`, so an unreadable
     vocabulary still answers for migration-era rows.
+
+    FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+    The hidden-lane filter is the hottest per-call vocabulary read in the product: every board fan-out
+    paid a full definition-list read plus IR parse for a `Set<string>` that is identical between
+    calls (measured in RUFU-1359 Step 0: 52 runtime backends against a 10-connection ceiling while the
+    definition SQL itself was a 7-row seq scan). This read only FILTERS a query, so its failure
+    direction is bounded - one request hides one lane too many or too few until the 5 s TTL lapses -
+    and it takes the epoch-bound memo. The decision that MOVES a row (`resolveDeclaredArchivedLanes`)
+    stays live; the consumer-split test pins that boundary.
     */
-    const historicalSentinels = await resolveArchivedLanes(store);
+    const historicalSentinels = await resolveArchivedLanes(store, { memo: "epoch-bound" });
     /*
     FNXC:RestoreArchiving 2026-12-02-14:07 (RUFU-564):
     The lane set an un-scoped board read must hide, or `undefined` when this read is already column-scoped
@@ -2305,7 +2314,7 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
     then falls back to the legacy id, so one failed vocabulary read costs neither the page nor the
     exclusion — but two resolutions would pay two reads for one answer and could disagree mid-page.
     */
-    const searchArchivedLanes = await resolveArchivedLanes(store);
+    const searchArchivedLanes = await resolveArchivedLanes(store, { memo: "epoch-bound" });
     /*
     FNXC:NodeScopedBoardPushdown 2026-12-14-11:40:
     The searched arm gets the SAME node predicate as the board arm — searching "RUFU-1442" under a
@@ -2355,7 +2364,7 @@ export async function listCurrentTasksPageImpl(store: TaskStore, options: { limi
   const laneColumns = laneScope ? laneScope.split(",") as ColumnId[] : undefined;
   const columnScope: { columns?: ColumnId[]; excludeColumns?: ColumnId[] } = laneColumns
     ? { columns: laneColumns }
-    : { excludeColumns: [...await resolveProjectColumnsForRoles(store, ["complete"])] as ColumnId[] };
+    : { excludeColumns: [...await resolveProjectColumnsForRoles(store, ["complete"], { memo: "epoch-bound" })] as ColumnId[] };
   const [total, rows] = await Promise.all([
     countLiveTasks(layer, { ...columnScope, nodeScope: options.nodeScope }),
     store.listTasks({
@@ -2519,7 +2528,7 @@ export async function listTaskQueuePageImpl(store: TaskStore, options: TaskQueue
   never be granted the gate — would add a per-request read to the lane that must stay cheapest.
   */
   const reviewColumns = gateClaimed
-    ? await resolveProjectColumnsForRoles(store, ATTENTION_REVIEW_ROLES)
+    ? await resolveProjectColumnsForRoles(store, ATTENTION_REVIEW_ROLES, { memo: "epoch-bound" })
     : null;
   const reviewScope = reviewColumns !== null && columns.every((column) => reviewColumns.has(column));
   const scope = taskQueueScopeSignature(columns, reviewScope, options.nodeScope);
@@ -2639,7 +2648,7 @@ export async function listCompletedTasksImpl(
 ): Promise<CompletedTaskPage> {
   const rawLimit = options?.limit ?? 50;
   const limit = Math.min(500, Math.max(1, Math.trunc(rawLimit) || 50));
-  const completeColumns = [...await resolveProjectColumnsForRoles(store, ["complete"])] as ColumnId[];
+  const completeColumns = [...await resolveProjectColumnsForRoles(store, ["complete"], { memo: "epoch-bound" })] as ColumnId[];
   const layer = store.asyncLayer;
   if (!layer) throw new Error("Completed-task pagination requires the async task backend");
   const projectId = layer.projectId ?? "";
@@ -2717,8 +2726,12 @@ export async function listTasksModifiedSinceImpl(store: TaskStore, since: string
       d3204c1eeb replaced trait resolution with a fixed sentinel and asserted archive "is no longer a
       workflow role"; on the upstream vocabulary that assertion is false, so the exclusion resolves from
       the `archived` trait again and keeps its legacy-id fallback.
+
+      FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+      A read-only live-row filter (never a mover), so it takes the epoch-bound memo like every other
+      filter in this file; see the listTasksImpl site for the measurement.
       */
-      const historicalSentinels = await resolveArchivedLanes(store);
+      const historicalSentinels = await resolveArchivedLanes(store, { memo: "epoch-bound" });
       if (historicalSentinels && historicalSentinels.size > 0) {
         conditions.push(notInArray(schema.project.tasks.column, [...historicalSentinels]));
       } else {
@@ -3183,7 +3196,7 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
     may explicitly compose cold snapshots. d3204c1eeb had this read a fixed sentinel; the resolved set is
     what upstream's own call site used.
     */
-    const searchHistoricalSentinels = await resolveArchivedLanes(store);
+    const searchHistoricalSentinels = await resolveArchivedLanes(store, { memo: "epoch-bound" });
     let pgRows = await searchTasksTsvector(layer.db, trimmedQuery, {
       limit: sourceLimit,
       offset: sourceOffset,

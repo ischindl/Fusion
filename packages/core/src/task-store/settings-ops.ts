@@ -180,6 +180,23 @@ export async function publishSettingsUpdated(
   }
 }
 
+/*
+FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+Comparison for the enabled-builtin axis of the lane-vocabulary memo. `isBuiltinWorkflowEnabled` answers
+by membership, so the comparison is order-insensitive; the bump it gates is equally order-insensitive.
+*/
+function sameEnabledBuiltinWorkflowIds(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  return sortedLeft.every((id, index) => id === sortedRight[index]);
+}
+
 export async function updateSettingsImpl(store: TaskStore, patch: Partial<Settings>, changedBy: ConfigChangedBy = CONFIG_CHANGED_BY_SYSTEM): Promise<Settings> {
     assertValidRecommendationSettingsPatch(patch as Record<string, unknown>);
     /* FNXC:TaskOutputLanguage 2026-08-19-14:56: Reject malformed mode patches before the configuration transaction so neither config nor revision changes. */
@@ -330,6 +347,22 @@ export async function updateSettingsImpl(store: TaskStore, patch: Partial<Settin
       not make a rolled-back setting observable as a successful update.
       */
       await publishSettingsUpdated(store, transactionResult.previousMerged, transactionResult.updatedMerged);
+      /*
+      FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
+      The enabled-builtin axis: `listWorkflowDefinitionsImpl` filters built-ins by
+      `enabledBuiltinWorkflowIds`, so this settings write genuinely changes the definition list - and
+      the lane vocabulary read from it - without touching any workflow-definition seam that bumps the
+      epoch. Bump AFTER the transaction commits (a rolled-back write must not invalidate a still-
+      correct cache) and only when the enabled set actually changed (an unrelated settings write costs
+      no re-read). Over-bumping is free by contract - the epoch-guarded caches re-read once - and this
+      keeps the epoch's meaning intact: "the definition list may have changed", never "something did".
+      */
+      if (!sameEnabledBuiltinWorkflowIds(
+        transactionResult.previousMerged.enabledBuiltinWorkflowIds,
+        transactionResult.updatedMerged.enabledBuiltinWorkflowIds,
+      )) {
+        store.bumpWorkflowDefinitionEpoch();
+      }
       return transactionResult.updatedMerged;
     });
   }

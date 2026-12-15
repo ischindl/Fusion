@@ -257,7 +257,19 @@ export async function listWorkflowDefinitionsImpl(store: TaskStore,
     let enabledBuiltinWorkflowIds: readonly string[] | undefined;
     if (!options?.includeDisabledBuiltins) {
       try {
-        const settings = await store.getSettings();
+        /*
+        FNXC:LaneVocabularyReadCost 2026-12-15-14:32 (RUFU-1359):
+        This read needs exactly ONE non-secret axis - `enabledBuiltinWorkflowIds` - but `getSettings()`
+        pays the full secrets-decryption hop on every definition-list call, and the definition list is
+        the input the lane-vocabulary resolution (and therefore every board read) walks. `getSettingsFast()`
+        answers the same canonical Settings from the jsonb settings column without the passphrase/secrets
+        probe chain; the enabled-builtin filter below is unchanged, and a settings read that throws still
+        degrades to "no filter" exactly as before.
+        The lane-vocabulary memo (RUFU-1359 Step 1) makes this seam moot for vocabulary resolution inside
+        one epoch+TTL window, but this read is still on the per-card workflow-resolution path, where the
+        RUFU-871 memo covers only the selection half - so the cheap seam is kept regardless.
+        */
+        const settings = await store.getSettingsFast();
         enabledBuiltinWorkflowIds = Array.isArray(settings.enabledBuiltinWorkflowIds)
           ? settings.enabledBuiltinWorkflowIds
           : undefined;

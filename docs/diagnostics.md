@@ -1171,6 +1171,18 @@ Stranded-hold sweep: project=proj_… pages=3 examined=1012 candidates=0 seeded=
 ```
 
 - `pages=0` — the sweep never reached this project at all.
+- `preLoopMs=` (RUFU-1359) — the wait BEFORE the first page read: the lane-vocabulary resolution plus the
+  settings read that precede the page loop. Present on EVERY pass, including the `pages=0` ones — that shape
+  is the entire reason the field exists. It answers "was this pass busy before it ever looked at a card?",
+  which `scanMs` (the pass total) never could: a pass printing `pages=0 readWithheld=true scanMs=96916`
+  spent its whole bound on bookkeeping, and for three cards that number was misread as the price of one
+  expensive page.
+- `carriedPageMs=` (RUFU-1359) — the measured duration of the page read that carried this pass across its
+  wall bound (the read the pre-bound guard priced the next iteration with). It is explicitly EMPTY when no
+  page was carried — a pass that completed, or one whose pre-loop wait alone consumed the bound — so
+  "absent" and "zero" can never tell two different stories by accident. `preLoopMs` and `carriedPageMs`
+  together make "the page is expensive" and "I never reached the page" distinguishable from the printed
+  line alone, the property three prior cards were missing.
 - `examined` — cards whose row, workflow IR and lane resolved, i.e. cards the classifier actually decided on.
 - `candidates` — cards the classifier called stranded, the only ones that may be seeded.
 - `silent-bails` with the top six reasons — everything the classifier refused. A `classifier:<reason>` entry is
@@ -1185,6 +1197,29 @@ unowned, or was it never examined?" — is asked once per incident, not per poll
 `packages/engine/src/logger.ts` keeps `debug()` for steady-state, and widening the audit's no-action event to
 cover the quiet half was rejected because no board surface can read run-audit. Pinned by
 `self-healing-stranded-hold-continuation.test.ts`.
+
+### The lane-vocabulary memo and its staleness envelope (RUFU-1359)
+
+The pre-loop wait the `preLoopMs` field names was not always a wait worth naming: before RUFU-1359 every
+board read and every recovery sweep re-resolved the project's lane vocabulary from scratch — a definition-list
+read, a settings read, and a full IR parse per custom definition — for a `Set<string>` that changes only when
+a workflow definition changes. `packages/core/src/lane-vocabulary-memo.ts` now serves that answer from an
+opt-in memo (`{ memo: "epoch-bound" }` on the read-only resolvers) bound to `workflowDefinitionEpoch()` with
+a 5 s TTL. Its staleness envelope, stated honestly:
+
+- A workflow-definition write **in this process** is seen at once: every write seam bumps the epoch, and the
+  settings path that writes `enabledBuiltinWorkflowIds` bumps it after commit too (the enabled-builtin set
+genuinely changes the definition list).
+- A definition write from **another process** is seen within the TTL (≤ 5 s), not at commit: the epoch is
+  process-local, so cross-process changes ride the TTL. `FUSION_LANE_VOCABULARY_MEMO_MS=0` restores a live
+  read per call.
+- The memo is admissible ONLY for consumers whose staleness costs are bounded: read-only filters and scan
+  scopes (`listTasks`' hidden-lane filter, the page/search/queue filters, the recovery sweeps' lane scope).
+  **A memoized vocabulary may never decide whether a row moves, is hidden, or is refused** — above all
+  `resolveDeclaredArchivedLanes` (RUFU-564: err toward "don't move"), the capacity/hold/move guards, and
+  every archive/delete/lifecycle surface, which all read live on every call. The split is enumerated and
+  pinned on both sides by `packages/core/src/__tests__/lane-vocabulary-consumer-split.test.ts`; a caller
+  joining the memo side without being classified there fails that test.
 
 ## Maintenance batch progress and the stalled step (RUFU-1223)
 
