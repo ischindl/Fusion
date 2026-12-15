@@ -119,6 +119,15 @@ describe("shared task read tools", () => {
     expect(oversizedListText.length).toBeLessThanOrEqual(MAX_TASK_LIST_TEXT_CHARS);
     expect(oversizedSearchText.length).toBeLessThanOrEqual(MAX_TASK_LIST_TEXT_CHARS);
     expect(oversizedListText).toContain("truncated to fit");
+    /*
+    FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338):
+    No oversized output may name a parameter its own surface does not accept. The search surface takes
+    `query` and `limit` only, so its marker says `query` and never `column`; the list surface keeps the
+    existing default literal.
+    */
+    expect(oversizedSearchText).toContain("narrow with query/limit");
+    expect(oversizedSearchText).not.toContain("column");
+    expect(oversizedListText).toContain("truncated to fit; narrow with column/limit");
   });
 
   it("exposes task reads through the shared heartbeat helper and task-scoped heartbeat tools", () => {
@@ -165,5 +174,93 @@ describe("shared task read tools", () => {
       expect(names).toContain("fn_task_show");
       expect(names).not.toContain(deprecatedGetName);
     }
+  });
+});
+
+/*
+FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338):
+The heartbeat surface advertised "narrow with column/limit" while declaring no parameters and reading
+none, so a heartbeat agent got a 454-row wall of text it could not narrow. These cases pin that the
+shared factory AND the triage copy now declare both parameters and EXECUTE them, that the un-narrowed
+call is unchanged, and that a filter which matched nothing still returns non-empty named text
+(FN-6630: an agent tool never returns empty or whitespace-only text).
+*/
+describe("fn_task_list narrowing on the engine heartbeat and triage surfaces (RUFU-1338)", () => {
+  function narrowingStore(): TaskStore {
+    return createStore({
+      listTasks: vi.fn(async () => [
+        task({ id: "FN-1", title: "Todo one", column: "todo" }),
+        task({ id: "FN-2", title: "Todo two", column: "todo" }),
+        task({ id: "FN-3", title: "Todo three", column: "todo" }),
+        task({ id: "R-1", title: "Review one", column: "in-review" }),
+        task({ id: "R-2", title: "Review two", column: "in-review" }),
+      ]),
+    });
+  }
+
+  it("the shared factory declares and executes column and limit", async () => {
+    const tool = createTaskReadTools(narrowingStore())[0]!;
+
+    /* The schema actually carries the parameters the hint promises. */
+    const schema = tool.parameters as unknown as { properties?: Record<string, unknown> };
+    expect(Object.keys(schema.properties ?? {})).toEqual(expect.arrayContaining(["column", "limit"]));
+
+    const filtered = await tool.execute("list-column", { column: "in-review" } as never);
+    const filteredText = textOf(filtered);
+    expect(filteredText).not.toContain("FN-1 (todo)");
+    expect(filteredText).toContain("R-1 (in-review): Review one");
+    expect(filteredText).toContain("R-2 (in-review): Review two");
+    expect(filteredText).toContain("Active tasks in in-review (2 of 5):");
+    expect(filtered.details).toMatchObject({ count: 2, totalActive: 5, column: "in-review" });
+
+    const capped = await tool.execute("list-limit", { limit: 2 } as never);
+    const cappedText = textOf(capped);
+    /* matchedTotal counts before the cap, so the header is honest about the board's size. */
+    expect(cappedText).toContain("Active tasks (5 of 5):");
+    expect(cappedText).toContain("FN-1 (todo): Todo one");
+    expect(cappedText).toContain("FN-2 (todo): Todo two");
+    expect(cappedText).not.toContain("FN-3");
+    expect(capped.details).toMatchObject({ count: 2, totalActive: 5, limit: 2 });
+  });
+
+  it("the un-narrowed call stays byte-identical and the empty state holds", async () => {
+    const tool = createTaskReadTools(narrowingStore())[0]!;
+    const plain = await tool.execute("list-plain", {} as never);
+    const plainText = textOf(plain);
+    expect(plainText).not.toContain("Active tasks");
+    expect(plainText).toContain("FN-1 (todo): Todo one");
+    expect(plainText).toContain("R-2 (in-review): Review two");
+    /* No narrowing requested: details keep the old shape, no narrowing keys. */
+    expect((plain.details as Record<string, unknown>).totalActive).toBeUndefined();
+
+    const emptyStore = createStore();
+    const emptyResult = await createTaskReadTools(emptyStore)[0]!.execute("list-empty", {} as never);
+    expect(textOf(emptyResult)).toBe("No active tasks.");
+  });
+
+  it("a filter that matched nothing returns non-empty text naming the column", async () => {
+    const tool = createTaskReadTools(narrowingStore())[0]!;
+    const result = await tool.execute("list-miss", { column: "nowhere" } as never);
+    const text = textOf(result);
+    expect(text).toContain("No active tasks in nowhere.");
+    expect(text).toContain("5 active task(s)");
+    expect(result.details).toMatchObject({ count: 0, totalActive: 5, column: "nowhere" });
+  });
+
+  it("the triage copy declares and executes the same parameters", async () => {
+    const triageProcessor = new TriageProcessor(narrowingStore() as never, "/tmp/fn-test");
+    const tools = (triageProcessor as unknown as { createTriageTools: (opts: unknown) => Array<{ name: string; parameters: unknown; execute: (id: string, params: unknown) => Promise<TaskReadResult> }> })
+      .createTriageTools({ parentTaskId: "FN-TRIAGE", allowTaskCreate: true });
+    const taskList = tools.find((entry) => entry.name === "fn_task_list")!;
+
+    const schema = taskList.parameters as unknown as { properties?: Record<string, unknown> };
+    expect(Object.keys(schema.properties ?? {})).toEqual(expect.arrayContaining(["column", "limit"]));
+
+    const result = await taskList.execute("triage-column", { column: "in-review" });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("R-1 (in-review): Review one");
+    expect(text).not.toContain("FN-1 (todo)");
+    expect(text).toContain("Active tasks in in-review (2 of 5):");
+    expect(result.details).toMatchObject({ totalActive: 5, column: "in-review" });
   });
 });

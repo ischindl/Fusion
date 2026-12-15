@@ -285,6 +285,83 @@ describe("collectBoardHealthSnapshot — measured floors, never a low number sta
   });
 
   /*
+  FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+  The collector is where the breach gets its NAME. The measured receipt printed
+  `red_in_review=3 BREACH` and `stall_parked=353 BREACH` with no card anywhere, and the ids were in the
+  collector's hands the whole time. These cases pin that the ids supplied are the very cards the merge
+  authority refused and the very cards carrying a stallReason - never every review card - and that an
+  unmeasured floor supplies none.
+  */
+  it("supplies breachSubjects from the refused and parked cards it already measured", async () => {
+    const tasks = [
+      makeTask({ id: "FN-1", column: "building" }),
+      /* A clean review card: must NOT appear in redInReview subjects. */
+      makeTask({ id: "FN-4", column: "signoff" }),
+      makeTask({ id: "FN-3", column: "signoff", status: "failed", error: "gate red" }),
+      makeTask({ id: "FN-5", column: "shipped" }),
+      makeTask({ id: "FN-6", column: "hold-for-slot", stallReason: { code: "merge-blocker", reason: "task is marked 'failed'", observedAt: minutesAgo(6) } }),
+    ];
+
+    const snapshot = await collectBoardHealthSnapshot({
+      store: store({ vocabulary: "renamed", tasks }),
+      now: () => NOW,
+    });
+
+    /* The red subject is the card `getTaskMergeBlocker` refused, not every review card. */
+    expect(snapshot.redInReview).toBe(1);
+    expect(snapshot.breachSubjects?.redInReview).toEqual(["FN-3"]);
+    expect(snapshot.breachSubjects?.stallParked).toEqual(["FN-6"]);
+  });
+
+  it("sorts the supplied subject ids ascending regardless of store order", async () => {
+    const tasks = [
+      makeTask({ id: "RUFU-9", column: "signoff", status: "failed", error: "gate red" }),
+      makeTask({ id: "RUFU-2", column: "signoff", status: "failed", error: "gate red" }),
+      makeTask({ id: "RUFU-5", column: "hold-for-slot", stallReason: { code: "merge-blocker", reason: "parked", observedAt: minutesAgo(6) } }),
+      makeTask({ id: "RUFU-1", column: "hold-for-slot", stallReason: { code: "pre-merge-gate-pending", reason: "parked", observedAt: minutesAgo(6) } }),
+    ];
+
+    const forward = await collectBoardHealthSnapshot({
+      store: store({ vocabulary: "renamed", tasks }),
+      now: () => NOW,
+    });
+    const reversed = await collectBoardHealthSnapshot({
+      store: store({ vocabulary: "renamed", tasks: tasks.slice().reverse() }),
+      now: () => NOW,
+    });
+
+    expect(forward.breachSubjects?.redInReview).toEqual(["RUFU-2", "RUFU-9"]);
+    expect(reversed.breachSubjects?.redInReview).toEqual(["RUFU-2", "RUFU-9"]);
+    expect(forward.breachSubjects?.stallParked).toEqual(["RUFU-1", "RUFU-5"]);
+    expect(reversed.breachSubjects?.stallParked).toEqual(["RUFU-1", "RUFU-5"]);
+  });
+
+  it("supplies no lane subject ids when the board read fails or the vocabulary is absent", async () => {
+    const readFailed = await collectBoardHealthSnapshot({
+      store: store({
+        listTasksThrows: true,
+        activityRows: [moveRow("m1", minutesAgo(3))],
+      }),
+      now: () => NOW,
+    });
+    expect(readFailed.breachSubjects).toBeUndefined();
+
+    const absentVocabulary = await collectBoardHealthSnapshot({
+      store: store({
+        vocabulary: "absent",
+        tasks: [
+          makeTask({ id: "FN-3", column: "signoff", status: "failed", error: "gate red" }),
+          makeTask({ id: "FN-6", column: "hold-for-slot", stallReason: { code: "merge-blocker", reason: "parked", observedAt: minutesAgo(6) } }),
+        ],
+        activityRows: [moveRow("m1", minutesAgo(3))],
+      }),
+      now: () => NOW,
+    });
+    expect(absentVocabulary.reviewDepth).toBeNull();
+    expect(absentVocabulary.breachSubjects).toBeUndefined();
+  });
+
+  /*
   FNXC:BoardHealthVerdict 2026-12-01-03:40 (RUFU-578):
   The reported three-run incident, end to end through the collector rather than the pure evaluator, and
   with the board deliberately free of any other breach so the ONLY thing that can change severity is the

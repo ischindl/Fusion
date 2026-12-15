@@ -1,6 +1,6 @@
 import * as fusionCore from "@fusion/core";
 import { storeErrorResult } from "@fusion/engine";
-import { MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, type TaskStore } from "@fusion/core";
+import { MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskStore } from "@fusion/core";
 import { completeColumnsForTask } from "./task-lifecycle-lanes.js";
 import type { WorkflowIr } from "@fusion/core";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -67,8 +67,28 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
       "List all tasks that aren't done. Returns ID, label, column, " +
       "and dependencies for each. Use to check for duplicates before planning. " +
       TASK_BOARD_READ_CAVEAT,
-    parameters: { type: "object", properties: {}, additionalProperties: false },
-    execute: async () => {
+    /*
+    FNXC:TaskListNarrowingHonesty 2026-12-15-01:15 (RUFU-1338):
+    The planning-board copy declared an empty parameter object while the shared truncation hint it prints
+    told callers to "narrow with column/limit". The interviews are the surface that most often holds a
+    454-card board in front of them, so this copy now declares both parameters in the same hand-written
+    JSON-schema style as `taskGetParams` and executes them through the one pure core helper.
+    */
+    parameters: {
+      type: "object",
+      properties: {
+        column: {
+          type: "string",
+          description: "Filter to one exact column id (e.g. 'in-review'). A project may rename its lanes, so this is the column's own id, not a generic role. Omitted lists every active task.",
+        },
+        limit: {
+          type: "number",
+          description: "Max tasks to list. Omitted lists every active task; a sub-1 or non-integer value is treated as omitted.",
+        },
+      },
+      additionalProperties: false,
+    },
+    execute: async (_callId: string, params: { column?: string; limit?: number } = {}) => {
       const tasks = await store.listTasks({ slim: true, includeArchived: false });
       /*
       FNXC:WorkflowResolvedColumns 2026-07-30-06:05 (batch-core):
@@ -85,13 +105,43 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
       for (const t of tasks) {
         if (!(await completeColumnsForTask(store, t.id, activeIrCache)).has(t.column)) active.push(t);
       }
-      if (active.length === 0) {
+      const narrowingRequested = params.column !== undefined || params.limit !== undefined;
+      /*
+      FNXC:TaskListNarrowingHonesty 2026-12-15-01:15 (RUFU-1338): the filter this surface advertises,
+      executed AFTER the terminal filter so `column` narrows active tasks only and `limit` caps rows
+      after the match. With no parameters the output stays byte-identical to before.
+      */
+      const narrowed = applyTaskListNarrowing(active, { column: params.column, limit: params.limit });
+      if (active.length === 0 && !narrowingRequested) {
         return {
           content: [{ type: "text" as const, text: "No active tasks." }],
           details: {},
         };
       }
-      const lines = active.map((t) => {
+      /*
+      FNXC:TaskListNarrowingHonesty 2026-12-15-01:15 (RUFU-1338): a filter that matched nothing returns
+      explicit non-empty text naming the column and how many active tasks exist elsewhere (FN-6630:
+      an agent tool never returns empty or whitespace-only text; hosts imageify empty blocks).
+      */
+      if (narrowingRequested && narrowed.matchedTotal === 0) {
+        const text = params.column !== undefined
+          ? `No active tasks in ${params.column}. ${narrowed.totalActive} active task(s) exist in other columns.`
+          : "No active tasks.";
+        return {
+          content: [{ type: "text" as const, text }],
+          details: {
+            totalActive: narrowed.totalActive,
+            column: narrowed.appliedColumn ?? null,
+            limit: narrowed.appliedLimit ?? null,
+          },
+        };
+      }
+      const header = narrowingRequested
+        ? (params.column !== undefined
+          ? `Active tasks in ${params.column} (${narrowed.matchedTotal} of ${narrowed.totalActive}):`
+          : `Active tasks (${narrowed.matchedTotal} of ${narrowed.totalActive}):`)
+        : null;
+      const lines = narrowed.rows.map((t) => {
         // FNXC:TaskTitleDerivation 2026-09-26-02:43: RUFU-295 — planning-board task listings show the
         // canonical derived label instead of a raw 80-character description prefix.
         const desc = t.title?.trim() || fusionCore.deriveTaskLabelFromDescription(t.description, 80);
@@ -109,9 +159,17 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
       FN-6573 requires dashboard fn_task_list to resolve formatTaskListText from the runtime @fusion/core namespace with a typeof guard and a self-contained bounded fallback. A stale @fusion/core dist missing the FN-6570 formatter export crashed ambient heartbeat agents as `(0 , _core.formatTaskListText) is not a function`; duplicate checks must now return bounded text instead.
       */
       const formatter = resolveTaskListFormatter(fusionCore);
+      const body = header ? [header, ...lines] : lines;
+      const text = formatter(body, { clamp: fusionCore.clampTaskListText }).trimEnd();
       return {
-        content: [{ type: "text" as const, text: formatter(lines, { clamp: fusionCore.clampTaskListText }) }],
-        details: {},
+        content: [{ type: "text" as const, text: text.trim().length > 0 ? text : "No active tasks." }],
+        details: narrowingRequested
+          ? {
+            totalActive: narrowed.totalActive,
+            column: narrowed.appliedColumn ?? null,
+            limit: narrowed.appliedLimit ?? null,
+          }
+          : {},
       };
     },
   };

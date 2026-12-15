@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
 /*
@@ -234,7 +234,23 @@ export const chatTaskLogsReadParams = Type.Object({
   exclude_lane: Type.Optional(agentLogLaneParams),
 });
 
-export const taskListParams = Type.Object({});
+/*
+FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338):
+This schema was `Type.Object({})` while the shared truncation hint it prints told callers to "narrow with
+column/limit" — a control this surface did not declare and its execute did not read, so a heartbeat agent
+was told to use a filter it could not supply. The two parameters now exist, are described, and are
+executed through `applyTaskListNarrowing` below. `column` is an exact column id (a project may rename its
+lanes, so it is a free string, not the legacy enum); `limit` omitted lists every active card.
+The exported name `taskListParams` is re-exported from `packages/engine/src/index.ts` and must survive.
+*/
+export const taskListParams = Type.Object({
+  column: Type.Optional(Type.String({
+    description: "Filter to one exact column id (e.g. 'in-review'). A project may rename its lanes, so this is the column's own id, not a generic role. Omitted lists every active card.",
+  })),
+  limit: Type.Optional(Type.Number({
+    description: "Max tasks to list. Omitted lists every active card; a sub-1 or non-integer value is treated as omitted.",
+  })),
+});
 
 export const taskShowParams = Type.Object({
   id: Type.String({ description: "Task ID (e.g. FN-001)" }),
@@ -2391,10 +2407,10 @@ export function createTaskCreateTool(
   };
 }
 
-type TaskListClamp = (lines: string[], opts?: { maxChars?: number }) => string;
+type TaskListClamp = (lines: string[], opts?: { maxChars?: number; hint?: string }) => string;
 type TaskListFormatter = (
   lines: string[],
-  opts?: { maxChars?: number; clamp?: TaskListClamp },
+  opts?: { maxChars?: number; clamp?: TaskListClamp; hint?: string },
 ) => string;
 
 function inlineTaskReadListFallback(
@@ -2419,13 +2435,57 @@ function resolveTaskReadListFormatter(core: { formatTaskListText?: unknown }): T
     : inlineTaskReadListFallback;
 }
 
-function formatTaskReadLines(lines: string[], emptyStateText: string): string {
+function formatTaskReadLines(lines: string[], emptyStateText: string, hint?: string): string {
   if (lines.length === 0) {
     return emptyStateText;
   }
   const formatter = resolveTaskReadListFormatter(fusionCore);
-  const text = formatter(lines, { clamp: fusionCore.clampTaskListText });
+  /*
+  FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): the search surfaces pass their own hint
+  (`query`/`limit`, the parameters they actually accept) so an oversized search output never points at
+  `column`. The list surfaces pass none and keep the default literal byte-for-byte.
+  */
+  const text = formatter(lines, {
+    clamp: fusionCore.clampTaskListText,
+    ...(hint ? { hint } : {}),
+  });
   return text.trim().length > 0 ? text : emptyStateText;
+}
+
+/*
+FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338):
+One render for every narrowed fn_task_list surface (heartbeat factory and the triage copy), so the header
+wording, the "N of M" totals, and the non-empty named empty state cannot drift between copies:
+- neither parameter passed: output is byte-identical to the un-narrowed listing, empty state included;
+- narrowing requested with matches: one header states the measured totals, e.g. `Active tasks in
+  in-review (3 of 454):`;
+- a filter that matched nothing: explicit non-empty text naming the column and how many active cards
+  exist elsewhere. An agent tool never returns empty or whitespace-only text (FN-6630: hosts imageify
+  empty blocks), which is why the un-narrowed empty state stays "No active tasks." and every narrowed
+  miss names its own column instead.
+*/
+export function renderNarrowedTaskListText(
+  narrowed: TaskListNarrowingResult<Task>,
+  lines: string[],
+): string {
+  const emptyStateText = "No active tasks.";
+  if (narrowed.appliedColumn === undefined && narrowed.appliedLimit === undefined) {
+    return formatTaskReadLines(lines, emptyStateText);
+  }
+  if (narrowed.matchedTotal === 0) {
+    return narrowed.appliedColumn !== undefined
+      ? `No active tasks in ${narrowed.appliedColumn}. ${narrowed.totalActive} active task(s) exist in other columns.`
+      : emptyStateText;
+  }
+  const header = narrowed.appliedColumn !== undefined
+    ? `Active tasks in ${narrowed.appliedColumn} (${narrowed.matchedTotal} of ${narrowed.totalActive}):`
+    : `Active tasks (${narrowed.matchedTotal} of ${narrowed.totalActive}):`;
+  return formatTaskReadLines([header, ...lines], emptyStateText);
+}
+
+/** Whether a narrowing parameter was requested, so `details` gains its totals only then. */
+export function taskListNarrowingRequested(params: { column?: string; limit?: number }): boolean {
+  return params.column !== undefined || params.limit !== undefined;
 }
 
 /*
@@ -2556,18 +2616,32 @@ export function createTaskListTool(store: TaskStore): ToolDefinition {
       "and dependencies for each. Use to discover work and check for duplicates. " +
       TASK_BOARD_READ_CAVEAT,
     parameters: taskListParams,
-    execute: async () => {
+    execute: async (_callId: string, params: Static<typeof taskListParams>) => {
       const { rows, selectionReads, definitionReads } = await readBoardTaskRowsForAgent(store, { includeDone: false });
-      const lines = rows.map(formatTaskSummaryLine);
+      /*
+      FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338): the filter this surface advertises, executed
+      through the one pure core helper AFTER the terminal-column filter, so `column` narrows live cards only
+      and `limit` caps rows after the match. With no parameters the render stays byte-identical to before.
+      */
+      const narrowed = applyTaskListNarrowing(rows, { column: params.column, limit: params.limit });
+      const lines = narrowed.rows.map(formatTaskSummaryLine);
+      const narrowingRequested = taskListNarrowingRequested(params);
       return {
-        content: [{ type: "text" as const, text: formatTaskReadLines(lines, "No active tasks.") }],
+        content: [{ type: "text" as const, text: renderNarrowedTaskListText(narrowed, lines) }],
         /*
         FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803): the read shape travels with the result, so a
         slow board read is diagnosable from the tool record alone — `singles` growing with the card count is
         stage 1 coming back, a nonzero parse count would be stage 2. Snapshotted, not the live tally.
         */
         details: {
-          count: rows.length,
+          count: narrowed.rows.length,
+          ...(narrowingRequested
+            ? {
+              totalActive: narrowed.totalActive,
+              column: narrowed.appliedColumn ?? null,
+              limit: narrowed.appliedLimit ?? null,
+            }
+            : {}),
           selectionReads: { ...selectionReads },
           definitionReads: { ...definitionReads },
         },
@@ -2628,6 +2702,8 @@ export function createTaskSearchTool(store: TaskStore): ToolDefinition {
       const text = formatTaskReadLines(
         lines.length > 0 ? [`Search results for "${query}" (${filtered.length}):`, ...lines] : [],
         "No tasks matched.",
+        /* FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): search narrows by query/limit, never column. */
+        fusionCore.TASK_SEARCH_TRUNCATION_HINT,
       );
       return {
         content: [{ type: "text" as const, text }],

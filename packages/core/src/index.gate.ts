@@ -325,6 +325,15 @@ export type {
   ProjectAttribution,
 } from "./agents/agent-diagnostic-projection.js";
 export { MAX_TASK_LIST_TEXT_CHARS, clampTaskListText, formatTaskListText } from "./tasks/task-list-format.js";
+/* FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): the search surfaces' own narrowing hint. */
+export { TASK_SEARCH_TRUNCATION_HINT } from "./tasks/task-list-format.js";
+/*
+FNXC:TaskListNarrowingHonesty 2026-12-15-01:05 (RUFU-1338):
+The engine-core merge-gate project resolves @fusion/core to this barrel, so an engine test that imports
+applyTaskListNarrowing would fail here without this line (a red gate, not a missing symbol).
+*/
+export { applyTaskListNarrowing } from "./tasks/task-list-filter.js";
+export type { TaskListNarrowingOptions, TaskListNarrowingResult } from "./tasks/task-list-filter.js";
 export { TASK_BOARD_READ_CAVEAT } from "./agent-tool-descriptions.js";
 export { collectTaskCommentEntries, renderTaskCommentSection, resolveAdvertisedCommentIds, MAX_COMMENT_LOOKUP_IDS } from "./tasks/task-comment-read.js";
 export type { TaskCommentEntry } from "./tasks/task-comment-read.js";

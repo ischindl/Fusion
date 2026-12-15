@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   BOARD_HEALTH_DEFAULT_WINDOW_MS,
+  BOARD_HEALTH_SUBJECT_CAP,
   MOVEMENT_FLOOR,
   REVIEW_QUEUE_FLOOR,
   countWindowMoves,
@@ -245,5 +246,104 @@ describe("evaluateBoardHealth — narrow properties the single fixture cannot pr
     expect(idleLane.verdict).toBe("BOARD MOVING");
     expect(idleLane.breachedFloors).toEqual([]);
     /* But an unmeasured count still cannot read as healthy — covered floor by floor above. */
+  });
+});
+
+/*
+FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+A breached floor must be able to NAME the cards behind it. The measured incident was a receipt printing
+`red_in_review=3 BREACH` and `stall_parked=353 BREACH` with no card id anywhere in the snapshot, so the
+only surface that says ACTION DUE could not answer "which cards". These cases pin the subject-carrying
+contract on the authority side; the collector side (which ids it supplies) is pinned in
+`packages/engine/src/__tests__/board-health-reporter.test.ts`.
+*/
+describe("evaluateBoardHealth — breached floors name the cards behind them", () => {
+  it("a breached floor carries its supplied ids and its printed line names them", () => {
+    const assessment = evaluateBoardHealth({
+      ...isolated(4),
+      redInReview: 2,
+      stallParked: 1,
+      breachSubjects: { redInReview: ["RUFU-1", "RUFU-2"], stallParked: ["RUFU-9"] },
+    });
+    expect(assessment.verdict).toBe("ACTION DUE");
+    const red = assessment.floors.find((entry) => entry.floor === "redInReview")!;
+    const parked = assessment.floors.find((entry) => entry.floor === "stallParked")!;
+    expect(red.subjectIds).toEqual(["RUFU-1", "RUFU-2"]);
+    expect(red.subjectsOmitted).toBe(0);
+    expect(red.line).toBe("red_in_review=2 BREACH [RUFU-1, RUFU-2]");
+    expect(parked.subjectIds).toEqual(["RUFU-9"]);
+    expect(parked.line).toBe("stall_parked=1 BREACH [RUFU-9]");
+    /* The receipt still prints headline + one line per floor + notes — subjects live INSIDE the line. */
+    expect(renderBoardHealthReceipt(assessment)).toHaveLength(
+      assessment.floors.length + 1 + assessment.notes.length,
+    );
+  });
+
+  it("caps the printed ids at BOARD_HEALTH_SUBJECT_CAP and states the remainder explicitly", () => {
+    const supplied = Array.from({ length: 353 }, (_, index) => `RUFU-${index + 1}`);
+    const assessment = evaluateBoardHealth({
+      ...isolated(4),
+      stallParked: 353,
+      breachSubjects: { stallParked: supplied },
+    });
+    const parked = assessment.floors.find((entry) => entry.floor === "stallParked")!;
+    expect(parked.subjectIds).toHaveLength(BOARD_HEALTH_SUBJECT_CAP);
+    expect(parked.subjectsOmitted).toBe(353 - BOARD_HEALTH_SUBJECT_CAP);
+    /* One line, still, with the cap plus an explicit "+N more". */
+    expect(parked.line).toContain(`+${parked.subjectsOmitted} more]`);
+    expect(parked.line.split("\n")).toHaveLength(1);
+    expect(renderBoardHealthReceipt(assessment)).toHaveLength(
+      assessment.floors.length + 1 + assessment.notes.length,
+    );
+  });
+
+  it("prints no ids for a non-breached floor that still carries supplied ids", () => {
+    const assessment = evaluateBoardHealth({
+      ...isolated(4),
+      breachSubjects: { redInReview: ["RUFU-7"] },
+    });
+    const red = assessment.floors.find((entry) => entry.floor === "redInReview")!;
+    expect(red.breach).toBe(false);
+    expect(red.subjectIds).toEqual([]);
+    expect(red.subjectsOmitted).toBe(0);
+    expect(red.line).toBe("red_in_review=0 ok");
+  });
+
+  it("prints no ids for an unmeasured floor and still says NOT CHECKED", () => {
+    const assessment = evaluateBoardHealth({
+      ...isolated(4),
+      stallParked: null,
+      breachSubjects: { stallParked: ["RUFU-9"] },
+    });
+    const parked = assessment.floors.find((entry) => entry.floor === "stallParked")!;
+    expect(parked.value).toBeNull();
+    expect(parked.subjectIds).toEqual([]);
+    expect(parked.subjectsOmitted).toBe(0);
+    expect(parked.line).toContain("NOT CHECKED");
+    expect(parked.line).not.toContain("RUFU-9");
+    expect(parked.line).not.toContain("[");
+  });
+
+  it("prints no ids for the movement breach, which carries no card subjects", () => {
+    /* The movement floor counts column moves, not cards: the collector contract supplies no subject
+       ids for it, and the breach line must print exactly the count and state it always printed. */
+    const assessment = evaluateBoardHealth({
+      ...isolated(0),
+      breachSubjects: { stallParked: ["RUFU-9"] },
+    });
+    expect(assessment.verdict).toBe("ACTION DUE");
+    expect(assessment.breachedFloors).toContain("movement");
+    const movement = assessment.floors.find((entry) => entry.floor === "movement")!;
+    expect(movement.subjectIds).toEqual([]);
+    expect(movement.subjectsOmitted).toBe(0);
+    expect(movement.line).toBe("moves/30m=0 BREACH");
+  });
+
+  it("a breached floor without supplied ids prints exactly as it does today", () => {
+    const assessment = evaluateBoardHealth({ ...isolated(4), redInReview: 3 });
+    const red = assessment.floors.find((entry) => entry.floor === "redInReview")!;
+    expect(red.subjectIds).toEqual([]);
+    expect(red.subjectsOmitted).toBe(0);
+    expect(red.line).toBe("red_in_review=3 BREACH");
   });
 });

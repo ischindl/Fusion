@@ -357,6 +357,15 @@ leaf, so both packages consume one function rather than re-deriving the arithmet
 */
 export * from "./heartbeat-idle-backoff.js";
 export { MAX_TASK_LIST_TEXT_CHARS, clampTaskListText, formatTaskListText } from "./tasks/task-list-format.js";
+/* FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): the search surfaces' own narrowing hint. */
+export { TASK_SEARCH_TRUNCATION_HINT } from "./tasks/task-list-format.js";
+/*
+FNXC:TaskListNarrowingHonesty 2026-12-15-01:05 (RUFU-1338):
+Exported so all three non-pi fn_task_list copies execute one pure narrowing helper instead of each
+inventing its own; the engine tests import it from this barrel, so it must live here and in index.gate.ts.
+*/
+export { applyTaskListNarrowing } from "./tasks/task-list-filter.js";
+export type { TaskListNarrowingOptions, TaskListNarrowingResult } from "./tasks/task-list-filter.js";
 export { TASK_BOARD_READ_CAVEAT } from "./agent-tool-descriptions.js";
 export { collectTaskCommentEntries, renderTaskCommentSection, resolveAdvertisedCommentIds, MAX_COMMENT_LOOKUP_IDS } from "./tasks/task-comment-read.js";
 export type { TaskCommentEntry } from "./tasks/task-comment-read.js";
@@ -2985,6 +2994,8 @@ export {
   MOVEMENT_FLOOR,
   REVIEW_QUEUE_FLOOR,
   BOARD_HEALTH_DEFAULT_WINDOW_MS,
+  /* FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338): the subject cap travels with the read it caps. */
+  BOARD_HEALTH_SUBJECT_CAP,
 } from "./tasks/board-health.js";
 export type {
   BoardHealthVerdict,

@@ -5240,7 +5240,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       "Verdicts are ACTION DUE (a floor breached), BOARD MOVING (measured and healthy), BOARD QUIET " +
       "(nothing completed in the window while the board holds live work) and BOARD UNKNOWN (a floor " +
       "could not be measured). QUIET and UNKNOWN are not breaches but never read as healthy, and a " +
-      "board that completed nothing is never reported as OK.",
+      "board that completed nothing is never reported as OK. A breached floor names up to five of the " +
+      "card ids behind it plus an explicit remainder; unmeasured floors carry no names.",
     promptSnippet: "Report board health as a verdict with every measured floor",
     promptGuidelines: [
       "Use fn_board_health to answer 'is the board moving?' and read the verdict AND the floor lines; treat an `unmeasured` floor as unread, never as zero.",

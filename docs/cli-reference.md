@@ -877,6 +877,8 @@ Planning sessions also have read-only board tools: `fn_task_list` (list active b
 
 A board row is `ID (column): label`, and that label is the card's title or, for a card with no title, the first 80 characters of its raw intake description (the intake stub). It is never the card's plan, so every board-read registration (`fn_task_list` and `fn_task_search` across the engine, triage, planning-board, and pi surfaces) states the truncation and points at `fn_task_show` for the full description and `PROMPT.md` before a caller judges duplicates, status, or scope. The generated pi skill catalog mirrors the same sentence because the pi registration carries it as an inline string literal.
 
+Narrowing is real on every surface that advertises it (RUFU-1338): all four `fn_task_list` surfaces — engine heartbeat, triage, planning-board, and pi — accept `column` (an exact column id; a project may rename its lanes) and `limit` (omit to list every active card). The engine heartbeat, triage, and planning-board copies execute both through the one shared `applyTaskListNarrowing` helper; the pi surface, the original reference implementation, declares and honors the same parameters natively. A `fn_task_list` call with no parameters stays byte-identical to the unbounded listing; a narrowed call prints its measured totals (`Active tasks in <column> (N of M):`) and never returns empty text for a filter that matched nothing. `fn_task_search` narrows by `query` and `limit` only, and its oversized output names those two parameters, never `column`.
+
 ```bash
 fn task plan [description]
 ```
@@ -2167,6 +2169,16 @@ suppresses `BOARD MOVING`. Lane floors are computed over *this project's* resolv
 lanes, never a hardcoded column id list; if the lane vocabulary silently degraded to
 legacy ids alone, the lane floors are reported as unmeasured instead of reading a board
 whose cards all sit in unrecognised columns as healthy.
+
+**A breached floor names its cards.** Per-card floors (`red_in_review`, `stall_parked`)
+print up to `BOARD_HEALTH_SUBJECT_CAP` (5) of the card ids that make up the breach inside
+the floor's own line, plus an explicit `+N more` remainder when more cards exist — e.g.
+`stall_parked=189 BREACH [RUFU-1005, RUFU-1016, RUFU-1023, RUFU-1035, RUFU-1048 +184 more]`.
+An unmeasured floor, a non-breached floor, and the count-only floors (`moves/30m`,
+`review_depth`) never print ids: naming cards a read could not measure is the
+plausible-number lie this contract forbids. The ids ride `assessment.floors`, so both
+`--json` (as `subjectIds` / `subjectsOmitted` per floor) and the agent-facing
+`fn_board_health` `details.floors` inherit them without their own wording.
 
 **Exit codes** are a verdict, so a scheduled check cannot stay green through a board that
 completed nothing:

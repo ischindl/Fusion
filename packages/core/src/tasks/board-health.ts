@@ -51,6 +51,17 @@ export const MOVEMENT_FLOOR = 1;
 /** Review-role cards past their merge door before any remediation runs. */
 export const REVIEW_QUEUE_FLOOR = 10;
 
+/*
+FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+The only surface that says ACTION DUE used to answer the count WITHOUT the subject: `red_in_review=3
+BREACH` and `stall_parked=353 BREACH` carried no card id anywhere, and no agent read could name which
+cards made up the breach (ids structurally did not exist in the snapshot, they were not merely elided at
+render). The collector now supplies the ids it already measured, and the authority prints up to this cap
+of them per breached floor plus an explicit remainder, so a bounded handful names the breach without the
+whole board ever being pushed into one text block (the cap is RUFU-803's size budget).
+*/
+export const BOARD_HEALTH_SUBJECT_CAP = 5;
+
 /** Closed vocabulary of verdicts. Consumers branch on this, never on the evidence text. */
 export type BoardHealthVerdict =
   /** A floor breached. The only verdict that says "a person must do something". */
@@ -108,6 +119,14 @@ export interface BoardHealthSnapshot {
   laneVocabularyDegraded?: boolean;
   /** Live cards whose column lies outside every resolved role set (review ∪ execution ∪ terminal). */
   unownedLiveCards?: number | null;
+  /*
+  FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+  The ids the collector measured, supplied ONLY for floors it actually measured. A floor whose read
+  failed or whose vocabulary degraded must NOT carry ids here: naming cards a read could not measure is
+  the plausible-number lie this module exists to remove. Absent entries mean "no names supplied", which
+  the authority treats as no names — never as an empty list it must print.
+  */
+  breachSubjects?: Partial<Record<BoardHealthFloorId, readonly string[]>>;
 }
 
 /** One floor's printed evidence line plus its machine-readable state. */
@@ -119,6 +138,15 @@ export interface BoardHealthFloorReport {
   breach: boolean;
   /** Set when the floor was not measured. */
   unknown?: BoardHealthUnknownCode;
+  /*
+  FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+  The supplied card ids behind a breach, capped at `BOARD_HEALTH_SUBJECT_CAP`. `[]` unless the floor
+  breached AND the collector supplied ids for a measured floor; `subjectsOmitted` counts the supplied
+  ids beyond the cap so the remainder is explicit, never silently dropped.
+  */
+  subjectIds: string[];
+  /** Ids beyond `BOARD_HEALTH_SUBJECT_CAP`; `0` when none were omitted. */
+  subjectsOmitted: number;
   line: string;
 }
 
@@ -289,6 +317,13 @@ export function evaluateBoardHealth(snapshot: BoardHealthSnapshot): BoardHealthA
     verdict = "BOARD MOVING";
   }
 
+  /*
+  FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+  A supplied id list is consulted for a floor ONLY when that floor breached AND its value is a
+  measurement. A non-breached or unmeasured floor renders exactly as it does today: no brackets, no
+  `[]`, and an unmeasured floor with supplied ids still says NOT CHECKED with no names. The remainder
+  is printed only when positive (`+N more`), so a bounded cap never hides the size of the breach.
+  */
   const floors: BoardHealthFloorReport[] = FLOOR_ORDER.map((floor) => {
     const value = { movement, reviewDepth, redInReview, stallParked, liveExecuting }[floor];
     const label = floorLabel(floor, windowMs);
@@ -299,13 +334,21 @@ export function evaluateBoardHealth(snapshot: BoardHealthSnapshot): BoardHealthA
       : unknown
         ? `NOT CHECKED (${unknown})`
         : "ok";
+    const supplied = breach && value !== null ? snapshot.breachSubjects?.[floor] : undefined;
+    const subjectIds = supplied ? Array.from(supplied).slice(0, BOARD_HEALTH_SUBJECT_CAP) : [];
+    const subjectsOmitted = supplied ? Math.max(0, supplied.length - subjectIds.length) : 0;
+    const subjectsSuffix = subjectIds.length > 0
+      ? ` [${subjectIds.join(", ")}${subjectsOmitted > 0 ? ` +${subjectsOmitted} more` : ""}]`
+      : "";
     return {
       floor,
       label,
       value,
       breach,
       unknown,
-      line: `${label}=${value === null ? "unmeasured" : value} ${state}`,
+      subjectIds,
+      subjectsOmitted,
+      line: `${label}=${value === null ? "unmeasured" : value} ${state}${subjectsSuffix}`,
     };
   });
 

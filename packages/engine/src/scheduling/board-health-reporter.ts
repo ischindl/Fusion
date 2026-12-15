@@ -350,9 +350,21 @@ export async function collectBoardHealthSnapshot(
   */
   let red = 0;
   let redComplete = true;
+  /*
+  FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+  The red ids are collected INSIDE the existing `getTaskMergeBlocker` loop — the ids this floor names
+  are the very cards the merge authority refused, never every review card, and the loop's `break` on a
+  throwing card means the floor goes unmeasured and therefore carries no names (a partial id list of a
+  failed measurement is the plausible-number lie this module removes). Sorted ascending with
+  `localeCompare` so the same card set prints the same five names regardless of store order.
+  */
+  const redSubjectIds: string[] = [];
   for (const task of reviewCards) {
     try {
-      if (getTaskMergeBlocker(task, { reviewColumns: columns.review })) red += 1;
+      if (getTaskMergeBlocker(task, { reviewColumns: columns.review })) {
+        red += 1;
+        redSubjectIds.push(task.id);
+      }
     } catch {
       redComplete = false;
       break;
@@ -360,7 +372,8 @@ export async function collectBoardHealthSnapshot(
   }
 
   /* `Task["stallReason"]` is derived at every store hydration site; non-null means the card is parked. */
-  const parked = live.filter((task) => task.stallReason != null).length;
+  const parkedCards = live.filter((task) => task.stallReason != null);
+  const parked = parkedCards.length;
 
   snapshot.nonTerminalCards = live.length;
   snapshot.reviewDepth = redComplete ? reviewCards.length : null;
@@ -368,6 +381,23 @@ export async function collectBoardHealthSnapshot(
   snapshot.stallParked = parked;
   snapshot.liveExecuting = executionCards.length;
   if (!redComplete) unknowns.redInReview = "read-failed";
+
+  /*
+  FNXC:BoardHealthSubjects 2026-12-15-00:58 (RUFU-1338):
+  Subject ids ride ONLY floors whose value is a measurement. `redInReview` supplies ids only when the
+  red loop completed (`redComplete`); when it broke, the floor is `null`/read-failed and supplies none.
+  Both early returns above (`board === null`, `vocabulary.degraded`) already leave `breachSubjects`
+  absent, so an unmeasured floor never carries names. No extra store read: every id comes from rows
+  this pass already holds.
+  */
+  const breachSubjects: Partial<Record<BoardHealthFloorId, readonly string[]>> = {};
+  if (redComplete) {
+    breachSubjects.redInReview = [...redSubjectIds].sort((a, b) => a.localeCompare(b));
+  }
+  breachSubjects.stallParked = parkedCards
+    .map((task) => task.id)
+    .sort((a, b) => a.localeCompare(b));
+  snapshot.breachSubjects = breachSubjects;
 
   return snapshot;
 }

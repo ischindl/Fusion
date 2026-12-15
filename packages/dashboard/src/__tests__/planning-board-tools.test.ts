@@ -117,6 +117,66 @@ describe("createPlanningBoardTools", () => {
     expect(result.content[0]?.text).toBe("FN-1 (building): Live");
   });
 
+  /*
+  FNXC:TaskListNarrowingHonesty 2026-12-15-01:15 (RUFU-1338):
+  The planning-board copy printed the shared "narrow with column/limit" hint while declaring an empty
+  parameter object and reading none. These cases pin the four shared behaviours plus the schema itself:
+  filter, cap, unchanged-when-omitted, non-empty named empty state.
+  */
+  it("fn_task_list declares column and limit and executes them", async () => {
+    const store = createStoreMock({
+      listTasks: vi.fn(async () => [
+        { id: "FN-1", column: "todo", title: "Todo one", description: "One", dependencies: [] },
+        { id: "FN-2", column: "todo", title: "Todo two", description: "Two", dependencies: [] },
+        { id: "FN-3", column: "todo", title: "Todo three", description: "Three", dependencies: [] },
+        { id: "R-1", column: "in-review", title: "Review one", description: "R1", dependencies: [] },
+      ]) as TaskStore["listTasks"],
+    });
+    const taskList = createPlanningBoardTools(store).find((tool) => tool.name === "fn_task_list")!;
+
+    const schema = taskList.parameters as unknown as { properties?: Record<string, unknown> };
+    expect(Object.keys(schema.properties ?? {})).toEqual(expect.arrayContaining(["column", "limit"]));
+
+    const filtered = await taskList.execute("c-col", { column: "in-review" });
+    expect(filtered.content[0]?.text).toContain("R-1 (in-review): Review one");
+    expect(filtered.content[0]?.text).not.toContain("FN-1");
+    expect(filtered.content[0]?.text).toContain("Active tasks in in-review (1 of 4):");
+    expect(filtered.details).toMatchObject({ totalActive: 4, column: "in-review" });
+
+    const capped = await taskList.execute("c-lim", { column: "todo", limit: 2 });
+    expect(capped.content[0]?.text).toContain("Active tasks in todo (3 of 4):");
+    expect(capped.content[0]?.text).toContain("FN-2 (todo): Todo two");
+    expect(capped.content[0]?.text).not.toContain("FN-3");
+    expect(capped.details).toMatchObject({ totalActive: 4, column: "todo", limit: 2 });
+  });
+
+  it("fn_task_list stays byte-identical when neither parameter is passed", async () => {
+    const store = createStoreMock({
+      listTasks: vi.fn(async () => [
+        { id: "FN-1", column: "todo", title: "Task one", description: "Task one description", dependencies: ["FN-0"] },
+      ]) as TaskStore["listTasks"],
+    });
+    const taskList = createPlanningBoardTools(store).find((tool) => tool.name === "fn_task_list")!;
+    const result = await taskList.execute("c-plain", {});
+    /* Exactly what the un-narrowed surface returned before this card: no header, no totals keys. */
+    expect(result.content[0]?.text).toBe("FN-1 (todo): Task one [deps: FN-0]");
+    expect(result.details).toEqual({});
+  });
+
+  it("fn_task_list names a filter that matched nothing instead of returning empty text", async () => {
+    const store = createStoreMock({
+      listTasks: vi.fn(async () => [
+        { id: "FN-1", column: "todo", title: "Todo one", description: "One", dependencies: [] },
+      ]) as TaskStore["listTasks"],
+    });
+    const taskList = createPlanningBoardTools(store).find((tool) => tool.name === "fn_task_list")!;
+    const result = await taskList.execute("c-miss", { column: "nowhere" });
+    const text = result.content[0]?.text ?? "";
+    expect(text.trim().length).toBeGreaterThan(0);
+    expect(text).toContain("No active tasks in nowhere.");
+    expect(text).toContain("1 active task(s)");
+  });
+
   it("fn_task_show returns full details and not-found fallback", async () => {
     const store = createStoreMock({
       getTask: vi.fn(async (id: string) => ({

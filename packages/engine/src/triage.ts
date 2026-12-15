@@ -94,6 +94,8 @@ import {
   resolveEffectiveAgentPermissionPolicy,
   MAX_TASK_LIST_TEXT_CHARS,
   TASK_BOARD_READ_CAVEAT,
+  /* FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338): the shared narrowing helper the triage fn_task_list copy executes. */
+  applyTaskListNarrowing,
   deriveFallbackTaskTitle,
   resolveTaskOutputLanguage,
   parsePlanningPlanMd,
@@ -117,10 +119,11 @@ import {
 } from "@fusion/core";
 
 
-type TaskListClamp = (lines: string[], opts?: { maxChars?: number }) => string;
+type TaskListClamp = (lines: string[], opts?: { maxChars?: number; hint?: string }) => string;
 type TaskListFormatter = (
   lines: string[],
-  opts?: { maxChars?: number; clamp?: TaskListClamp },
+  /* FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): the search hint override reaches core's formatter through these opts. */
+  opts?: { maxChars?: number; clamp?: TaskListClamp; hint?: string },
 ) => string;
 
 /*
@@ -555,6 +558,9 @@ import {
   createWorkflowSelectTool,
   resolveTerminalColumnsForTasks,
   readBoardTaskRowsForAgent,
+  taskListParams,
+  taskListNarrowingRequested,
+  renderNarrowedTaskListText,
 } from "./agent-tools.js";
 import {
   getResearchGuidanceForSurface,
@@ -6566,8 +6572,13 @@ export class TriageProcessor {
         "List all tasks that aren't done. Returns ID, label, column, " +
         "and dependencies for each. Use to check for duplicates before planning. " +
         TASK_BOARD_READ_CAVEAT,
-      parameters: Type.Object({}),
-      execute: async () => {
+      /*
+      FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338):
+      The triage copy declares the SAME parameters as the shared factory and executes them through the
+      same core helper: converting one copy and not the other is the named Surface Enumeration failure.
+      */
+      parameters: taskListParams,
+      execute: async (_callId: string, params: Static<typeof taskListParams>) => {
         /*
         FNXC:BoardReadPerCardCost 2026-12-05-14:49 (RUFU-803 — the two board copies are now one reader):
         This copy used to own its own `listTasks` option bag and terminal resolution, and it drifted: no field
@@ -6583,13 +6594,19 @@ export class TriageProcessor {
           selectionReads: { ...selectionReads },
           definitionReads: { ...definitionReads },
         };
-        if (active.length === 0) {
+        const narrowingRequested = taskListNarrowingRequested(params);
+        /*
+        FNXC:TaskListNarrowingHonesty 2026-12-15-01:10 (RUFU-1338): the column/limit narrowing this surface
+        advertises, executed through the one pure core helper after the terminal filter.
+        */
+        const narrowed = applyTaskListNarrowing(active, { column: params.column, limit: params.limit });
+        if (active.length === 0 && !narrowingRequested) {
           return {
             content: [{ type: "text" as const, text: "No active tasks." }],
             details: { ...readShape },
           };
         }
-        const lines = active.map((t) => {
+        const lines = narrowed.rows.map((t) => {
           // RUFU-295: task-list tool output uses the canonical derived label (see formatTaskSummaryLine).
           const desc = t.title?.trim() || fusionCore.deriveTaskLabelFromDescription(t.description, 80);
           const deps = t.dependencies.length
@@ -6607,10 +6624,19 @@ export class TriageProcessor {
         FNXC:TaskListOutput 2026-06-17-07:25:
         FN-6573 requires engine triage fn_task_list to resolve formatTaskListText from the runtime @fusion/core namespace with a typeof guard and a self-contained bounded fallback. A stale @fusion/core dist missing the FN-6570 formatter export crashed ambient heartbeat agents as `(0 , _core.formatTaskListText) is not a function`; duplicate detection must now return bounded text instead.
         */
-        const formatter = resolveTaskListFormatter(fusionCore);
+        const narrowedText = renderNarrowedTaskListText(narrowed, lines);
         return {
-          content: [{ type: "text" as const, text: formatter(lines, { clamp: fusionCore.clampTaskListText }) }],
-          details: { ...readShape },
+          content: [{ type: "text" as const, text: narrowedText }],
+          details: {
+            ...readShape,
+            ...(narrowingRequested
+              ? {
+                totalActive: narrowed.totalActive,
+                column: narrowed.appliedColumn ?? null,
+                limit: narrowed.appliedLimit ?? null,
+              }
+              : {}),
+          },
         };
       },
     };
@@ -6677,8 +6703,21 @@ export class TriageProcessor {
             : "";
           return `${t.id} (${t.column}): ${desc}${deps}`;
         });
+        /*
+        FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338):
+        Triage's search copy routes through the shared clamp with its OWN narrowing hint: this surface
+        accepts `query` and `limit` and no `column`, so an oversized search output must never point at
+        `column`.
+        */
+        const formatter = resolveTaskListFormatter(fusionCore);
         return {
-          content: [{ type: "text" as const, text: `Search results for "${query}" (${filtered.length}):\n${lines.join("\n")}` }],
+          content: [{
+            type: "text" as const,
+            text: formatter(
+              [`Search results for "${query}" (${filtered.length}):`, ...lines],
+              { clamp: fusionCore.clampTaskListText, hint: fusionCore.TASK_SEARCH_TRUNCATION_HINT },
+            ),
+          }],
           details: { ...readShape },
         };
       },

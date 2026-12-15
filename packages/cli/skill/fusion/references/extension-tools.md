@@ -928,7 +928,7 @@ This tool is withheld from agent sessions and must be invoked by a human operato
 
 ### fn_board_health
 
-Read board health as one verdict plus every measured floor: moves in the window, review queue depth, review cards the merge door refuses, stall-parked cards, and live executing cards. Verdicts are ACTION DUE (a floor breached), BOARD MOVING (measured and healthy), BOARD QUIET (nothing completed in the window while the board holds live work) and BOARD UNKNOWN (a floor could not be measured). QUIET and UNKNOWN are not breaches but never read as healthy, and a board that completed nothing is never reported as OK.
+Read board health as one verdict plus every measured floor: moves in the window, review queue depth, review cards the merge door refuses, stall-parked cards, and live executing cards. Verdicts are ACTION DUE (a floor breached), BOARD MOVING (measured and healthy), BOARD QUIET (nothing completed in the window while the board holds live work) and BOARD UNKNOWN (a floor could not be measured). QUIET and UNKNOWN are not breaches but never read as healthy, and a board that completed nothing is never reported as OK. A breached floor names up to five of the card ids behind it plus an explicit remainder; unmeasured floors carry no names.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

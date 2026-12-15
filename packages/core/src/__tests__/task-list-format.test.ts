@@ -5,6 +5,7 @@ import {
   clampTaskListText as sourceBarrelClampTaskListText,
   MAX_TASK_LIST_TEXT_CHARS as SOURCE_BARREL_MAX_TASK_LIST_TEXT_CHARS,
   formatTaskListText as sourceBarrelFormatTaskListText,
+  TASK_SEARCH_TRUNCATION_HINT,
 } from "../index.js";
 import { hasBuiltCoreDistBarrel } from "@fusion/test-utils";
 import { clampTaskListText, formatTaskListText, MAX_TASK_LIST_TEXT_CHARS } from "../tasks/task-list-format.js";
@@ -295,5 +296,38 @@ describe("clampTaskListText", () => {
     expect(text.length).toBeLessThanOrEqual(40);
     expect(text).toMatch(/^\.\.\. and 1 more tas/);
     expect(text.endsWith("…")).toBe(true);
+  });
+});
+
+/*
+FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338):
+An optional hint override exists so a surface whose narrowing axis is NOT `column` (the fn_task_search
+family: `query` + `limit`) never prints a marker naming a parameter its own surface does not accept.
+The DEFAULT literal is untouched — every pin above passes without edit — and every size budget holds.
+*/
+describe("hint override for surfaces that do not narrow by column (RUFU-1338)", () => {
+  it("keeps the default hint byte-identical when no override is passed", () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `FN-${String(index + 1).padStart(3, "0")}  ${"x".repeat(20)}`);
+    const text = clampTaskListText(lines, { maxChars: 150 });
+    expect(text).toContain("truncated to fit; narrow with column/limit");
+    expect(text).not.toContain("query");
+  });
+
+  it("an override replaces only the marker phrase", () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `FN-${String(index + 1).padStart(3, "0")}  ${"x".repeat(20)}`);
+    const text = clampTaskListText(lines, { maxChars: 150, hint: TASK_SEARCH_TRUNCATION_HINT });
+    expect(text.length).toBeLessThanOrEqual(150);
+    expect(text).toContain(TASK_SEARCH_TRUNCATION_HINT);
+    expect(text).toContain("truncated to fit");
+    expect(text).not.toContain("column");
+  });
+
+  it("formatTaskListText passes the hint through to a hint-aware clamp", () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `FN-${String(index + 1).padStart(3, "0")}  ${"x".repeat(20)}`);
+    const text = formatTaskListText(lines, { maxChars: 150, hint: TASK_SEARCH_TRUNCATION_HINT });
+    expect(text).toContain(TASK_SEARCH_TRUNCATION_HINT);
+    expect(text).not.toContain("column");
+    /* And without an override the default literal still prints. */
+    expect(formatTaskListText(lines, { maxChars: 150 })).toContain("truncated to fit; narrow with column/limit");
   });
 });

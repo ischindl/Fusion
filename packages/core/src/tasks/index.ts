@@ -34,6 +34,8 @@ export * from "./task-id-integrity.js";
 export * from "./task-id-token.js";
 export * from "./task-lineage.js";
 export * from "./task-list-format.js";
+/* FNXC:TaskListNarrowingHonesty 2026-12-15-01:05 (RUFU-1338): the pure narrowing helper every fn_task_list surface executes. */
+export * from "./task-list-filter.js";
 export * from "./task-move-disposer.js";
 export * from "./task-prefix.js";
 export * from "./task-symbol-resolution.js";
