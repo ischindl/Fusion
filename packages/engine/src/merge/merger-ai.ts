@@ -2350,8 +2350,26 @@ export async function runAiMerge(
       metadata: { taskId, category, interaction, suppressedCount },
     }, { log: aiMergeLog }),
   });
+  /*
+  FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+  Advisory liveness signal for callers observing this pass (the merge drain feeds it into its
+  guarded-pass progress mark so the pass deadline measures staleness, not elapsed time). Purely
+  advisory: a throwing callback is swallowed here and never aborts the merge. Every AiMerge timing /
+  progress line counts, and the dependency-sync phase is covered through the same seam: the
+  dependency-sync lines are written via the `log` callback handed to `installWorktreeDependencies`
+  (its first line, "Syncing dependencies ...", fires before the install begins), so this hook marks
+  the pass alive at the dependency-sync phase entry without touching `landOneRepo` internals.
+  */
+  const notifyProgress = (): void => {
+    try {
+      options.onProgress?.();
+    } catch {
+      // Advisory only — never let a liveness observer abort the merge.
+    }
+  };
   // Surface progress on the task detail (status pill) + the task log stream.
   const log = async (message: string): Promise<void> => {
+    notifyProgress();
     await fence.write("log", () => store.logEntry(taskId, message, "AiMerge").catch(() => undefined));
     await fence.write("log", () => store.appendAgentLog(taskId, message, "status", undefined, "merger").catch(() => undefined));
   };

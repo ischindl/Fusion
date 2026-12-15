@@ -33,6 +33,16 @@ export { GuardSupersededError };
 /** Default bound on how long a successor waits for a superseded body to settle. Mirrors `mergeBodySettleTimeoutMs`. */
 export const DEFAULT_PASS_BODY_SETTLE_TIMEOUT_MS = 60_000;
 
+/*
+FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+A progress-aware deadline re-evaluates staleness on this interval instead of running a one-shot
+absolute timer. The tick is deliberately coarse: the decision it makes is a 25-minute-scale kill,
+so a minute of re-evaluation granularity costs nothing and keeps the interval cheap for a pump
+that may run for hours. Tests override it via `progressAwareDeadlineTickMs`, the same way
+`DEFAULT_PASS_BODY_SETTLE_TIMEOUT_MS` is overridden via `settleTimeoutMs`.
+*/
+export const PROGRESS_AWARE_DEADLINE_TICK_MS = 60_000;
+
   /** Why a guarded pass did not run its body. */
 export type GuardedPassOutcome<T> =
   /** The body ran and returned. A body that THROWS is re-thrown by `runGuardedPass`, not reported here. */
@@ -49,8 +59,35 @@ export interface GuardedPassOptions<T> {
   /**
    * Cooperative-cancellation bound. At expiry the handle's signal aborts, so every fenced seam in the
    * body starts refusing; the body's own exit then releases the guard. Guard state is never touched.
+   *
+   * In absolute mode (the default) this is ONE-SHOT elapsed time from claim. With
+   * {@link deadlineProgressAware} it becomes a STALENESS bound: the same number is re-evaluated
+   * against `now - lastProgressMark` on every tick, so a pass still marking progress is deferred.
    */
   deadlineMs: number;
+  /**
+   * Measure the deadline as PROGRESS STALENESS (`now - (guard.state.progressAt || handle.claimedAt)`)
+   * re-evaluated on an interval, instead of absolute elapsed time from claim. Default `false` keeps
+   * today's one-shot absolute timer byte-identically for every other pump — triage poll, scheduler
+   * pass, and any future consumer inherit the absolute shape unless they opt in.
+   *
+   * FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+   * An ABSOLUTE deadline conflates "the pass ran long" with "the pass is stuck": measured on
+   * RUFU-847, an actively merging card (tool calls and timing lines seconds old) was aborted three
+   * times inside one 25-minute window, and RUFU-1392's second attempt died 51 s after its code gate
+   * approved. Elapsed time is not a wedged-pass signal. This mode mirrors the FUSE's existing
+   * FN-519 measurement (the `watchdogMs` comment above states the same lesson): a pass still marking
+   * progress is doing honest slow work, and only a pass silent for the full window earns the abort.
+   * The abort vocabulary, the cancel-before-lever ordering, and the release-only-through-body-exit
+   * property are preserved verbatim — the timer shape is the only change.
+   */
+  deadlineProgressAware?: boolean;
+  /**
+   * Re-evaluation interval for {@link deadlineProgressAware}. Defaults to
+   * {@link PROGRESS_AWARE_DEADLINE_TICK_MS}; test-overridable like `settleTimeoutMs`. Ignored when
+   * the flag is unset.
+   */
+  progressAwareDeadlineTickMs?: number;
   /**
    * The pump's existing watchdog threshold. Omit to keep a pass that only ever refuses when held.
    *
@@ -183,7 +220,47 @@ export async function runGuardedPass<T>(options: GuardedPassOptions<T>): Promise
   // The deadline raises the fence and nothing else. An already-aborted signal is a no-op, so a pass
   // that finishes early leaves a harmless expired timer behind, cleared below.
   let deadlineHandle: ReturnType<typeof setTimeout> | undefined;
-  if (deadlineMs > 0) {
+  let deadlineInterval: ReturnType<typeof setInterval> | undefined;
+  if (deadlineMs > 0 && options.deadlineProgressAware === true) {
+    /*
+    FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+    The staleness measurement is the fuse's own (`watchdogMs` above): `guard.state.progressAt` is
+    generation- and revocation-safe inside the guard — a mismatched-generation or revoked handle's
+    mark is ignored there — so a dead body's late marks can never silence this deadline. `claimedAt`
+    is the fallback only for a pass that never marks at all (progressAt is stamped at claim, so in
+    practice the two agree until the first mark lands). `handle.deadlineAt` is NOMINAL in this mode:
+    the real fire time defers with progress; only the measured staleness decides.
+    */
+    const readClock = options.clock ?? (() => Date.now());
+    const tickMs = options.progressAwareDeadlineTickMs ?? PROGRESS_AWARE_DEADLINE_TICK_MS;
+    let deferralWarned = false;
+    deadlineInterval = setInterval(() => {
+      const now = readClock();
+      // Inside the nominal window the deadline cannot fire regardless of staleness: a pass claimed
+      // 1 ms ago has no business being aborted by an old mark's absence.
+      if (now < handle!.claimedAt + deadlineMs) return;
+      const stalledMs = now - (guard.state.progressAt || handle!.claimedAt);
+      if (stalledMs >= deadlineMs) {
+        if (deadlineInterval) clearInterval(deadlineInterval);
+        guard.cancel(handle!);
+        // The abort comes first, always: a lever that lets the body run on while its fence is already
+        // raised can only ever make the window wider.
+        try {
+          options.onDeadline?.(handle!);
+        } catch (err) {
+          options.warn?.(`${ownerLabel}: pass-deadline lever threw: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return;
+      }
+      // The first tick past the nominal deadline while the pass is still progressing is the ONE
+      // operator-visible deferral. A local boolean, never per tick: one line per pass, not per minute.
+      if (!deferralWarned) {
+        deferralWarned = true;
+        options.warn?.(`${ownerLabel}: pass deadline deferred — in-flight pass is still marking progress`);
+      }
+    }, tickMs);
+    deadlineInterval.unref?.();
+  } else if (deadlineMs > 0) {
     deadlineHandle = setTimeout(() => {
       guard.cancel(handle!);
       // The abort comes first, always: a lever that lets the body run on while its fence is already
@@ -220,6 +297,7 @@ export async function runGuardedPass<T>(options: GuardedPassOptions<T>): Promise
     throw error;
   } finally {
     if (deadlineHandle) clearTimeout(deadlineHandle);
+    if (deadlineInterval) clearInterval(deadlineInterval);
     // Only this pass's own exit releases the guard, and only while it still owns it.
     guard.release(handle);
   }

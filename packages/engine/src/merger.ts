@@ -5075,6 +5075,15 @@ export interface MergerOptions {
   onAgentText?: (delta: string) => void;
   /** Called with agent tool usage */
   onAgentTool?: (toolName: string) => void;
+  /*
+  FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+  Called whenever the merge pass emits durable progress (task-log/status writes, dependency-sync
+  entry); a caller observing pass liveness uses it to mark its pass alive. Purely advisory — a
+  throwing callback must never abort the merge (invoke through a guarded call or try/catch at the
+  seam). The merge drain feeds this into its guarded-pass progress mark so the pass deadline measures
+  staleness, not elapsed time.
+  */
+  onProgress?: () => void;
   /** Usage limit pauser — parks only the affected provider-routed task. */
   usageLimitPauser?: UsageLimitPauser;
   /** Called with the agent session immediately after creation. Enables the

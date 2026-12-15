@@ -1112,6 +1112,17 @@ export class ProjectEngine {
   authority revoked and the in-flight merge aborted through the lane's own `abortActiveMerge()`, so the
   deterministic path pre-empts the fuse instead of the fuse being the only release. Folding the two into
   one number would either abort honest merges early or leave the pump with no deterministic exit at all.
+
+  FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+  Both bounds are now measured as PROGRESS STALENESS for this lane. The pass deadline is the drain's
+  opt-in `deadlineProgressAware` mode (staleness re-evaluated on a tick, not one-shot elapsed time):
+  an actively merging card — tool calls and timing lines seconds old — is deferred, and the abort fires
+  only when the pass has been silent for the full 25-minute window. Measured defect: RUFU-847 aborted
+  three times while actively merging; RUFU-1392's second attempt was killed 51 s after its code gate
+  approved. The VALUES are unchanged (this is admission logic, not a latency knob), the abort
+  vocabulary is unchanged, and the ordering invariant holds: the progress-aware deadline (25-min
+  staleness) still fires before the fuse (30-min staleness), so the deterministic lever still
+  pre-empts the fuse exactly as RUFU-593 documented.
   */
   private static readonly MERGE_DRAIN_WATCHDOG_MS = 1_800_000;
   private static readonly MERGE_DRAIN_PASS_DEADLINE_MS = 1_500_000;
@@ -5205,12 +5216,20 @@ export class ProjectEngine {
   tick/wake drops SILENTLY (the triage-poll death, 00769fad7c/e51ebff381). A legitimate merge runs many
   minutes (rebase, verification, land), so the threshold is 30min — past it the merge is wedged (stale-merge
   sweeps own the TASK, this owns the PUMP flag).
+
+  FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+  The deadline is ACTIVITY-AWARE: `deadlineProgressAware: true` measures it as progress staleness, fed
+  by the merge pass's own observable seams (agent tool calls via `onAgentTool`, durable log/timing lines
+  via `onProgress`, and the queue-item boundary). An actively progressing pass is deferred with one
+  operator-visible line; the abort fires only for a pass silent for the full window, with today's exact
+  disposition vocabulary. The 25-min staleness bound still fires before the 30-min fuse.
   */
   private async drainMergeQueue(): Promise<void> {
     await runGuardedPass<void>({
       guard: this.mergeDrainGuard,
       ownerLabel: "merge-drain",
       deadlineMs: ProjectEngine.MERGE_DRAIN_PASS_DEADLINE_MS,
+      deadlineProgressAware: true,
       watchdogMs: ProjectEngine.MERGE_DRAIN_WATCHDOG_MS,
       onFuse: ({ stuckMs }) => runtimeLog.warn(`merge-queue watchdog: previous drain still marked in-flight after ${Math.round(stuckMs / 1000)}s — forcing the guard open so merging resumes`),
       /*
@@ -5252,6 +5271,11 @@ export class ProjectEngine {
 
       while (this.mergeQueue.length > 0 && !this.shuttingDown) {
         /*
+        FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+        The queue-item boundary is also a PROGRESS mark: a drain that dequeues and starts working has
+        demonstrated liveness, so the activity-aware deadline measures staleness from here too. Marked
+        BEFORE the cancellation checkpoint so a boundary that is also the last activity still counts.
+
         FNXC:PumpGuardOwnership 2026-12-02-07:20 (RUFU-593):
         The queue-item boundary is where a cancelled drain EXITS, never where it enters another land. A
         drain whose deadline revoked its authority has already aborted the merge it was holding; starting
@@ -5259,6 +5283,7 @@ export class ProjectEngine {
         Design lock A exists to prevent. This is also the checkpoint that makes the deadline honest on a
         drain parked between two merges rather than inside one.
         */
+        this.mergeDrainGuard.markProgress(handle, "dequeue");
         if (handle.isCancelled()) {
           runtimeLog.warn("merge drain stopping at a queue-item boundary: its pass deadline revoked this drain's authority");
           break;
@@ -6141,6 +6166,17 @@ export class ProjectEngine {
                 onSession: (session: { dispose: () => void }) => {
                   this.activeMergeSession = session;
                 },
+                /*
+                FNXC:PumpGuardOwnership 2026-12-15-10:44 (RUFU-1481):
+                The drain builds its OWN options object, so these liveness callbacks cannot conflict
+                with dashboard-set callbacks. Both feed the guarded pass's progress mark: `onAgentTool`
+                from the merge session's tool-event wiring, `onProgress` from runAiMerge's durable
+                log/timing seam (which also covers the dependency-sync phase entry). The drain's
+                deadline measures staleness from the last mark, so an actively merging card is never
+                aborted on elapsed time alone.
+                */
+                onAgentTool: () => this.mergeDrainGuard.markProgress(handle, "merge-agent-tool"),
+                onProgress: () => this.mergeDrainGuard.markProgress(handle, "merge-activity"),
               };
               /*
               FNXC:MergeQueue 2026-07-15-09:41:
