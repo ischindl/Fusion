@@ -101,7 +101,9 @@ export class PrCommentHandler {
     const text = this.buildCommentText(prInfo, comment, hasCodeSuggestions);
 
     try {
-      await this.store.addTaskComment(taskId, text, "agent");
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): remote GitHub feedback is third-party
+      // content — REPORT (named reason), never refuse a reviewer's own words.
+      await this.store.addTaskComment(taskId, text, "agent", { charsetOrigin: "external-import" });
       await this.upsertReviewItem(taskId, prInfo, comment, "queued");
       prMonitorLog.log(`Added comment for PR review #${comment.id}`);
     } catch (err) {
@@ -239,7 +241,9 @@ export class PrCommentHandler {
         "Please address the requested changes and update the PR.",
       ].join("\n");
 
-      await this.store.addTaskComment(taskId, feedbackText, "agent");
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): remote GitHub feedback is third-party
+      // content — REPORT (named reason), never refuse a reviewer's own words.
+      await this.store.addTaskComment(taskId, feedbackText, "agent", { charsetOrigin: "external-import" });
       await this.upsertReviewItem(
         taskId,
         prInfo,

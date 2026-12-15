@@ -26,6 +26,7 @@ import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import * as schema from "../postgres/schema/index.js";
 import { runCommandAsync } from "../process/run-command.js";
 import { getStepParser } from "../tasks/step-parsers.js";
+import { assertStoredTextAllowed } from "../text-integrity/stored-text-charset.js";
 import { getTaskMergeBlocker } from "../merge/task-merge.js";
 import { resolveRequiredPreMergeStepIds } from "../merge/required-pre-merge-steps.js";
 import { deleteTaskDocument as deleteTaskDocumentAsync, getArtifact as getArtifactAsync, getArtifacts as getArtifactsAsync, getLiveTaskColumn, getTaskDocument as getTaskDocumentAsync, getTaskDocumentRevisions as getTaskDocumentRevisionsAsync, listTaskDocuments as listTaskDocumentsAsync, retractArtifactRow as retractArtifactRowAsync, updateArtifactRow as updateArtifactRowAsync } from "./async/async-comments-attachments.js";
@@ -887,7 +888,7 @@ listener consumes recent entries, which a newest-N bound cannot starve.
 */
 export const MAX_STEERING_COMMENTS = 200;
 
-export async function addSteeringCommentImpl(store: TaskStore, id: string, text: string, author: "user" | "agent" = "user", runContext?: RunMutationContext): Promise<Task> {
+export async function addSteeringCommentImpl(store: TaskStore, id: string, text: string, author: "user" | "agent" = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
     /*
     Read OUTSIDE the lock on purpose: `store.addComment` below takes the per-task lock, so holding it
     across that call would deadlock against it. A racing pair of identical writes costs one duplicate
@@ -899,8 +900,15 @@ export async function addSteeringCommentImpl(store: TaskStore, id: string, text:
       return prior;
     }
 
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    Steering carries NO guard of its own: it delegates to store.addComment with the steering surface
+    name, so the single guard at addCommentImpl refuses contaminated authored steering text with
+    steeringComments untouched (the throw precedes both writes below). The early-return above stays
+    ahead: an identical newest entry is not a new write and must not re-announce a finding.
+    */
     // Write to unified comments (skip refinement — steering is for agent injection, not follow-up tasks)
-    const task = await store.addComment(id, text, author, { skipRefinement: true }, runContext);
+    const task = await store.addComment(id, text, author, { skipRefinement: true, charsetSurface: "task-steering-text", charsetOrigin: options?.charsetOrigin }, runContext);
 
     // Also write to steeringComments so the executor's real-time injection listener can detect new entries
     const updated = await store.withTaskLock(id, async () => {
@@ -953,6 +961,21 @@ export async function updateTaskCommentImpl(store: TaskStore, id: string, commen
       if (state === "archived") throw new Error(`Task ${id} is deleted or historical — comments are read-only`);
       if (state === null) throw new Error(`Task ${id} not found`);
     }
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    A rewrite is still new authored text: the edit path must not launder contamination through
+    update. Guarded at the same seam position as add — after the archived precedence, before the
+    lock and the first write. NOTE: task comments DO have edit and delete below the CLI
+    (updateTaskComment/deleteTaskComment are reachable from PATCH/DELETE routes and the UI); the
+    no-rewrite decision for the already-stored backlog rests on evidence preservation and operator
+    ownership of remediation, not a missing capability.
+    */
+    await assertStoredTextAllowed(store, {
+      taskId: id,
+      surface: "task-comment-update-text",
+      field: "text",
+      text,
+    });
     return store.withTaskLock(id, async () => {
       const dir = store.taskDir(id);
       const task = await store.readTaskJson(dir);

@@ -409,10 +409,13 @@ describe("ProjectEngine merge error recovery", () => {
       mergeConflictBounceCount: 1,
     });
     expect(store.moveTask).toHaveBeenCalledWith(TASK_ID, "in-progress");
+    // FNXC:StoredTextCharset 2026-12-15-15:30 (RUFU-1098): engine lifecycle notices carry their
+    // charset origin so the store seam reports instead of refusing a lifecycle-critical write.
     expect(store.addTaskComment).toHaveBeenCalledWith(
       TASK_ID,
       expect.stringContaining("Bouncing back to in-progress"),
       "agent",
+      { charsetOrigin: "engine-automation" },
     );
     expect(store.logEntry).toHaveBeenCalledWith(
       TASK_ID,
@@ -1369,10 +1372,12 @@ describe("ProjectEngine merge error recovery", () => {
 
     await runMergeCycle(engine);
 
+    // FNXC:StoredTextCharset 2026-12-15-15:30 (RUFU-1098): engine lifecycle notice — origin asserted.
     expect(store.addTaskComment).toHaveBeenCalledWith(
       TASK_ID,
       expect.stringContaining("Deterministic test verification failed during merge"),
       "agent",
+      { charsetOrigin: "engine-automation" },
     );
     expect(store.updateTask).toHaveBeenCalledWith(TASK_ID, {
       status: "merging-fix",

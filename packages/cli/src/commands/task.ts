@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
@@ -4840,7 +4840,22 @@ export async function runTaskComment(id: string, message?: string, author = "use
 
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): single board write.
   await withBoardWrite(projectName, { id, action: "add comment" }, async (context) => {
-    const task = await context.store.addTaskComment(id, trimmed, author || "user");
+    let task;
+    try {
+      task = await context.store.addTaskComment(id, trimmed, author || "user");
+    } catch (err) {
+      /*
+      FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+      A contaminated comment is refused at the store seam: the rejection sentence (code point, index,
+      script — never the raw character) goes to stderr, the exit is non-zero, and NEITHER success line
+      prints. The refusal names no author: the operator's own text is refused, not blamed (RUFU-920).
+      */
+      if (err instanceof StoredTextCharsetError) {
+        console.error(`Error: ${err.rejection}`);
+        await closeBoardContextAndExit(context, 1);
+      }
+      throw err;
+    }
     const latestComment = task.comments?.[task.comments.length - 1];
 
     /*
@@ -4931,6 +4946,14 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
     } catch (err) {
       if (typeof err === "object" && err !== null && (err as Record<string, unknown>).code === "ENOENT") {
         console.error(`Error: Task not found: ${id}`);
+        await closeBoardContextAndExit(context, 1);
+      }
+      /*
+      FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+      Same refusal contract as `fn task comment`: stderr sentence, non-zero exit, no success line.
+      */
+      if (err instanceof StoredTextCharsetError) {
+        console.error(`Error: ${err.rejection}`);
         await closeBoardContextAndExit(context, 1);
       }
       throw err;

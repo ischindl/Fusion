@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import plugin, { AGENT_BROWSER_SETTINGS_SCHEMA } from "../index.js";
-import manifestJson from "../../manifest.json";
+import manifestJson from "../../manifest.json" with { type: "json" };
 
 const { probeMock } = vi.hoisted(() => ({
   probeMock: vi.fn(async () => ({ available: false, reason: "`agent-browser` not found on PATH" } as { available: boolean; reason?: string; version?: string })),

@@ -20,6 +20,18 @@ import { createHash } from "node:crypto";
 // it here (local binding for this module's own throws) and re-export so the
 // public surface is unchanged.
 import { MemoryBackendError } from "./memory-backend-error.js";
+/*
+FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+Whole-file memory rewrites are REPORT, never REFUSE: a rewrite may carry pre-existing or human
+content, and refusing it would wedge memory maintenance — the deadlock RUFU-307 avoided on PROMPT.md.
+The file is written exactly as before, byte-identical; the finding is announced afterward through the
+bounded audit seam (ids/counts/fixed enums only, never prose), and an absent or hostile sink changes
+neither the write nor the announcement. The report-only census (Step 5) is the surface that keeps
+these findings visible when no host is threaded.
+*/
+import { findNonLatinLetters } from "../text-integrity/non-latin-script.js";
+import type { StoredTextGuardHost } from "../text-integrity/stored-text-charset.js";
+import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
 // FNXC:StashBackend 2026-08-13-16:35:
 // Import the Stash backend as a runtime value (registration + per-project URL/key
 // materialization in resolveMemoryBackend). memory-backend-stash.ts imports ONLY
@@ -855,13 +867,24 @@ export async function readProjectMemoryFileContent(rootDir: string, path: string
   }
 }
 
-export async function writeProjectMemoryFile(rootDir: string, path: string, content: string): Promise<MemoryWriteResult> {
+export async function writeProjectMemoryFile(
+  rootDir: string,
+  path: string,
+  content: string,
+  observeHost?: StoredTextGuardHost | null,
+): Promise<MemoryWriteResult> {
   const { absPath } = resolveMemoryFilePath(rootDir, path);
   await mkdir(dirname(absPath), { recursive: true });
   const tmpPath = `${absPath}.tmp`;
   await writeFile(tmpPath, content, "utf-8");
   const { rename } = await import("node:fs/promises");
   await rename(tmpPath, absPath);
+
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+  REPORT after the durable write: the bytes on disk are exactly the bytes the caller asked for.
+  */
+  await observeMemoryRewrite(observeHost, "project", path, content);
 
   return { success: true, backend: "file" };
 }
@@ -1022,7 +1045,13 @@ export async function readAgentMemoryFile(rootDir: string, agentId: string, path
   }
 }
 
-export async function writeAgentMemoryFile(rootDir: string, agentId: string, path: string, content: string): Promise<{ success: boolean }> {
+export async function writeAgentMemoryFile(
+  rootDir: string,
+  agentId: string,
+  path: string,
+  content: string,
+  observeHost?: StoredTextGuardHost | null,
+): Promise<{ success: boolean }> {
   const { absPath } = await resolveAgentMemoryFilePath(rootDir, agentId, path);
   await mkdir(dirname(absPath), { recursive: true });
   const tmpPath = `${absPath}.tmp`;
@@ -1030,7 +1059,50 @@ export async function writeAgentMemoryFile(rootDir: string, agentId: string, pat
   const { rename } = await import("node:fs/promises");
   await rename(tmpPath, absPath);
 
+  // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): REPORT after the durable write, never before.
+  await observeMemoryRewrite(observeHost, `agent:${agentId}`, path, content);
+
   return { success: true };
+}
+
+/*
+FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+One observed whole-file rewrite. Best-effort by construction: a missing host, an absent sink, a
+throwing sink and a hostile sink all leave the already-written file untouched and this call silent.
+Metadata carries ids, counts, code-point labels and fixed enums only — never the rewritten content.
+*/
+async function observeMemoryRewrite(
+  observeHost: StoredTextGuardHost | null | undefined,
+  scope: string,
+  pathLabel: string,
+  content: string,
+): Promise<void> {
+  if (!observeHost) return;
+  const findings = findNonLatinLetters(content);
+  if (findings.length === 0) return;
+  try {
+    await emitBoundedRunAudit(observeHost, {
+      mutationType: "task:stored-text-charset-observed",
+      domain: "database",
+      target: `memory:${scope}`,
+      agentId: "memory-backend",
+      runId: `stored-text-charset:memory:${scope}`,
+      metadata: {
+        scope,
+        pathLabel,
+        surface: "memory-whole-file-rewrite",
+        field: "file-content",
+        mode: "report",
+        authorKind: "engine-automation",
+        disallowedCodePointCount: findings.length,
+        disallowedCodePoints: findings.slice(0, 20).map((f) => f.codePoint),
+        scriptNames: [...new Set(findings.map((f) => f.script))].slice(0, 8),
+        noticeDelivered: false,
+      },
+    });
+  } catch {
+    // An announcement failure never becomes a memory-write failure.
+  }
 }
 
 function isPathTraversal(path: string): boolean {
@@ -2206,6 +2278,8 @@ export async function writeMemory(
   settings?: MemorySettings,
   /** RUFU-994: same reader, so the memory screen's save path authenticates like its read path. */
   secretsReader?: StashSecretsReader,
+  /** FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): optional REPORT host for the delegation path. */
+  observeHost?: StoredTextGuardHost | null,
 ): Promise<MemoryWriteResult> {
   const backend = resolveMemoryBackend(
     secretsReader ? await resolveStashMemorySettings(secretsReader, settings) : settings,
@@ -2219,7 +2293,12 @@ export async function writeMemory(
     );
   }
 
-  return backend.write(rootDir, content);
+  const result = await backend.write(rootDir, content);
+  // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): REPORT only on a durable write, byte-identical file.
+  if (result.success) {
+    await observeMemoryRewrite(observeHost, "project", "memory", content);
+  }
+  return result;
 }
 
 /**

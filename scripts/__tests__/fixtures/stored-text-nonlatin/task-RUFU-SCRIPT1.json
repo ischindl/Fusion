@@ -1,0 +1,11 @@
+{
+  "id": "RUFU-SCRIPT1",
+  "title": "Script fixture card",
+  "description": "Clean description.",
+  "comments": [
+    { "id": "c1", "text": "cursor repaired reading cit + \u4F9D + or", "author": "agent-x" }
+  ],
+  "steeringComments": [
+    { "id": "s1", "text": "steering with \u4F9D\u7136 contamination", "author": "agent-y" }
+  ]
+}

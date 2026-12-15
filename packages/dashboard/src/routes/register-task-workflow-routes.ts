@@ -1,4 +1,4 @@
-import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION } from "@fusion/core";
+import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, StoredTextCharsetError } from "@fusion/core";
 import type { AgentLogEntry, AgentLogLane } from "@fusion/core";
 import type { Request, Response } from "express";
 
@@ -7551,7 +7551,16 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         throw badRequest("author must be a string");
       }
       const normalizedAuthor = author?.trim() || "user";
-      const task = await scopedStore.addTaskComment(req.params.id, text, normalizedAuthor);
+      /*
+      FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+      A contaminated comment is refused at the store seam and answered here as a clean 400 — a 500 is a
+      defect. The throw precedes triggerCommentWakeForAssignedAgent, so a refused write produces no
+      task:comment-delivery row with outcome "delivered" and wakes nobody.
+      */
+      const task = await scopedStore.addTaskComment(req.params.id, text, normalizedAuthor).catch((err: unknown) => {
+        if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
+        throw err;
+      });
 
       const newComment = task.comments?.at(-1);
       const diffReviewColumns = await resolveReviewColumnsForTask(scopedStore, task.id);
@@ -7615,7 +7624,11 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       if (!isTaskMessageWithinBounds(text)) {
         throw badRequest(`text must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters`);
       }
-      const task = await scopedStore.updateTaskComment(req.params.id, req.params.commentId, text);
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): a rewrite is still new authored text — 400, never 500.
+      const task = await scopedStore.updateTaskComment(req.params.id, req.params.commentId, text).catch((err: unknown) => {
+        if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
+        throw err;
+      });
       res.json(task);
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -8203,7 +8216,11 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       if (!isTaskMessageWithinBounds(text)) {
         throw badRequest(`text must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters`);
       }
-      const task = await scopedStore.addSteeringComment(req.params.id, text, "user");
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): authored steering refusal — clean 400, no wake.
+      const task = await scopedStore.addSteeringComment(req.params.id, text, "user").catch((err: unknown) => {
+        if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
+        throw err;
+      });
 
       const newSteeringComment = task.steeringComments?.at(-1);
       const artifactReviewColumns = await resolveReviewColumnsForTask(scopedStore, task.id);
@@ -9484,7 +9501,11 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       comment row carries (Step 1's resolver refuses it), and a delivery keyed on it would collapse every
       review-address comment on the card into ONE inbox row. Read the row the write actually appended.
       */
-      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, "user");
+      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, "user").catch((err: unknown) => {
+        // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): review-address steering refusal — clean 400.
+        if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
+        throw err;
+      });
       const steeringComment = steeringCommentWrite.steeringComments?.at(-1);
       const steeringCommentId: string | null = steeringComment?.id ?? null;
 
@@ -9580,7 +9601,11 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       ].join("\n\n");
 
       // FNXC:CommentDelivery 2026-09-27-19:45 (RUFU-259 Step 4): take the appended row, not the task id (see review-address above).
-      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, "user");
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): PR-address steering refusal — clean 400.
+      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, "user").catch((err: unknown) => {
+        if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
+        throw err;
+      });
       const steeringComment = steeringCommentWrite.steeringComments?.at(-1);
       const steeringCommentId: string | null = steeringComment?.id ?? null;
 

@@ -65,6 +65,7 @@ import type {DbTransaction} from "../postgres/data-layer.js";
 import {assertValidProviderInstanceId} from "../provider-instance.js";
 import {writePromptFileAtomic} from "./prompt-file.js";
 import {BranchWriteProvenanceError, validateTaskBranchName} from "../branch/branch-assignment.js";
+import { observeStoredText } from "../text-integrity/stored-text-charset.js";
 import {loadWorkspaceConfig} from "../git/git-repository.js";
 import {
   getInternalIntakeOwnershipExemptionReason,
@@ -1367,7 +1368,18 @@ export async function createTaskImpl(store: TaskStore, input: TaskCreateInput, o
     // remain the same. The allocator reservation + commit/abort lifecycle is
     // handled by the async allocator against the distributed_task_id tables.
     /* FNXC:SqliteDualPathCleanup 2026-07-26-14:08: createTask is PostgreSQL-only. */
-    return store.createTaskBackend(input, options);
+    const created = await store.createTaskBackend(input, options);
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    REPORT-only probe on the created card's title and description. Agent-authored writes already refuse
+    upstream (RUFU-307); human, import and engine writers are never wedged here — the stored bytes are
+    byte-identical and the finding is announced (History line + mailbox + `-observed` row). Runs AFTER
+    creation because the task id only exists once the allocator has committed it, and observeStoredText
+    never throws, so a degraded announcement cannot fail intake.
+    */
+    await observeStoredText(store, { taskId: created.id, surface: "task-title", field: "title", text: input.title });
+    await observeStoredText(store, { taskId: created.id, surface: "task-description", field: "description", text: input.description });
+    return created;
 }
 
 /*

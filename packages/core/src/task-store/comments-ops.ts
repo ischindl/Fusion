@@ -23,6 +23,23 @@ import {getLiveTaskColumn, upsertTaskDocument as upsertTaskDocumentAsync} from "
 import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
 import {resolveLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js";
 import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
+import { assertStoredTextAllowed } from "../text-integrity/stored-text-charset.js";
+
+/*
+FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+Comment and steering text is the instruction the planner and executor read, so a Han ideograph
+swapped mid-word changes the word the card must satisfy (measured: RUFU-281 comment carrying U+5B50
+inside "cursor", RUFU-294 comment carrying U+4F9D U+7136 for "stale"). The guard below runs AFTER the
+archived/not-found precedence (unchanged) and BEFORE the task lock and the first persisted write, so a
+refusal lands no row, no log entry, no audit row and no comment-delivery emit. Author-origin text is
+REFUSED (the operator directive: same behavior as the tracked-file sentinel); engine-automation and
+external-import origins resolve to REPORT through the locked policy table, so lifecycle-critical and
+third-party writes are never wedged. The single guard lives HERE — steering delegates through
+store.addComment and inherits it; a second guard on the steering or update paths would double-announce.
+RUFU-1215 coordination: its planned assertAgentTextAllowed call at this seam is ABSENT on this base
+(measured Step 0); if it lands first, replace its call in place, never stack a second guard, and the
+human-typed-comment population conflict is flagged for the operator in the task log.
+*/
 
 /*
 FNXC:PostCommentRetriage 2026-07-29-19:30 (U11 lifecycle-column conversion):
@@ -58,7 +75,7 @@ export function resolvePostCommentRetriageDecision(input: {
   return { invalidateApproval, retriagePlanned };
 }
 
-export async function addCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; }, runContext?: RunMutationContext,): Promise<Task> {
+export async function addCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; }, runContext?: RunMutationContext,): Promise<Task> {
     {
       const layer = store.asyncLayer!;
       const state = await getLiveTaskColumn(layer.db, id, layer.projectId, await resolveArchivedLanes(store));
@@ -78,6 +95,22 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
       if (state === "archived") throw new Error(`Task ${id} is deleted or historical — comments are read-only`);
       if (state === null) throw new Error(`Task ${id} not found`);
     }
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    The refusal point: after the archived/read-only precedence, before the lock and the first write.
+    A contaminated authored comment is rejected with a sentence naming code point, index and script,
+    and NOTHING is stored. The throw precedes every emit below, so no comment-delivery row with
+    outcome "delivered" can exist for a refused write.
+    */
+    await assertStoredTextAllowed(store, {
+      taskId: id,
+      surface: options?.charsetSurface ?? "task-comment-text",
+      field: "text",
+      text,
+      origin: options?.charsetOrigin,
+      source: options?.source,
+      author,
+    });
     // Phase 1: Add comment under lock
     const task = await store.withTaskLock(id, async () => {
       const dir = store.taskDir(id);

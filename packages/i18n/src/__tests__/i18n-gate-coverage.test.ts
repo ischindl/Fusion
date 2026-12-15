@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { SUPPORTED_LOCALES } from "@fusion/core";
 import { describe, expect, it } from "vitest";
 import config from "../../../../i18next.config.ts";
-import namespaces from "../../namespaces.json";
+import namespaces from "../../namespaces.json" with { type: "json" };
 import { findParityViolations, type CatalogObject, type NamespaceCatalogs } from "../parity.js";
 
 /**

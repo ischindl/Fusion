@@ -1,0 +1,12 @@
+{
+  "id": "RUFU-FIX1",
+  "title": "Clean title with Slovak diacritics: äéščĺŕ",
+  "description": "Clean description with an arrow \u2192 and a check \u2713 (Common glyphs stay legal).",
+  "comments": [
+    { "id": "c1", "text": "cursor repaired reading cit + \u4F9D + or (the RUFU-281 class)", "author": "agent-x" },
+    { "id": "c2", "text": "Clean second comment: every letter is Latin and every glyph Common.", "author": "user" }
+  ],
+  "steeringComments": [
+    { "id": "s1", "text": "steering with \u4F9D\u7136 instead of stale (the RUFU-294 class)", "author": "agent-y" }
+  ]
+}

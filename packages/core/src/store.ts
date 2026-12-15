@@ -5066,11 +5066,17 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
     return appendAgentLogBatchImpl(this, entries);
   }
 
-  async addTaskComment(id: string, text: string, author: string): Promise<Task> {
-    return addTaskCommentImpl(this, id, text, author);
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): the optional charsetOrigin/charsetSurface
+  options let a caller state its text class (authored | engine-automation | external-import) so the
+  single guard at addCommentImpl refuses authored prose and reports the rest. Optional on every
+  signature so every existing call still compiles and keeps the authored default.
+  */
+  async addTaskComment(id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string }): Promise<Task> {
+    return addTaskCommentImpl(this, id, text, author, options);
   }
-  async addSteeringComment(id: string, text: string, author: "user" | "agent" = "user", runContext?: RunMutationContext): Promise<Task> {
-    return addSteeringCommentImpl(this, id, text, author, runContext);
+  async addSteeringComment(id: string, text: string, author: "user" | "agent" = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
+    return addSteeringCommentImpl(this, id, text, author, runContext, options);
   }
   async updateTaskComment(id: string, commentId: string, text: string): Promise<Task> {
     return updateTaskCommentImpl(this, id, commentId, text);
@@ -5078,7 +5084,7 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   async deleteTaskComment(id: string, commentId: string): Promise<Task> {
     return deleteTaskCommentImpl(this, id, commentId);
   }
-  async addComment( id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; }, runContext?: RunMutationContext, ): Promise<Task> {
+  async addComment( id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; }, runContext?: RunMutationContext, ): Promise<Task> {
     return addCommentImpl(this, id, text, author, options, runContext);
   }
   public hasActiveTask(taskId: string): boolean {

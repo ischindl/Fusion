@@ -31,7 +31,7 @@ import type {
   PermanentAgentGatingContext,
 } from "@fusion/core";
 import { completeColumnsForTask, wipColumnsForTask } from "./task-lifecycle-lanes.js";
-import { LLM_TOKEN_USAGE_EVENT_KIND, buildLlmTokenUsageMeta, findOperatorChatCarryForAgent } from "@fusion/core";
+import { LLM_TOKEN_USAGE_EVENT_KIND, buildLlmTokenUsageMeta, findOperatorChatCarryForAgent, StoredTextCharsetError } from "@fusion/core";
 import type { AgentActionGateContext, SkillSelectionContext } from "@fusion/engine";
 import {
   ApprovalRequestStore,
@@ -1251,7 +1251,21 @@ function createTaskPlannerSteeringTool(taskStore: TaskStore, taskId: string) {
       if (!text) {
         return { content: [{ type: "text" as const, text: "ERROR: text must be a non-empty string" }], details: {}, isError: true };
       }
-      const task = await taskStore.addSteeringComment(taskId, text, "user");
+      let task;
+      try {
+        task = await taskStore.addSteeringComment(taskId, text, "user");
+      } catch (err: unknown) {
+        /*
+        FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+        A contaminated planner-chat steering refusal surfaces as the tool's established error shape
+        (isError + a text sentence naming code point, index and script), never as a raw throw: the tool
+        runner owns HTTP-level mapping and this surface must not turn a refusal into a 500-class failure.
+        */
+        if (err instanceof StoredTextCharsetError) {
+          return { content: [{ type: "text" as const, text: `ERROR: ${err.rejection}` }], details: {}, isError: true };
+        }
+        throw err;
+      }
       const steeringComment = task.steeringComments
         ?.filter((comment) => comment.author === "user" && comment.text === text)
         .at(-1);

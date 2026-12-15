@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import manifest from "../../manifest.json";
+import manifest from "../../manifest.json" with { type: "json" };
 import plugin from "../index.js";
 
 const expectedKeys = [

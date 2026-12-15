@@ -1,0 +1,27 @@
+{
+  "violationClass": {
+    "source": "[\\p{L}&&\\P{Script_Extensions=Latin}&&\\P{Script=Common}]",
+    "flags": "v"
+  },
+  "scriptRanges": [
+    { "lo": "0x0370", "hi": "0x03ff", "name": "Greek" },
+    { "lo": "0x0400", "hi": "0x052f", "name": "Cyrillic" },
+    { "lo": "0x0530", "hi": "0x058f", "name": "Armenian" },
+    { "lo": "0x0590", "hi": "0x05ff", "name": "Hebrew" },
+    { "lo": "0x0600", "hi": "0x06ff", "name": "Arabic" },
+    { "lo": "0x0900", "hi": "0x097f", "name": "Devanagari" },
+    { "lo": "0x0e00", "hi": "0x0e7f", "name": "Thai" },
+    { "lo": "0x10a0", "hi": "0x10ff", "name": "Georgian" },
+    { "lo": "0x1100", "hi": "0x11ff", "name": "Hangul" },
+    { "lo": "0x3005", "hi": "0x3007", "name": "Han" },
+    { "lo": "0x3040", "hi": "0x309f", "name": "Hiragana" },
+    { "lo": "0x30a0", "hi": "0x30ff", "name": "Katakana" },
+    { "lo": "0x3130", "hi": "0x318f", "name": "Hangul" },
+    { "lo": "0x3400", "hi": "0x4dbf", "name": "Han" },
+    { "lo": "0x4e00", "hi": "0x9fff", "name": "Han" },
+    { "lo": "0xa960", "hi": "0xa97f", "name": "Hangul" },
+    { "lo": "0xac00", "hi": "0xd7af", "name": "Hangul" },
+    { "lo": "0xf900", "hi": "0xfaff", "name": "Han" },
+    { "lo": "0x20000", "hi": "0x2fa1f", "name": "Han" }
+  ]
+}

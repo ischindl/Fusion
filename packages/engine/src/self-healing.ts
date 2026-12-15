@@ -92,7 +92,7 @@ import { attemptExecutionRearm, resolveStrandedStepExecuteNode } from "./executo
 import { execSync, execFile } from "node:child_process";
 import { setImmediate as setImmediateCb } from "node:timers";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { tmpdir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 /*
@@ -113,7 +113,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   isStaleContentApprovalBlocker, isPreMergeStepsNotRunBlocker, isPreMergeGateFailedBlocker,
   /* FNXC:ReviewRevisionWait 2026-09-29-14:12 (RUFU-280): the stall ladder and the bounded park repair
      both consume the authored-REVISE-with-pending-remediation predicate from its single core seam. */
-  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, findUnrunRequiredPreMergeStepIds, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
+  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, findUnrunRequiredPreMergeStepIds, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, censusStoredText, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
   resolveNearDuplicateCanonicalFlags,
   LEGACY_COLUMN_IDS_BY_ROLE,
   TERMINAL_ROLES,
@@ -4602,6 +4602,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       */
       { name: "reconcile-stale-intake-cards", fn: () => this.reconcileStaleIntakeCards().then(() => undefined) },
       /*
+      FNXC:StoredTextCharset 2026-12-15-14:30 (RUFU-1098):
+      Boot owner of the report-only stored-text census: the contaminated backlog predates this pass
+      and can never shrink on its own, so the boot pass measures it once per restart. Report-only —
+      no column move, no status, no rewrite; see the method for the batch-1/batch-2 premise error.
+      */
+      { name: "report-stored-text-nonlatin-census", fn: () => this.reportStoredTextNonlatinCensus().then(() => undefined) },
+      /*
       FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252):
       The drift park's named owner, registered at startup because the whole population this card exists
       for was created by earlier builds and can never die on its own: the refusal re-fires from the
@@ -7001,6 +7008,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           Same contract: soft delete only, forward-only, pause-respecting, capped per pass.
           */
           { name: "reconcile-stale-intake-cards", fn: () => this.reconcileStaleIntakeCards() },
+          /*
+          FNXC:StoredTextCharset 2026-12-15-14:30 (RUFU-1098):
+          Steady-state twin of the startup registration. Batch 2, not batch 1: batch 1 is
+          filesystem/db cleanup and the intake's batch-1 wording was a premise error recorded in this
+          file (see `batch2Fns`). Report-only: announces counts, moves no column, changes no status.
+          */
+          { name: "report-stored-text-nonlatin-census", fn: () => this.reportStoredTextNonlatinCensus() },
           /*
           FNXC:WorkflowDriftPark 2026-11-29-19:35 (RUFU-1252):
           Steady-state twin of the startup registration. A drift park is authored mid-dispatch, not at
@@ -15237,6 +15251,140 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         COMPLETE_LANE_EVIDENCE_SWEEP_NAME + " failed: "
           + (error instanceof Error ? error.message : String(error)),
       );
+      return 0;
+    }
+  }
+
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:30 (RUFU-1098):
+  The registered body of `report-stored-text-nonlatin-census`. Report-only by contract: it reads
+  local filesystem truth through the pure census module, announces counts on both operator surfaces,
+  and performs NO column move, NO status change, NO pause, NO retry and NO record rewrite — the
+  already-stored backlog is remediation-owned (the operator appends a corrective comment, the
+  RUFU-294 shape). The intake's "maintenance batch 1" wording was a premise error recorded in this
+  file: batch 1 is filesystem/db cleanup, task-recovery passes live in `batch2Fns`, and a
+  filesystem-reading census belongs with them. It joins the closed SWEEP_FAILURE_SWEEPS family at
+  its own creation: a pass that dies reading the mirror tree or the memory directory would otherwise
+  look exactly like a clean board, which is the silence this whole card exists to remove.
+  */
+  async reportStoredTextNonlatinCensus(): Promise<number> {
+    try {
+      const rootDir = this.options.rootDir ?? this.store.getRootDir();
+      const result = await censusStoredText(
+        { rootDir },
+        {
+          readFile: async (path) => {
+            try {
+              return await readFile(path, "utf-8");
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+              throw error;
+            }
+          },
+          listDir: async (path) => {
+            try {
+              return await readdir(path);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+              throw error;
+            }
+          },
+        },
+      );
+
+      const now = Date.now();
+      const bucket = Math.floor(now / WEDGE_RENOTIFY_COOLDOWN_MS);
+
+      /*
+      Mailbox notice: at most ONE per window, ids/counts/fixed enums only — never the scanned prose,
+      never an offending character. A mailbox outage suppresses the notice, never the pass.
+      */
+      if (result.cardsWithFindings > 0 && this.options.messageStore) {
+        try {
+          await this.options.messageStore.sendMessageOnce(
+            {
+              fromId: "system",
+              fromType: "system",
+              toId: DASHBOARD_USER_ID,
+              toType: "user",
+              type: "system",
+              content: [
+                "Stored-text non-Latin census (report-only; nothing was mutated).",
+                `Scanned ${result.scanned} mirror/memory files; ${result.cardsWithFindings} card(s) with findings.`,
+                `Distinct code points: ${result.distinctCodePoints}.`,
+                "Run the stored-text census report for the per-card list; remediation is an operator decision.",
+              ].join("\n"),
+              metadata: {
+                scanned: result.scanned,
+                cardsWithFindings: result.cardsWithFindings,
+                distinctCodePoints: result.distinctCodePoints,
+                byField: result.byField,
+              },
+            },
+            `system:stored-text-nonlatin:${bucket}`,
+          );
+        } catch {
+          // A mailbox outage suppresses the notice, never the pass, the History line, or the row.
+        }
+      }
+
+      /*
+      History line: at most ONE deduped line per affected card per window. Memory-file findings have
+      no card, so they ride the aggregate notice and the row only — never a fabricated History line.
+      */
+      if (typeof this.store.logEntryOnce === "function") {
+        const cardIds = [...new Set(result.findings.map((finding) => finding.id))].filter(
+          (id) => !id.includes("memory"),
+        );
+        for (const cardId of cardIds) {
+          const cardFindings = result.findings.filter((finding) => finding.id === cardId);
+          try {
+            await this.store.logEntryOnce(cardId, {
+              action: `Stored-text non-Latin census: ${cardFindings.length} finding(s), first ${cardFindings[0]?.codePoint ?? "none"} (${cardFindings[0]?.script ?? "unknown"} script). Report only; no stored record was modified.`,
+              dedupeKey: `stored-text-nonlatin-census:${cardId}`,
+              windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+            });
+          } catch {
+            // A degraded History line never fails the pass.
+          }
+        }
+      }
+
+      void emitBoundedRunAudit(this.store, {
+        agentId: "self-healing",
+        runId: `stored-text-nonlatin-census:self-healing:${bucket}`,
+        domain: "database",
+        mutationType: "task:stored-text-nonlatin-census",
+        target: "stored-text-nonlatin-census",
+        metadata: {
+          scanned: result.scanned,
+          cardsWithFindings: result.cardsWithFindings,
+          byField: result.byField,
+          distinctCodePoints: result.distinctCodePoints,
+          unreadable: result.unreadable,
+          outcome: result.cardsWithFindings > 0 ? "findings-recorded" : "clean",
+          source: "self-healing",
+        },
+      });
+
+      return result.cardsWithFindings;
+    } catch (error) {
+      log.warn(
+        "report-stored-text-nonlatin-census failed: "
+          + (error instanceof Error ? error.message : String(error)),
+      );
+      /*
+      FNXC:StoredTextCharset 2026-12-15-14:30 (RUFU-1098):
+      Pass-level failure row through the RUFU-898 family seam (no stage, no taskId: the pass spans
+      the whole mirror tree, so naming one card would be a false claim). The console line above keeps
+      the message; the row carries ids/counts/enums only.
+      */
+      await emitSweepFailureAudit({
+        sweep: "report-stored-text-nonlatin-census",
+        error,
+        store: this.store,
+        memo: this.sweepFailureAuditMemo,
+      });
       return 0;
     }
   }

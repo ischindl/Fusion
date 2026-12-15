@@ -947,10 +947,12 @@ describe("Workflow Steps Execution", () => {
     // (1) failure comment + only the policy-selected trailing step receives a replay occurrence.
     // FN-180 removed title-based suffix selection because it was a second replay
     // authority that scheduled unrelated completed checklist work after review.
+    // FNXC:StoredTextCharset 2026-12-15-15:30 (RUFU-1098): engine lifecycle notice — origin asserted.
     expect(store.addTaskComment).toHaveBeenCalledWith(
       "FN-001",
       expect.stringContaining("Workflow step failed"),
       "agent",
+      { charsetOrigin: "engine-automation" },
     );
     expect(mutableTask.steps.map((step) => [step.name, step.status])).toEqual([
       ["Implementation", "done"],

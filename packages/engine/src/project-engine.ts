@@ -2908,7 +2908,8 @@ export class ProjectEngine {
       }
 
       const text = `[planner-oversight] manual nudge (${observation.stage}): ${observation.reason}`;
-      await store.addSteeringComment(taskId, text, "user");
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+      await store.addSteeringComment(taskId, text, "user", undefined, { charsetOrigin: "engine-automation" });
       this.plannerRecoveryController?.recordManualAction(taskId, observation.stage, "manual_nudge");
 
       const updatedTask = await store.getTask(taskId).catch(() => undefined);
@@ -3128,7 +3129,8 @@ export class ProjectEngine {
     return {
       injectGuidance: async (task, decision) => {
         const text = `[planner-oversight] ${decision.reason}`;
-        await store.addSteeringComment(task.id, text, "agent");
+        // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+        await store.addSteeringComment(task.id, text, "agent", undefined, { charsetOrigin: "engine-automation" });
         // FN-7551: emit the steering intervention entry AFTER the steering
         // comment succeeds, through the real store, so the timeline reflects
         // the same guidance the agent actually saw.
@@ -3320,7 +3322,8 @@ export class ProjectEngine {
         const text = sourceRef
           ? `[planner-oversight] targeted-fix requested: ${decision.reason} (source: ${sourceRef})`
           : `[planner-oversight] targeted-fix requested: ${decision.reason}`;
-        await store.addSteeringComment(task.id, text, "agent");
+        // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+        await store.addSteeringComment(task.id, text, "agent", undefined, { charsetOrigin: "engine-automation" });
         await this.emitOverseerInterventionSafe(() =>
           emitOverseerRecoveryAttempt({
             store,
@@ -3353,7 +3356,8 @@ export class ProjectEngine {
       // below.
       requestConfirmation: async (task, request) => {
         const text = `[planner-oversight] merge checkpoint (${request.sideEffectClass}): ${request.reason}`;
-        await store.addSteeringComment(task.id, text, "agent");
+        // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+        await store.addSteeringComment(task.id, text, "agent", undefined, { charsetOrigin: "engine-automation" });
         await this.emitOverseerInterventionSafe(() =>
           emitOverseerConfirmation({
             store,
@@ -7015,6 +7019,8 @@ export class ProjectEngine {
                     `Review the most recent [verification] log entries on this task for the failing command and output, ` +
                     `then either fix the underlying issue or quarantine the flake.`,
                   "agent",
+                  // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+                  { charsetOrigin: "engine-automation" },
                 );
                 await store.logEntry(
                   taskId,
@@ -7075,6 +7081,8 @@ export class ProjectEngine {
                   `See the prior [verification] log entry for the truncated command output. ` +
                   `Please fix the failing ${failedKind} and push the update so the merge can retry.`,
                 "agent",
+                // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+                { charsetOrigin: "engine-automation" },
               );
               await store.updateTask(taskId, {
                 status: "merging-fix",
@@ -7229,6 +7237,8 @@ export class ProjectEngine {
                       `Auto-merge gave up after ${maxAutoMergeRetriesOnErr} conflict-resolution retries (${reason}). ` +
                         `Resolve the conflict on branch \`${taskOnErr.branch ?? "?"}\` manually, then unpause/retry.`,
                       "agent",
+                      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+                      { charsetOrigin: "engine-automation" },
                     );
                     await store.logEntry(
                       taskId,
@@ -7248,6 +7258,8 @@ export class ProjectEngine {
                       `Auto-merge could not resolve conflicts within ${maxAutoMergeRetriesOnErr} retries (bounce ${nextBounces}/${bounceCap}). ` +
                         `Bouncing back to in-progress for a fresh rebase against main; the executor will re-run quality gates and re-attempt the merge.`,
                       "agent",
+                      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+                      { charsetOrigin: "engine-automation" },
                     );
                     await store.updateTask(taskId, {
                       status: null,
@@ -7772,6 +7784,8 @@ export class ProjectEngine {
               `Detected by ${detectedBy} during ${sourcePhase}. ` +
               `Stash label: \`${record.label}\` — recover it via stash-recovery before dropping the stash.`,
             "agent",
+            // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+            { charsetOrigin: "engine-automation" },
           ).catch(() => undefined);
 
           const auditor = createRunAuditor(store, {

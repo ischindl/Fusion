@@ -235,6 +235,19 @@ const EXPECTED_GATE_CHECKS = [
   below for the reason RUFU-257/265/266/324 pinned theirs.
   */
   check("tracked-merge-artifacts"),
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:55 (RUFU-1098):
+  Appends the 33rd validator, check-nonlatin-stored-text-policy, at the measured tail (the chain
+  ended at check-tracked-merge-artifacts; never hardcode an ordinal, append at the measured tail).
+  It locks the structural invariants the stored-text charset work introduced: the Guard Policy
+  Table stays total with unique ids, authored reasons and a mode inside the closed vocabulary
+  {refuse, report, census-only}; the report-only census module holds no write primitive (comments
+  stripped before the token scan); and no supported locale is flagged by the shared rule, so a rule
+  edit that flags French or any legitimate locale breaks i18n HERE, offline. It joins
+  test:gate:static ONLY - pretest and pretest:full are deliberately NOT extended (the intake
+  constraint), so PRETEST_CHECKS in verify-fast.test.mjs stays unchanged.
+  */
+  check("nonlatin-stored-text-policy"),
 ];
 
 function createFixture() {
@@ -519,5 +532,20 @@ test("blocking gate chain enforces tracked merge-artifact refusal", () => {
   assert.ok(
     checks.includes(check("tracked-merge-artifacts")),
     "scripts/check-tracked-merge-artifacts.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
+  );
+});
+
+/*
+FNXC:StoredTextCharset 2026-12-15-14:55 (RUFU-1098):
+Same membership-pin reasoning as the validators above: the deep-equal mirror is updated by the very
+reshuffle that would drop a validator, so blocking membership is asserted on its own. The stored-text
+policy gate is the only check that the Guard Policy Table stays total and the census stays write-free,
+and nothing else in lint, typecheck, build, or the gate reads the policy table's shape.
+*/
+test("blocking gate chain enforces stored-text policy invariants", () => {
+  const checks = readStaticGateChecks();
+  assert.ok(
+    checks.includes(check("nonlatin-stored-text-policy")),
+    "scripts/check-nonlatin-stored-text-policy.mjs must stay in the contiguous blocking validator prefix of test:gate:static",
   );
 });

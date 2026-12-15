@@ -1,6 +1,6 @@
 import { DEFAULT_LOCALE, isLocale, type Locale, SUPPORTED_LOCALES } from "@fusion/core";
 import type { FallbackLngObjList, InitOptions } from "i18next";
-import namespaces from "../namespaces.json";
+import namespaces from "../namespaces.json" with { type: "json" };
 
 /**
  * Shared, framework-agnostic i18next configuration for both Fusion UI surfaces.

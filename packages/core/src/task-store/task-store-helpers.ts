@@ -328,9 +328,15 @@ export function suppressWatcherImpl(store: TaskStore, filePath: string): void {
     }, store.debounceMs + 100);
 }
 
-export async function addTaskCommentImpl(store: TaskStore, id: string, text: string, author: string): Promise<Task> {
+export async function addTaskCommentImpl(store: TaskStore, id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string }): Promise<Task> {
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    The public comment writer. The dashboard POST route and the CLI call THIS method and it forwards
+    no origin by default, so every engine caller that must not be wedged (lifecycle notices, remote
+    feedback) states its class here; omitting it keeps the authored-refusal default.
+    */
     // Delegate to unified addComment method
-    return store.addComment(id, text, author);
+    return store.addComment(id, text, author, options);
 }
 
 export function hasActiveTaskImpl(store: TaskStore, taskId: string): boolean {

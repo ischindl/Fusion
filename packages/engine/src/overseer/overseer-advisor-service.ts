@@ -45,7 +45,12 @@ export interface OverseerAdvisorModelConfig {
 }
 
 export interface OverseerAdvisorServiceStore {
-  addSteeringComment(taskId: string, text: string, author: "agent" | "user"): Promise<unknown>;
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): the optional charset options let the overseer
+  state its class so the single guard at addCommentImpl reports advisor guidance instead of refusing a
+  lifecycle-critical write. TaskStore satisfies this widened signature structurally.
+  */
+  addSteeringComment(taskId: string, text: string, author: "agent" | "user", runContext?: unknown, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<unknown>;
   getTask?(taskId: string): Promise<Task | undefined>;
   getSettings?(): Promise<Settings | undefined>;
   recordRunAuditEvent?(input: unknown): unknown;
@@ -406,7 +411,8 @@ export class OverseerAdvisorService {
 
       const severityAttr = severity ? ` severity="${severity}"` : "";
       const text = `[session-advisor]${severityAttr} ${note}`;
-      await this.store.addSteeringComment(taskId, text, "agent");
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+      await this.store.addSteeringComment(taskId, text, "agent", undefined, { charsetOrigin: "engine-automation" });
       this.emitSteeringSafe(taskId, note, severity, "pending");
       state.lastAdviceSeverity = severity;
     } catch (err) {

@@ -1,8 +1,15 @@
 {
   "compilerOptions": {
     "target": "ES2024",
-    "module": "Node16",
-    "moduleResolution": "Node16",
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    NodeNext, not the former Node16: plugins typecheck @fusion/core's RAW source (core's package
+    exports point types at ./src/index.ts), and core's stored-text rule file is a JSON module imported
+    with `with { type: "json" }` — the attribute Node's ESM loader requires at runtime and that
+    Node16 refuses outright (TS2823). Mirrors the root tsconfig.base.json change in the same commit.
+    */
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,

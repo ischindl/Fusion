@@ -2269,6 +2269,17 @@ export type DatabaseMutationType =
   /** FNXC:ZeroCommitLandingProof 2026-09-25-12:20 (RUFU-274): zero-ness or content could not be proven, so the lane deferred rather than finalizing. Metadata is ids/counts/fixed enums only. */
   | "task:zero-commit-landing-proof-deferred"
   /**
+   * FNXC:StoredTextCharset 2026-12-15-14:20 (RUFU-1098):
+   * One report-only stored-text census pass over the local task mirrors and memory files. Metadata is
+   * ids/counts/fixed enums only: { scanned, cardsWithFindings, byField, distinctCodePoints, outcome,
+   * source }. The scanned prose, offending characters, file contents and per-card findings never enter
+   * the row — findings travel on the card History line and the mailbox notice, which is where the
+   * operator reads. Emitted through the FN-9175 bounded seam: a hostile sink changes no announcement,
+   * moves no column and changes no status. Deliberately OUTSIDE the curated delivery-pipeline
+   * catalogue; documented as prose in docs/run-audit.md (RUFU-462's shape).
+   */
+  | "task:stored-text-nonlatin-census"
+  /**
    * FNXC:CompletionClaimEvidence 2026-12-03-09:05 (RUFU-484):
    * A completion claim cited a commit SHA or a file path that the repository could not corroborate, at
    * claim intake (`fn_task_done`) or at delivery finalization. Metadata is { taskId, source, outcome,

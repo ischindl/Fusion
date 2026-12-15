@@ -1959,6 +1959,34 @@ SELECT task_id, metadata->>'disallowedCodePointCount' AS offenders,
  ORDER BY timestamp DESC;
 ```
 
+## The stored-text charset guard and the report-only census (RUFU-1098)
+
+The tracked-file sentinel cannot see stored card text: `.gitignore` ignores `.fusion/`, and stored task rows never live in a tracked file, so a contaminated comment, steering note, description, or memory line reached the board with no probe at all. RUFU-1098 added the stored-text half of the same rule - one rule file (`packages/core/src/text-integrity/non-latin-rule.json`) consumed by the repository gate, the runtime guard, and the census - and three events that make the guard and the census observable without ever carrying the scanned text.
+
+**`task:stored-text-charset-refused`** (core lane, declared in `RunAuditMutationType`, emitted from `packages/core/src/text-integrity/stored-text-charset.ts` through the FN-9177 core bounded seam): a REFUSE-surface write was rejected - authored comment/steering/rewrite text at the store seam, or newly produced memory content at the append boundary. Metadata is ids/counts/fixed enums only: `taskId`, `surface`, `field`, `mode`, `authorKind`, `disallowedCodePointCount`, `disallowedCodePoints` capped at 20 entries as `U+XXXX` labels, `scriptNames` capped at 8, and `noticeDelivered` (whether the History line and mailbox notice landed). The rejected payload, its substring, and the raw offending character never enter the row - the refusal sentence lives on the CLI stderr, the dashboard 400 body, and the card's History line, never in the audit store.
+
+**`task:stored-text-charset-observed`** (same declaration and seam): a REPORT-surface write was stored byte-identical and the finding announced - task title/description at create/update, external-import text, engine-lifecycle text, and whole-file memory rewrites. Same closed metadata shape; `mode` reads `report`. A report event never claims a refusal, and a refusal event never claims a write.
+
+**`task:stored-text-nonlatin-census`** (engine lane, declared in `DatabaseMutationType`, emitted from the `report-stored-text-nonlatin-census` sweep through the FN-9175 engine bounded seam): one row per census pass, reporting the already-stored backlog the guard cannot fix by design. Metadata is ids/counts/fixed enums only: `scanned`, `cardsWithFindings`, `byField` counts, `distinctCodePoints`, `unreadable`, `outcome` (`findings-recorded` when any card carried a finding, `clean` otherwise) and `source: "self-healing"`. No card id, no field text, no code point, and no script name enters the row - the per-card detail is announced on the two operator surfaces (one deduped History line per affected card, one idempotent mailbox notice per window) where the operator reads it, and the finding list itself is the census script's stdout, never a database row. A pass that dies inside its own read emits the RUFU-898 `sweep:pass-failure` family row instead (the sweep joined `SWEEP_FAILURE_SWEEPS` at creation), so a broken census never reads as a clean board.
+
+All three events are deliberately **outside** the curated delivery-pipeline catalogue: they are text-integrity telemetry with no delivery surface, and `run-audit-catalogue.test.ts` locks the catalogue table-for-table against this document's table rows. They are documented here as prose, the same exclusion shape RUFU-886's `task:agent-text-charset-warned`, RUFU-462's `runtime:heap-ceiling`, and RUFU-279's `memory:*` family carry. The structural invariants (policy table total and enumerated, census write-free, every supported locale legal under the shared rule) are pinned by the blocking static member `scripts/check-nonlatin-stored-text-policy.mjs` (`test:gate:static` only).
+
+```sql
+-- Which cards had authored text refused, and how many offenders did each rejected write carry?
+SELECT task_id, metadata->>'surface' AS surface, metadata->>'field' AS field,
+       metadata->>'disallowedCodePointCount' AS offenders, metadata->'disallowedCodePoints' AS code_points, timestamp
+  FROM project.run_audit_events
+ WHERE mutation_type = 'task:stored-text-charset-refused'
+ ORDER BY timestamp DESC;
+
+-- Is the already-stored backlog still growing? One row per census pass.
+SELECT metadata->>'scanned' AS scanned, metadata->>'cardsWithFindings' AS cards_with_findings,
+       metadata->>'outcome' AS outcome, timestamp
+  FROM project.run_audit_events
+ WHERE mutation_type = 'task:stored-text-nonlatin-census'
+ ORDER BY timestamp DESC;
+```
+
 ## Maintenance contract
 
 Adding a new catalogued run-audit event requires updating **both** the typed catalogue module (`packages/engine/src/run-audit/run-audit-catalogue.ts`) **and** this doc together — the parity test (`packages/engine/src/__tests__/run-audit-catalogue.test.ts`) fails if the documented event set and the catalogue module's set ever diverge, keeping the observability surface truthful as the real `DatabaseMutationType` union evolves. Removing an event likewise requires updating both in the same change.

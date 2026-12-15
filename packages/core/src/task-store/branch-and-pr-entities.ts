@@ -32,6 +32,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { MoveTaskInternalOptions, MoveTaskOptions, storeLog } from "../store.js";
 import { resolveProjectColumnsForRoles } from "../project-lane-vocabulary.js";
+import { observeStoredText } from "../text-integrity/stored-text-charset.js";
 import {writePromptFileAtomic} from "./prompt-file.js";
 /* FNXC:TaskLogSideTable 2026-11-01-19:22 (RUFU-312): run-mutation entries are read from the side table. */
 import { readTaskLogEntriesForRun, taskLogProjectId } from "./task-log-entries.js";
@@ -745,9 +746,20 @@ export async function updateTaskImpl(store: TaskStore,
     || updates.sliceId !== undefined;
   const hasDriftEvidenceMutation = hasAuthoritativePlanMutation || updates.modifiedFiles !== undefined;
   const write = () => updateTaskWithTaskLockImpl(store, id, updates, runContext);
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+  REPORT-only probe on title/description updates: the write proceeds byte-identical and the finding is
+  announced. observeStoredText never throws, so a degraded announcement cannot fail the update.
+  */
+  const probeStoredTextUpdates = async (): Promise<void> => {
+    if (updates.title === undefined && updates.description === undefined) return;
+    await observeStoredText(store, { taskId: id, surface: "task-title", field: "title", text: updates.title });
+    await observeStoredText(store, { taskId: id, surface: "task-description", field: "description", text: updates.description });
+  };
   if (hasAuthoritativePlanMutation) {
     return store.withPlanningLifecycleLock(id, async () => {
       const updated = await write();
+      await probeStoredTextUpdates();
       /*
       FNXC:SpecLock 2026-08-09-20:34:
       Reconcile only after updateTaskWithTaskLockImpl releases its non-reentrant task lock.
@@ -763,6 +775,7 @@ export async function updateTaskImpl(store: TaskStore,
     });
   }
   const updated = await write();
+  await probeStoredTextUpdates();
   if (hasDriftEvidenceMutation && store.isBackendMode()) {
     await store.reconcileSpecDrift(updated).catch((error: unknown) => {
       storeLog.warn(`[spec-lock] deferred drift reconciliation for ${updated.id}: ${error instanceof Error ? error.message : String(error)}`);

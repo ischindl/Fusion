@@ -23,11 +23,18 @@ allowlist that exempts everything.
 import {
   ALLOWLIST,
   MAX_REPORTED_VIOLATIONS,
+  NON_LATIN_LETTER,
   formatFailureMessage,
   isAllowlisted,
   scanPaths,
   scriptName,
 } from "../check-nonlatin-tracked-text.mjs";
+import {
+  NON_LATIN_RULE,
+  NON_LATIN_LETTER as RULE_LETTER,
+  findNonLatinLetters,
+  scriptName as ruleScriptName,
+} from "../lib/nonlatin-detection.mjs";
 
 /** Han letter used by the shipped-source trace (U+4E0D, "not"). */
 const HAN_NOT = String.fromCodePoint(0x4e0d);
@@ -188,15 +195,45 @@ describe("check-nonlatin-tracked-text", () => {
     assert.deepEqual(scanPaths(["packages/core/src/types/agents/agents.ts"]), []);
   });
 
-  it("scans its own validator and test file clean (self-clean rule)", () => {
-    // Real files, real reader: if either file ever gains a raw non-Latin letter — including in
+  it("scans its own validator, test file, and the shared rule files clean (self-clean rule)", () => {
+    // Real files, real reader: if any of these ever gains a raw non-Latin letter — including in
     // the FNXC block or an allowlist rationale — the validator it validates would fail pretest.
+    // FNXC:StoredTextCharset 2026-12-15-13:50 (RUFU-1098): the extracted rule file and its two
+    // consumers join the self-clean scan. The rule JSON carries ASCII property names only and needs
+    // no allowlist entry; that is the point of keeping data-only rules out of the allowlist shape.
     const violations = scanPaths([
       "scripts/check-nonlatin-tracked-text.mjs",
       "scripts/__tests__/check-nonlatin-tracked-text.test.mjs",
+      "scripts/lib/nonlatin-detection.mjs",
+      "packages/core/src/text-integrity/non-latin-rule.json",
+      "packages/core/src/text-integrity/non-latin-script.ts",
     ]);
     assert.deepEqual(violations.map((v) => `${v.filePath}:${v.lineNumber}`), []);
     assert.equal(isAllowlisted("scripts/check-nonlatin-tracked-text.mjs"), null, "the validator must not need its own exemption");
+    assert.equal(isAllowlisted("packages/core/src/text-integrity/non-latin-rule.json"), null, "the rule file must not need an allowlist entry");
+  });
+
+  it("the shared rule file is data-only and reproduces the sentinel's verdicts", () => {
+    // FNXC:StoredTextCharset 2026-12-15-13:50 (RUFU-1098): the sentinel now derives its classification
+    // from scripts/lib/nonlatin-detection.mjs over packages/core/src/text-integrity/non-latin-rule.json.
+    // This pins the extraction: the rule shape is data (regex source/flags + range table, no logic),
+    // and the accessor answers with the same verdicts the inline literal answered before.
+    assert.equal(typeof NON_LATIN_RULE.violationClass.source, "string");
+    assert.equal(NON_LATIN_RULE.violationClass.flags, "v");
+    assert.ok(Array.isArray(NON_LATIN_RULE.scriptRanges));
+    for (const range of NON_LATIN_RULE.scriptRanges) {
+      assert.equal(typeof range.lo, "string");
+      assert.equal(typeof range.hi, "string");
+      assert.ok(range.name.trim().length > 0);
+    }
+    // The accessor's regex and the sentinel's re-export are the same construction.
+    assert.equal(RULE_LETTER.source, NON_LATIN_LETTER.source);
+    assert.equal(RULE_LETTER.flags, NON_LATIN_LETTER.flags);
+    // Verdict agreement on the measured contamination class (the RUFU-281 mid-word shape) and on clean text.
+    assert.deepEqual(findNonLatinLetters(`cit${String.fromCodePoint(0x5b50)}or`).map((f) => f.codePoint), ["U+5B50"]);
+    assert.deepEqual(findNonLatinLetters("Príliš príšerné \u2713 \u2192"), []);
+    assert.equal(ruleScriptName(0x043d), "Cyrillic");
+    assert.equal(scriptName(0x043d), "Cyrillic");
   });
 
   /*

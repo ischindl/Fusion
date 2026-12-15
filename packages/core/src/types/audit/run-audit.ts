@@ -45,6 +45,23 @@ export type RunAuditMutationType =
   */
   | "task:intake-ttl-retired"
   /*
+  FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+  `task:stored-text-charset-refused` records one refused stored-text write (comment, steering, comment
+  rewrite, new memory content) and `task:stored-text-charset-observed` records one REPORT-mode finding
+  (title, description, engine-lifecycle, external-origin, whole-file memory rewrite) where the text was
+  stored byte-identical and only announced. Both are emitted through the FN-9177 bounded core seam and
+  are deliberately OUTSIDE the curated delivery-pipeline catalogue
+  (`DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`), documented as prose in docs/run-audit.md.
+
+  METADATA IS CLOSED AND PROSE-FREE: `taskId`, `surface`, `field`, `mode`, `authorKind`,
+  `disallowedCodePointCount`, `disallowedCodePoints` (U+XXXX labels, capped at 20), `scriptNames`
+  (capped), `noticeDelivered`. The scanned text, its substrings, the rejection sentence and the
+  offender characters NEVER enter the row: the audit store is readable by anything with query access,
+  and the operator-visible refusal sentence travels on the thrown error and the History line instead.
+  */
+  | "task:stored-text-charset-refused"
+  | "task:stored-text-charset-observed"
+  /*
   FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
   A card closed as delivered outside the Fusion workflow. `task:closed-outside-workflow` is written once
   per accepted closure, `task:closed-outside-workflow-refused` once per refused attempt, both through the

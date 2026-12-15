@@ -1,8 +1,18 @@
 {
   "compilerOptions": {
     "target": "ES2024",
-    "module": "Node16",
-    "moduleResolution": "Node16",
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    NodeNext, not the former Node16: several packages typecheck @fusion/core's RAW source (core's
+    package exports point types at ./src/index.ts — plugin-sdk, i18n, engine, dashboard, cli and the
+    plugins), and core's stored-text rule file is a JSON module imported with `with { type: "json" }`
+    — the attribute Node's ESM loader requires at runtime and that Node16 refuses outright (TS2823).
+    Every workspace package is `type: module` and writes `.js`-extension imports, so the mode change
+    is emit-equivalent; the one repo-wide consequence is that JSON imports in source must carry the
+    attribute (the locale catalogs in packages/i18n were updated in the same change).
+    */
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,

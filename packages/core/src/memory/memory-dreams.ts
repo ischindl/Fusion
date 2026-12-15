@@ -12,6 +12,19 @@ import {
 import type { ScheduledTaskCreateInput } from "../automation/automation.js";
 import type { Agent, ProjectSettings } from "../types.js";
 import { isEphemeralAgent } from "../types.js";
+/*
+FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+The memory append boundary. RUFU-307's incident was memory self-amplification: a contaminated model
+sentence appended to DREAMS.md becomes the input of the next synthesis, so the finding repeats and
+grows. The policy table row `memory-append-new-content` is REFUSE: a newly produced promotion with a
+non-Latin letter is skipped (the daily source note and the agent's own notes stay intact, nothing is
+lost), and the refusal is emitted through the bounded audit seam. RUFU-307's `fn_memory_append` guard
+is NOT stacked here — that tool boundary keeps its own, narrower glyph allowlist; this boundary uses
+only the shared script rule so the two guards stay two named things (the spec's Coordination rule 5).
+*/
+import { findNonLatinLetters, type NonLatinFinding } from "../text-integrity/non-latin-script.js";
+import type { StoredTextGuardHost } from "../text-integrity/stored-text-charset.js";
+import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
 
 export const MEMORY_DREAMS_SCHEDULE_NAME = "Memory Dreams";
 export const DEFAULT_MEMORY_DREAMS_SCHEDULE = "0 4 * * *";
@@ -129,10 +142,49 @@ async function readIfExists(path: string): Promise<string> {
   return readFile(path, "utf-8");
 }
 
+/*
+FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+One refused memory promotion per contaminated append. Returns true when the append must be SKIPPED.
+The emission is the FN-9177 bounded seam and carries ids/counts/fixed enums only: the scanned prose,
+the code-point context and the file content never enter a run-audit row. A missing guardHost degrades
+the emission only — the refusal itself (the skipped append) never depends on the sink.
+*/
+async function refuseMemoryPromotion(
+  guardHost: StoredTextGuardHost | null | undefined,
+  scope: string,
+  field: string,
+  content: string,
+): Promise<boolean> {
+  const findings: NonLatinFinding[] = findNonLatinLetters(content);
+  if (findings.length === 0) return false;
+  if (guardHost) {
+    await emitBoundedRunAudit(guardHost, {
+      mutationType: "task:stored-text-charset-refused",
+      domain: "database",
+      target: `memory:${scope}`,
+      agentId: "memory-dreams",
+      runId: `stored-text-charset:memory:${scope}`,
+      metadata: {
+        scope,
+        surface: "memory-append-new-content",
+        field,
+        mode: "refuse",
+        authorKind: "authored",
+        disallowedCodePointCount: findings.length,
+        disallowedCodePoints: findings.slice(0, 20).map((f) => f.codePoint),
+        scriptNames: [...new Set(findings.map((f) => f.script))].slice(0, 8),
+        noticeDelivered: false,
+      },
+    });
+  }
+  return true;
+}
+
 export async function processMemoryDreams(
   rootDir: string,
   executePrompt: DreamPromptExecutor,
   date = new Date(),
+  guardHost?: StoredTextGuardHost | null,
 ): Promise<DreamProcessorResult> {
   await ensureOpenClawMemoryFiles(rootDir, date);
 
@@ -149,13 +201,28 @@ export async function processMemoryDreams(
   });
 
   const result = extractDreamProcessorResult(await executePrompt(prompt));
-  if (result.dreams) {
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+  Each newly produced promotion is probed at the append boundary BEFORE the first persisted write.
+  A refused promotion skips its own append AND the daily stub rewrite: the daily note is the raw
+  source the next synthesis reads, so replacing it after a failed promotion would destroy the very
+  input the refusal exists to keep. "Never lose a whole file": a refusal deletes and rewrites nothing.
+  */
+  const dreamsRefused = result.dreams
+    ? await refuseMemoryPromotion(guardHost, "project", "dreams", result.dreams)
+    : false;
+  const longTermRefused = result.longTermUpdates
+    ? await refuseMemoryPromotion(guardHost, "project", "long-term", result.longTermUpdates)
+    : false;
+  if (result.dreams && !dreamsRefused) {
     await appendFile(dreamsPath, `\n## ${dateKey}\n\n${result.dreams}\n`, "utf-8");
   }
-  if (result.longTermUpdates) {
+  if (result.longTermUpdates && !longTermRefused) {
     await appendFile(longTermPath, `\n## Dream Updates ${dateKey}\n\n${result.longTermUpdates}\n`, "utf-8");
   }
-  await writeFile(dailyPath, `# Daily Memory ${dateKey}\n\n<!-- Processed into dreams on ${new Date().toISOString()} -->\n`, "utf-8");
+  if (!dreamsRefused && !longTermRefused) {
+    await writeFile(dailyPath, `# Daily Memory ${dateKey}\n\n<!-- Processed into dreams on ${new Date().toISOString()} -->\n`, "utf-8");
+  }
 
   return result;
 }
@@ -187,6 +254,7 @@ export async function processAgentMemoryDreams(
   executePrompt: DreamPromptExecutor,
   date = new Date(),
   settings?: Partial<ProjectSettings>,
+  guardHost?: StoredTextGuardHost | null,
 ): Promise<AgentDreamProcessorResult[]> {
   const dateKey = date.toISOString().slice(0, 10);
   const results: AgentDreamProcessorResult[] = [];
@@ -212,13 +280,26 @@ export async function processAgentMemoryDreams(
     );
 
     const result = extractDreamProcessorResult(await executePrompt(prompt));
-    if (result.dreams) {
+    /*
+    FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+    Same append-boundary contract per agent: a refused promotion skips its append and the agent daily
+    stub rewrite, leaving the agent's source notes intact. One refusal never loses a whole file.
+    */
+    const dreamsRefused = result.dreams
+      ? await refuseMemoryPromotion(guardHost, `agent:${agent.id}`, "dreams", result.dreams)
+      : false;
+    const longTermRefused = result.longTermUpdates
+      ? await refuseMemoryPromotion(guardHost, `agent:${agent.id}`, "long-term", result.longTermUpdates)
+      : false;
+    if (result.dreams && !dreamsRefused) {
       await appendFile(dreamsPath, `\n## ${dateKey}\n\n${result.dreams}\n`, "utf-8");
     }
-    if (result.longTermUpdates) {
+    if (result.longTermUpdates && !longTermRefused) {
       await appendFile(longTermPath, `\n## Dream Updates ${dateKey}\n\n${result.longTermUpdates}\n`, "utf-8");
     }
-    await writeFile(dailyPath, `# Agent Daily Memory ${dateKey}\n\n<!-- Processed into dreams on ${new Date().toISOString()} -->\n`, "utf-8");
+    if (!dreamsRefused && !longTermRefused) {
+      await writeFile(dailyPath, `# Agent Daily Memory ${dateKey}\n\n<!-- Processed into dreams on ${new Date().toISOString()} -->\n`, "utf-8");
+    }
     results.push({ agentId: agent.id, ...result });
     if (resolveMemoryBackend(settings).type === "qmd") {
       scheduleQmdAgentMemoryRefresh(rootDir, agent.id);

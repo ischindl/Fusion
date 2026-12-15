@@ -1,7 +1,7 @@
 import { Boxes } from "lucide-react";
 import { describe, expect, it } from "vitest";
-import manifest from "../../manifest.json";
-import packageJson from "../../package.json";
+import manifest from "../../manifest.json" with { type: "json" };
+import packageJson from "../../package.json" with { type: "json" };
 import { COMPOUND_ENGINEERING_VIEW_HEADER_ICON } from "../dashboard/CompoundEngineeringView.js";
 import plugin from "../index.js";
 import { COMPOUND_ENGINEERING_SKILLS } from "../skills.js";

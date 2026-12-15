@@ -95,6 +95,8 @@ export async function sendTaskBackForFix(
     `Feedback:\n${failureFeedback}\n\n` +
     `Please fix the issues so the verification can pass on the next attempt.`,
     "agent",
+    // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): engine lifecycle notice — REPORT, never refuse.
+    { charsetOrigin: "engine-automation" },
   );
 
   // 2. Log an entry explaining the task was sent back

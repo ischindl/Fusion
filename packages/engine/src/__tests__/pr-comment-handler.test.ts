@@ -188,10 +188,17 @@ describe("PrCommentHandler", () => {
         },
       ]);
 
+      /*
+      FNXC:StoredTextCharset 2026-12-15-15:30 (RUFU-1098):
+      Remote GitHub feedback resolves to external-import at the store seam, so the call now carries the
+      charset origin option. Assert it: the class token is the policy-table decision that keeps a
+      third party's own words from being refused.
+      */
       expect(mockStore.addTaskComment).toHaveBeenCalledWith(
         "FN-001",
         expect.any(String),
-        "agent"
+        "agent",
+        { charsetOrigin: "external-import" }
       );
     });
 

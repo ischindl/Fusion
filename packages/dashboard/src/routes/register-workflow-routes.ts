@@ -1,6 +1,6 @@
 import type { WorkflowDefinition, WorkflowDefinitionKind, WorkflowIr, WorkflowIrNode, WorkflowSettingDefinition, TaskStore } from "@fusion/core";
 import { resolveRequestActor } from "../request-actor.js";
-import { ColumnTraitValidationError, OccupiedColumnsError, InvalidRehomeTargetError, WorkflowIrError, PostMergeCompleteColumnAuthoringError, ColumnAgentBindingError, WorkflowSettingRejectionError, SCHEMA_VERSION, assertColumnTraitsValid, layoutForIr, listTraits, listStepParsers, parseWorkflowIr, resolvePlanningSettingsModel, stripApprovalBypassFlags, resolveWorkflowIrById, resolveEffectiveSettingValues, findOrphanedSettingValues, isBuiltinWorkflowId, getBuiltinWorkflow, BUILTIN_WORKFLOW_SETTINGS, AgentStore, validateColumnAgentBindings, resolveWorkflowOptionalSteps, enumeratePromptBearingWorkflowNodes, normalizeWorkflowIcon, WorkflowSwitchRehomeFailedError, validateProjectDefaultWorkflowRef } from "@fusion/core";
+import { ColumnTraitValidationError, OccupiedColumnsError, InvalidRehomeTargetError, WorkflowIrError, PostMergeCompleteColumnAuthoringError, ColumnAgentBindingError, WorkflowSettingRejectionError, SCHEMA_VERSION, assertColumnTraitsValid, layoutForIr, listTraits, listStepParsers, parseWorkflowIr, resolvePlanningSettingsModel, stripApprovalBypassFlags, resolveWorkflowIrById, resolveEffectiveSettingValues, findOrphanedSettingValues, isBuiltinWorkflowId, getBuiltinWorkflow, BUILTIN_WORKFLOW_SETTINGS, AgentStore, validateColumnAgentBindings, resolveWorkflowOptionalSteps, enumeratePromptBearingWorkflowNodes, normalizeWorkflowIcon, WorkflowSwitchRehomeFailedError, validateProjectDefaultWorkflowRef, StoredTextCharsetError } from "@fusion/core";
 import { buildSessionSkillContextSync, createFnAgent as engineCreateFnAgent, validateCodeNodeSources, validateWorkflowIrDryRun } from "@fusion/engine";
 import { ApiError, badRequest, conflict, notFound, rateLimited } from "../api-error.js";
 // FNXC:TaskLookup404 2026-07-26-11:40: shared task-miss -> 404 mapping seam.
@@ -779,7 +779,11 @@ export function registerWorkflowRoutes(ctx: ApiRoutesContext): void {
       const { store } = await getProjectContext(req);
       const text = (req.body?.text as string | undefined)?.trim();
       if (!text) throw badRequest("Input text is required");
-      await store.addSteeringComment(req.params.taskId, text);
+      // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): authored await-input steering refusal — clean 400.
+      await store.addSteeringComment(req.params.taskId, text).catch((err: unknown) => {
+        if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
+        throw err;
+      });
       // Do NOT clear pausedReason here: runAwaitInputNode checks
       // (live.pausedReason ?? "").startsWith(marker) to confirm this specific
       // node previously paused the task. Clearing it would make every re-run

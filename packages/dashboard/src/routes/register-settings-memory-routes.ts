@@ -2027,14 +2027,19 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
         }
       };
 
-      const projectResult = await processMemoryDreams(rootDir, executePrompt);
+      /*
+      FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
+      Thread the store as the guard host so a refused memory promotion emits its bounded
+      `task:stored-text-charset-refused` row; the refusal itself never depends on this host.
+      */
+      const projectResult = await processMemoryDreams(rootDir, executePrompt, new Date(), scopedStore);
 
       const { AgentStore } = await import("@fusion/core");
       const agentStore = new AgentStore({ rootDir: scopedStore.getFusionDir(), asyncLayer: scopedStore.getAsyncLayer() ?? undefined });
       await agentStore.init();
       const agents = await agentStore.listAgents();
 
-      const agentResults = await processAgentMemoryDreams(rootDir, agents, executePrompt);
+      const agentResults = await processAgentMemoryDreams(rootDir, agents, executePrompt, new Date(), undefined, scopedStore);
 
       const summary = `Processed project dreams (dreams written: ${projectResult.dreams ? 1 : 0}, long-term updates: ${projectResult.longTermUpdates ? 1 : 0}) and ${agentResults.length} agent dream(s).`;
 

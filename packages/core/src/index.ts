@@ -3482,6 +3482,46 @@ export {
   AGENT_TEXT_GUARANTEED_SLOVAK_ROSTER,
   type AgentTextDisallowedChar,
 } from "./agent-text-charset.js";
+/*
+FNXC:StoredTextCharset 2026-12-15-13:50 (RUFU-1098): the shared non-Latin classification (one rule
+file, three consumers: tracked-file sentinel, stored-text write guard, report-only census) exported
+from BOTH barrels — the engine-core vitest project resolves @fusion/core through index.gate.ts and
+an omission there TypeErrors in the merge gate while lint/typecheck/build stay green.
+*/
+export {
+  NON_LATIN_LETTER,
+  findNonLatinLetters,
+  isNonLatinFree,
+  nonLatinScriptName,
+  formatNonLatinCodePoint,
+  formatNonLatinRejection,
+  MAX_REPORTED_NON_LATIN_FINDINGS,
+  type NonLatinFinding,
+} from "./text-integrity/non-latin-script.js";
+export {
+  STORED_TEXT_CHARSET_POLICY,
+  StoredTextCharsetError,
+  assertStoredTextAllowed,
+  observeStoredText,
+  classifyStoredSurface,
+  resolveStoredTextOrigin,
+  type StoredTextOrigin,
+  type StoredTextMode,
+  type StoredTextSurfacePolicy,
+  type StoredTextGuardHost,
+  type StoredTextMessageSink,
+  type StoredTextClassification,
+} from "./text-integrity/stored-text-charset.js";
+export {
+  censusStoredText,
+  STORED_TEXT_CENSUS_ALLOWLIST,
+  CENSUS_MAX_REPORTED_FINDINGS,
+  type StoredTextCensusReaders,
+  type StoredTextCensusFinding,
+  type StoredTextCensusResult,
+  type CensusAllowlistEntry,
+  type CensusStoredTextOptions,
+} from "./text-integrity/stored-text-census.js";
 export {
   applyTestModeOverrides,
   hasConfiguredFallbackLane,

@@ -106,7 +106,16 @@ test("the real repository tracks no merge leftover", () => {
   );
 });
 
-test("the blocking gate chain contains the validator exactly once and last", () => {
+/*
+FNXC:StoredTextCharset 2026-12-15-15:25 (RUFU-1098):
+The "LAST member" arm of this pin encoded the chain state as of RUFU-1002, and the chain has grown
+since (five members appended after the original pin wording, then this card's policy gate). A position
+pin that names a fixed tail is a stale-test trap: every legitimate append fails it, and the cheapest
+fix would be to stop appending. The membership arm (exactly once, never silently dropped) is the
+load-bearing half and stays; the position arm now names the CURRENT measured tail and states the rule:
+a validator pins its own membership here, and the tail pin travels with the latest append.
+*/
+test("the blocking gate chain contains the validator exactly once and the current tail last", () => {
   const checks = readStaticGateChecks();
   const entry = "scripts/check-tracked-merge-artifacts.mjs";
   assert.equal(
@@ -114,10 +123,16 @@ test("the blocking gate chain contains the validator exactly once and last", () 
     1,
     "scripts/check-tracked-merge-artifacts.mjs must appear exactly once in the blocking chain",
   );
+  const tail = "scripts/check-nonlatin-stored-text-policy.mjs";
+  assert.equal(
+    checks.filter((check) => check === tail).length,
+    1,
+    "scripts/check-nonlatin-stored-text-policy.mjs must appear exactly once in the blocking chain",
+  );
   assert.equal(
     checks[checks.length - 1],
-    entry,
-    "scripts/check-tracked-merge-artifacts.mjs must be the LAST member of the contiguous blocking prefix",
+    tail,
+    "the newest appended validator must be the LAST member of the contiguous blocking prefix (tail pin travels with the latest append, RUFU-1098)",
   );
 });
 

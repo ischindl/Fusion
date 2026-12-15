@@ -98,6 +98,14 @@ export const SWEEP_FAILURE_SWEEPS = [
   candidate refusals internally), so this member grows a pass row and no stage arm of its own.
   */
   "reconcile-stale-intake-cards",
+  /*
+  FNXC:StoredTextCharset 2026-12-15-14:30 (RUFU-1098):
+  Added at the sweep's own creation, same arm as RUFU-313. This report-only pass reads the whole
+  mirror tree and the memory directories; a pass that dies there would look exactly like a clean
+  board on every surface, because its only other signal is the console line inside its own catch.
+  Its stage arms are the census read and the announcement writes; no per-candidate stage exists.
+  */
+  "report-stored-text-nonlatin-census",
 ] as const;
 
 /** Which pass aborted. Closed enum; the census test fails if an arm names a sweep that is not listed. */

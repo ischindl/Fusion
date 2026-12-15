@@ -39,24 +39,28 @@ and code point. See docs/testing.md.
 FNXC:AgentTextCharsetAgreement 2026-12-12-14:40 (RUFU-1020): the agent-text guard in
 packages/core/src/agent-text-charset.ts now decides by the SAME letter class (RUFU-1020 Route A
 aligned it here, not the other way round), and both test files carry one duplicated agreement
-probe corpus pinning the pair. This comment is documentation only: the detection lines below
-are the shared reference and must stay byte-intact.
+probe corpus pinning the pair.
+
+FNXC:StoredTextCharset 2026-12-15-13:50 (RUFU-1098): the violation-class regex and the script-name
+range table were EXTRACTED into one rule file (packages/core/src/text-integrity/non-latin-rule.json)
+consumed through scripts/lib/nonlatin-detection.mjs, so the tracked-file sentinel, the stored-text
+write guard, and the report-only census share ONE classification and cannot drift. The rule file is
+data only (no allowlist, no prose); the ALLOWLIST below stays here because it is this validator's
+own ratchet. Every exported name (NON_LATIN_LETTER, MAX_REPORTED_VIOLATIONS, ALLOWLIST, scriptName,
+isAllowlisted, scanPaths, formatFailureMessage, main) keeps its meaning and its printed message.
 */
 
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NON_LATIN_LETTER, scriptName } from "./lib/nonlatin-detection.mjs";
+
+// Re-exported so every consumer of this validator keeps importing the classification from here.
+export { NON_LATIN_LETTER, scriptName };
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPT_DIR, "..");
-
-/**
- * The violation class: a true letter whose Script_Extensions exclude Latin and which carries a
- * real script (not Script=Common decorative letterlike/math glyphs). See the FNXC block above —
- * this three-clause set IS the contract; do not widen it to non-letters or narrow it to Han-only.
- */
-export const NON_LATIN_LETTER = /[\p{L}&&\P{Script_Extensions=Latin}&&\P{Script=Common}]/v;
 
 /** How many violating lines a single failure report names before collapsing to the total. */
 export const MAX_REPORTED_VIOLATIONS = 50;
@@ -116,37 +120,6 @@ export const ALLOWLIST = [
   { pattern: "docs/test-speed-baseline-2026-06-03.md", reason: "statistics notation uses Greek sigma summation letter" },
   { pattern: "packages/engine/src/cli-agent/adapters/generic.ts", reason: "PROMPT_GLYPHS spinner uses the Greek lambda letter" },
 ];
-
-/** Script-name table for the report only; detection never consults it. Ranges are code points. */
-const SCRIPT_RANGES = [
-  [0x0370, 0x03ff, "Greek"],
-  [0x0400, 0x052f, "Cyrillic"],
-  [0x0530, 0x058f, "Armenian"],
-  [0x0590, 0x05ff, "Hebrew"],
-  [0x0600, 0x06ff, "Arabic"],
-  [0x0900, 0x097f, "Devanagari"],
-  [0x0e00, 0x0e7f, "Thai"],
-  [0x10a0, 0x10ff, "Georgian"],
-  [0x1100, 0x11ff, "Hangul"],
-  [0x3005, 0x3007, "Han"],
-  [0x3040, 0x309f, "Hiragana"],
-  [0x30a0, 0x30ff, "Katakana"],
-  [0x3130, 0x318f, "Hangul"],
-  [0x3400, 0x4dbf, "Han"],
-  [0x4e00, 0x9fff, "Han"],
-  [0xa960, 0xa97f, "Hangul"],
-  [0xac00, 0xd7af, "Hangul"],
-  [0xf900, 0xfaff, "Han"],
-  [0x20000, 0x2fa1f, "Han"],
-];
-
-/** Human-readable script name for a violating code point (report text only). */
-export function scriptName(codePoint) {
-  for (const [lo, hi, name] of SCRIPT_RANGES) {
-    if (codePoint >= lo && codePoint <= hi) return name;
-  }
-  return "non-Latin script";
-}
 
 function globToRegExp(pattern) {
   const source = pattern
