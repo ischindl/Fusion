@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MAX_TITLE_LENGTH } from "../ai/ai-summarize.js";
-import { extractTaskIdTokens, hasTitleIdDrift, normalizeTitleForTaskId } from "../tasks/task-title-id-drift.js";
+import { extractTaskIdTokens, hasTitleIdDrift, normalizeTitleForTaskId, removedTaskIdTokens } from "../tasks/task-title-id-drift.js";
 
 describe("task-title-id-drift", () => {
   it("extracts uppercase fn ids", () => {
@@ -123,5 +123,23 @@ describe("task-title-id-drift", () => {
     const firstPlaceholderPass = normalizeTitleForTaskId("Fix executor.ts stale session deadlock (FN-1234)", "FN-9999");
     const secondPlaceholderPass = normalizeTitleForTaskId(firstPlaceholderPass.title ?? "", "FN-9999");
     expect(secondPlaceholderPass.changed).toBe(false);
+  });
+
+  /*
+  FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+  A title that IS the duplicate-marker contract keeps its canonical id: the strip used to read the id as
+  a stray foreign-card reference and store the toothless `DUPLICATE` look-alike that no marker reader
+  recognizes. The full state matrix lives in duplicate-verdict-writable.pg.test.ts; these cases pin the two
+  ordinary-title boundaries the residue guard must never cross.
+  */
+  it("keeps an exact duplicate-marker title intact instead of stripping its canonical id", () => {
+    expect(normalizeTitleForTaskId("DUPLICATE: FN-946", "RUFU-1127")).toEqual({ title: "DUPLICATE: FN-946", changed: false });
+    expect(hasTitleIdDrift("DUPLICATE: FN-946", "RUFU-1127")).toBe(false);
+    expect(removedTaskIdTokens("DUPLICATE: FN-946", "RUFU-1127")).toEqual([]);
+  });
+
+  it("still normalizes an ordinary Duplicate mention that is not the marker grammar", () => {
+    // The word without a colon is ordinary text: the old normalization applies untouched.
+    expect(normalizeTitleForTaskId("Duplicate (FN-1)", "RUFU-1127")).toEqual({ title: "Duplicate", changed: true });
   });
 });

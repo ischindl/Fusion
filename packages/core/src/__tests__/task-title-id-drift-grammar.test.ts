@@ -162,4 +162,20 @@ describe("task-title-id-drift: naming a card is provenance, not shape", () => {
     expect(removedTaskIdTokens("RUFU-523: Report-only reconciliation", "RUFU-523")).toEqual([]);
     expect(removedTaskIdTokens(undefined, "RUFU-9")).toEqual([]);
   });
+
+  /*
+  FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+  The marker exemption is prefix-agnostic in the same way the grammar generalization is: the parser owns
+  prefix provenance, and a title that IS the exact marker grammar is never drift on any row. The residue
+  half is pinned here too - a marker-shaped input that is not the grammar may not persist bare `DUPLICATE`.
+  */
+  it("exempts marker titles on every prefix and clears marker-shaped residue", () => {
+    expect(normalizeTitleForTaskId("DUPLICATE: RUFU-946", "RUFU-1127")).toEqual({ title: "DUPLICATE: RUFU-946", changed: false });
+    expect(normalizeTitleForTaskId("DUPLICATE: FN-946", "SANE-12")).toEqual({ title: "DUPLICATE: FN-946", changed: false });
+    // Residue: marker word + colon but not the exact grammar (stray period) - cleared, never `DUPLICATE`.
+    expect(normalizeTitleForTaskId("DUPLICATE: RUFU-946.", "RUFU-1127")).toEqual({ title: null, changed: true });
+    expect(removedTaskIdTokens("DUPLICATE: RUFU-946.", "RUFU-1127")).toEqual(["RUFU-946"]);
+    // `DUPLICATE:` with no id names no card: drift never fires and the residue guard never sees it.
+    expect(normalizeTitleForTaskId("DUPLICATE:", "RUFU-1127")).toEqual({ title: "DUPLICATE:", changed: false });
+  });
 });

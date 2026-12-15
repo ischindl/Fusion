@@ -63,11 +63,13 @@ import {
   PromptWriteIntegrityError,
   PromptShrinkRejectedError,
   assertNoAuthoritativePromptShrink,
+  isDuplicateMarkerOverBootstrapStub,
   isMaterialPromptShrink,
   largestPriorPromptBytes,
   writePromptFileAtomic,
   PROMPT_SHRINK_MIN_PRIOR_BYTES,
 } from "../task-store/prompt-file.js";
+import { buildBootstrapPrompt } from "../mesh/mesh-task-replication.js";
 
 const PROMPT_PATH = "/task/PROMPT.md";
 
@@ -219,5 +221,56 @@ describe("assertNoAuthoritativePromptShrink (mocked fs)", () => {
     await expect(
       assertNoAuthoritativePromptShrink({ promptPath: PROMPT_PATH, nextContent: makeContent(100, "t"), allowShrink: true, label: "operator edit" }),
     ).resolves.toBeUndefined();
+  });
+
+  /*
+  FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+  The marker-over-stub exemption at the mocked-fs guard level. The exemption is evaluated only AFTER
+  the shrink predicate would refuse, and only with complete identity facts; both boundaries are pinned
+  here so the pure predicate and the guarded call cannot drift apart.
+  */
+  it("waives the refusal for an exact duplicate marker replacing the engine bootstrap stub (RUFU-1129)", async () => {
+    const stub = buildBootstrapPrompt("FN-1127", "Some title", "the description".repeat(400));
+    state.files.set(PROMPT_PATH, stub);
+    await expect(
+      assertNoAuthoritativePromptShrink({
+        promptPath: PROMPT_PATH,
+        nextContent: "DUPLICATE: FN-946\n",
+        allowShrink: false,
+        label: "updateTask FN-1127",
+        identity: { taskId: "FN-1127", preUpdateTitle: "Some title", preUpdateDescription: "the description".repeat(400) },
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("still refuses a marker when identity facts are missing or the prior is an accepted spec (RUFU-1129)", async () => {
+    const stub = buildBootstrapPrompt("FN-1127", "Some title", "the description".repeat(400));
+    // No identity facts: the exemption cannot fire even over the stub.
+    state.files.set(PROMPT_PATH, stub);
+    await expect(
+      assertNoAuthoritativePromptShrink({ promptPath: PROMPT_PATH, nextContent: "DUPLICATE: FN-946\n", allowShrink: false, label: "updateTask FN-1127" }),
+    ).rejects.toThrow(/^PROMPT_SHRINK_REJECTED:/);
+    // Complete identity facts but an accepted spec on disk: the exemption must not fire.
+    const spec = makeContent(20000, "accepted spec");
+    state.files.set(PROMPT_PATH, spec);
+    await expect(
+      assertNoAuthoritativePromptShrink({
+        promptPath: PROMPT_PATH,
+        nextContent: "DUPLICATE: FN-946\n",
+        allowShrink: false,
+        label: "updateTask FN-1127",
+        identity: { taskId: "FN-1127", preUpdateTitle: "Some title", preUpdateDescription: "the description".repeat(400) },
+      }),
+    ).rejects.toThrow(/^PROMPT_SHRINK_REJECTED:/);
+  });
+
+  it("isDuplicateMarkerOverBootstrapStub requires both the exact grammar and the exact stub bytes", () => {
+    const stub = buildBootstrapPrompt("FN-1127", "Some title", "the description");
+    const identity = { taskId: "FN-1127", preUpdateTitle: "Some title", preUpdateDescription: "the description" };
+    expect(isDuplicateMarkerOverBootstrapStub({ prior: stub, nextContent: "DUPLICATE: FN-946\n", identity })).toBe(true);
+    // A near-duplicate canonical id is the parser's decision, and the parser accepts it as a marker.
+    expect(isDuplicateMarkerOverBootstrapStub({ prior: stub, nextContent: "DUPLICATE: FN-94\n", identity })).toBe(true);
+    // Trailing prose breaks the single-line grammar.
+    expect(isDuplicateMarkerOverBootstrapStub({ prior: stub, nextContent: "DUPLICATE: FN-946 because reasons\n", identity })).toBe(false);
   });
 });

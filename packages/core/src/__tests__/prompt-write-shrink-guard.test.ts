@@ -14,6 +14,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { writePromptFileAtomic, promptByteLength, PROMPT_SHRINK_MIN_PRIOR_BYTES } from "../task-store/prompt-file.js";
+import { buildBootstrapPrompt } from "../mesh/mesh-task-replication.js";
+import { parseExplicitDuplicateMarker } from "../duplicates/explicit-duplicate-marker.js";
 import { createTaskStoreForTest, pgDescribe, type PgTestHarness } from "../__test-utils__/pg-test-harness.js";
 
 function makeSpec(targetBytes: number, marker: string): string {
@@ -155,6 +157,41 @@ pgDescribe("PROMPT.md material-shrink guard at the authoritative store seam", ()
       const restore = makeSpec(1000, "prior bytes restored");
       await writePromptFileAtomic(join(h.store.taskDir(task.id), "PROMPT.md"), restore);
       expect(await promptBytes(h, task.id)).toBe(promptByteLength(restore));
+    } finally {
+      await teardown();
+    }
+  });
+
+  /*
+  FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+  The guard's boundary from the shrink-guard file's own perspective: over a floor-sized ENGINE-authored
+  bootstrap stub, an exact duplicate marker is exempted (content shape, not caller lane), while a
+  non-marker shortening of the same stub is still refused. The accepted-spec half of the boundary lives
+  in duplicate-verdict-writable.pg.test.ts (Symptom Verification).
+  */
+  it("exempts an exact duplicate marker over a floor-sized bootstrap stub but still refuses a non-marker shortening", async () => {
+    const h = await fresh();
+    try {
+      const description = "intake body ".repeat(Math.ceil((PROMPT_SHRINK_MIN_PRIOR_BYTES + 64) / "intake body ".length));
+      const task = await h.store.createTask({ description });
+      const stub = await readFile(join(h.store.taskDir(task.id), "PROMPT.md"), "utf-8");
+      expect(stub).toBe(buildBootstrapPrompt(task.id, task.title, task.description));
+      expect(promptByteLength(stub)).toBeGreaterThanOrEqual(PROMPT_SHRINK_MIN_PRIOR_BYTES);
+
+      // A non-marker shortening of the same stub is still a material shrink.
+      let thrown: unknown;
+      try {
+        await h.store.updateTask(task.id, { prompt: "short note\n" });
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect((thrown as Error).message.startsWith("PROMPT_SHRINK_REJECTED:")).toBe(true);
+
+      // The exact marker grammar is exempted and lands.
+      await h.store.updateTask(task.id, { prompt: "DUPLICATE: FN-946\n" });
+      const landed = await readFile(join(h.store.taskDir(task.id), "PROMPT.md"), "utf-8");
+      expect(parseExplicitDuplicateMarker(landed)).toEqual({ canonicalId: "FN-946" });
     } finally {
       await teardown();
     }

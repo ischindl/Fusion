@@ -1,5 +1,30 @@
 import { MAX_TITLE_LENGTH } from "../ai/ai-summarize.js";
+import { parseExplicitDuplicateMarker } from "../duplicates/explicit-duplicate-marker.js";
 import { TASK_ID_TOKEN_PROSE_SOURCE, createTaskIdProseRegExp, taskIdPrefixOf } from "./task-id-token.js";
+
+/*
+FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+A title that IS the whole duplicate-marker contract (`DUPLICATE: <ID>`) is not id drift: the canonical id
+is the verdict's payload, not a stray foreign-card reference, and every downstream reader (scheduler
+refusal, hold/release, triage admission, the duplicate sweep, the dashboard route) resolves it through
+`parseExplicitDuplicateMarker`. Stripping it produced the worst outcome of the family - a stored title
+that looks like a marker (`DUPLICATE`) but parses as nothing - so the exemption delegates to the parser
+itself in BOTH `hasTitleIdDrift` and `removedTaskIdTokens`, which keeps the normalizer, the History line
+and the removal log agreeing by construction (the module's own documented rule: the strip and its report
+must not disagree). The single-line grammar in explicit-duplicate-marker.ts stays byte-identical; this
+module only asks it a question.
+
+The residue guard is the companion half: an input BEGINNING with the marker word `DUPLICATE:` that is not
+the exact grammar (a stray period, a second id, trailing prose) used to normalize to the same toothless
+`DUPLICATE` look-alike. It is cleared to no title through this module's own null-residue precedent (the
+`close as duplicate of FN-x` and dangling-stopword residues), with `removedTaskIdTokens` still naming
+what was removed for the History line. It must NOT fire on `Duplicate (FN-1)` (the word is not followed
+by a colon), on `DUPLICATE:` with no id (that title names no card, so drift never triggers), or on empty
+and null titles.
+*/
+
+/** The marker word followed by its colon - the shape the residue guard keys on. Not the grammar. */
+const DUPLICATE_MARKER_WORD_PREFIX_RE = /^DUPLICATE:/i;
 
 /*
 FNXC:TaskIdGrammar 2026-11-18-06:10 (RUFU-730):
@@ -178,6 +203,9 @@ export function hasTitleIdDrift(
   knownPrefixes?: TaskIdPrefixVocabulary,
 ): boolean {
   if (!title) return false;
+  // FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129): a title that IS the exact marker grammar
+  // carries its canonical id as the verdict's payload, not as drift. The parser decides the shape.
+  if (parseExplicitDuplicateMarker(title) !== null) return false;
   const tokens = extractTaskIdTokens(title);
   if (tokens.length === 0) return false;
   const normalizedRowId = rowId.toUpperCase();
@@ -208,6 +236,9 @@ export function removedTaskIdTokens(
   knownPrefixes?: TaskIdPrefixVocabulary,
 ): string[] {
   if (!title) return [];
+  // FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129): the strip never touches an exempt marker
+  // title, so its removal report must be empty too - the log and the title cannot disagree.
+  if (parseExplicitDuplicateMarker(title) !== null) return [];
   const own = rowId.trim().toUpperCase();
   return restrictToMintedPrefixes(extractTaskIdTokens(title), resolveMintedTaskPrefixes(rowId, knownPrefixes))
     .filter((token) => token !== own);
@@ -224,6 +255,18 @@ export function normalizeTitleForTaskId(
   }
   if (!hasTitleIdDrift(initial, rowId, knownPrefixes)) {
     return { title: initial, changed: false };
+  }
+
+  /*
+  FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+  Residue guard: drift was detected (so an id-shaped token this row does not own is present), the input
+  begins with the marker word `DUPLICATE:`, yet the exact grammar did not match (an exempt marker would
+  have exited above via hasTitleIdDrift). Stripping would persist the toothless `DUPLICATE` look-alike,
+  so the title is cleared through the module's null-residue path instead. The History line built from
+  removedTaskIdTokens still names the removed id.
+  */
+  if (DUPLICATE_MARKER_WORD_PREFIX_RE.test(initial.trim())) {
+    return { title: null, changed: true };
   }
 
   /*

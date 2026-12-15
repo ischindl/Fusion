@@ -2,6 +2,9 @@ import {randomUUID} from "node:crypto";
 import {mkdir, readFile, rename, unlink, writeFile} from "node:fs/promises";
 import {dirname, join} from "node:path";
 
+import {parseExplicitDuplicateMarker} from "../duplicates/explicit-duplicate-marker.js";
+import {isBootstrapPromptStub} from "./comments.js";
+
 /** Byte length of a UTF-8 prompt body — the unit every size decision below is measured in. */
 export function promptByteLength(content: string): number {
   return Buffer.byteLength(content, "utf8");
@@ -110,6 +113,39 @@ export function isPromptShrinkRejectedError(value: unknown): value is PromptShri
   return value instanceof PromptShrinkRejectedError;
 }
 
+/*
+FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+A planning lane's one-line duplicate verdict (`DUPLICATE: <ID>` as the ENTIRE file) is not a material
+shrink of a PROMPT.md the planner authored — the bytes it would replace are the intake bootstrap stub
+the ENGINE itself wrote at creation. Refusing that write forced the planner to author a full fake
+specification for work that should never happen, leaving two live cards over one predicate. The
+exemption is bound to CONTENT SHAPE, never to the calling lane: it fires only when the incoming bytes
+parse as the exact single-line duplicate-marker grammar AND the on-disk prior bytes are byte-identical
+to what `buildBootstrapPrompt` mints from this row's own pre-update identity. An accepted specification
+never matches the stub shape, so a marker replacing a real plan still fails with PROMPT_SHRINK_REJECTED.
+This is an exemption INSIDE the guard, not a new `allowShrink` producer: the authorization inventory
+(operator prompt-edit route, human-merge boundary, triage finalize) is unchanged, and no `updates` field
+is added (the hand-written entry mirrors in store.ts / branch-and-pr-entities.ts would drop it silently).
+*/
+
+/**
+ * True when `nextContent` is exactly an explicit duplicate marker replacing the engine-authored
+ * bootstrap stub: the marker grammar decides the shape (the single-line contract in
+ * explicit-duplicate-marker.ts stays byte-identical), and `isBootstrapPromptStub` proves the prior
+ * bytes are the stub `buildBootstrapPrompt` mints from this row's pre-update title/description.
+ * Without complete identity facts the exemption cannot fire — unforgable by construction.
+ */
+export function isDuplicateMarkerOverBootstrapStub(args: {
+  prior: string;
+  nextContent: string;
+  identity?: { taskId: string; preUpdateTitle?: string; preUpdateDescription?: string };
+}): boolean {
+  const identity = args.identity;
+  if (!identity || !identity.taskId || identity.preUpdateDescription === undefined) return false;
+  if (parseExplicitDuplicateMarker(args.nextContent) === null) return false;
+  return isBootstrapPromptStub(args.prior, identity.taskId, identity.preUpdateTitle, identity.preUpdateDescription);
+}
+
 /** The largest byte length among stored copies — the recovery target is the biggest one, not the newest. */
 export function largestPriorPromptBytes(contents: readonly (string | null | undefined)[]): number {
   let largest = 0;
@@ -125,6 +161,12 @@ export function largestPriorPromptBytes(contents: readonly (string | null | unde
  * the caller passes an explicit `allowShrink` (only for a proven deliberate wholesale replacement). With no
  * prior file there is nothing to shrink. The optional `recovery` names the largest durable copy; only the
  * tool layer can read the mirror chain, so the store seam passes none and the tool adds it in its refusal.
+ *
+ * FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129): the marker-over-stub exemption is evaluated
+ * strictly AFTER `isMaterialPromptShrink` says "would refuse" (decision 2), so a card that would widen the
+ * baseline later (RUFU-977) composes by ordering: baseline, then shrink predicate, then shape exemption.
+ * The optional `identity` facts come from the single authoritative call site's already-captured
+ * preUpdateTitle/preUpdateDescription — never from a caller-asserted boolean.
  */
 export async function assertNoAuthoritativePromptShrink(args: {
   promptPath: string;
@@ -132,6 +174,7 @@ export async function assertNoAuthoritativePromptShrink(args: {
   allowShrink: boolean;
   label: string;
   recovery?: string | null;
+  identity?: { taskId: string; preUpdateTitle?: string; preUpdateDescription?: string };
 }): Promise<void> {
   if (args.allowShrink) return;
   const prior = await readIfPresent(args.promptPath);
@@ -139,6 +182,7 @@ export async function assertNoAuthoritativePromptShrink(args: {
   const priorBytes = promptByteLength(prior);
   const nextBytes = promptByteLength(args.nextContent);
   if (!isMaterialPromptShrink(priorBytes, nextBytes)) return;
+  if (isDuplicateMarkerOverBootstrapStub({ prior, nextContent: args.nextContent, identity: args.identity })) return;
   throw new PromptShrinkRejectedError({ label: args.label, priorBytes, nextBytes, recovery: args.recovery ?? null });
 }
 

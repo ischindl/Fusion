@@ -1550,6 +1550,15 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
           nextContent: canonicalPrompt as string,
           allowShrink: updates.promptShrinkAuthorized === true,
           label: `updateTask ${id}`,
+          /*
+          FNXC:DuplicateVerdictWritable 2026-12-13-16:52 (RUFU-1129):
+          The identity facts let the guard re-derive the stub bytes itself (isBootstrapPromptStub compares
+          the on-disk prior against buildBootstrapPrompt built from THIS row's pre-update title/description,
+          captured at the top of this function before the title write). They are facts, not a flag: no
+          `updates` field is added and no lane gets an `allowShrink` pass-through, so the exemption is
+          unforgable and bound to content shape only.
+          */
+          identity: { taskId: id, preUpdateTitle, preUpdateDescription },
         });
         /*
         FNXC:SpecLock 2026-08-09-12:34:
