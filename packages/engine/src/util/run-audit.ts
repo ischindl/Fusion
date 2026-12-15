@@ -2667,6 +2667,26 @@ export type DatabaseMutationType =
   */
  | "task:post-merge-gate-unreported"
   /*
+  FNXC:PostMergeExemptionAudit 2026-12-15-12:54 (RUFU-1391):
+  One row per AUDITABLE exemption release. RUFU-654 measured the gap: a landed card whose enabled post-merge
+  gate held zero rows, whose finalize passes never re-seeded it, and whose only surviving symptom was a
+  completion-claim refusal repeating on the finalize lane's own cadence. Core's requirement ladder exempts
+  such a gate as `not-applicable`, the decision answers `finalizable`, and the pass sails past the evidence
+  arm — and the exemption itself left no run-audit row anywhere, so "why did this card merge without a
+  post-merge report?" was unanswerable after the fact. The emission site is the producer-unreachable
+  exemption block in `auto-merge-finalization.ts`; the History sentence it keeps and this row quote the SAME
+  measurement (gate, git surface, landing confirmation). Metadata (ids/enums/booleans only): { taskId;
+  column; workflowStepId; notApplicableReason: producer-unreachable | no-evidence-reporter | workspace |
+  delivery-shape; surface: ref-absent | ref-merged | ref-divergent | unknown | unreadable; mergeConfirmed;
+  outcome: "exempted" } plus the paired withheld twin { taskId; column; outcome: "withheld"; reason:
+  "ir-unresolvable"; surface; mergeConfirmed } for a pass whose conclusive observation says the surface
+  released the card but whose gate set is unidentifiable. Cadence is the sibling diagnostic's: one row per
+  (card, gate, reason, surface) episode per 6-hour window of the card's own landing age, never one row per
+  finalize pass at the poll rate. Outside the curated delivery-pipeline catalogue by decision (an exemption
+  is the absence of a delivery step, not a delivery step), documented as prose in `docs/run-audit.md`.
+  */
+ | "task:post-merge-gate-exempted"
+  /*
   FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):
   One row per explicit `DUPLICATE: <id>` marker closed against a canonical that is still live work. An
   exact marker naming a live task is a decision that has been MADE, and until this row the class had no

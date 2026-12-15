@@ -4386,6 +4386,64 @@ GROUP BY 1, 2, 3
 ORDER BY 4 DESC;
 ```
 
+### The post-merge exemption that released a card, and said so (RUFU-1391)
+
+`task:post-merge-gate-exempted` records one audited release of a required post-merge gate by core's
+requirement ladder, emitted by the exemption block in `packages/engine/src/merge/auto-merge-finalization.ts`
+through the FN-9175 bounded seam.
+
+RUFU-654 measured the gap this row closes: a landed card (`mergeConfirmed: true`, the landing commit an
+ancestor of the integration tip, branch and worktree already cleaned) merged with a zero-row post-merge
+gate, its finalize passes never re-seeded it, and the exemption that released it left no run-audit record
+anywhere — the only live symptom was a completion-claim refusal repeating on the finalize lane's own cadence
+past the merge-retry ceiling. "Why did this card merge without a post-merge report?" was unanswerable after
+the fact, and the one durable trace of the answer (a card History sentence) sits under a log that later
+rolls up. Core's ladder already answers the question — `getPostMergeEvidenceGateStatuses()` names the gate as
+`not-applicable` with a closed `notApplicableReason` — and the decision already consumes it; what was missing
+was the record of the release.
+
+Two outcomes, one event:
+
+- **`outcome: "exempted"`** — the ladder's own answer, recorded verbatim: `{ taskId; column; workflowStepId;
+  notApplicableReason: producer-unreachable | no-evidence-reporter | workspace | delivery-shape; surface:
+  ref-absent | ref-merged | ref-divergent | unknown | unreadable; mergeConfirmed; outcome }`. The git surface
+  and landing confirmation are the producer-surface observation the blocker already consumed, so the row and
+  the card's History sentence (kept byte-identical for the census-named `producer-unreachable` state) quote
+  one measurement. A release the ladder exempted for a reason other than `producer-unreachable` records the
+  row alone: the History sentence stays pinned to the state its prose actually describes.
+- **`outcome: "withheld"`** — the paired twin for a pass whose observation is conclusive (the delivery surface
+  says the producer can never answer for this card) but whose gate set is unidentifiable: the card's own
+  workflow IR could not be resolved, because a failed or malformed selection read degrades to the default
+coding graph instead of throwing, and an exemption read against that degraded graph would name a gate set the
+card's own workflow may never have declared. Metadata: `{ taskId; column; outcome: "withheld"; reason:
+  "ir-unresolvable"; surface; mergeConfirmed }` — no gate it could not identify. A withheld pass writes no
+  History sentence, grants nothing, denies nothing, and keeps today's behavior byte-identical. A card that
+  legitimately rides the default graph because it has no workflow selection at all is resolved against that
+  graph like any other card and is never withheld.
+
+Cadence reuses the sibling diagnostic's bound (the `task:post-merge-gate-unreported` window): one row per
+(card, gate, reason, surface) episode per 6-hour window of the card's own landing age, never one row per
+finalize pass at the poll rate. The bucket advances only when the card's own waiting advances, so a card
+whose gate finally reports stops producing rows by stopping to be exempted, and the register is
+process-local like the sibling's — a restart re-announces the current bucket once.
+
+Emission is best-effort (FN-9175): an absent, throwing, or hanging sink can never alter or delay
+finalization. Metadata is ids/enums/booleans only; the gate row's notes, verdict prose, blocker sentences,
+and error text are unrepresentable by construction.
+
+Like the RUFU-465 unreported-gate witness above, this event is deliberately **outside** the curated
+delivery-pipeline catalogue: an exemption is the absence of a delivery step, not a delivery step, and a
+catalogue row would imply it is.
+
+```sql
+-- Which exemptions released which gates, and is any release withheld?
+SELECT metadata->>'outcome', metadata->>'notApplicableReason', metadata->>'surface', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'task:post-merge-gate-exempted'
+GROUP BY 1, 2, 3
+ORDER BY 4 DESC;
+```
+
 ### The built-in role that was provisioned, healed, or refused (RUFU-701)
 
 Built-in workflow-role provisioning was, until this section existed, a **write path with no evidence at all**.

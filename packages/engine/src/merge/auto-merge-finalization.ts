@@ -16,6 +16,7 @@ import {
   getRequiredPostMergeEvidenceBlocker,
   planConfirmedMergeChecklistReconciliation,
   resolveWorkflowIrForTask,
+  resolveWorkflowIrForTaskWithProvenance,
   resolveCompleteColumn,
   resolveMergeOrchestrationColumn,
   columnHasFlag,
@@ -49,6 +50,13 @@ import {
 import { deliverMailboxMessageOnce, type MailboxNoticeOutcome } from "../notification/mailbox-delivery.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import { createRunAuditor, generateSyntheticRunId, type DatabaseMutationType, type RunAuditor } from "../util/run-audit.js";
+/*
+FNXC:PostMergeExemptionAudit 2026-12-15-12:54 (RUFU-1391):
+The sibling diagnostic's cadence window, imported rather than copied: one row per additional 6-hour window
+of the card's own landing age is the bound this block reuses for its exemption episodes, and a second
+literal would let the two diagnostics drift into announcing at different rates for the same card.
+*/
+import { POST_MERGE_GATE_UNREPORTED_WINDOW_MS } from "../self-healing/unreported-post-merge-gate.js";
 import { cleanupLandedTaskWorktree } from "./post-landing-worktree-cleanup.js";
 import { DASHBOARD_USER_ID, type MessageStore } from "@fusion/core";
 import type { MergeWriteFence } from "./merge-write-fence.js";
@@ -548,6 +556,88 @@ async function logPostMergeEvidenceOnce(
   }
 }
 
+/*
+FNXC:PostMergeExemptionAudit 2026-12-15-12:54 (RUFU-1391):
+The cadence register for the audited exemption release. One row per (card, gate, reason, surface) episode per
+6-hour window of the card's own landing age — the sibling diagnostic's bound, keyed on the episode signature
+with the bucket INSIDE the gate so a rolled window is a new, nameable wait while an unchanged exemption stays
+one row per window instead of one per finalize pass at the poll rate. The register is process-lifetime and
+grows per distinct episode only; a restart re-announces the current bucket once, the same accepted cost the
+in-process refusal bounds in this file already carry. The bucket advances only when the card's own waiting
+advances, so a card whose gate finally reports stops producing rows by stopping to be exempted.
+*/
+const postMergeGateExemptionBuckets = new Map<string, number>();
+
+/**
+ * The card's own landing age in ms — the clock the exemption bucket divides. An unparseable or absent
+ * landing stamp yields 0 (the first window), never a negative age that would pin the register below its
+ * own floor.
+ */
+function postMergeLandingAgeMs(task: Task): number {
+  const mergedAt = task.mergeDetails?.mergedAt;
+  if (!mergedAt) return 0;
+  const parsed = Date.parse(mergedAt);
+  if (!Number.isFinite(parsed)) return 0;
+  return Math.max(0, Date.now() - parsed);
+}
+
+/**
+ * The bounded audit record of one exemption release (or of one withheld identification attempt). Metadata
+ * is ids/enums/booleans only: the gate the ladder exempted, the ladder's own closed
+ * `notApplicableReason`, the git surface and landing confirmation the producer-surface observation already
+ * measured, and the closed `outcome`. Prose has no parameter through which it could arrive. Emission is the
+ * FN-9175 bounded seam, so an absent, throwing, or hanging sink can never alter or delay finalization.
+ */
+async function recordPostMergeGateExemptionRelease(
+  store: TaskStore,
+  args: {
+    taskId: string;
+    column: string;
+    outcome: "exempted" | "withheld";
+    workflowStepId?: string;
+    notApplicableReason?: string;
+    reason?: string;
+    surface: string;
+    mergeConfirmed: boolean;
+    landingAgeMs: number;
+  },
+): Promise<void> {
+  const gate = args.workflowStepId ?? args.reason ?? "?";
+  const reason = args.outcome === "exempted" ? args.notApplicableReason : args.reason;
+  const signature = `${args.taskId}:${gate}:${reason}:${args.surface}`;
+  const bucket = Math.floor(args.landingAgeMs / POST_MERGE_GATE_UNREPORTED_WINDOW_MS);
+  const lastBucket = postMergeGateExemptionBuckets.get(signature);
+  if (lastBucket !== undefined && bucket <= lastBucket) return;
+  postMergeGateExemptionBuckets.set(signature, bucket);
+  const metadata = args.outcome === "exempted"
+    ? {
+        taskId: args.taskId,
+        column: args.column,
+        workflowStepId: args.workflowStepId,
+        notApplicableReason: args.notApplicableReason,
+        surface: args.surface,
+        mergeConfirmed: args.mergeConfirmed,
+        outcome: "exempted" as const,
+      }
+    : {
+        taskId: args.taskId,
+        column: args.column,
+        outcome: "withheld" as const,
+        reason: args.reason,
+        surface: args.surface,
+        mergeConfirmed: args.mergeConfirmed,
+      };
+  await emitBoundedRunAudit(store, {
+    taskId: args.taskId,
+    agentId: "auto-merge-finalize",
+    runId: generateSyntheticRunId("auto-merge-finalize", args.taskId),
+    domain: "database",
+    mutationType: "task:post-merge-gate-exempted",
+    target: args.taskId,
+    metadata,
+  });
+}
+
 async function recordFinalizationAudit(args: {
   store: TaskStore;
   audit?: RunAuditor;
@@ -920,22 +1010,70 @@ export async function finalizeProvenAutoMergeTask({
   on which git verdict, and that no notification was needed — naming THIS card by its own id, never a
   roll-up under one card's name for four separate observations. The IR read is gated on the observation being
   CONCLUSIVE, so the common path pays nothing for a sentence it will never write.
+
+  FNXC:PostMergeExemptionAudit 2026-12-15-12:54 (RUFU-1391):
+  RUFU-654 made "nobody can audit" concrete: the card merged with a zero-row post-merge gate, the finalize
+  lane never re-seeded it, and the only durable trace of WHY was one History sentence under a log that later
+  rolls up. The History sentence stays byte-identical for the census-named state, and every release this
+  block can now name is also one bounded audit row: `exempted` quoting the ladder's own `notApplicableReason`,
+  the gate, the git surface, and the landing confirmation the observation already measured; `withheld` when
+  the observation is conclusive but the gate set is unidentifiable (the selection read failed). A withheld
+  pass writes no History sentence, grants nothing, and denies nothing — today's behavior byte-identical —
+  and a block that finds no `not-applicable` status stays silent, because absence of a row is never read as
+  an exemption claim.
   */
   if (isPostMergeProducerUnreachable(producerSurface)) {
-    const exemptIr = await resolveWorkflowIrForTask(store, latest.id).catch(() => null);
-    const exempted = exemptIr
-      ? getPostMergeEvidenceGateStatuses(latest, exemptIr, evidenceContract, producerSurface)
-        .find((status) => status.state === "not-applicable" && status.notApplicableReason === "producer-unreachable")
-      : undefined;
-    if (exempted) {
-      await logPostMergeEvidenceOnce(
-        store,
+    /*
+    FNXC:PostMergeExemptionAudit 2026-12-15-12:54 (RUFU-1391):
+    The provenance form, because `resolveWorkflowIrForTask` NEVER throws — a failed selection read or a
+    malformed definition degrades to the default coding IR, and an exemption read against that degraded
+    graph would name a gate set the card's own workflow may never have declared. `source: "default"`
+    WITHOUT `selectionAbsent` is the unresolvable shape: a selection was expected and could not be read
+    or loaded. A genuinely selection-absent card rides the default graph legitimately, so it is resolved
+    against that graph like any other card and is never withheld.
+    */
+    const exemptResolution = await resolveWorkflowIrForTaskWithProvenance(store, latest.id).catch(() => null);
+    if (!exemptResolution || (exemptResolution.source === "default" && !exemptResolution.selectionAbsent)) {
+      await recordPostMergeGateExemptionRelease(store, {
         taskId,
-        `Post-merge evidence was not required for ${taskId}: gate '${exempted.gateId}' has no report because the `
-        + `delivery surface can no longer produce one (git surface ${producerSurface?.surface}, landing confirmed, `
-        + `no producer left to dispatch); no operator notification was needed.`,
-        `post-merge-evidence-refusal:${exempted.gateId}:producer-unreachable:${producerSurface?.surface}`,
-      );
+        column: latest.column,
+        outcome: "withheld",
+        reason: "ir-unresolvable",
+        surface: producerSurface?.surface ?? "unreadable",
+        mergeConfirmed: producerSurface?.mergeConfirmed ?? false,
+        landingAgeMs: postMergeLandingAgeMs(latest),
+      });
+    } else {
+      /*
+      The first `not-applicable` status is the ladder's own answer, so the row quotes the same decision the
+      blocker already consumed. The History sentence stays pinned to `producer-unreachable` — the census-
+      named state and the sentence's own subject — while other reasons get the row alone: a sentence invented
+      for a reason this site never measured would be prose the measurement cannot back.
+      */
+      const exempted = getPostMergeEvidenceGateStatuses(latest, exemptResolution.ir, evidenceContract, producerSurface)
+        .find((status) => status.state === "not-applicable");
+      if (exempted) {
+        if (exempted.notApplicableReason === "producer-unreachable") {
+          await logPostMergeEvidenceOnce(
+            store,
+            taskId,
+            `Post-merge evidence was not required for ${taskId}: gate '${exempted.gateId}' has no report because the `
+            + `delivery surface can no longer produce one (git surface ${producerSurface?.surface}, landing confirmed, `
+            + `no producer left to dispatch); no operator notification was needed.`,
+            `post-merge-evidence-refusal:${exempted.gateId}:producer-unreachable:${producerSurface?.surface}`,
+          );
+        }
+        await recordPostMergeGateExemptionRelease(store, {
+          taskId,
+          column: latest.column,
+          outcome: "exempted",
+          workflowStepId: exempted.gateId,
+          notApplicableReason: exempted.notApplicableReason,
+          surface: producerSurface?.surface ?? "unreadable",
+          mergeConfirmed: producerSurface?.mergeConfirmed ?? false,
+          landingAgeMs: postMergeLandingAgeMs(latest),
+        });
+      }
     }
   }
 
