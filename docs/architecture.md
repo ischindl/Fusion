@@ -3691,6 +3691,13 @@ Three rules bind the arms together and are the parts a future editor is most lik
 - The task ID is the sole native worktree naming contract. A retry, restart, or resume reuses or safely recreates that task's deterministic checkout; Fusion does not maintain a cross-task recycle pool or alternate random/title naming modes.
 - Workspace tasks acquire a task-ID-named checkout for every configured repository when the task begins. The task-owned workspace directory, not a manual repository choice, is the only implementation and review context.
 
+#### Cross-repository lane provisioning (RUFU-847)
+- A task may declare an absolute path to a repository other than the project root in `targetRepository` (nullable text column, migration 0104 — renumbered from 0103, which RUFU-1458 took on `main` first). When declared, the card's whole lane is provisioned in that repository: worktree create, liveness probes, verification, and the merge landing all run there.
+- ONE resolver, `resolveTaskRepositoryRoot(task, projectRootDir)` (`packages/engine/src/worktree/worktree-repository.ts`), is the single authority every lane must use: the declaration beats the project root, a missing directory is never silently replaced by the project root, and a declaration that expands outside the repository or is not a git repository raises `TargetRepositoryUnavailableError` (named refusal codes on `TargetRepositoryRefusalCode`, surfaced as `TARGET_REPOSITORY_REFUSED:` on the card).
+- Both post-acquisition gates consume the resolved root, never `task.worktree` alone: the executor liveness gate (`run-implementation.ts`, source `executor-liveness-gate`) and the completion invariant (`verifyWorktreeInvariants` in `worktree-verify-invariants.ts`) verify the checkout against the resolved repository root, so a declared cross-repo card cannot pass a gate measured in the wrong repository. The same resolver feeds the missing-session, misbinding, and step-session recovery paths plus RUFU-403's stall-park recovery in `self-healing.ts`.
+- The merge lane never lands a declared card into the project trunk: `getTaskMergeBlocker` (`packages/core/src/merge/task-merge.ts`, and `getTaskHardMergeBlocker` through it) refuses automatic delivery with a named blocker sentence for a card whose `targetRepository` resolves away from the project repository — its lane carries another repository's history and landing it needs an explicit operator ruling. Blank declarations and undeclared tasks are byte-identical.
+- A refused declaration is a card-visible failure, not a fallback: acquisition logs the refused path to the card's History and emits `worktree:target-repository-refused` (documented as prose in `docs/run-audit.md`); the card is never provisioned in the project repository as a silent substitute.
+
 #### WorktreeBackend abstraction
 - Backend contract: `WorktreeBackend` (`packages/engine/src/worktree-backend.ts`).
 - Implementations: `NativeWorktreeBackend` (Fusion-managed `git worktree` flow) and `WorktrunkWorktreeBackend` (delegates to the external `wt` CLI from [max-sixty/worktrunk](https://github.com/max-sixty/worktrunk)).
@@ -4280,6 +4287,43 @@ for the invariant as delivered, and
 `docs/solutions/reliability/legacy-merge-lane-gitlink-guard-unreachable.md` for the measured merge-lane
 asymmetry this card records without changing: the product's only `160000` filter sits in the
 soft-deprecated legacy `aiMergeTask` body, while the live lane carries no gitlink handling at all.
+
+## A lane is judged by the repository it lives in (RUFU-847)
+
+Worktree provisioning used to treat the project's repository as an implicit consequence of the project row:
+`acquireTaskWorktree` always received `rootDir: deps.rootDir`, so a card whose File Scope lives in another
+repository got its lane (`.fusion/worktrees/<task>` + branch `fusion/<task>`) in the WRONG repository, where
+its scope files never existed. The lane could not run, and two post-acquisition gates then judged that
+mis-anchored lane against the project: the executor liveness gate (`outside_worktrees_dir` nulls the worktree
+pointer and requeues) and the completion invariant (`verifyWorktreeInvariants`' `wrong_toplevel` blocks
+`fn_task_done`). The measured symptom (Stash board card STAS-259, 2026-09-25) was a card re-dispatched into
+the same unrunnable checkout on every assignment.
+
+The fix is a missing INPUT, not a wrong choice: a card may now declare `targetRepository` (an absolute host
+path, persisted in `tasks.target_repository`, migration `0104` — renumbered from 0103, which RUFU-1458 took on `main` first), and ONE resolver —
+`resolveTaskRepositoryRoot` / `resolveProvisioningRepositoryRoot` in
+`packages/engine/src/worktree/worktree-repository.ts` — decides the effective repository root for that card.
+Every surface that measures or creates the lane asks that resolver, never the project row directly:
+acquisition (the chokepoint), the executor liveness gate, the completion invariant, and the stall-park
+recovery lane in `self-healing.ts` (whose custom `git worktree add -f` creator must run from the repository
+that will own the registration). The invariant has three arms:
+
+1. **Undeclared cards are byte-identical.** The resolver returns the project `rootDir` verbatim when no
+   declaration exists; no gate changes behavior for them.
+2. **An unusable declaration is a loud named refusal, never a silent re-anchor.** A missing directory, a
+   non-repository, an unusable configured `worktreesDir`, or a relative/`~`-prefixed declaration throws at
+   the acquisition chokepoint BEFORE any branch, worktree, or pointer write exists, names the refused path on
+   the card's History line, and emits one bounded `worktree:target-repository-refused` row (ids/fixed-enum
+   metadata only — the path never enters the row; see `docs/run-audit.md`). A second attempt refuses
+   identically instead of degrading into project-repository acquisition.
+3. **Foreign history never lands on the project trunk.** A card that declared `targetRepository` had its lane
+   provisioned in another repository, so its branch carries that repository's history; landing it into the
+   project trunk is not a merge the engine can reason about. `getTaskMergeBlocker` therefore refuses automatic
+   delivery for such cards with an explicit operator-ruling sentence, and the hold reaches the recovery
+   scanners through `getTaskHardMergeBlocker` delegation. Landing cross-repo work is an operator decision.
+
+Workspace-shaped tasks own their per-repository routing and are never steered by the declaration; the
+resolver logs that the declaration is ignored for them rather than failing the card.
 
 ## Lane-leg measurement invariant (RUFU-425)
 

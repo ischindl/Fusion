@@ -10,7 +10,7 @@ root_cause: store-open backlog hydrates heavy inline task log payloads (archive 
 resolution_type: code-fix
 category: performance
 module: task-store
-tags: [boot, taskstore, cli, extension, archive-reintegration, patchnode, slim-projection]
+tags: [boot, taskstore, cli, extension, archive-reintegration, patchnode, slim-projection, boot-schema-verification]
 problem_type: performance
 applies_when: a store open exceeds its boot budget on a project with many/large task records
 ---
@@ -66,3 +66,39 @@ not the store open.
   runs the same restore path with full hydration for that one card.
 - Never assert boot-time ratios in tests — absolute ceilings plus wire-shape assertions only;
   timing ratios are flakes.
+
+## Extension-path attribution (RUFU-1398, carried from STAS-549)
+
+The 2026-12-07 breach window (measured 15:14–15:20 UTC; evidence pack on the RUFU-988 thread) moved
+the ceiling breach off the init backlog and onto the schema phases. Three attributions a reader needs
+before comparing field numbers against trunk source:
+
+1. **The phase that broke the ceiling is `applySchema`** — the un-memoized exclusive schema
+   verification/repair pass. Per the RUFU-1235 design
+   (`packages/core/src/postgres/boot-schema-verification.ts`), `ensureBootSchemaVerification` joins
+   an in-flight verification but NEVER caches success, so a staggered isolated boot performs its own
+   exclusive pass over the cluster-wide advisory lock — the applier's payload is also the repair
+   pass, and a process-lifetime success memo would have deleted that half. `SCHEMA_MUTATION_LOCK_TIMEOUT_MS`
+   stays 20_000 (ratcheted by the `keeps the loud 20 s advisory-lock bound rather than raising it away`
+   case in `packages/core/src/__tests__/boot-schema-verification.test.ts`). Emit sites in
+   `packages/core/src/postgres/startup-factory.ts`: `applySchema` (the `ensureBootSchemaVerification`
+   wrapper around `applySchemaBaseline`, currently ~:851–867) and `schemaBackend` (~:1291, which
+   encloses `applySchema` — `schemaT0` precedes `bootSchemaBackendOnce`). The same phase read
+   31,948 ms at ~08:32Z and 54,486 ms at 11:44Z three hours apart, which is why the pinned
+   ceilings in `boot-backlog-attribution.pg.test.ts` (`SCHEMA_PHASE_CEILING_MS = 20_000`) are derived
+   from the 30 s budget and never lifted from one observed sample. Companion refusal-record facts
+   (frozen per-attempt stage snapshot; phase line absent while the breach is real) are pinned by
+   `packages/cli/src/__tests__/extension-boot-refusal-record.test.ts`.
+2. **The light-boot flags bound only the init backlog.** `skipArchiveReintegrationOnInit` /
+   `skipPatchnodeReconcileOnInit` (set by the extension boot, `packages/cli/src/extension.ts`
+   ~:925–926, verified present in the served bundle) reach `TaskStore.init` only
+   (`startup-factory.ts` → `lifecycle-ops.ts` `initImpl`): they skip archive reintegration and the
+   forced Patchnode reconcile. `applySchemaBaseline` runs unconditionally inside
+   `bootSchemaBackendOnce`, before `store.init` is ever reached — the light-boot flags do not cover
+   the schema phase.
+3. **Served-bundle identity caveat.** At measurement time the running serve bundle lagged trunk by
+   18 commits, so "same build" was false for the process serving the refusals. A reader comparing
+   the measured numbers above against trunk source must not assume build identity.
+
+The `## Boundaries` rules above govern this section unchanged: absolute ceilings plus wire-shape
+assertions only; timing ratios remain forbidden.

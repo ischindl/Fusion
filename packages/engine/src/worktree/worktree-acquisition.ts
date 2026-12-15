@@ -20,6 +20,7 @@ import {
   type WorkspaceMemberIdentity,
 } from "./workspace-member-identity.js";
 import { resolveTaskWorktreePathForBackend, resolveWorktreesDir, WORKTREE_RECOVERY_DIRNAME } from "./worktree-paths.js";
+import { describeTargetRepositoryRefusalWithCode, resolveProvisioningRepositoryRoot, TargetRepositoryUnavailableError } from "./worktree-repository.js";
 import { hydrateWorktreeDb } from "./worktree-db-hydrate.js";
 import { formatError } from "../logger.js";
 import { classifyBootstrapMisbinding, extractAttributedTaskId, reanchorBranchToBase, TASK_ID_TOKEN_SOURCE } from "../execution/branch-conflicts.js";
@@ -463,8 +464,63 @@ async function ensureWorkspaceGroupOwnership(
 }
 
 export async function acquireTaskWorktree(opts: AcquireTaskWorktreeOptions): Promise<AcquireTaskWorktreeResult> {
-  const { task, rootDir, store, settings, logger, audit, runContext, createWorktree, runConfiguredCommand, runInitCommand, taskEnv, secretsStore, workspaceContext } = opts;
+  const { task, store, settings, logger, audit, runContext, createWorktree, runConfiguredCommand, runInitCommand, taskEnv, secretsStore, workspaceContext } = opts;
   const ensureDependencyReadiness = opts.ensureDependencyReadiness ?? ensureWorktreeDependencies;
+
+  /*
+   * STAS-286 — honor a card's declared target repository at the acquisition
+   * chokepoint. When a card names a repository that is not the board project's
+   * own checkout, the whole provisioning flow runs inside THAT repository: the
+   * base, the branch, the lane path, and the persisted `task.worktree` all
+   * resolve against it, so the scope files actually exist where the lane is
+   * anchored. An undeclared card keeps provisioning in the project checkout
+   * unchanged — a behavioral no-op on that path. A declared target that cannot
+   * host the lane is recorded on the card and aborts acquisition; it never
+   * silently falls back to anchoring into the project checkout, because that
+   * fallback IS the STAS-259 symptom.
+   */
+  const rootDir = await (async () => {
+    /*
+     * FNXC:CrossRepoProvisioning 2026-12-13-07:40 (RUFU-847): both refusal classes of the declared
+     * repository leave through ONE shape — a named prefix on the error, the refused path on the
+     * card's History line, and one bounded `worktree:target-repository-refused` row carrying only
+     * the closed reason code. The throw here is terminal for this dispatch: the acquisition created
+     * no branch and no worktree in either repository, wrote no task.worktree/task.branch, and the
+     * card parks failed with the named prefix instead of re-attempting the same doomed dispatch.
+     */
+    let resolved: string;
+    try {
+      resolved = resolveProvisioningRepositoryRoot(task, opts.rootDir, { workspaceContext, logger });
+    } catch (err) {
+      if (err instanceof TargetRepositoryUnavailableError) {
+        await store.logEntry(task.id, `${err.message} No worktree was created for this run.`, undefined, runContext);
+        await audit?.git?.({
+          type: "worktree:target-repository-refused",
+          target: task.id,
+          metadata: { taskId: task.id, reason: err.refusalCode, outcome: "refused" },
+        });
+      }
+      throw err;
+    }
+    if (resolved === opts.rootDir) return resolved;
+    const refusal = await describeTargetRepositoryRefusalWithCode(resolved, settings);
+    if (refusal) {
+      const error = new TargetRepositoryUnavailableError(task.id, resolved, refusal.detail, refusal.code);
+      await store.logEntry(
+        task.id,
+        `${error.message} No worktree was created for this run.`,
+        undefined,
+        runContext,
+      );
+      await audit?.git?.({
+        type: "worktree:target-repository-refused",
+        target: task.id,
+        metadata: { taskId: task.id, reason: refusal.code, outcome: "refused" },
+      });
+      throw error;
+    }
+    return resolved;
+  })();
   /*
    * FNXC:BranchWriteOrigin 2026-08-28-10:12:
    * #3523 review (Greptile P1): hardcoded `branchWriteOrigin: "engine"` stamps on branch-value

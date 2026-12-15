@@ -122,6 +122,17 @@ export type GitMutationType =
    * Metadata is ids/paths-only: `{ taskId, previous, derived, source }`.
    */
   | "worktree:pin-rederived"
+  /*
+   * FNXC:CrossRepoProvisioning 2026-12-13-07:30 (RUFU-847):
+   * One bounded row per refused cross-repo declaration at the acquisition chokepoint: a card
+   * declared `targetRepository` and the declared repository cannot host its lane. Metadata is
+   * ids/fixed enums only { taskId, reason (closed TargetRepositoryRefusalCode), outcome: "refused" } —
+   * the refused PATH and the refusal sentence live on the card's History line, never in the row,
+   * because an operator-authored absolute host path in the audit store carries the whole deployment
+   * layout with it. Deliberately outside the curated delivery-pipeline catalogue; documented as
+   * prose in docs/run-audit.md (the RUFU-346 / RUFU-283 exception pattern).
+   */
+  | "worktree:target-repository-refused"
   | "worktree:incomplete-detected"
   | "worktree:reanchored"
   | "worktree:auto-recovered"

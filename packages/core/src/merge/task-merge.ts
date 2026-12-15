@@ -758,7 +758,7 @@ export function getTaskMergeBlocker(
   `task.sourceMetadata` directly would let a malformed record discharge a merge gate; `readOutsideWorkflowClosure`
   returns null for anything it cannot validate, so an unreadable record keeps today's refusal.
   */
-  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">> & Partial<Pick<Task, "pausedReason">> & Partial<Pick<Task, "sourceMetadata">>,
+  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected" | "targetRepository">> & Partial<Pick<Task, "pausedReason">> & Partial<Pick<Task, "sourceMetadata">>,
   options: {
     manual?: boolean;
     skipColumnIdentityCheck?: boolean;
@@ -873,6 +873,31 @@ export function getTaskMergeBlocker(
   */
   const uncommittedWorkHold = getUncommittedWorkHoldBlocker(task);
   if (uncommittedWorkHold) return uncommittedWorkHold;
+
+  /*
+  FNXC:CrossRepoLanding 2026-09-05-00:00 (STAS-286):
+  A card that declares `targetRepository` had its lane provisioned in ANOTHER
+  repository, so the commits on its branch carry that repository's history, not
+  this project's trunk's. Landing such a branch into the project trunk is not a
+  merge the engine can reason about — the file sets do not share a common base —
+  and silently attempting it is how foreign history would end up on main.
+  Landing therefore needs an explicit operator ruling on the specific card.
+  This is a content gate, not lane bookkeeping, so it sits with the other
+  content holds, is not waived by `manual`, and (via `getTaskHardMergeBlocker`
+  delegating here) also holds the recovery scanners. The merger's own
+  provisioning call resolves the same repository, so a declared card can only
+  ever have a foreign lane to land.
+
+  FNXC:CrossRepoLanding 2026-12-13-09:05 (RUFU-847): this guard reads the RAW
+  declaration and deliberately has no project-root context. A declaration equal
+  to the project root is provisioning a no-op, but this door still refuses it —
+  fail-closed, cleared by the operator (PATCH null or an explicit ruling). The
+  equality is pinned as intentional in merger-cross-repo-landing-guard.test.ts;
+  do not "align" it by threading a root comparison into the merge blocker.
+  */
+  if (typeof task.targetRepository === "string" && task.targetRepository.trim()) {
+    return `task declares targetRepository '${task.targetRepository.trim()}' — its lane lives in that repository, not this project's checkout, so automatic delivery cannot land it here; landing cross-repo work needs an explicit operator ruling`;
+  }
 
   if (task.paused) {
     /*
@@ -1173,7 +1198,7 @@ export function clearMergeConfirmedTransientStatus(status: string | undefined): 
 }
 
 export function getTaskHardMergeBlocker(
-  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected">> & Partial<Pick<Task, "sourceMetadata">>,
+  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected" | "targetRepository">> & Partial<Pick<Task, "sourceMetadata">>,
   options: { reviewColumns?: ReadonlySet<string>; requiredPreMergeStepIds?: ReadonlySet<string>; mergeContent?: MergeContentDescriptor; staleReviewCallbackWaiver?: NonNullable<Parameters<typeof evaluatePreMergeApprovals>[1]>["staleReviewCallbackWaiver"] } = {},
 ): string | undefined {
   return getTaskMergeBlocker({

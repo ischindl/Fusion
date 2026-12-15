@@ -119,6 +119,7 @@ export function rowToTask(row: TaskRow): Task {
     reviewLevel: row.reviewLevel ?? undefined,
     currentStep: row.currentStep || 0,
     worktree: row.worktree || undefined,
+    targetRepository: row.targetRepository || undefined,
     blockedBy: row.blockedBy || undefined,
     overlapBlockedBy: row.overlapBlockedBy || undefined,
     /*

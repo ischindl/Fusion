@@ -146,6 +146,14 @@ export interface ArchivedTaskEntry {
   noCommitsExpected?: boolean;
   paused?: boolean;
   baseBranch?: string;
+  /*
+  FNXC:CrossRepoProvisioning 2026-12-13-09:05 (RUFU-847):
+  The per-card targetRepository declaration is durable operator policy, not runtime ownership: a
+  restored cross-repo card that lost its declaration would be re-provisioned in the project
+  checkout — the exact silent mis-anchor this card removes. It rides the restoration contract like
+  baseBranch does. Runtime checkout state (worktree, workspaceWorktrees) stays excluded.
+  */
+  targetRepository?: string;
   /** Actual git branch name used for this task's worktree */
   branch?: string;
   /** Optional planning/mission branch-group metadata carried across related tasks. */

@@ -711,6 +711,7 @@ type TipAdvanceExhaustionSweepCode =
   | "auto-merge-off"
   | "workspace-task"
   | "row-drifted";
+import { resolveTaskRepositoryRoot } from "./worktree/worktree-repository.js";
 import { resolveIntegrationBranch } from "./merge/integration-branch.js";
 /*
 FNXC:WorktreePointerState 2026-11-18-03:20 (RUFU-1054):
@@ -3924,6 +3925,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
 
     let worktreeUnusable = true;
     let worktreeClassification: { ok: boolean; classification?: string; reason?: string };
+    /*
+    FNXC:CrossRepoProvisioning 2026-09-05-02:55: STAS-286. The triple proof decides whether a card's
+    lane is gone often enough to justify driving the card backward, so it has to ask the repository
+    that actually holds the lane. Judging a card that declared another repository against the board
+    checkout would report a perfectly healthy lane as unusable and re-drive work that was never lost.
+    */
+    const taskRepositoryRoot = resolveTaskRepositoryRoot(task, this.options.rootDir);
     if (workspaceTask) {
       /*
       FNXC:WorkspaceRootRouting 2026-08-19-12:15:
@@ -3938,15 +3946,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       };
       worktreeUnusable = true;
     } else if (task.worktree) {
-      const cls = await classifyTaskWorktree(this.options.rootDir, task.worktree);
+      const cls = await classifyTaskWorktree(taskRepositoryRoot, task.worktree);
       worktreeClassification = cls.ok
         ? { ok: true }
         : { ok: false, classification: cls.classification, reason: cls.reason };
       worktreeUnusable = !cls.ok;
     } else {
       const expected = resolveTaskWorkingBranch(task);
-      const registeredPaths = await getRegisteredWorktreePaths(this.options.rootDir);
-      const registeredBranchMap = await getRegisteredWorktreeBranchMap(this.options.rootDir);
+      const registeredPaths = await getRegisteredWorktreePaths(taskRepositoryRoot);
+      const registeredBranchMap = await getRegisteredWorktreeBranchMap(taskRepositoryRoot);
       const matchingRegisteredPaths = [...registeredPaths].filter((path) => {
         const branch = registeredBranchMap.get(path);
         return typeof branch === "string" && branch.trim().toLowerCase() === expected;
@@ -32327,6 +32335,17 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     fallback-seam shape and is unreachable while this direct call stands.
     */
     const clearedTask = await this.store.getTask(task.id).catch(() => null);
+    /*
+     * FNXC:CrossRepoProvisioning 2026-12-13-07:45 (RUFU-847): the recovery creator's `git worktree add -f`
+     * must run from the repository the recovery lane lives in. A declared card's lane path resolves inside
+     * its declared repository (the acquisition chokepoint owns that decision), so running the creator from
+     * the project checkout would register a worktree of the WRONG repository at that path. An unusable
+     * declaration is refused by the chokepoint itself (loud card log line + bounded audit row) before any
+     * creator runs, and the catch below skips the recovery — the lane is NEVER re-created in the project
+     * checkout, which would re-manufacture the STAS-259 defect during recovery. Undeclared cards resolve
+     * to this.options.rootDir verbatim: byte-identical behavior.
+     */
+    const recoveryCreatorCwd = resolveTaskRepositoryRoot(clearedTask ?? live, this.options.rootDir);
     try {
       await acquireTaskWorktree({
         task: clearedTask ?? live,
@@ -32337,7 +32356,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         runInitCommand: false,
         createWorktree: async (branchName, wtPath) => {
           await execAsync(`git worktree add -f ${shellQuote(wtPath)} ${shellQuote(branchName)}`, {
-            cwd: this.options.rootDir,
+            cwd: recoveryCreatorCwd,
             encoding: "utf-8",
             timeout: 120_000,
             maxBuffer: 10 * 1024 * 1024,

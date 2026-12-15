@@ -390,6 +390,13 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
       } else if (updates.worktree !== undefined) {
         task.worktree = updates.worktree;
       }
+      /* STAS-286: the per-card target-repository declaration is descriptor-driven, so an update
+         that omits it must not silently drop it (the STAS-103 field-carry lesson). */
+      if (updates.targetRepository === null) {
+        task.targetRepository = undefined;
+      } else if (updates.targetRepository !== undefined) {
+        task.targetRepository = updates.targetRepository;
+      }
       if (updates.workspaceWorktrees !== undefined) {
         task.workspaceWorktrees = updates.workspaceWorktrees;
       }

@@ -10,6 +10,7 @@ import {
   reanchorBranchToBase,
 } from "../execution/branch-conflicts.js";
 import { classifyTaskWorktree } from "../worktree/worktree-pool.js";
+import { resolveTaskRepositoryRoot } from "../worktree/worktree-repository.js";
 import { formatError } from "../logger.js";
 import type { EngineRunContext, RunAuditor } from "../util/run-audit.js";
 import {moveTaskToReboundLane} from "./lifecycle-columns.js";
@@ -27,8 +28,17 @@ export async function tryBootstrapMisbindingRecovery(
   contamination: BranchCrossContaminationError,
   audit: RunAuditor,
 ): Promise<boolean> {
+  /*
+  FNXC:CrossRepoProvisioning 2026-09-05-02:20: STAS-286. Re-anchoring rewrites the branch a
+  card's lane is checked out on, so every git question here — does the branch exist, is the
+  lane usable, what is its tip — has to be asked of the repository that actually holds them.
+  Asking the board checkout instead would either miss the card entirely or, worse, re-anchor a
+  same-named branch in a repository the card never declared.
+  */
+  const taskRepositoryRoot = resolveTaskRepositoryRoot(task, deps.rootDir);
+
   const bootstrap = await classifyBootstrapMisbinding({
-    repoDir: deps.rootDir,
+    repoDir: taskRepositoryRoot,
     branchName: contamination.branchName,
     baseSha: contamination.baseSha,
     taskId: task.id,
@@ -41,7 +51,7 @@ export async function tryBootstrapMisbindingRecovery(
 
   const worktreePath = task.worktree;
   const worktreeClassification = worktreePath
-    ? await classifyTaskWorktree(deps.rootDir, worktreePath)
+    ? await classifyTaskWorktree(taskRepositoryRoot, worktreePath)
     : { ok: false as const };
   if (!worktreePath || !worktreeClassification.ok) {
     await deps.store.logEntry(task.id, `[recovery] bootstrap misbinding detected but worktree unavailable for re-anchor: ${worktreePath ?? "none"}`, undefined, deps.getRunContextFor(task.id));
@@ -52,7 +62,7 @@ export async function tryBootstrapMisbindingRecovery(
 
   try {
     const reanchor = await reanchorBranchToBase({
-      repoDir: deps.rootDir,
+      repoDir: taskRepositoryRoot,
       worktreePath,
       branchName: contamination.branchName,
       baseSha: contamination.baseSha,

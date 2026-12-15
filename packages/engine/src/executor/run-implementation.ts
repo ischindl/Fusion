@@ -181,7 +181,6 @@ import { detectPendingReviewBlock } from "./pending-review-block.js";
 import { detectPseudoPause } from "./pseudo-pause.js";
 import { isInvalidAssistantContinuationErrorMessage } from "./requeue-loop.js";
 import {
-  canonicalizePath,
   extractPersistedSessionWorktreePath,
   formatGitRepositoryDetectionError,
   isSessionWorktreeCompatible,
@@ -232,14 +231,10 @@ import { acknowledgeOverlapResumeContext, readOverlapResumeContextDelivery, type
 import { synchronizeOverlapWaitBeforeExecution, OverlapResumeSynchronizationError } from "./overlap-resume-gate.js";
 import { holdRefusedAcquisition, recordOverlapAcquisitionPark } from "./overlap-acquisition-park.js";
 
-import { resolveWorktreesDir } from "../worktree/worktree-paths.js";
+import { evaluateTaskWorktreeLiveness, applyTaskWorktreeLivenessFailure } from "../worktree/worktree-repository.js";
 import {
   RemovalReason,
-  classifyTaskWorktree,
-  describeRegisteredWorktrees,
   detectGitRepository,
-  detectNestedWorktreeRoot,
-  isInsideWorktreesDir,
   removeWorktree,
 } from "../worktree/worktree-pool.js";
 /*
@@ -1259,134 +1254,61 @@ export async function runImplementation(
         }
       }
 
-      const expectedRoot = canonicalizePath(deps.rootDir);
-      let observedWorktreeRealpath: string;
-      let livenessFailure: string | null = null;
-      try {
-        observedWorktreeRealpath = canonicalizePath(worktreePath);
-        if (observedWorktreeRealpath === expectedRoot) {
-          livenessFailure = "realpath_matches_repo_root";
-        }
-      } catch (error) {
-        observedWorktreeRealpath = `unresolvable:${worktreePath}`;
-        livenessFailure = `unresolvable_worktree:${error instanceof Error ? error.message : String(error)}`;
+      /*
+       * STAS-286: the gate's verdict and its consequences both resolve the
+       * effective repository root from (project root, task) inside
+       * worktree/worktree-repository.ts, because a lane provisioned in a card's
+       * declared target repository is only real relative to THAT repository.
+       * Measuring containment against the board checkout instead reports a
+       * correctly anchored cross-repo lane as outside_worktrees_dir, and the
+       * consequence below then nulls worktree/branch/sessionFile and requeues —
+       * the repeated-doomed-run loop STAS-259 exhibits. The executor therefore
+       * hands over the project root plus the task and never pre-resolves one.
+       */
+      const liveness = await evaluateTaskWorktreeLiveness({
+        task,
+        projectRootDir: deps.rootDir,
+        settings,
+        worktreePath,
+        isResume: acquisition.isResume,
+        shouldGate: hadAssignedWorktree && !task.sessionFile && acquisition.source !== "fresh",
+      });
+      if (liveness.ok && liveness.reanchorRoot) {
+        const reanchor = liveness.reanchorRoot;
+        await deps.store.updateTask(task.id, { worktree: reanchor });
+        await deps.store.logEntry(task.id, `Re-anchored nested task.worktree from ${worktreePath} to ${reanchor}`, undefined, deps.getRunContextFor(task.id));
+        await deps.emitWorktreeReanchoredAudit(task.id, worktreePath, reanchor, "executor-liveness-gate");
+        worktreePath = reanchor;
       }
-
-      if (!livenessFailure && !isInsideWorktreesDir(deps.rootDir, worktreePath, settings)) {
-        livenessFailure = "outside_worktrees_dir";
-      }
-
-      let livenessFailureReason: string | null = null;
-      let livenessClassification: string | null = null;
-      const shouldGate = acquisition.isResume || (hadAssignedWorktree && !task.sessionFile && acquisition.source !== "fresh");
-      if (!livenessFailure && shouldGate) {
-        const classification = await classifyTaskWorktree(deps.rootDir, worktreePath);
-        if (!classification.ok) {
-          const reanchor = await detectNestedWorktreeRoot(deps.rootDir, worktreePath, settings);
-          if (reanchor.reanchored) {
-            await deps.store.updateTask(task.id, { worktree: reanchor.root });
-            await deps.store.logEntry(task.id, `Re-anchored nested task.worktree from ${worktreePath} to ${reanchor.root}`, undefined, deps.getRunContextFor(task.id));
-            await deps.emitWorktreeReanchoredAudit(task.id, worktreePath, reanchor.root, "executor-liveness-gate");
-            worktreePath = reanchor.root;
-            observedWorktreeRealpath = canonicalizePath(reanchor.root);
-          } else {
-            livenessClassification = classification.classification;
-            livenessFailureReason = classification.reason;
-            livenessFailure = `not_usable_task_worktree:${classification.classification}`;
-          }
-        }
-      }
-
-      if (livenessFailure) {
-        const expected = `${resolveWorktreesDir(deps.rootDir, settings)}/* (usable, registered)`;
-        const observed = `${worktreePath} (${observedWorktreeRealpath})`;
-        let registeredPaths: string[] = [];
-        try {
-          const registeredSnapshot = await describeRegisteredWorktrees(deps.rootDir);
-          registeredPaths = registeredSnapshot.canonicalized;
-        } catch {
-          registeredPaths = [];
-        }
-        const visibleRegistered = registeredPaths.slice(0, 10);
-        const registeredSuffix = registeredPaths.length > 10
-          ? `, … +${registeredPaths.length - 10} more`
-          : "";
-        const registeredSection = ` — registered=[${visibleRegistered.join(", ")}${registeredSuffix}]`;
-        const reasonSection = livenessFailureReason ? ` (${livenessFailureReason})` : "";
-        const failureMessage = `worktree liveness assertion failed: ${livenessFailure}${reasonSection} — observed=${observed}, expected=${expected}${registeredSection}`;
-        executorLog.error(`${task.id}: ${failureMessage}`);
-        await deps.store.logEntry(task.id, failureMessage, undefined, deps.getRunContextFor(task.id));
-
-        const priorRequeues = task.taskDoneRetryCount ?? 0;
-        const nextRequeueCount = priorRequeues + 1;
-        const terminalAction = priorRequeues < MAX_TASK_DONE_REQUEUE_RETRIES ? "requeue-todo" : "park-in-review";
-        const isRepoRootCollision = livenessFailure === "realpath_matches_repo_root";
-        const auditClassification = livenessClassification ?? (isRepoRootCollision ? "repo-root" : null);
-        const auditReason = livenessFailureReason ?? (isRepoRootCollision ? "worktree path realpath matches the project root, not a task worktree" : null);
-        /*
-         * FNXC:WorktreeLiveness 2026-06-21-11:10:
-         * The executor still keeps the repo-root realpath check as defense in depth. If acquisition ever hands the root to this gate, emit structured evidence that separates the invalid checkout path from the normal git registered-worktree snapshot and the configured task-worktree pattern.
-         */
-        if (auditClassification) {
-          const registeredContainsObserved = registeredPaths.includes(observedWorktreeRealpath);
-          await audit.git({
-            type: "worktree:incomplete-detected",
-            target: worktreePath,
-            metadata: {
-              classification: auditClassification,
-              reason: auditReason ?? undefined,
-              source: "executor-liveness-gate",
-              taskId: task.id,
-              retryCount: nextRequeueCount,
-              maxRetries: MAX_TASK_DONE_REQUEUE_RETRIES,
-              terminalAction,
-              observed: worktreePath,
-              observedRealpath: observedWorktreeRealpath,
-              expected,
-              registered: visibleRegistered,
-              registeredTotal: registeredPaths.length,
-              registeredContainsObserved,
-              invalidCheckoutPath: isRepoRootCollision ? "repo-root" : undefined,
-              expectedPatternExcludesRepoRoot: isRepoRootCollision,
+      if (!liveness.ok) {
+        await applyTaskWorktreeLivenessFailure({
+          task,
+          verdict: liveness,
+          worktreePath,
+          maxRequeues: MAX_TASK_DONE_REQUEUE_RETRIES,
+          sinks: {
+            updateTask: (taskId, patch) => deps.store.updateTask(taskId, patch),
+            logEntry: (message) => deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id)),
+            moveTask: async (taskId) => {
+              /*
+              FNXC:CrossRepoProvisioning 2026-12-13-09:05 (RUFU-847): the liveness-failure requeue moves
+              through the containment-guarded `moveTaskToReboundLane` seam, never the raw `store.moveTask`:
+              the guarded seam resolves the rebound lane itself, refuses moves into illegal destinations
+              under lifecycle containment, and writes the containment sighting record the raw call skips.
+              The sink keeps its (taskId, column) shape for the callsite test; the resolved column is
+              advisory here because the guarded seam re-resolves the live row's own lane.
+              */
+              await moveTaskToReboundLane(deps.store, taskId, { preserveProgress: true });
             },
-          });
-        }
-
-        if (priorRequeues < MAX_TASK_DONE_REQUEUE_RETRIES) {
-          await deps.store.updateTask(task.id, {
-            status: "queued",
-            error: null,
-            worktree: null,
-            branch: null, branchWriteOrigin: "engine" as const,
-            sessionFile: null,
-            taskDoneRetryCount: nextRequeueCount,
-            paused: false,
-            pausedByAgentId: null,
-          });
-          await deps.store.logEntry(
-            task.id,
-            `${failureMessage} — requeued to todo immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
-            undefined,
-            deps.getRunContextFor(task.id),
-          );
-          deps.markGraphExecuteSelfRequeued(task.id);
-          await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
-          executorLog.log(`✗ ${task.id} worktree liveness failed — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
-        } else {
-          await deps.store.updateTask(task.id, {
-            status: "failed",
-            error: failureMessage,
-            worktree: null,
-            branch: null, branchWriteOrigin: "engine" as const,
-            sessionFile: null,
-            paused: false,
-            pausedByAgentId: null,
-          });
-          await deps.store.logEntry(task.id, `${failureMessage} — execution failed after worktree liveness retry budget was exhausted`, undefined, deps.getRunContextFor(task.id));
-          await deps.persistTokenUsage(task.id);
-          executorLog.log(`✗ ${task.id} worktree liveness failed`);
-        }
-        deps.options.onError?.(task, new Error(failureMessage));
+            resolveRequeueColumn: () => resolveReboundColumnFor(deps.store, task.id),
+            markSelfRequeued: (taskId) => deps.markGraphExecuteSelfRequeued(taskId),
+            persistTokenUsage: (taskId) => deps.persistTokenUsage(taskId),
+            recordGitAudit: (event) => audit.git(event),
+            onError: deps.options.onError,
+            logError: (message) => executorLog.error(message),
+            logInfo: (message) => executorLog.log(message),
+          },
+        });
         return;
       }
       } // end !deps.workspaceConfig preflight gate (FNXC:Workspace KTD1)

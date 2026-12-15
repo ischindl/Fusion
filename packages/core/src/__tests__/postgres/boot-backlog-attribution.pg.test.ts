@@ -42,6 +42,7 @@ import {
 } from "../../postgres/schema-applier.js";
 import { listArchivedTaskEntriesPageTolerant } from "../../task-store/async/async-archive-lineage.js";
 import { createTaskStoreForTest, pgDescribe } from "../../__test-utils__/pg-test-harness.js";
+import { createTaskStoreForBackend, type BootStage } from "../../postgres/startup-factory.js";
 
 /*
 Calibrated saneca profile (measured board: 315 task.json mirrors / 30.18 MB / median 71 KB /
@@ -72,6 +73,26 @@ const MAX_CARD_ENTRIES = 900; // 900 × 2,124 B ≈ 1.91 MB — the saneca large
  * (packages/cli/src/extension.ts EXTENSION_STORE_BOOT_TIMEOUT_MS) — a ceiling, never a ratio.
  */
 const LIGHT_BOOT_CEILING_MS = 20_000;
+
+/*
+FNXC:ExtensionBootPhaseCeilings 2026-12-15-08:00:
+RUFU-1398 — the STAS-549 extension-path breaches (carried from the RUFU-988 evidence pack)
+landed in `applySchema` / `schemaBackend`, the phases no test pinned. The same phase read
+31,948 ms at ~08:32Z and 54,486 ms at 11:44Z three hours apart, so the ceiling below is
+DERIVED from the shipped budget — two thirds of EXTENSION_STORE_BOOT_TIMEOUT_MS = 30_000
+(packages/cli/src/extension.ts), the same 20_000 family as LIGHT_BOOT_CEILING_MS — and is
+NEVER lifted from one observed sample; the spread between those two readings is exactly why.
+The breach predicate stays `elapsed > budget` with the phase name as attribution only, and
+timing ratios remain forbidden (RUFU-275 boundary, see ## Boundaries in
+docs/solutions/performance/taskstore-boot-timeout-large-boards.md).
+
+This case pairs with packages/cli/src/__tests__/extension-boot-refusal-record.test.ts, which
+pins the two refusal-record facts measured alongside the breaches: the stage record is a
+per-attempt frozen snapshot (byte-identical phase numbers across refusals while elapsed grew
+30,164 -> 66,083 -> 309,904 ms), and the phase line can be absent entirely while the breach
+is real (connect-only regime out of one process).
+*/
+const SCHEMA_PHASE_CEILING_MS = 20_000;
 
 interface PhaseMeasurement {
   phase: string;
@@ -428,4 +449,54 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     await harness.teardown();
   }
 }, 240_000);
+
+  it("pins absolute per-phase ceilings on the extension boot path (RUFU-1398)", async () => {
+    /*
+    FNXC:ExtensionBootPhaseCeilings 2026-12-15-08:00:
+    Warm verification shape: the harness's own store.init() has already applied the schema
+    baseline and installed the bookkeeping markers, so the factory boot below exercises the
+    warm idempotent verification path — the first-boot full-migration path is out of scope
+    for this pin. The backend is resolved through env (external DATABASE_URL), matching the
+    fn-extension boot shape that blew its 30 s budget in the field.
+    */
+    const harness = await createTaskStoreForTest({ prefix: "rufu1398extboot", copyFromGolden: true });
+    const stages: BootStage[] = [];
+    let boot: Awaited<ReturnType<typeof createTaskStoreForBackend>> | undefined;
+    try {
+      boot = await createTaskStoreForBackend({
+        rootDir: harness.rootDir,
+        env: { ...process.env, DATABASE_URL: harness.testUrl },
+        onBootStage: (stage) => { stages.push(stage); },
+        skipArchiveReintegrationOnInit: true,
+        skipPatchnodeReconcileOnInit: true,
+      });
+      expect(boot.taskStore).toBeTruthy();
+
+      const terminalMs = (phase: string): number => {
+        const row = [...stages].reverse().find((stage) => stage.state !== "started" && stage.phase === phase);
+        expect(row, `boot emitted no terminal ${phase} stage row`).toBeTruthy();
+        return row!.durationMs;
+      };
+      const applySchemaMs = terminalMs("applySchema");
+      const schemaBackendMs = terminalMs("schemaBackend");
+
+      /*
+      FNXC:ExtensionBootPhaseCeilings 2026-12-15-08:00:
+      Absolute, budget-derived ceilings. The break predicate is `elapsed > budget`; the phase
+      name in the assertion message is attribution only. No ratio assertions between phases
+      or across runs (RUFU-275 boundary).
+      */
+      expect(
+        applySchemaMs,
+        `applySchema phase breached the budget-derived ceiling (SCHEMA_PHASE_CEILING_MS = ${SCHEMA_PHASE_CEILING_MS} of the 30000ms boot budget)`,
+      ).toBeLessThanOrEqual(SCHEMA_PHASE_CEILING_MS);
+      expect(
+        schemaBackendMs,
+        `schemaBackend phase breached the budget-derived ceiling (SCHEMA_PHASE_CEILING_MS = ${SCHEMA_PHASE_CEILING_MS} of the 30000ms boot budget)`,
+      ).toBeLessThanOrEqual(SCHEMA_PHASE_CEILING_MS);
+    } finally {
+      await boot?.shutdown().catch(() => {});
+      await harness.teardown();
+    }
+  }, 240_000);
 });

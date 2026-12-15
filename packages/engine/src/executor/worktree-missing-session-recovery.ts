@@ -10,6 +10,7 @@
  */
 import { resolve as resolvePath } from "node:path";
 import { isWorkspaceTask, loadWorkspaceConfig, type Task, type TaskStore } from "@fusion/core";
+import { resolveTaskRepositoryRoot } from "../worktree/worktree-repository.js";
 import {
   classifyMissingWorktreeSessionStartFailure,
   extractMissingWorktreePathFromSessionStartFailure,
@@ -90,10 +91,17 @@ export async function recoverMissingWorktreeSessionStartFailure(
     if (typeof normalize === "function") recoveryTask = await normalize.call(deps.store, task.id);
   }
 
-  if (!workspaceTask && isInsideWorktreesDir(deps.rootDir, staleWorktreePath)) {
+  /*
+  FNXC:CrossRepoProvisioning 2026-09-05-03:10: STAS-286. This is the one destructive act in the
+  recovery path, so the boundary is measured from the repository the card declared: the card's own
+  stale lane there stays reclaimable, while an undeclared foreign lane in the board checkout remains
+  outside the boundary and is refused exactly as before.
+  */
+  const staleLaneRepositoryRoot = resolveTaskRepositoryRoot(task, deps.rootDir);
+  if (!workspaceTask && isInsideWorktreesDir(staleLaneRepositoryRoot, staleWorktreePath)) {
     try {
       await removeWorktree({
-        rootDir: deps.rootDir,
+        rootDir: staleLaneRepositoryRoot,
         worktreePath: staleWorktreePath,
         settings: await deps.store.getSettings(),
         reason: RemovalReason.PoolPrune,

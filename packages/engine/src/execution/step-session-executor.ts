@@ -55,6 +55,7 @@ import {
 import type { AgentActionGateContext } from "../agents/agent-action-gate.js";
 import type { SkillSelectionContext } from "../cli-runtime/skill-resolver.js";
 import { resolveTaskWorktreePath } from "../worktree/worktree-paths.js";
+import { resolveTaskRepositoryRoot } from "../worktree/worktree-repository.js";
 import { canonicalStepInstanceBranchName } from "../worktree/worktree-names.js";
 import { installTaskWorktreeIdentityGuard } from "../worktree/worktree-hooks.js";
 import { resolveProjectNamespace } from "../merge/commit-trailer-evidence.js";
@@ -158,6 +159,33 @@ export interface ParallelWave {
   indices: number[];
   /** 0-based wave number (ascending). */
   waveNumber: number;
+}
+
+/*
+FNXC:CrossRepoProvisioning 2026-09-05-01:40: STAS-286. One place derives a parallel
+step lane's identity so its directory, its branch, and the repository it is created in
+can never disagree. `git worktree add` for a step lane runs from the task's own lane, so
+its branch always lands in the repository that lane belongs to; a directory placed under
+the board project instead would be administered by one repository and owned by another,
+which is the mixed-root form of the defect this task fixes — no containment check,
+cleanup, or prune path can then reach the lane. An undeclared card resolves to `rootDir`
+verbatim, so its step lanes keep exactly the paths they have today.
+*/
+export function resolveStepWorktreeLayout(
+  taskDetail: Pick<TaskDetail, "id" | "targetRepository">,
+  rootDir: string,
+  settings: Pick<Settings, "worktreesDir"> | undefined,
+  stepIndex: number,
+): { repositoryRoot: string; worktreePath: string; branchName: string } {
+  const repositoryRoot = resolveTaskRepositoryRoot(taskDetail, rootDir);
+  // FNXC:TaskWorktreeNames 2026-08-29-08:51: parallel step paths remain
+  // deterministic under their owning task rather than consuming random names.
+  const name = `${taskDetail.id.toLowerCase()}-step-${stepIndex}`;
+  return {
+    repositoryRoot,
+    worktreePath: resolveTaskWorktreePath(repositoryRoot, settings, name),
+    branchName: canonicalStepInstanceBranchName(taskDetail.id, stepIndex),
+  };
 }
 
 /** Options for creating a StepSessionExecutor. */
@@ -1284,6 +1312,19 @@ export class StepSessionExecutor {
     return !operatorOwned.includes(branchName.trim());
   }
 
+  /*
+  FNXC:CrossRepoProvisioning 2026-09-05-01:20: STAS-286. A parallel step lane is a
+  task lane: `git worktree add` runs from the task's own checkout, so its git
+  administration always lands in the repository that checkout belongs to. Deriving
+  its directory from the board project instead would give a declared card a lane in
+  one repository administered by another — a lane no containment check, cleanup,
+  or reservation path owns coherently. Undeclared cards resolve to `rootDir`
+  verbatim, so their paths are byte-identical to before.
+  */
+  private get stepLaneRepositoryRoot(): string {
+    return resolveTaskRepositoryRoot(this.options.taskDetail, this.options.rootDir);
+  }
+
   async cleanup(): Promise<void> {
     // Terminate any remaining sessions
     if (this.activeSessions.size > 0) {
@@ -1299,7 +1340,7 @@ export class StepSessionExecutor {
         if (existsSync(worktreePath)) {
           await removeWorktree({
             worktreePath,
-            rootDir: this.options.rootDir,
+            rootDir: this.stepLaneRepositoryRoot,
             settings: this.options.settings,
             taskId: this.options.taskDetail.id,
             reason: RemovalReason.StepSessionCleanup,
@@ -1331,7 +1372,7 @@ export class StepSessionExecutor {
       try {
         if (!this.isDisposableStepBranch(branchName)) continue;
         await execAsync(`git branch -D "${branchName}"`, {
-          cwd: this.options.rootDir,
+          cwd: this.stepLaneRepositoryRoot,
         });
       } catch (err) {
         stepExecLog.warn(`Failed to delete branch ${branchName} for step ${stepIdx}: ${err}`);
@@ -2231,7 +2272,7 @@ export class StepSessionExecutor {
             this.unregisterParallelWorktree(stepIdx);
             await removeWorktree({
               worktreePath,
-              rootDir: this.options.rootDir,
+              rootDir: this.stepLaneRepositoryRoot,
               settings: this.options.settings,
               taskId: this.options.taskDetail.id,
               reason: RemovalReason.StepSessionCleanup,
@@ -2276,12 +2317,9 @@ export class StepSessionExecutor {
    * @returns The path to the new worktree.
    */
   private async createStepWorktree(stepIndex: number): Promise<string> {
-    const { rootDir, settings, taskDetail } = this.options;
-    // FNXC:TaskWorktreeNames 2026-08-29-08:51: parallel step paths remain
-    // deterministic under their owning task rather than consuming random names.
-    const name = `${taskDetail.id.toLowerCase()}-step-${stepIndex}`;
-    const worktreePath = resolveTaskWorktreePath(rootDir, settings, name);
-    const branchName = canonicalStepInstanceBranchName(taskDetail.id, stepIndex);
+    const { settings, taskDetail } = this.options;
+    const lane = resolveStepWorktreeLayout(taskDetail, this.options.rootDir, settings, stepIndex);
+    const { repositoryRoot, worktreePath, branchName } = lane;
 
     stepExecLog.log(`Creating worktree for step ${stepIndex}: ${worktreePath} (branch: ${branchName})`);
 
@@ -2300,7 +2338,7 @@ export class StepSessionExecutor {
         stepExecLog.log(`Warning: failed to remove partial worktree directory after creation failure: ${worktreePath}`);
       }
       await pruneWorktreeAdminEntries({
-        rootDir,
+        rootDir: repositoryRoot,
         reason: "step-session-create-failed",
         target: worktreePath,
         logger: stepExecLog,
@@ -2330,7 +2368,7 @@ export class StepSessionExecutor {
         stepExecLog.log(`Warning: failed to remove worktree after identity-guard install failure: ${worktreePath}`);
       }
       await pruneWorktreeAdminEntries({
-        rootDir,
+        rootDir: repositoryRoot,
         reason: "step-session-guard-failed",
         target: worktreePath,
         logger: stepExecLog,

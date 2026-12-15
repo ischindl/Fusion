@@ -34,6 +34,7 @@ export interface TaskRow {
   reviewLevel: number | null;
   currentStep: number;
   worktree: string | null;
+  targetRepository: string | null;
   blockedBy: string | null;
   overlapBlockedBy: string | null;
   fileScopeLeaseRelease: string | null;
@@ -312,6 +313,7 @@ export const TASK_COLUMN_DESCRIPTORS: TaskColumnDescriptor[] = [
   defineTaskColumn("reviewLevel", (task) => task.reviewLevel ?? null),
   defineTaskColumn("currentStep", (task) => task.currentStep || 0),
   defineTaskColumn("worktree", (task) => task.worktree ?? null),
+  defineTaskColumn("targetRepository", (task) => task.targetRepository ?? null),
   defineTaskColumn("blockedBy", (task) => task.blockedBy ?? null),
   defineTaskColumn("overlapBlockedBy", (task) => task.overlapBlockedBy ?? null),
   defineTaskColumn("fileScopeLeaseRelease", (task) => toJsonNullable(task.fileScopeLeaseRelease)),

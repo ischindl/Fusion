@@ -171,13 +171,20 @@ not "highest upstream number", and a number naming two migrations remains the on
  * never reused. Both ceiling-equality assertions move with it in this same change
  * (postgres/schema-applier.test.ts, artifact-retraction.test.ts); rufu-585-list-page-plan.test.ts
  * asserts a floor, so it needed no edit. */
-export const SCHEMA_BASELINE_VERSION = "0103";
 /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): the ceiling follows the highest bundled
  * file again (0103, the `tasks.executed_node_id` + `tasks.planned_node_id` execution-attribution
  * columns). Slot 0103 was free: `main`'s head was 0102 (RUFU-1446) when this was authored, and slot
  * numbers are never reused. Both ceiling-equality assertions move with it in this same change
  * (postgres/schema-applier.test.ts, artifact-retraction.test.ts); rufu-585-list-page-plan.test.ts
  * asserts a floor, so it needed no edit. */
+/* FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104):
+ * the ceiling follows the highest bundled file again (0104, the `tasks.target_repository` per-card
+ * declaration column). Slot 0103 was free when this was authored (main's head was 0102, RUFU-1446),
+ * but RUFU-1458 took 0103 on `main` first while this card sat in review, and slot numbers are never
+ * reused — the later arrival re-issues at the next free slot. Both ceiling-equality assertions move
+ * with it in this same change (postgres/schema-applier.test.ts, artifact-retraction.test.ts);
+ * rufu-585-list-page-plan.test.ts asserts a floor, so it needed no edit. */
+export const SCHEMA_BASELINE_VERSION = "0104";
 /* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the ceiling follows the highest bundled file
  * again (0101, the `agents.builtin_role` ownership column plus its partial unique index). Slot 0101 was
  * free: `main`'s head was 0100 (RUFU-1222) when this was authored, and slot numbers are never reused.
@@ -557,6 +564,19 @@ backfill runs, and a deployment that never stamps keeps its pre-existing view.
 */
 export const NODE_EXECUTION_ATTRIBUTION_VERSION = "0103";
 
+/*
+FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104):
+A card whose code lives in a repository other than the board project's own checkout records the
+absolute target repository path here so provisioning anchors its worktree/branch there instead of
+the project root (STAS-259: the lane was provisioned in the wrong repository and the card could
+never run). Additive and idempotent (`ADD COLUMN IF NOT EXISTS`), nullable, no backfill — rows that
+never declared a target keep today's behavior byte-for-byte. The branch's original migration slot
+0092 was shipped on main by other cards through 0102; the 0103 re-issue was then taken by RUFU-1458
+while this card sat in review, so this line re-issues at the next free slot (slot numbers are never
+reused).
+*/
+export const TARGET_REPOSITORY_VERSION = "0104";
+
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
 /** FNXC:MemoryFocus 2026-08-21-06:10: explicit registration prevents the per-conversation memory-focus migration from being skipped. Renumbered to 0060, then 0061, then 0065: the upstream FN-066..FN-101 batch (2026-08-21) owns 0061-0064 (activity-log index, splitting removal, AI-merge review, repository scope). */
@@ -915,6 +935,8 @@ const REVIEWER_RUN_ATTRIBUTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0100_rufu_
 const AGENT_BUILTIN_OWNERSHIP_MIGRATION_PATH = join(MIGRATIONS_DIR, "0101_rufu_701_agent_builtin_ownership.sql");
 /* FNXC:NodePlanningCapacity 2026-12-12-21:50 (RUFU-1446): explicit registration; see NODE_PLANNING_CAPACITY_VERSION. */
 const NODE_PLANNING_CAPACITY_MIGRATION_PATH = join(MIGRATIONS_DIR, "0102_rufu_1446_node_max_planning_concurrency.sql");
+/* FNXC:CrossRepoProvisioning 2026-12-13-06:55 (RUFU-847): explicit registration; see TARGET_REPOSITORY_VERSION. */
+const TARGET_REPOSITORY_MIGRATION_PATH = join(MIGRATIONS_DIR, "0104_rufu_847_task_target_repository.sql");
 
 /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): explicit registration; see NODE_EXECUTION_ATTRIBUTION_VERSION. */
 const NODE_EXECUTION_ATTRIBUTION_MIGRATION_PATH = join(MIGRATIONS_DIR, "0103_rufu_1458_node_execution_attribution.sql");
@@ -1090,6 +1112,7 @@ export async function applySchemaBaseline(
     const agentBuiltinOwnershipAlreadyApplied = applied.includes(AGENT_BUILTIN_OWNERSHIP_VERSION);
     const nodePlanningCapacityAlreadyApplied = applied.includes(NODE_PLANNING_CAPACITY_VERSION);
     const nodeExecutionAttributionAlreadyApplied = applied.includes(NODE_EXECUTION_ATTRIBUTION_VERSION);
+    const targetRepositoryAlreadyApplied = applied.includes(TARGET_REPOSITORY_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2775,6 +2798,31 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(NODE_EXECUTION_ATTRIBUTION_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${NODE_EXECUTION_ATTRIBUTION_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+
+    /*
+    FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104):
+    Cross-repo provisioning — upgraded stores must materialize the per-card target repository column
+    before provisioning reads it. Additive + idempotent (`ADD COLUMN IF NOT EXISTS`); the
+    relation-absent branch matches the neighbours so an anchorless database answers "nothing to
+    drift" instead of handing `ALTER TABLE` a 42P01 inside the baseline apply, and the SQL file
+    itself carries the migration-0101 `to_regclass` guard so a marker-less hand-built fixture
+    without `project.tasks` never raises 42P01 either.
+    */
+    const targetRepositoryExists = ((await tx.execute(sql`
+      SELECT (
+        to_regclass('project.tasks') IS NULL
+        OR EXISTS (
+          SELECT 1 FROM information_schema.columns
+           WHERE table_schema = 'project' AND table_name = 'tasks' AND column_name = 'target_repository'
+        )
+      ) AS present
+    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
+    if (!targetRepositoryAlreadyApplied || !targetRepositoryExists) {
+      const migrationSql = await readFile(TARGET_REPOSITORY_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${TARGET_REPOSITORY_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };

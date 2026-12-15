@@ -211,6 +211,23 @@ import { allowsAutoMergeProcessing, computePlanApprovalFingerprint, describeCrea
 import { FUSION_CLIENT_HEADER, resolveHttpDeleteCallerKind, isValidTaskBranchName } from "@fusion/core";
 import { ApiError, badRequest, conflict, notFound } from "../api-error.js";
 import { readTaskMergeProgress } from "../merge/mergeProgress.js";
+/*
+FNXC:CrossRepoProvisioning 2026-09-05-00:40: STAS-286. A card's targetRepository is
+the absolute path of the repository its task lane must live in. Provisioning
+refuses a relative or `~`-prefixed declaration outright, so the HTTP boundary
+rejects one too instead of storing a declaration that can only fail later.
+*/
+function validateTargetRepositoryDeclaration(value: unknown, fieldName = "targetRepository"): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") throw badRequest(`${fieldName} must be an absolute path string or null`);
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.startsWith("~") || !isAbsolute(trimmed)) {
+    throw badRequest(`${fieldName} must be an absolute repository path (got ${JSON.stringify(value)})`);
+  }
+  return trimmed;
+}
 /* FNXC:HumanMergeApproval 2026-09-17-18:09: FN-514's operator surface for the per-card delivery lock. */
 import { registerTaskMergeApprovalRoutes } from "./task-merge-approval.js";
 import { registerTaskPlanningLockRoutes, mapPlanningLifecycleLockError } from "./task-planning-lock.js";
@@ -2443,6 +2460,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         source,
         branch,
         baseBranch,
+        targetRepository,
         branchSelection,
         nodeId,
         githubTracking,
@@ -2453,6 +2471,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       if (!description || typeof description !== "string") {
         throw badRequest("description is required");
       }
+      const validatedTargetRepository = validateTargetRepositoryDeclaration(targetRepository);
       if (
         acknowledgedDuplicates !== undefined
         && (!Array.isArray(acknowledgedDuplicates)
@@ -2939,6 +2958,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         branch: normalizedBranch,
         ...(normalizedBranch ? { branchWriteOrigin: "operator" as const } : {}),
         baseBranch: normalizedBaseBranch,
+        ...(validatedTargetRepository ? { targetRepository: validatedTargetRepository } : {}),
         ...(typeof nodeId === "string" && nodeId.trim().length > 0 ? { nodeId: nodeId.trim() } : {}),
         ...(validatedGithubTracking ? { githubTracking: validatedGithubTracking } : {}),
         // FNXC:PlannerOversight 2026-07-14-18:11: only persist when client sent an explicit boolean override.
@@ -8534,7 +8554,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
   router.patch("/tasks/:id", async (req, res) => {
     try {
       const { store: scopedStore } = await getProjectContext(req);
-      const { title, description, prompt, priority, dependencies, enabledWorkflowSteps, modelProvider, modelId, validatorModelProvider, validatorModelId, planningModelProvider, planningModelId, mergerModelProvider, mergerModelId, thinkingLevel, validatorThinkingLevel, planningThinkingLevel, mergerThinkingLevel, assigneeUserId, reviewLevel, executionMode, sourceIssue, nodeId, branch, baseBranch, githubTracking, gitlabTracking, noCommitsExpected, autoMerge, overlapBlockedBy, status, dismissNearDuplicate, sessionAdvisorEnabled } = req.body;
+      const { title, description, prompt, priority, dependencies, enabledWorkflowSteps, modelProvider, modelId, validatorModelProvider, validatorModelId, planningModelProvider, planningModelId, mergerModelProvider, mergerModelId, thinkingLevel, validatorThinkingLevel, planningThinkingLevel, mergerThinkingLevel, assigneeUserId, reviewLevel, executionMode, sourceIssue, nodeId, branch, baseBranch, githubTracking, gitlabTracking, noCommitsExpected, autoMerge, overlapBlockedBy, status, dismissNearDuplicate, sessionAdvisorEnabled, targetRepository } = req.body;
+      const validatedTargetRepository = validateTargetRepositoryDeclaration(targetRepository);
       const hasBodyField = (field: string) => Object.prototype.hasOwnProperty.call(req.body, field);
 
       // Validate model fields are strings or undefined/null
@@ -8891,6 +8912,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       }
       if (hasBodyField("sourceIssue")) updates.sourceIssue = validatedSourceIssue === undefined ? undefined : validatedSourceIssue;
       if (hasBodyField("nodeId")) updates.nodeId = validatedNodeId;
+      if (hasBodyField("targetRepository")) updates.targetRepository = validatedTargetRepository;
       if (hasBodyField("branch")) {
         updates.branch = normalizedBranch;
         // A clear is an operator branch mutation too; the store requires explicit provenance for every branch write.
