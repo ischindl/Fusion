@@ -36,6 +36,7 @@ import type { ApprovalDestroyingRetry } from "../../tasks/approval-destroying-re
 import type { WorktreeContentState } from "../merge/worktree-content.js";
 import type { StalePausedReviewSignal } from "../../tasks/stale-paused-review.js";
 import type { StalePausedTodoSignal } from "../../tasks/stale-paused-todo.js";
+import type { TaskStepSyncFailure } from "../../tasks/step-sync-failure.js";
 import type { TaskExternalBlock } from "../../tasks/task-external-block.js";
 import type { StalledReviewSignal } from "../../tasks/stalled-review-detector.js";
 import type { TaskAgeStalenessSignal } from "../../tasks/task-age-staleness.js";
@@ -2718,6 +2719,18 @@ export interface Task {
    * the merge authority keeps being asked directly, this field is its summary for display.
    */
   stallReason?: TaskStallReason;
+  /*
+   * FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+   * STORE-DERIVED step-plan parse failure, populated by the read that failed to parse the card's
+   * PROMPT.md into steps (the same empty-persisted-steps precondition the sync itself runs under).
+   * It is the single input the merge door's unparsable-plan arm keys on, so a card whose plan cannot be
+   * read is refused until its plan is repaired - it can never merge as if its steps could be read.
+   * Like `stallReason` this is NEVER a persisted column and NEVER a merge authority in itself: the door
+   * reads THIS field, and `stallReason` stays display-only. Undefined means the last read parsed the
+   * plan (or never attempted it: populated persisted steps skip the parse entirely, which is a
+   * documented limit of the fail-closed arm, not a covered case).
+   */
+  stepSyncFailure?: TaskStepSyncFailure;
   /*
    * FNXC:ReviewLaneBypass 2026-09-03-13:15 (RUFU-179):
    * Server-derived bypass CAPABILITY: the pre-merge review-lane gate this operator may currently

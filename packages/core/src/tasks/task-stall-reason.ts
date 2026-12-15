@@ -312,7 +312,13 @@ export type StallableTask = Pick<
   commits. Declaring the flag OPTIONAL here keeps the two classifiers answering the same question about
   the same row: a card whose stall reason is derived without the flag keeps today's refusal (fail-closed),
   while a hydrated row reports no `merge-blocker` stall for a delivery its own plan called source-free.
-  */ "noCommitsExpected">>;
+  */ "noCommitsExpected" /*
+  FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+  The derived step-plan parse failure joins the optional pick so the review-lane branch quotes the
+  door's own unparsable-plan refusal: a card whose plan cannot be read answers `merge-blocker` with that
+  sentence as its reason, produced by the SAME classifier the merge door runs. Optional, so a derivation
+  over a row that never attempted the parse keeps today's answer exactly.
+  */ | "stepSyncFailure">>;
 
 export interface TaskStallReasonContext {
   /** Clock (ms epoch) shared with sibling signals; `observedAt` derives from it. */

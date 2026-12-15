@@ -2029,6 +2029,8 @@ export {
   getTaskMergeBlocker,
   isPreMergeStepsNotRunBlocker,
   isPreMergeStepsNotRunRefusal,
+  isUnparsableStepPlanBlocker,
+  UNPARSABLE_STEP_PLAN_BLOCKER,
   isStaleContentApprovalBlocker,
   PreMergeStepsNotRunError,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,

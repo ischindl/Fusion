@@ -10,6 +10,7 @@ import {
   PAUSE_REASON_LABELS as CORE_PAUSE_REASON_LABELS,
   OPERATOR_CLOSURE_CLEAR_ACTION,
   OPERATOR_CLOSURE_MESSAGE,
+  UNPARSABLE_STEP_PLAN_BLOCKER,
   WIP_ADMISSION_STALL_METADATA_KEY,
   STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
 } from "@fusion/core";
@@ -667,6 +668,30 @@ describe("resolveStallReason — non-pause codes reach the translator", () => {
     const completion = resolveStallReason(subject(), { t, completionBlockerReason: "awaiting validation" });
     expect(completion?.code).toBe("completion-blocker");
     expect(completion?.description).toBe("awaiting validation");
+  });
+
+  /*
+  FNXC:StepSyncDiagnostics 2026-12-15-10:45 (RUFU-577):
+  An unparsable-plan refusal is not a review-tab problem: the action copy must name the repair (fix the
+  plan the description names), not send the operator to gates that can never run against a plan the
+  engine cannot read. The predicate is the core export, and the generic pointer stays for every other
+  merge-blocker refusal.
+  */
+  it("an unparsable-plan merge-blocker points at the plan repair, not the Review tab", () => {
+    const { t, call } = makeT();
+    const result = resolveStallReason(
+      subject({ column: "in-review", stallReason: { code: "merge-blocker", reason: UNPARSABLE_STEP_PLAN_BLOCKER, observedAt: ISO_T } }),
+      { t },
+    );
+    expect(result?.code).toBe("merge-blocker");
+    expect(result?.description).toBe(UNPARSABLE_STEP_PLAN_BLOCKER);
+    expect(call("stall.merge-blocker.unparsablePlanAction")).toBeDefined();
+    expect(call("stall.merge-blocker.suggestedAction")).toBeUndefined();
+
+    // Every other merge-blocker refusal keeps the generic pointer byte-identically.
+    const other = resolveStallReason(subject(), { t, mergeBlockerReason: "task has incomplete steps" });
+    expect(call("stall.merge-blocker.suggestedAction")).toBeDefined();
+    expect(other?.suggestedAction).toBe("Open the Review tab to resolve the merge blocker.");
   });
 
   it("failed carries the captured error and asks the translator for its badge", () => {

@@ -841,6 +841,16 @@ bindings, so index.ts and every engine/CLI consumer are untouched by this additi
 export { STALE_CONTENT_APPROVAL_BLOCKER, isStaleContentApprovalBlocker } from "./merge/stale-content-blocker.js";
 export { IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON } from "./tasks/task-pause-reasons.js";
 
+/*
+FNXC:StepSyncDiagnostics 2026-12-15-11:00 (RUFU-577):
+The dashboard's stall-chip copy names the plan repair for an unparsable-plan merge-blocker refusal,
+and the production bundle aliases the `@fusion/core` root to this leaf - so the browser-safe leaf
+merge/unparsable-plan-blocker.ts (the stale-content-blocker.ts precedent: a value the app imports must
+be re-exported HERE or `vite build` fails the whole bundle while typecheck and vitest stay green)
+is re-exported here. Omitting this line is invisible to typecheck and fails only `pnpm build`.
+*/
+export { UNPARSABLE_STEP_PLAN_BLOCKER, isUnparsableStepPlanBlocker } from "./merge/unparsable-plan-blocker.js";
+
 // ── task-core ──────────────────────────────────────────────────────────
 // FNXC:CodeOrganization 2026-07-22-14:00: Peels live in types/task-core.ts
 

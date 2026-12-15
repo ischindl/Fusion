@@ -10,6 +10,12 @@ import {TaskStore, storeLog} from "../store.js";
 import { BOARD_SOURCE_METADATA_KEYS, isBoardFeedProjectionEnabled, resolveBoardFeedProjection } from "../postgres/board-feed.js";
 import { recordReadCall } from "./read-attribution.js";
 import { shouldWarnPromptParseFailure } from "./task-artifacts-ops.js";
+/*
+FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+The derived record the four sync catch sites attach when the plan cannot be parsed. One shape, one
+extractor, so the merge door and every read surface quote the same fact instead of re-deriving prose.
+*/
+import { buildStepSyncFailureRecord } from "../tasks/step-sync-failure.js";
 import {readFile} from "node:fs/promises";
 import {join} from "node:path";
 import {existsSync} from "node:fs";
@@ -743,8 +749,15 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
       drift between the detail view and the board. Suppression mirrors `stalledReview` two lines
       up (merge-queued OR fresh agent-log activity), NOT `inReviewStall`'s narrower merge-queue
       gate: a card whose merger is streaming logs is not standing still, whatever its row says.
+
+      FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+      The sync below may now also add a SIGNAL (the derived `stepSyncFailure` record), not steps.
+      The pre-sync evaluation point is unchanged and stays the contract at all four sites; what the
+      parse-failure branch adds is a RE-RUN of this same helper with these same per-pass inputs, so a
+      refused card's chip and the merge door's refusal are computed by one authority and cannot drift.
+      A card whose plan parses never re-runs anything and its chip is byte-identical to before.
       */
-      task.stallReason = await hydrateTaskStallReason(store, task, {
+      const detailStallOptions = {
         now,
         settings,
         suppressed: mergeQueuedTaskIds.has(task.id) || hasFreshAgentLogActivity,
@@ -753,7 +766,8 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
         irCache: detailIrCache,
         selectionCache: detailSelectionCache,
         localColumnByTaskId: new Map([[task.id, task.column]]),
-      });
+      };
+      task.stallReason = await hydrateTaskStallReason(store, task, detailStallOptions);
       /* FNXC:ReviewLaneBypass 2026-09-03-13:15 (RUFU-179): detail-view parity with the board feed.
          Not suppressed on merge-queue or activity — the capability must survive the wedge it is for. */
       applyReviewBypassDecision(task, await resolveReviewBypassForTask(store, task, detailIrCache, detailSelectionCache));
@@ -776,9 +790,27 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
           // FNXC:ListReadPromptParseCache 2026-10-02-11:59 (RUFU-495): a malformed PROMPT.md stays malformed, so this
           // warning used to repeat on every read of the same card (~1.7 lines/s on the production board). Same
           // signal, once per card — and because the gate keys on the CARD ID, once per process across every
-          // read surface, not once per surface (RUFU-495 residual pass). The composed text is unchanged.
-          const detail = `failed to sync steps from PROMPT.md for ${id}: ${err instanceof Error ? err.message : String(err)}`;
-          if (shouldWarnPromptParseFailure(store, id, detail)) storeLog.warn(`[task-detail] ${detail}`);
+          // read surface, not once per surface (RUFU-495 residual pass).
+          // FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): the once-per-card line is now an ERROR-level
+          // structured record (task id, absolute spec path, rule code, 1-based line, offending heading), and the
+          // SAME failure is attached to the returned row as the derived stepSyncFailure field - the
+          // operator-visible channel the log line never was. The chip is then re-derived through the SAME helper
+          // with the SAME per-pass inputs (including this site's own suppression), so a refused card's chip
+          // quotes the door's own unparsable-plan refusal. The record is the only new input: in this branch
+          // steps is still the persisted empty array, and every higher-ranked stall arm still wins on its merits.
+          const record = buildStepSyncFailureRecord(join(store.taskDir(id), "PROMPT.md"), err, { taskId: id });
+          const detail = `failed to sync steps from PROMPT.md for ${id}: ${record.message}`;
+          if (shouldWarnPromptParseFailure(store, id, detail)) {
+            storeLog.error(`[task-detail][FNXC:StepSyncFailure] ${detail}`, {
+              taskId: id,
+              promptPath: record.promptPath,
+              code: record.code,
+              ...(record.line !== undefined ? { line: record.line } : {}),
+              ...(record.heading !== undefined ? { heading: record.heading } : {}),
+            });
+          }
+          task.stepSyncFailure = record;
+          task.stallReason = await hydrateTaskStallReason(store, task, detailStallOptions);
         }
       }
       let prompt = "";
@@ -1119,7 +1151,23 @@ process; the malformed case costs one `stat` and rethrows the remembered failure
 this path entirely and both stay required: a card with persisted steps, and a read whose field
 declaration omits `steps`.
 */
-async function finalizeSlimListTask(store: TaskStore, task: Task, slim: boolean, stepsDeclared: boolean): Promise<Task> {
+/*
+FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+This tail is shared by the deriving list pass and the `derive: false` opt-out pass (RUFU-201). The
+fifth parameter carries the deriving pass's stall-derivation context and is present ONLY on that pass:
+when a plan parse fails here, the derived `stepSyncFailure` field is attached to the object actually
+returned (never a pre-spread local - both return paths spread `task`), and the site's `stallReason` is
+re-derived through the SAME helper with the SAME per-pass inputs and the site's own suppression, so a
+refused card's chip quotes the merge door's own unparsable-plan refusal. On the opt-out pass the field
+and any re-derivation stay undefined BY CONSTRUCTION: an opted-out consumer receives no derived badge.
+*/
+async function finalizeSlimListTask(
+  store: TaskStore,
+  task: Task,
+  slim: boolean,
+  stepsDeclared: boolean,
+  rederive?: Parameters<typeof hydrateTaskStallReason>[2],
+): Promise<Task> {
   if (!slim || !stepsDeclared || task.steps.length > 0) {
     return task;
   }
@@ -1130,10 +1178,24 @@ async function finalizeSlimListTask(store: TaskStore, task: Task, slim: boolean,
     // FNXC:ListReadPromptParseCache 2026-10-02-11:59 (RUFU-495): a malformed PROMPT.md stays malformed, so this
     // warning used to repeat on every read of the same card (~1.7 lines/s on the production board). Same
     // signal, once per card — and because the gate keys on the CARD ID, once per process across every read
-    // surface, not once per surface (RUFU-495 residual pass). The composed text is unchanged.
-    const detail = `failed to sync steps from PROMPT.md for ${task.id} during listTasks: ${err instanceof Error ? err.message : String(err)}`;
-    if (shouldWarnPromptParseFailure(store, task.id, detail)) storeLog.warn(`[task-detail] ${detail}`);
-    return task;
+    // surface, not once per surface (RUFU-495 residual pass).
+    // FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): ERROR-level structured record plus the derived
+    // field on the returned object; re-derivation only on the deriving pass (see the note above).
+    const record = buildStepSyncFailureRecord(join(store.taskDir(task.id), "PROMPT.md"), err, { taskId: task.id });
+    const detail = `failed to sync steps from PROMPT.md for ${task.id} during listTasks: ${record.message}`;
+    if (shouldWarnPromptParseFailure(store, task.id, detail)) {
+      storeLog.error(`[task-detail][FNXC:StepSyncFailure] ${detail}`, {
+        taskId: task.id,
+        promptPath: record.promptPath,
+        code: record.code,
+        ...(record.line !== undefined ? { line: record.line } : {}),
+        ...(record.heading !== undefined ? { heading: record.heading } : {}),
+      });
+    }
+    if (!rederive) return task;
+    const failed: Task = { ...task, stepSyncFailure: record };
+    failed.stallReason = await hydrateTaskStallReason(store, failed, rederive);
+    return failed;
   }
 }
 
@@ -1882,7 +1944,10 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
       /* FNXC:TaskStallReason 2026-09-01-15:35 (RUFU-174): parity with getTaskImpl above — same
          helper, same inputs, same suppression rule (merge-queued OR fresh agent-log activity),
          so the slim board row carries the identical reason the detail read shows. */
-      task.stallReason = await hydrateTaskStallReason(store, task, {
+      /* FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): the options object is hoisted so the
+         parse-failure branch of finalizeSlimListTask below can RE-RUN this same derivation with these
+         same per-pass inputs and this site's own suppression, instead of moving the evaluation point. */
+      const rowStallOptions = {
         now,
         settings,
         suppressed: isMergeQueued || hasFreshAgentLogActivity,
@@ -1891,7 +1956,8 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
         irCache: listPassIrCache,
         selectionCache: listPassSelectionCache,
         localColumnByTaskId,
-      });
+      };
+      task.stallReason = await hydrateTaskStallReason(store, task, rowStallOptions);
       /* FNXC:ReviewLaneBypass 2026-09-03-13:15 (RUFU-179): board-feed capability hydration. Derived
          BEFORE the slim strip below — the slim SQL projection still selects `workflow_step_results`
          (only `log` is dropped), so the derivation sees the same real results the full read does,
@@ -1911,7 +1977,13 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
         task.log = [];
       }
       if (options?.compactBoardFeed) compactBoardFeedRow(task, { includeTokenUsage: boardCostVisible });
-      return finalizeSlimListTask(store, task, slim, stepsDeclared);
+      /*
+      FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): the deriving pass threads its stall context
+      into the shared tail, so a parse failure on this row re-derives the chip with the SAME inputs and
+      the SAME suppression; the opted-out caller at the `deriveFeed === null` branch passes nothing and
+      keeps its no-derived-badge shape byte-identically.
+      */
+      return finalizeSlimListTask(store, task, slim, stepsDeclared, rowStallOptions);
     }));
     // Sort by createdAt, then by numeric ID suffix for tie-breaking
     /*
@@ -3052,9 +3124,22 @@ const logFreeHistory = await gateLogFreeEnvelopeRows(
     // FNXC:ListReadPromptParseCache 2026-10-02-11:59 (RUFU-495): a malformed PROMPT.md stays malformed, so this
     // warning used to repeat on every read of the same card (~1.7 lines/s on the production board). Same
     // signal, once per card — and because the gate keys on the CARD ID, once per process across every read
-    // surface, not once per surface (RUFU-495 residual pass). The composed text is unchanged.
-    const detail = `failed to sync steps from PROMPT.md for ${task.id} during searchTasks: ${err instanceof Error ? err.message : String(err)}`;
-    if (shouldWarnPromptParseFailure(store, task.id, detail)) storeLog.warn(`[task-detail] ${detail}`);
+    // surface, not once per surface (RUFU-495 residual pass).
+    // FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): ERROR-level structured record plus the derived
+    // field on the row. This hydrator intentionally carries NO `stallReason` (see the read-note above it),
+    // so there is no chip to re-derive here and nothing to reorder - the field is the whole surface.
+    const record = buildStepSyncFailureRecord(join(store.taskDir(task.id), "PROMPT.md"), err, { taskId: task.id });
+    const detail = `failed to sync steps from PROMPT.md for ${task.id} during searchTasks: ${record.message}`;
+    if (shouldWarnPromptParseFailure(store, task.id, detail)) {
+      storeLog.error(`[task-detail][FNXC:StepSyncFailure] ${detail}`, {
+        taskId: task.id,
+        promptPath: record.promptPath,
+        code: record.code,
+        ...(record.line !== undefined ? { line: record.line } : {}),
+        ...(record.heading !== undefined ? { heading: record.heading } : {}),
+      });
+    }
+    task.stepSyncFailure = record;
     return task;
   }
 }));
@@ -3208,7 +3293,11 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
       /* FNXC:TaskStallReason 2026-09-01-15:35 (RUFU-174): parity with the board/detail feeds — the
          search hits carry the same reason the operator sees on the card. Archived matches merged
          below are cold-storage snapshots and stay terminal-by-construction (no reason). */
-      task.stallReason = await hydrateTaskStallReason(store, task, {
+      /*
+      FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): hoisted so the parse-failure branch below can
+      RE-RUN this same derivation with the SAME per-pass inputs and the SAME suppression.
+      */
+      const searchStallOptions = {
         now,
         settings,
         suppressed: isMergeQueued || hasFreshAgentLogActivity,
@@ -3217,7 +3306,8 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
         irCache: searchPassIrCache,
         selectionCache: searchPassSelectionCache,
         localColumnByTaskId: searchLocalColumns,
-      });
+      };
+      task.stallReason = await hydrateTaskStallReason(store, task, searchStallOptions);
       /* FNXC:ReviewLaneBypass 2026-09-03-13:15 (RUFU-179): search parity — a card reached through
          search offers exactly what the board and detail views offer. Search rows are full selects,
          and the slim strip below only zeroes `log`, so results are real here too. */
@@ -3248,10 +3338,24 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
         // FNXC:ListReadPromptParseCache 2026-10-02-11:59 (RUFU-495): a malformed PROMPT.md stays malformed, so this
         // warning used to repeat on every read of the same card (~1.7 lines/s on the production board). Same
         // signal, once per card — and because the gate keys on the CARD ID, once per process across every read
-        // surface, not once per surface (RUFU-495 residual pass). The composed text is unchanged.
-        const detail = `failed to sync steps from PROMPT.md for ${task.id} during searchTasks: ${err instanceof Error ? err.message : String(err)}`;
-        if (shouldWarnPromptParseFailure(store, task.id, detail)) storeLog.warn(`[task-detail] ${detail}`);
-        return task;
+        // surface, not once per surface (RUFU-495 residual pass).
+        // FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): ERROR-level structured record, the derived
+        // field on the returned object (spread-safe: it rides the object this branch returns), and the chip
+        // re-derived with this site's own inputs and suppression.
+        const record = buildStepSyncFailureRecord(join(store.taskDir(task.id), "PROMPT.md"), err, { taskId: task.id });
+        const detail = `failed to sync steps from PROMPT.md for ${task.id} during searchTasks: ${record.message}`;
+        if (shouldWarnPromptParseFailure(store, task.id, detail)) {
+          storeLog.error(`[task-detail][FNXC:StepSyncFailure] ${detail}`, {
+            taskId: task.id,
+            promptPath: record.promptPath,
+            code: record.code,
+            ...(record.line !== undefined ? { line: record.line } : {}),
+            ...(record.heading !== undefined ? { heading: record.heading } : {}),
+          });
+        }
+        const failed: Task = { ...task, stepSyncFailure: record };
+        failed.stallReason = await hydrateTaskStallReason(store, failed, searchStallOptions);
+        return failed;
       }
     }));
     if (!includeArchived) return tasks;

@@ -11,6 +11,9 @@
  *  2. a card whose `PROMPT.md` cannot be parsed emits ONE warning per card per process across EVERY
  *     read surface — the ~1.7 warning lines/s the profile measured were the same card warned once
  *     per read per surface, and the text an operator greps had to stay byte-identical.
+ *     FNXC:StepSyncDiagnostics 2026-12-15-10:15 (RUFU-577): the four read-sync surfaces now emit
+ *     that once-per-card line at ERROR level carrying the structured record; the grep text and the
+ *     once-per-card invariant are unchanged, and the updateStep auto-init site keeps its plain warn.
  *
  * Freshness is file-derived (mtime+size), never TTL-derived, so a rewrite re-parses and a deleted
  * `PROMPT.md` stops showing steps instead of serving the last good plan.
@@ -257,6 +260,11 @@ pgTest("list read prompt-steps memo (PostgreSQL)", () => {
     expect(declared.every((task) => task.steps.length === 0)).toBe(true);
   });
 
+  /*
+  FNXC:StepSyncDiagnostics 2026-12-15-10:15 (RUFU-577): the four read-sync surfaces now emit their
+  once-per-card line at ERROR level with the structured record; the updateStep auto-init site keeps its
+  plain warning. The spy therefore covers both levels, and the once-per-card invariant is unchanged.
+  */
   it("warns once per card per process across every read surface, with unchanged text", async () => {
     const store = h.store();
     await seedPromptCard("Z495-90", MALFORMED_PROMPT);
@@ -267,6 +275,7 @@ pgTest("list read prompt-steps memo (PostgreSQL)", () => {
     __resetPromptStepsCacheForTests(store);
 
     const warnSpy = vi.spyOn(storeLog, "warn").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(storeLog, "error").mockImplementation(() => {});
     try {
       for (let pass = 0; pass < 3; pass += 1) await store.listTasks({ ...BOARD_READ });
       for (let pass = 0; pass < 2; pass += 1) {
@@ -275,18 +284,18 @@ pgTest("list read prompt-steps memo (PostgreSQL)", () => {
       // A surface OUTSIDE the list reads reaches the same one slot for the same card.
       await expect(store.updateStep("Z495-90", 0, "in-progress")).rejects.toThrow();
 
-      const warned = warnSpy.mock.calls
+      const emitted = [...warnSpy.mock.calls, ...errorSpy.mock.calls]
         .map((call) => String(call[0]))
         .filter((message) => message.includes("failed to sync steps from PROMPT.md for Z495-90"));
-      expect(warned).toHaveLength(1);
-      expect(warned[0]).toContain("during listTasks:");
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]).toContain("during listTasks:");
       expect(
-        warnSpy.mock.calls.filter((call) =>
+        [...warnSpy.mock.calls, ...errorSpy.mock.calls].filter((call) =>
           String(call[0]).includes("failed to auto-init steps from PROMPT.md for Z495-90"),
         ),
       ).toEqual([]);
       expect(
-        warnSpy.mock.calls.some((call) => String(call[0]).includes("for Z495-91")),
+        [...warnSpy.mock.calls, ...errorSpy.mock.calls].some((call) => String(call[0]).includes("for Z495-91")),
         "a readable card emits no warning at all",
       ).toBe(false);
       expect(getPromptStepsCacheStats(store).liveWarnedKeys).toBe(1);
@@ -295,6 +304,7 @@ pgTest("list read prompt-steps memo (PostgreSQL)", () => {
       expect(rows.find((task) => task.id === "Z495-90")!.steps).toEqual([]);
     } finally {
       warnSpy.mockRestore();
+      errorSpy.mockRestore();
     }
   });
 });

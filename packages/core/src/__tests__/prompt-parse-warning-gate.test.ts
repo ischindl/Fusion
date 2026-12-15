@@ -12,6 +12,14 @@
  * id and argument three is the detail. A reintroduced `gate(store, detail, detail)` fails here even
  * though every single-surface warning test still passes.
  *
+ * FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+ * The four read-sync catch sites now emit their once-per-card line at ERROR level with the structured
+ * record (task id, spec path, rule code, 1-based line, offending heading) instead of a bare
+ * `warn(error.message)`. The guard's contract is unchanged - the emission must still sit inside the
+ * `shouldWarnPromptParseFailure(store, <card id>, <detail>)` gate - so `.error(` is accepted as a
+ * warning emission next to `.warn(`. The `updateStep` auto-init site (merge-queue-ops.ts) keeps its
+ * plain warning: it is a write-side degradation, not one of the four read-sync surfaces.
+ *
  * (2) ONE FUNNEL PER PARSE. A read path may only obtain steps from `PROMPT.md` through
  * `store.parseStepsFromPrompt`, the memoised funnel. A path that re-reads and re-parses the file
  * itself (or calls the registry parser directly) re-creates the per-card, per-read, per-poll cost
@@ -78,7 +86,11 @@ describe("prompt-parse warning gate (source-level guard, RUFU-495)", () => {
       walk(node, (inner) => {
         if (!ts.isCallExpression(inner)) return;
         const callee = inner.expression;
-        if (ts.isPropertyAccessExpression(callee) && callee.name.text === "warn") warnCall = inner;
+        /*
+        FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577): `error` joins `warn` as an accepted
+        emission method. The gate requirement does not relax: an ungated `.error(` is still a failure.
+        */
+        if (ts.isPropertyAccessExpression(callee) && (callee.name.text === "warn" || callee.name.text === "error")) warnCall = inner;
         if (ts.isIdentifier(callee) && callee.text === GATE_NAME) {
           gateCall = inner;
           /*
@@ -104,7 +116,7 @@ describe("prompt-parse warning gate (source-level guard, RUFU-495)", () => {
           (`if (!gate(..)) return;`, then the warn follows). A catch that calls the gate for some OTHER
           reason and warns anyway stays a failure — the shape is checked per warn call, not per clause.
           */
-          if (!negated && thenText.includes(".warn(")) gateIsWarnGuard = true;
+          if (!negated && (thenText.includes(".warn(") || thenText.includes(".error("))) gateIsWarnGuard = true;
           if (negated && (ts.isReturnStatement(thenStatement) || ts.isThrowStatement(thenStatement))) {
             gateIsWarnGuard = true;
           }

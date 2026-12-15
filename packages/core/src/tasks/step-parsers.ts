@@ -276,13 +276,25 @@ export class StepNameValidationError extends Error {
   readonly position: number;
   readonly stepName: string;
   readonly violation: StepNameViolation;
+  /*
+  FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+  The document location of the offending heading, so a refused NAME is as fixable by its author as a
+  refused coordinate is. Optional because the class is also constructed from non-document sources.
+  */
+  readonly line?: number;
+  readonly heading?: string;
 
-  constructor(params: { position: number; stepName: string; violation: StepNameViolation }) {
-    super(`Step ${params.position}: ${describeStepNameViolation(params.stepName, params.violation)}`);
+  constructor(params: { position: number; stepName: string; violation: StepNameViolation; line?: number; heading?: string }) {
+    const location = params.line !== undefined && params.heading !== undefined
+      ? ` [PROMPT.md line ${params.line}: ${params.heading}]`
+      : "";
+    super(`Step ${params.position}: ${describeStepNameViolation(params.stepName, params.violation)}${location}`);
     this.name = "StepNameValidationError";
     this.position = params.position;
     this.stepName = params.stepName;
     this.violation = params.violation;
+    this.line = params.line;
+    this.heading = params.heading;
   }
 }
 
@@ -558,9 +570,19 @@ export class StepDependencyValidationError extends Error {
   readonly frame?: StepHeadingLabelFrame["kind"];
   readonly authoredLabels?: number[];
   readonly annotationForm?: StepDependencyAnnotationForm;
+  /*
+  FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+  The 1-based line of the offending heading in the scanned document, and the heading text itself.
+  `line` is computed from the heading's REAL position in the masked, line-normalized source (never from
+  a match offset inside a sliced region), so an author can open the file and read the line the refusal
+  names. It is OPTIONAL because the storage-index coordinate (validateStepDependencies, json-steps) has
+  no document to point at, and a fabricated line there would be a lie.
+  */
+  readonly line?: number;
+  readonly heading?: string;
 
-  constructor(params: { coordinate: StepDependencyCoordinate; dependentPosition: number; token: string | number; reason: StepDependencyValidationReason; stepCount: number; frame?: StepHeadingLabelFrame["kind"]; authoredLabels?: number[]; annotationForm?: StepDependencyAnnotationForm }) {
-    const { coordinate, dependentPosition, token, reason, stepCount, frame, authoredLabels, annotationForm } = params;
+  constructor(params: { coordinate: StepDependencyCoordinate; dependentPosition: number; token: string | number; reason: StepDependencyValidationReason; stepCount: number; frame?: StepHeadingLabelFrame["kind"]; authoredLabels?: number[]; annotationForm?: StepDependencyAnnotationForm; line?: number; heading?: string }) {
+    const { coordinate, dependentPosition, token, reason, stepCount, frame, authoredLabels, annotationForm, line, heading } = params;
     const displayed = coordinate === "markdown-position" ? token : Number(token) + 1;
     const prefix = `step ${dependentPosition} depends on`;
     const labelRange = authoredLabels && authoredLabels.length > 0
@@ -588,7 +610,17 @@ export class StepDependencyValidationError extends Error {
         .filter((note): note is string => typeof note === "string")
         .join(" ")
       : "";
-    const message = writerContext ? `${sentence} ${writerContext}` : sentence;
+    /*
+    FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+    The location clause is APPENDED after the existing sentence for the same reason RUFU-501 appended
+    its writer context: the sentence is the string callers match on, and a location is a fact an author
+    acts on, not a fact a classifier reads. It names the coordinate system explicitly (1-based document
+    line) so a reader never has to guess whether the number is a position, an index, or a line.
+    */
+    const location = coordinate === "markdown-position" && line !== undefined && heading !== undefined
+      ? ` Offending heading at 1-based document line ${line}: ${heading}`
+      : "";
+    const message = writerContext ? `${sentence} ${writerContext}${location}` : `${sentence}${location}`;
     super(message);
     this.name = "StepDependencyValidationError";
     this.coordinate = coordinate;
@@ -599,6 +631,8 @@ export class StepDependencyValidationError extends Error {
     this.frame = frame;
     this.authoredLabels = authoredLabels;
     this.annotationForm = annotationForm;
+    this.line = line;
+    this.heading = heading;
   }
 }
 
@@ -653,6 +687,22 @@ function authoredStepSource(content: string): string {
   return maskGeneratedOriginalDescription(content.replace(/\r\n?/g, "\n"));
 }
 
+/*
+FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+The 1-based document line of a heading match. Counted from the match's REAL offset in the scanned
+source (the masked, line-normalized document), never from an offset inside a sliced region, so the line
+an author reads off the refusal is the line they find in the file. Masking preserves byte length and
+newlines, and CRLF normalization preserves the line count, so both transformations leave this number
+identical to the authored document's.
+*/
+function headingLineAt(source: string, index: number): number {
+  let line = 1;
+  for (let cursor = 0; cursor < index; cursor++) {
+    if (source.charCodeAt(cursor) === 10) line++;
+  }
+  return line;
+}
+
 export function parseStepHeadings(content: string): TaskStep[] {
   const source = authoredStepSource(content);
   const annotatedRegex = /^###\s+Step\s+\d+\s*\(depends:\s*([^)]*)\)\s*:\s*([^\n]+)$/;
@@ -678,12 +728,19 @@ export function parseStepHeadings(content: string): TaskStep[] {
   const unambiguousLegacyLabels = frame.kind !== "ambiguous"
     && matches.every((entry, index) => entry.headingNumber === index + frame.offset);
   const steps: TaskStep[] = [];
-  const pendingDependencies: Array<{ position: number; raw: string; form: "prefix" | "suffix" } | undefined> = [];
+  const pendingDependencies: Array<{ position: number; raw: string; form: "prefix" | "suffix"; line: number; heading: string } | undefined> = [];
   // The first prefix annotation that actually carries a token. An empty `(depends:)` states an
   // independent root and needs no coordinate, so it never forces the document's numbering to be readable.
-  let tokenBearingAnnotation: { position: number; raw: string } | undefined;
+  let tokenBearingAnnotation: { position: number; raw: string; line: number; heading: string } | undefined;
 
   for (const entry of matches) {
+    /*
+    FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+    Every refusal below carries the offending heading's document location. Computed once per entry from
+    the match's real offset in the scanned source, so all throw sites report the same coordinate.
+    */
+    const entryLine = headingLineAt(source, entry.index);
+    const entryHeading = entry.match.trim();
     const annotated = annotatedRegex.exec(entry.match);
     const suffix = suffixRegex.exec(entry.match);
     const annotations = entry.match.split("(depends:").length - 1;
@@ -706,6 +763,8 @@ export function parseStepHeadings(content: string): TaskStep[] {
         frame: frame.kind,
         authoredLabels,
         annotationForm: annotations > 1 ? "multiple" : suffix ? "suffix" : "unreadable",
+        line: entryLine,
+        heading: entryHeading,
       });
     }
     const name = annotated?.[2] ?? suffix?.[1] ?? /^###\s+Step\s+\d+[^:\n]*:\s*(.+)$/m.exec(entry.match)?.[1] ?? "";
@@ -721,14 +780,14 @@ export function parseStepHeadings(content: string): TaskStep[] {
     */
     const nameViolation = classifyStepName(resolvedName);
     if (nameViolation) {
-      throw new StepNameValidationError({ position: steps.length + 1, stepName: resolvedName, violation: nameViolation });
+      throw new StepNameValidationError({ position: steps.length + 1, stepName: resolvedName, violation: nameViolation, line: entryLine, heading: entryHeading });
     }
     steps.push({ name: resolvedName, status: "pending" });
     if (annotated) {
-      pendingDependencies.push({ position: steps.length, raw: annotated[1], form: "prefix" });
-      if (!tokenBearingAnnotation && annotated[1].trim() !== "") tokenBearingAnnotation = { position: steps.length, raw: annotated[1].trim() };
+      pendingDependencies.push({ position: steps.length, raw: annotated[1], form: "prefix", line: entryLine, heading: entryHeading });
+      if (!tokenBearingAnnotation && annotated[1].trim() !== "") tokenBearingAnnotation = { position: steps.length, raw: annotated[1].trim(), line: entryLine, heading: entryHeading };
     } else {
-      pendingDependencies.push(suffix ? { position: steps.length, raw: suffix[2], form: "suffix" } : undefined);
+      pendingDependencies.push(suffix ? { position: steps.length, raw: suffix[2], form: "suffix", line: entryLine, heading: entryHeading } : undefined);
     }
   }
   if (steps.length > 0) {
@@ -744,6 +803,8 @@ export function parseStepHeadings(content: string): TaskStep[] {
         // Only a prefix annotation can reach here: a trailing annotation in an unreadable document is
         // refused by the pre-gate above, so this refusal always names the canonical position.
         annotationForm: "prefix",
+        line: tokenBearingAnnotation.line,
+        heading: tokenBearingAnnotation.heading,
       });
     }
     for (const pending of pendingDependencies) {
@@ -754,7 +815,7 @@ export function parseStepHeadings(content: string): TaskStep[] {
       const seen = new Set<number>();
       const dependencies = new Set<number>();
       for (const token of raw.split(",").map((value) => value.trim())) {
-        const base = { coordinate: "markdown-position" as const, dependentPosition: pending.position, token, stepCount: steps.length, frame: frame.kind, authoredLabels, annotationForm: pending.form };
+        const base = { coordinate: "markdown-position" as const, dependentPosition: pending.position, token, stepCount: steps.length, frame: frame.kind, authoredLabels, annotationForm: pending.form, line: pending.line, heading: pending.heading };
         if (!/^-?\d+$/.test(token)) throw new StepDependencyValidationError({ ...base, reason: "malformed" });
         const value = Number(token);
         if (value < 0) throw new StepDependencyValidationError({ ...base, reason: "negative" });

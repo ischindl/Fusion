@@ -423,6 +423,20 @@ export const PRE_MERGE_STEPS_NOT_RUN_BLOCKER =
   "task has enabled pre-merge workflow steps that never ran";
 
 /*
+FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+The fail-closed refusal for a card whose step plan cannot be read lives in the browser-safe leaf
+merge/unparsable-plan-blocker.ts (the dashboard bundle needs the predicate as a value and aliases the
+core root to the types leaf - the stale-content-blocker.ts precedent), and is re-exported here so every
+existing import path resolves to the same binding. A card whose steps could not be parsed has NOT
+proven its steps done, so it must not merge as if they could - and the sentence must not collide with
+the unrun-gate family: `isPreMergeStepsNotRunBlocker` compares with `===` and the wrap-aware
+classifier matches by `includes`, so this is a distinct constant that neither predicate can mistake
+for the deferrable gate sentence.
+*/
+import { UNPARSABLE_STEP_PLAN_BLOCKER } from "./unparsable-plan-blocker.js";
+export { UNPARSABLE_STEP_PLAN_BLOCKER, isUnparsableStepPlanBlocker } from "./unparsable-plan-blocker.js";
+
+/*
 FNXC:StaleContentBlockerLeaf 2026-12-13-14:01 (RUFU-1066):
 The stale-content blocker sentence and its classifier moved to the browser-safe leaf
 merge/stale-content-blocker.ts (the dashboard bundle needs them as values and aliases the core root to
@@ -758,7 +772,7 @@ export function getTaskMergeBlocker(
   `task.sourceMetadata` directly would let a malformed record discharge a merge gate; `readOutsideWorkflowClosure`
   returns null for anything it cannot validate, so an unreadable record keeps today's refusal.
   */
-  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected" | "targetRepository">> & Partial<Pick<Task, "pausedReason">> & Partial<Pick<Task, "sourceMetadata">>,
+  task: Pick<Task, "column" | "paused" | "status" | "error" | "steps" | "workflowStepResults" | "repositoryScope" | "mergeDetails"> & Partial<Pick<Task, "humanMergeApproval" | "noCommitsExpected" | "targetRepository">> & Partial<Pick<Task, "pausedReason">> & Partial<Pick<Task, "sourceMetadata">> & Partial<Pick<Task, "stepSyncFailure">>,
   options: {
     manual?: boolean;
     skipColumnIdentityCheck?: boolean;
@@ -970,6 +984,26 @@ export function getTaskMergeBlocker(
   ) {
     return "task has incomplete steps";
   }
+
+  /*
+  FNXC:StepSyncDiagnostics 2026-12-15-09:50 (RUFU-577):
+  THE FAIL-CLOSED PLAN ARM. A card whose store read could not parse its PROMPT.md into steps carries the
+  derived `stepSyncFailure` record, and a merge of a card whose plan cannot be read would merge a plan no
+  gate, no reviewer and no scheduler has ever seen. The arm keys ONLY on that derived field - never on
+  `stallReason`, which task-core.ts forbids as merge authority - and it sits ABOVE the incomplete-steps
+  arm and BELOW every arm that names a more specific truth (column identity, content holds, pause,
+  blocking status). Production overlap with the incomplete-steps arm is impossible by construction: the
+  sync - and so the record - exists only for a card whose persisted `steps` are empty, which is exactly
+  the shape the incomplete-steps arm (gated on `task.steps.length > 0`) cannot name. The ordering
+  between the two is therefore a pure-function property, proved by the classifier-ordering matrix in
+  task-merge-unparsable-plan.test.ts, never through a store read.
+
+  It is deliberately NOT waived anywhere: `getTaskCompletionBlocker`-class waivers (the
+  `isPreMergeStepsNotRunRefusal` precedent) do not reach it, because a card whose plan cannot be read has
+  not proven its steps done, and the RUFU-449 plan-gate shape (`awaiting-approval` is a blocking status)
+  keeps answering through the blocking-status arm above, unchanged.
+  */
+  if (task.stepSyncFailure) return UNPARSABLE_STEP_PLAN_BLOCKER;
 
   /*
   FNXC:PreMergeApproval 2026-08-23-06:52:

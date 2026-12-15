@@ -8,6 +8,7 @@ import {
   formatTaskExternalBlockReason,
   formatWipAdmissionStallWait,
   isTaskParkedAgainstRediscovery,
+  isUnparsableStepPlanBlocker,
   OPERATOR_CLOSURE_CLEAR_ACTION,
   OPERATOR_CLOSURE_MESSAGE,
   PAUSE_REASON_LABELS,
@@ -15,6 +16,13 @@ import {
   wipAdmissionCountsDisproveFullness,
   wipAdmissionEpisodeIsReadiness,
 } from "@fusion/core";
+/*
+FNXC:StepSyncDiagnostics 2026-12-15-10:45 (RUFU-577):
+An unparsable-plan refusal is NOT a review-tab problem. The generic "Open the Review tab" pointer
+sent the operator to gates that can never run against a plan the engine cannot read; the door's own
+sentence already names the defect, and the action must name the repair. The predicate is the CORE
+export, never a copied literal (RefusalOwnership: one literal, consumed by name).
+*/
 import type { TaskWipAdmissionReadinessReason } from "@fusion/core";
 import { elapsedSinceMs } from "./dataFreshness";
 /*
@@ -524,7 +532,12 @@ function blockerReason(
               "The merge lane declined this card ({{code}}): {{remedy}}",
               { code: decline.code, remedy: decline.remedy },
             )
-        : t("stall.merge-blocker.suggestedAction", "Open the Review tab to resolve the merge blocker."),
+        : isUnparsableStepPlanBlocker(reason)
+          ? t(
+              "stall.merge-blocker.unparsablePlanAction",
+              "Repair the step plan named in the description above: the heading or dependency rule it names must be corrected in the card's PROMPT.md. The plan re-reads itself on the next board read, and the merge stays refused until it parses.",
+            )
+          : t("stall.merge-blocker.suggestedAction", "Open the Review tab to resolve the merge blocker."),
     };
   }
   return {

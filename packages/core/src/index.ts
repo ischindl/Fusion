@@ -2575,6 +2575,13 @@ export {
   getTaskMergeBlocker,
   isPreMergeStepsNotRunBlocker,
   isPreMergeStepsNotRunRefusal,
+  /*
+  FNXC:StepSyncDiagnostics 2026-12-15-10:40 (RUFU-577): the unparsable-plan refusal and its predicate
+  ride the public export surface so the dashboard phrases the door's OWN sentence instead of matching a
+  copied literal (the RefusalOwnership rule: one exported literal, consumed by name on both sides).
+  */
+  isUnparsableStepPlanBlocker,
+  UNPARSABLE_STEP_PLAN_BLOCKER,
   isStaleContentApprovalBlocker,
   PreMergeStepsNotRunError,
   PRE_MERGE_STEPS_NOT_RUN_BLOCKER,
