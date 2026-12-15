@@ -83,6 +83,13 @@ export const SWEEP_FAILURE_SWEEPS = [
   */
   "reconcile-review-continuation-stranding",
   /*
+  FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442):
+  Added at the sweep's own creation. This pass is the ONLY owner of aged chat-requested verification
+  rows once the owning session is gone; a pass that dies silently is indistinguishable from a queue with
+  nothing aged, which is the exact silence this sweep exists to remove.
+  */
+  "reconcile-stale-verification-requests",
+  /*
   FNXC:SweepFailureAudit 2026-12-08-19:10 (RUFU-313 code review):
   Added at the sweep's own creation, same arm as RUFU-1294. This pass is the ONLY owner of aged
   never-executed intake cards; a pass that dies in getSettings, the lane-role resolution, the task

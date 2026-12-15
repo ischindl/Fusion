@@ -26,7 +26,7 @@ import { WorkflowMovePolicyInput } from "../workflows/workflow-extension-types.j
 import { resolveWorkflowIrById, isTaskTerminalNodeIdAsync} from "../workflows/workflow-ir-resolver.js";
 import { WorkflowSettingDefinition, WorkflowIr} from "../workflows/workflow-ir-types.js";
 import { resolveTaskLifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -1176,6 +1176,32 @@ export async function finishTaskVerificationRequestImpl(store: TaskStore, taskId
   const where = verificationScope(store);
   const rows = await store.asyncLayer!.db.update(schema.project.taskVerificationRequests).set({ status, completedAt: new Date().toISOString(), result: result ?? null, rejectionReason: rejectionReason ?? null }).where(and(eq(schema.project.taskVerificationRequests.taskId, taskId), eq(schema.project.taskVerificationRequests.requestId, requestId), eq(schema.project.taskVerificationRequests.status, "running"), ...(where ? [where] : []))).returning();
   return rows[0] ? verificationRowToRecord(rows[0]) : null;
+}
+
+/*
+FNXC:TaskVerificationRequest 2026-12-14-13:20:
+The only production claim site is the executor single-session path, so a card whose session ended (merged,
+defered, post-merge hold) leaves its `requested` (or a dead runner's `running`) row orphaned forever. This
+read gives the detached-runner sweep its candidate set: rows in ONE status whose CURRENT lifecycle state is
+older than the cutoff. Age is measured from `COALESCE(started_at, requested_at)` - for `requested` rows
+(started_at NULL) that is exactly `requested_at`; for `running` rows it is the claim time, which is the only
+clock a stale-runner reclaim may age against (a row requested long ago but claimed a minute ago is fresh).
+Timestamps are ISO-8601 text, so the lexicographic `<` comparison is chronological.
+*/
+export async function listTaskVerificationRequestsByStatusImpl(store: TaskStore, status: TaskVerificationStatus, olderThanIso: string, limit: number): Promise<TaskVerificationRequest[]> {
+  if (!store.backendMode) return [];
+  const where = verificationScope(store);
+  const rows = await store.asyncLayer!.db
+    .select()
+    .from(schema.project.taskVerificationRequests)
+    .where(and(
+      eq(schema.project.taskVerificationRequests.status, status),
+      lt(sql`coalesce(${schema.project.taskVerificationRequests.startedAt}, ${schema.project.taskVerificationRequests.requestedAt})`, olderThanIso),
+      ...(where ? [where] : []),
+    ))
+    .orderBy(asc(schema.project.taskVerificationRequests.requestedAt))
+    .limit(limit);
+  return rows.map(verificationRowToRecord);
 }
 
 export function normalizeMergeRequestStateImpl(store: TaskStore, value: string): MergeRequestState {

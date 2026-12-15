@@ -648,6 +648,12 @@ import { COMMIT_EPOCH_FORMAT_FIELD, resolveProjectNamespace, taskBirthMs } from 
 import { persistWorkspaceRepoLandFailure, clearWorkspaceRepoLandFailure } from "./merge/workspace-land-failure.js";
 import { getCommitTaskOwnership } from "./merge/already-merged-detector.js";
 import { getTaskCompletionBlockerForStore } from "./execution/task-completion.js";
+/*
+FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442):
+The detached verification owner for aged chat-requested verification rows. The module owns the claim/run/
+reject/reclaim logic; this file owns the sweep registration and the pass-level failure audit.
+*/
+import { runDetachedVerificationSweep } from "./execution/detached-verification-runner.js";
 import { shouldReclaimWedgedMerge } from "./merge/merge-reclaim-policy.js";
 import { resolveRemediationCheckout } from "./executor/resolve-remediation-checkout.js";
 import { isDefiniteEmptyCodeReviewRevise } from "./executor/review-empty-content-close.js";
@@ -4544,6 +4550,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       // flight" to all of them (the merge gate included), which is the two-hour
       // stall-deadlock ride this sweep exists to prevent.
       { name: "reconcile-orphaned-pending-step-results", fn: () => this.reconcileOrphanedPendingStepResults().then(() => undefined) },
+      /*
+      FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442):
+      A restart must not strand a chat-requested verification row: the queue is durable, so this is a
+      startup step, not only a maintenance one. No ordering dependency inside this list.
+      */
+      { name: "reconcile-stale-verification-requests", fn: () => this.reconcileStaleVerificationRequests().then(() => undefined) },
       { name: "reconcile-stranded-reviewer-runs", fn: () => this.reconcileStrandedReviewerRuns().then(() => undefined) },
       { name: "reconcile-unproven-review-approvals", fn: () => this.reconcileUnprovenReviewApprovals().then(() => undefined) },
       { name: "reconcile-merge-boundary-evidence-gaps", fn: () => this.reconcileMergeBoundaryEvidenceGaps().then(() => undefined) },
@@ -6957,6 +6969,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           Keep them adjacent and in this order.
           */
           { name: "reconcile-orphaned-pending-step-results", fn: () => this.reconcileOrphanedPendingStepResults() },
+          // FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442): steady-state twin of the startup
+          // registration above. Same pass, no ordering dependency inside this batch.
+          { name: "reconcile-stale-verification-requests", fn: () => this.reconcileStaleVerificationRequests() },
           { name: "reconcile-stranded-reviewer-runs", fn: () => this.reconcileStrandedReviewerRuns() },
           { name: "reconcile-unproven-review-approvals", fn: () => this.reconcileUnprovenReviewApprovals() },
           { name: "reconcile-collateral-archived-review-gates", fn: () => this.reconcileCollateralArchivedReviewGates() },
@@ -20987,6 +21002,54 @@ durable record of "the automatic revival was spent here" stays distinguishable f
     }, { log });
     // Marked ONLY on a proven write — see the outcome-lane rationale above.
     if (audit.outcome === "recorded") this.orphanedPendingAdmissionRefusalAudited.add(key);
+  }
+
+  /*
+  FNXC:TaskVerificationRequest 2026-12-14-13:20 (RUFU-1442):
+  Sweep owner for aged chat-requested verification rows. Before this, the ONLY consumer of a
+  `requested` row was the executor single-session claim path, so a card whose session ended left its
+  request orphaned forever (measured: STAS-552's request sat `requested` 10+ h across two engine
+  restarts). Registered in BOTH startup recovery and maintenance batch 1: the queue is durable, so a
+  restart must not strand it either. The pass body lives in
+  `execution/detached-verification-runner.ts`; this method owns the settings read and the pass-level
+  failure audit only.
+  */
+  async reconcileStaleVerificationRequests(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      const summary = await runDetachedVerificationSweep({
+        store: this.store,
+        settings: {
+          verificationCommandTimeoutMs: settings.verificationCommandTimeoutMs,
+          verificationCpuQuotaPercent: settings.verificationCpuQuotaPercent,
+          verificationCpuIoWeight: settings.verificationCpuIoWeight,
+          verificationMemoryMaxMb: settings.verificationMemoryMaxMb,
+        },
+      });
+      if (summary.requestedRun > 0 || summary.requestedRejected > 0 || summary.staleRunningReclaimed > 0) {
+        log.log(
+          `Reconciled stale verification requests: ran=${summary.requestedRun}`
+          + ` rejected=${summary.requestedRejected} reclaimed=${summary.staleRunningReclaimed}`
+          + ` claim-lost=${summary.claimLost} candidate-failures=${summary.candidateFailures}`,
+        );
+      }
+      return summary.requestedRun + summary.requestedRejected + summary.staleRunningReclaimed;
+    } catch (error) {
+      log.warn(`reconcileStaleVerificationRequests failed: ${error instanceof Error ? error.message : String(error)}`);
+      /*
+      FNXC:SweepFailureAudit 2026-12-14-13:20 (RUFU-1442):
+      Added at the sweep's own creation, same arm as RUFU-1294/RUFU-313: a pass that dies silently is
+      indistinguishable from a queue with nothing aged, and this pass is the ONLY owner of aged
+      verification rows once the owning session is gone.
+      */
+      await emitSweepFailureAudit({
+        sweep: "reconcile-stale-verification-requests",
+        error,
+        store: this.store,
+        memo: this.sweepFailureAuditMemo,
+      });
+      return 0;
+    }
   }
 
   /*

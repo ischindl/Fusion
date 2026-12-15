@@ -279,6 +279,16 @@ function buildMismatchMetadata(task: Task, reason: string): Record<string, unkno
  */
 const POST_MERGE_GATE_NOTICE_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
+/*
+FNXC:PostMergeRefusalEscalation 2026-12-14-13:20 (RUFU-1442):
+How many records of ONE unchanged non-terminal refusal signature escalate the transient-defer arm to the
+bounded operator handoff. At the shipped 15-minute refresh floor, 6 records is roughly 1.5 h of unchanged
+refusal - long enough that a slow legitimate wait never escalates, short enough that the measured STAS-552
+trace (10+ hours of identical `task-state-changed` deferrals) escalates within one workday. Engine-owned
+constant: the core episode module stays read-only and counts, this bound only reads its count.
+*/
+export const POST_MERGE_EVIDENCE_REFUSAL_ESCALATION_COUNT = 6;
+
 /**
  * The bracketed terminal marker's opening, single-sourced so the producer below and every consumer that has
  * to recognise a terminal refusal classify it from ONE string rather than re-typing a sentence fragment.
@@ -815,6 +825,23 @@ export async function finalizeProvenAutoMergeTask({
     */
     const recordsOwnership = reseed.reason !== "finalize-blocked";
     const recordedEpisode = recordsOwnership ? episodeDecision?.episode : undefined;
+    /*
+    FNXC:PostMergeRefusalEscalation 2026-12-14-13:20 (RUFU-1442):
+    The transient-defer arm could repeat the SAME non-terminal refusal without bound: `task-state-changed`
+    is not in TERMINAL_POST_MERGE_RESEED_REFUSALS and refusals charge no dispatch budget, so the measured
+    STAS-552 trace deferred forever on one unchanged reason with no escalation. The durable episode already
+    counts records per unchanged signature (15-minute refresh floor); this bound is the reader that was
+    missing. At the escalation count the arm routes to the SAME bounded operator handoff the terminal arm
+    uses - mailbox once per episode, `handoff.recorded` gating the engine log - plus one loud History line.
+    The pass still returns the existing blocked shape: no lifecycle move, no fabricated verdict, and no new
+    terminal reason (post-merge-gate-reseed.ts stays untouched).
+    */
+    const escalationEpisode = recordedEpisode
+      ?? readPostMergeEvidenceRefusalEpisode(latest.sourceMetadata?.[POST_MERGE_EVIDENCE_REFUSAL_METADATA_KEY]);
+    const escalatePostMergeRefusal = reseed.outcome !== "seeded"
+      && !isTerminalPostMergeReseedRefusal(reseed.reason)
+      && Boolean(escalationEpisode)
+      && (escalationEpisode?.refusalCount ?? 0) >= POST_MERGE_EVIDENCE_REFUSAL_ESCALATION_COUNT;
     if (!episodeDecision || episodeDecision.write) {
       if (recordedEpisode) {
         await store.updateTask(taskId, {
@@ -833,6 +860,35 @@ export async function finalizeProvenAutoMergeTask({
       if (recordedEpisode) {
         await announcePostMergeEvidenceRefusal(store, taskId, recordedEpisode, evidenceBlocker, "not-sent");
       }
+    }
+    /*
+    FNXC:PostMergeRefusalEscalation 2026-12-14-13:20 (RUFU-1442):
+    The escalation itself. Loud by contract: mailbox handoff (bounded by the notice key's cooldown bucket,
+    so one delivery per episode window) plus one History line per 15-minute window naming the escalation and
+    its record count. This is NOT a fallback that swallows the deferral - the transient-defer sentence and
+    the blocked return shape below stay byte-identical.
+    */
+    if (escalatePostMergeRefusal && reseed.outcome !== "seeded") {
+      const handoff = await notifyUnreachablePostMergeGate({
+        store,
+        messageStore,
+        taskId,
+        gateId: reseed.workflowStepId,
+        refusal: reseed.reason,
+        evidenceBlocker,
+      });
+      if (handoff.recorded) {
+        await log?.(`Auto-merge finalization deferred for ${taskId}: ${evidenceBlocker}`
+          + ` [post-merge gate reseed: ${reseed.reason}; refusal escalated to operator after ${escalationEpisode?.refusalCount} records]`);
+      }
+      await logPostMergeEvidenceOnce(
+        store,
+        taskId,
+        `Post-merge evidence refusal for ${taskId} escalated after ${escalationEpisode?.refusalCount} unchanged records: `
+        + `gate '${reseed.workflowStepId ?? escalationEpisode?.gateId ?? owedGate?.gateId ?? "?"}' refused re-seed `
+        + `(${reseed.reason}); operator notification ${describePostMergeEvidenceNotice(handoff.notice)}. ${evidenceBlocker}`,
+        `post-merge-evidence-refusal-escalated:${escalationEpisode?.signature ?? reseed.reason}`,
+      );
     }
     await log?.(`Auto-merge finalization deferred for ${taskId}: ${evidenceBlocker}`
       + ` [post-merge gate reseed: ${reseed.outcome === "seeded" ? `seeded '${reseed.workflowStepId}'` : reseed.reason}]`);
