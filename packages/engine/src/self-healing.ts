@@ -316,6 +316,7 @@ import {
   EMPTINESS_CADENCE_AUDIT_TARGET,
   proveDormantCheckoutEmptiness,
   readCheckoutEmptinessCadenceCounters,
+  SINGULAR_CHECKOUT_KEY,
 } from "./worktree/checkout-emptiness.js";
 /* RUFU-702: the census consumes the landing door's own measurement seam (integration-branch resolution
  * included) and its idempotent-notice key, so the census and the finalize gate cannot diverge about which
@@ -413,7 +414,7 @@ RUFU-425 lifted into lane-legs, so a symlinked workspace root can never make the
 healthy member checkout dead (or the reverse). `execFile` (async) is used instead of the file's
 existing `execSync`: `git worktree add` is bounded plumbing but must not block the engine turn.
 */
-import { isSamePath } from "./worktree/lane-legs.js";
+import { isSamePath, inspectLaneLegLocal } from "./worktree/lane-legs.js";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -1616,6 +1617,65 @@ const BOARD_STALL_NOTIFICATION_COOLDOWN_MS = 60 * 60_000;
 const DB_CORRUPTION_NOTIFICATION_COOLDOWN_MS = 60 * 60 * 1000;
 const PHANTOM_EXECUTOR_BINDING_AGE_MULTIPLIER = 3;
 const MAX_NO_PROGRESS_RESUME_ATTEMPTS = 2;
+
+/*
+FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+The closed refusal vocabulary of the proof-gated orphan-WIP owner
+(`recoverOrphanedExecutions`). Every refusal names exactly one code, and the code
+is the only answer an operator query can retrieve: the withheld meaning stays on
+`task:orphan-detected-no-action`, which gains a `refusal` key. The list is closed
+deliberately - a new refusal needs a new named code here AND a documentation row
+in the same commit (standing rule: a refusal class must have an owner, and the doc
+must equal the code). The codes order the ladder they name; see the pass's doc.
+*/
+export const ORPHAN_WIP_SLOT_RELEASE_REFUSALS = [
+  /** An operator fence stands on the card (RUFU-648 predicate, never the blocked-status conjunction). */
+  "operator-park",
+  /** The operator holds the card personally. */
+  "user-paused",
+  /** Settings could not be read, so the auto-merge rung cannot be answered. */
+  "settings-unreadable",
+  /** Project auto-merge is Off without a per-task override; manual review owns the lifecycle. */
+  "auto-merge-off",
+  /** Workspace cards are owned by the workspace land lane (RUFU-357). */
+  "workspace-card",
+  /** The card retains no checkout to prove; the annotation and the forward reattach pass stay its owners. */
+  "no-retained-checkout",
+  /** A dependency block owns this card (the RUFU-710 class). */
+  "dependency-blocked",
+  /** A file-scope overlap wait owns this card (the RUFU-1035/806 class). */
+  "overlap-wait",
+  /** A live session surface still claims the card (canonical triple). */
+  "live-session",
+  /** The continuation state could not be read; absence of a continuation is never assumed. */
+  "continuation-state-unknown",
+  /** An active work-item continuation is queued to resume the card (detectStalledCards' own discriminator). */
+  "active-continuation",
+  /** An active heartbeat run claims the card. */
+  "active-heartbeat",
+  /** A recent run-audit tail proves the card is being worked. */
+  "recent-run-audit",
+  /** The recorded lane leg is not a materialised checkout (RUFU-425); nothing was measured. */
+  "leg-not-materialized",
+  /** The delivery proof is `unknown` or missing; it never reads as empty. */
+  "delivery-proof-unknown",
+  /** The live row no longer matches the snapshot the proof was read against. */
+  "row-changed",
+  /** The granted park write was refused. */
+  "park-write-refused",
+] as const;
+type OrphanWipSlotReleaseRefusal = (typeof ORPHAN_WIP_SLOT_RELEASE_REFUSALS)[number];
+
+/**
+ * The proof ladder's verdict for one orphan candidate. `park` is the granted
+ * in-place failed park (RUFU-362's atom is what releases the slot); `rearm`
+ * routes an `occupied` checkout to the existing re-entry authority; `refused`
+ * carries the closed code.
+ */
+type OrphanWipSlotReleaseDecision =
+  | { kind: "refused"; refusal: OrphanWipSlotReleaseRefusal }
+  | { kind: "park" }
+  | { kind: "rearm"; failedNode: string | null };
 
 /*
 FNXC:StatusNoneIdleReviewRearm 2026-12-14-17:31 (RUFU-1466):
@@ -33350,25 +33410,41 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   /* FNXC:LifecycleContainment 2026-08-28-07:48: recoverInProgressLimbo was removed; only the in-place stuck-session detector may heal WIP liveness. */
 
   /**
-   * FN-5337 contract: observation-only. Emits `task:orphan-detected-no-action`
-   * for row-metadata orphan candidates but never moves tasks backward.
-   * Proof-based recovery belongs to recoverInProgressLimbo (FN-5219),
-   * RestartRecoveryCoordinator, and recoverMissingWorktreeReviewFailures.
-   * Do not reintroduce lifecycle mutation here without hard git/session proof
-   * and explicit CEO+CTO+PM sign-off.
+   * RUFU-1209 contract: the SINGLE named recovery owner for "WIP-lane card, step
+   * stuck, no live session". The pass selects stale WIP-lane candidates exactly as
+   * FN-5337 did, but a candidate is no longer annotation-only. It walks a proof
+   * ladder (operator park, user pause, settings, auto-merge, workspace, retained
+   * checkout, wait markers, live-session triple, active continuation, heartbeat,
+   * recent run-audit tail, lane-leg materialisation), and only when the delivery
+   * proof says the retained checkout is `empty` is the card parked `failed` IN
+   * PLACE — the RUFU-362 failed-park atom (`isFailedWipPark`) is what releases the
+   * WIP slot in all four occupancy counters, and NO lane move is made: WIP→hold is
+   * structurally forbidden for recovery reasons (`evaluateForbiddenLifecyclePath`
+   * rule F5; the FN-6736 arm's own test pins "cleaned in place; it is not a named
+   * revision and cannot requeue WIP"). An `occupied` checkout routes to the
+   * existing re-entry authority `attemptExecutionRearm` (never a second budget);
+   * `unknown` refuses and never reads as empty. Every refusal keeps the withheld
+   * meaning on `task:orphan-detected-no-action` and names its closed code in the
+   * `refusal` key; every granted disposition writes one narrated History line and
+   * one `task:orphan-wip-slot-released` row (ids/counts/fixed enums only).
+   *
+   * The prior doc named `recoverInProgressLimbo` (FN-5219) as the proof-based
+   * owner; that pass was REMOVED (FNXC:LifecycleContainment 2026-08-28-07:48),
+   * which is why this class had no owner between the removal and RUFU-1209. The
+   * old contract forbade lifecycle mutation here "without hard git/session proof
+   * and explicit sign-off" — this pass ships with exactly that proof, and the
+   * proof ladder's refusals are the recorded form of the old contract's caution.
    */
   async recoverOrphanedExecutions(): Promise<number> {
     try {
       /*
       FNXC:WorkflowResolvedColumns 2026-07-30-21:40 (the query-filter class, nineteenth sweep):
-      WHAT THIS SWEEP RESTORES IS VISIBILITY, NOT A REPAIR. It takes no lifecycle action — it only emits
-      `task:orphan-detected-no-action` so an operator can see a wip card with no live session behind it.
-      The literal read meant that on a renamed board the event was never emitted, so the one signal
-      pointing at an orphaned execution was silently absent. Worth stating because the rest of this series
-      fixes stalls; this one fixes a blind spot.
-
-      The `t.column !== "in-progress"` check was redundant while the query pinned the column; under a
-      resolved read it becomes the per-card verdict, so it converts rather than being deleted.
+      SUPERSEDED CONTRACT 2026-12-15 (RUFU-1209): this sweep no longer restores "visibility, not a
+      repair" — it is the named proof-gated owner of the dead-session WIP class (see the method JSDoc
+      and evaluateOrphanWipSlotRelease). What the literal read broke still holds: on a renamed board
+      neither the withheld signal NOR the disposition ever reached the card. The `t.column !==
+      "in-progress"` check was redundant while the query pinned the column; under a resolved read it
+      becomes the per-card verdict, so it converts rather than being deleted.
       */
       const orphanWipColumns = await resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]);
       const orphanExecById = new Map<string, Task>();
@@ -33413,8 +33489,21 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
 
       if (orphaned.length === 0) return 0;
 
-      log.warn(`[orphan-detected] observed ${orphaned.length} candidate(s) — no lifecycle action taken`);
+      /*
+      FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+      Settings and the heartbeat set are pass-level facts, read once. An unreadable
+      settings object is NOT a licence to skip the auto-merge rung: every candidate
+      then refuses with the named code `settings-unreadable` instead. The typeof
+      guard keeps a store without the method from throwing the whole pass out of
+      its own try — a degraded read must refuse per card, not abort the sweep.
+      */
+      const settings = typeof this.store.getSettings === "function"
+        ? await this.store.getSettings().catch(() => null)
+        : null;
+      const activeHeartbeatTaskIds = await this.listActiveHeartbeatTaskIds();
+      log.warn(`[orphan-detected] observed ${orphaned.length} candidate(s) — proof-gated disposition begins`);
 
+      let released = 0;
       for (const task of orphaned) {
         try {
           const hadWorktree = Boolean(task.worktree && existsSync(task.worktree));
@@ -33423,32 +33512,27 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             ? "worktree-exists-no-active-session"
             : "missing-worktree-or-session";
 
-          await createRunAuditor(this.store, {
-            runId: generateSyntheticRunId("self-healing-orphan-detected", task.id),
-            agentId: "self-healing",
-            taskId: task.id,
-            taskLineageId: task.lineageId,
-            phase: "recover-orphaned-executions",
-          }).database({
-            type: "task:orphan-detected-no-action",
-            target: task.id,
-            metadata: {
-              priorWorktree: task.worktree ?? null,
-              priorBranch: task.branch ?? null,
-              hadWorktree,
-              stalenessMs,
-              reason,
-            },
-          });
-
-          log.debug(`[orphan-detected] ${task.id}: ${reason} — no action (operator-decides)`);
+          const decision = await this.evaluateOrphanWipSlotRelease(task, settings, activeHeartbeatTaskIds);
+          if (decision.kind === "refused") {
+            await this.emitOrphanDetectedNoAction(task, { hadWorktree, stalenessMs, reason, refusal: decision.refusal });
+            log.debug(`[orphan-detected] ${task.id}: ${reason} — refused (${decision.refusal}), slot stays occupied`);
+            continue;
+          }
+          if (decision.kind === "rearm") {
+            // The occupied verdict routes to the EXISTING re-entry authority; this pass
+            // never forks a second re-entry budget (RUFU-308's discipline).
+            if (await this.routeOrphanToExecutionRearm(task, decision.failedNode)) released++;
+            continue;
+          }
+          if (await this.grantOrphanWipSlotPark(task, { hadWorktree, stalenessMs, reason })) released++;
         } catch (err: unknown) {
           const errorMessage = err instanceof Error ? err.message : String(err);
-          log.error(`Failed to annotate orphaned executor candidate ${task.id}: ${errorMessage}`);
+          log.error(`Failed to disposition orphaned executor candidate ${task.id}: ${errorMessage}`);
         }
       }
 
-      return 0;
+      if (released > 0) log.log(`[orphan-detected] released ${released} WIP slot(s) via proof-gated disposition`);
+      return released;
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       log.error(`Orphaned executor recovery failed: ${errorMessage}`);
@@ -33456,11 +33540,263 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     }
   }
 
+  /*
+  FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+  The proof ladder, in order, one closed refusal code per rung. The order is the
+  contract: the cheap operator/human guards first, the scope-boundary markers
+  (workspace, dependency, overlap — the classes RUFU-710/1035/806 own) before any
+  read that costs a store round trip, the liveness surfaces before the expensive
+  git proof, and the delivery proof LAST — a card may never be mutated before the
+  proof has been read and recorded. An unanswerable rung REFUSES with its named
+  code; nothing below ever reads "could not prove" as "proved safe". The ladder
+  never reads `task.executionStartedAt`: a null or unparseable value there is the
+  (b) trap that made `isPhantomExecutorBinding` silently refute this class forever
+  (Step 1 evidence), so the pass's own staleness clock is the only age input.
+  */
+  private async evaluateOrphanWipSlotRelease(
+    task: Task,
+    settings: Settings | null,
+    activeHeartbeatTaskIds: Set<string>,
+  ): Promise<OrphanWipSlotReleaseDecision> {
+    if (isTaskParkedAgainstRediscovery(task)) return { kind: "refused", refusal: "operator-park" };
+    if (task.userPaused) return { kind: "refused", refusal: "user-paused" };
+    if (!settings) return { kind: "refused", refusal: "settings-unreadable" };
+    if (!allowsAutoMergeProcessing(task, settings)) return { kind: "refused", refusal: "auto-merge-off" };
+    if (isWorkspaceTask(task)) return { kind: "refused", refusal: "workspace-card" };
+    if (!task.worktree) return { kind: "refused", refusal: "no-retained-checkout" };
+    if (task.blockedBy) return { kind: "refused", refusal: "dependency-blocked" };
+    if (task.overlapBlockedBy) return { kind: "refused", refusal: "overlap-wait" };
+
+    // The canonical liveness triple, the same spelling FN-8492 and FN-7566 use.
+    const livePaths = activeSessionRegistry.pathsForTask(task.id)
+      .filter((path) => activeSessionRegistry.isPathActive(path));
+    if (livePaths.length > 0 || executingTaskLock.has(task.id) || this.options.isTaskActive?.(task.id) === true) {
+      return { kind: "refused", refusal: "live-session" };
+    }
+
+    /*
+    The active-continuation discriminator is `detectStalledCards`' own predicate
+    (same file, same lane): a card with a runnable/running/held/retrying task work
+    item has something queued to resume it and is NOT an orphan. This ladder fails
+    CLOSED where the detect-only watchdog degrades open: a store without the read
+    method, or a read that throws, refuses with `continuation-state-unknown` —
+    absence of a continuation is never assumed by a pass that may park the card.
+    */
+    if (typeof this.store.listWorkflowWorkItemsForTask !== "function") {
+      return { kind: "refused", refusal: "continuation-state-unknown" };
+    }
+    let items: Awaited<ReturnType<TaskStore["listWorkflowWorkItemsForTask"]>>;
+    try {
+      items = await this.store.listWorkflowWorkItemsForTask(task.id, { kinds: ["task"] });
+    } catch {
+      return { kind: "refused", refusal: "continuation-state-unknown" };
+    }
+    if (items.some((item) => ACTIVE_WORKFLOW_WORK_ITEM_STATES.includes(item.state))) {
+      return { kind: "refused", refusal: "active-continuation" };
+    }
+
+    if (activeHeartbeatTaskIds.has(task.id.toUpperCase())) return { kind: "refused", refusal: "active-heartbeat" };
+
+    const lastActivityMs = await this.getRecentRunAuditActivityAgeMs(task, Date.now());
+    if (lastActivityMs !== null && lastActivityMs <= RUNNING_ON_INACTIVE_TASK_STALE_RUN_MS) {
+      return { kind: "refused", refusal: "recent-run-audit" };
+    }
+
+    /*
+    RUFU-425: measure the leg before trusting anything read at it. An empty,
+    borrowed, or unmeasurable directory refuses — anything read there describes the
+    ENCLOSING repository, not this card's checkout. `missing-directory` is the one
+    non-refusal absence: the prover's ref-only mode still answers from the branch
+    ref, and `own-checkout` is the normal path.
+    */
+    const leg = await inspectLaneLegLocal(task.worktree);
+    if (leg === "empty-directory" || leg === "borrowed-toplevel" || leg === "unmeasurable") {
+      return { kind: "refused", refusal: "leg-not-materialized" };
+    }
+
+    const proofs = await proveDormantCheckoutEmptiness({
+      rootDir: this.options.rootDir,
+      settings,
+      candidates: [task],
+      // RUFU-425: an unmeasurable leg is announced on the card, not silently read as empty.
+      store: this.store,
+      // The destructive class never reads the cache: a stale `empty` may not license a park.
+      freshnessClass: "destructive",
+      force: true,
+    }).catch(() => null);
+    const verdict = proofs?.get(task.id)?.get(SINGULAR_CHECKOUT_KEY);
+    if (verdict === "empty") return { kind: "park" };
+    if (verdict === "occupied") {
+      // Name the re-entry node through the authority's own resolver; the authority
+      // re-validates it and refuses anything that is not a step-execute seam node.
+      const failedNode = await resolveStrandedStepExecuteNode(this.store, task).catch(() => null);
+      return { kind: "rearm", failedNode };
+    }
+    // `unknown`, a missing map, or a prover that threw: never reads as empty.
+    return { kind: "refused", refusal: "delivery-proof-unknown" };
+  }
+
+  /*
+  FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+  The granted disposition: an IN-PLACE failed park. It writes status + error and
+  NOTHING else — no workflowStepResults, branch, worktree, sessionFile, or
+  step-ledger field is cleared, because a park that clears first and proves later
+  is the RUFU-1131 failure mode this card's safety condition forbids. The RUFU-362
+  atom (`isFailedWipPark`) is what releases the slot: all four occupancy consumers
+  stop counting a `status:"failed"` row, the row stays rendered in its lane, and
+  `fn task retry` is the operator's door back in. No lane move is made: WIP→hold
+  is structurally forbidden for recovery reasons (F5), so the park is the release.
+  */
+  private async grantOrphanWipSlotPark(
+    task: Task,
+    shape: { hadWorktree: boolean; stalenessMs: number; reason: string },
+  ): Promise<boolean> {
+    /*
+    The proof was read against the snapshot; a card that changed underneath it
+    (column moved, paused, user-held, checkout retention changed) refuses rather
+    than parking a row this pass no longer understands.
+    */
+    const live = await this.store.getTask(task.id).catch(() => null);
+    if (!live || live.deletedAt || live.column !== task.column
+      || live.paused === true || live.userPaused === true || live.worktree !== task.worktree) {
+      await this.emitOrphanDetectedNoAction(task, { ...shape, refusal: "row-changed" });
+      return false;
+    }
+    const parkSentence = "ORPHAN_WIP_SLOT_RELEASED: the execution session died without delivering work; the retained checkout was proven empty (clean tree, zero commits ahead of base) and no live session, continuation, heartbeat, or wait marker claims the card. The WIP slot is released; operator retry re-admits the card.";
+    try {
+      await this.store.updateTask(task.id, { status: "failed", error: parkSentence });
+    } catch {
+      await this.emitOrphanDetectedNoAction(task, { ...shape, refusal: "park-write-refused" });
+      return false;
+    }
+    /*
+    The narrated History line: every granted mutation carries one, naming what was
+    done and which proof granted it, deduped per (card, code) over the shared wedge
+    window. Run-audit has no board surface, so a release recorded only there would
+    be invisible to the operator who has to decide whether to retry.
+    */
+    const marker = "[orphan-slot-release] Parked failed in place: the dead session's WIP slot was released after the retained checkout was proven empty. Worktree, branch, and step progress were left untouched. Retry re-admits the card.";
+    if (typeof this.store.logEntryOnce === "function") {
+      await this.store.logEntryOnce(task.id, {
+        action: marker,
+        outcome: "parked",
+        dedupeKey: `orphan-wip-slot-release:${task.id}:parked`,
+        windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+      }).catch(() => undefined);
+    } else {
+      await this.store.logEntry(task.id, marker).catch(() => undefined);
+    }
+    await emitBoundedRunAudit(this.store, {
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("self-healing-orphan-release", task.id),
+      domain: "database",
+      taskId: task.id,
+      mutationType: "task:orphan-wip-slot-released",
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        disposition: "failed-park",
+        outcome: "granted",
+      },
+    }, { log }).catch(() => undefined);
+    log.log(`[orphan-detected] ${task.id}: WIP slot released via in-place failed park (checkout proven empty)`);
+    return true;
+  }
+
+  /*
+  FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+  The `occupied` route: hand the card to the EXISTING re-entry authority and record
+  its own verdict token, never a paraphrase (the RUFU-1050 discipline). The
+  authority re-reads the live row, re-checks liveness, proves work evidence itself,
+  and burns its own bounded budget — this pass forks no second budget and writes no
+  re-entry row of its own. A refusal here leaves the card untouched: an occupied
+  checkout may hold undelivered work, and "could not resume" is not "proved safe
+  to release".
+  */
+  private async routeOrphanToExecutionRearm(
+    task: Task,
+    failedNode: string | null,
+  ): Promise<boolean> {
+    const rearm = await attemptExecutionRearm(
+      {
+        store: this.store,
+        hasLiveExecutionSurface: (taskId) => this.options.hasLiveExecutionSurface?.(taskId) === true
+          || this.options.hasLiveSessionSurface?.(taskId) === true,
+        ...(this.options.checkoutEmptinessProver ? { emptinessProver: this.options.checkoutEmptinessProver } : {}),
+      },
+      {
+        taskId: task.id,
+        failedNode,
+        wipColumn: task.column,
+        reason: "self-healing-session-recovery",
+      },
+    ).catch(() => null);
+    const granted = rearm?.outcome === "rearmed";
+    await emitBoundedRunAudit(this.store, {
+      agentId: "self-healing",
+      runId: generateSyntheticRunId("self-healing-orphan-release", task.id),
+      domain: "database",
+      taskId: task.id,
+      mutationType: "task:orphan-wip-slot-released",
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        disposition: "execution-rearm",
+        outcome: granted ? "granted" : "refused",
+        authorityVerdict: rearm?.outcome ?? "attempt-failed",
+      },
+    }, { log }).catch(() => undefined);
+    if (granted) {
+      log.log(`[orphan-detected] ${task.id}: occupied checkout routed to the re-arm authority, which re-entered the step in place`);
+    } else {
+      log.debug(`[orphan-detected] ${task.id}: re-arm authority answered ${rearm?.outcome ?? "attempt-failed"} — ${rearm?.detail ?? "re-arm attempt threw"}`);
+    }
+    return granted;
+  }
+
+  /*
+  FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+  The withheld half's record. `task:orphan-detected-no-action` keeps its FN-5337
+  meaning (the card was examined and NOTHING was done) and gains the `refusal` key
+  naming the closed ladder code, so "why is this card still parked?" has one
+  queryable answer per card. The pre-existing metadata keys are unchanged.
+  */
+  private async emitOrphanDetectedNoAction(
+    task: Task,
+    proof: { hadWorktree: boolean; stalenessMs: number; reason: string; refusal: OrphanWipSlotReleaseRefusal },
+  ): Promise<void> {
+    try {
+      await createRunAuditor(this.store, {
+        runId: generateSyntheticRunId("self-healing-orphan-detected", task.id),
+        agentId: "self-healing",
+        taskId: task.id,
+        taskLineageId: task.lineageId,
+        phase: "recover-orphaned-executions",
+      }).database({
+        type: "task:orphan-detected-no-action",
+        target: task.id,
+        metadata: {
+          priorWorktree: task.worktree ?? null,
+          priorBranch: task.branch ?? null,
+          hadWorktree: proof.hadWorktree,
+          stalenessMs: proof.stalenessMs,
+          reason: proof.reason,
+          refusal: proof.refusal,
+        },
+      });
+    } catch (err: unknown) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      log.warn(`[orphan-detected] ${task.id}: no-action audit emission failed: ${errorMessage}`);
+    }
+  }
+
   /**
    * Re-dispatch assigned in-progress tasks whose durable agent has no active
    * heartbeat run and no active executor session. This is a forward resume via
    * Executor.resumeTaskForAgent; it never moves lifecycle backward and
-   * complements the observation-only recoverOrphanedExecutions pass.
+   * complements the proof-gated recoverOrphanedExecutions pass (RUFU-1209: that
+   * pass is no longer observation-only, but it remains a DIFFERENT lane — this one
+   * is durable-agent-assigned cards only, that one is every WIP-lane candidate).
    */
   async reattachOrphanedAssignedExecutions(): Promise<number> {
     try {

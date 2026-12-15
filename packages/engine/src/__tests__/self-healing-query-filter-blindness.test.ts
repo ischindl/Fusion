@@ -1076,12 +1076,16 @@ describe("self-healing sweeps are bounded by a hardcoded column QUERY, not by th
   */
   /*
   FNXC:WorkflowResolvedColumns 2026-07-30-21:40 (the query-filter class, nineteenth sweep):
-  `recoverOrphanedExecutions` takes NO lifecycle action — it emits `task:orphan-detected-no-action` so an
-  operator can see a wip card with no live session behind it. The literal read meant that on a renamed
-  board the event was never emitted, so the one signal pointing at an orphaned execution was silently
-  absent. What this restores is visibility, not a repair.
+  SUPERSEDED CONTRACT 2026-12-15 (RUFU-1209): `recoverOrphanedExecutions` no longer takes NO lifecycle
+  action. It is the named proof-gated owner for the dead-session WIP class: a candidate that passes the
+  proof ladder (and whose retained checkout is proven empty) is parked `failed` IN PLACE, releasing its
+  WIP slot through the RUFU-362 atom; every refusal keeps `task:orphan-detected-no-action` and names its
+  closed code in the `refusal` key. What the literal read still broke is unchanged, and this file still
+  pins it: on a renamed board neither the withheld signal NOR the disposition ever reached the card, so
+  the one signal pointing at an orphaned execution was silently absent.
 
-  The observable is therefore the AUDITOR construction, which happens once per detected candidate.
+  The observable is therefore the AUDITOR construction, which happens once per detected candidate that
+  is withheld (a granted disposition writes `task:orphan-wip-slot-released` instead).
 
   REVERT CHECKS, both measured, each alone:
     - literal read restored -> fails, the card is never listed

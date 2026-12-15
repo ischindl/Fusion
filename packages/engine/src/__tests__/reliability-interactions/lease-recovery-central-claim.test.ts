@@ -129,7 +129,15 @@ describe("reliability interactions: lease recovery central claim", () => {
     expect(reconcileLeaseRow).toHaveBeenCalledWith("FN-X");
   });
 
-  it("self-healing orphan sweep is observation-only and does not mutate lease state", async () => {
+  /*
+  FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+  The test title said "observation-only", which was the FN-5337 contract; RUFU-1209 promoted the pass
+  to a proof-gated owner. The ASSERTION below is still the right subject and stays: this sweep must
+  never touch lease state — the promotion added a proof ladder and an in-place park, not a lease
+  authority. The fixture card carries no worktree, so the ladder withholds it
+  (`no-retained-checkout` / `settings-unreadable` on this fake) and nothing mutates.
+  */
+  it("self-healing orphan sweep never mutates lease state (proof-gated owner, not a lease authority)", async () => {
     const task = makeTask({ column: "in-progress", worktree: undefined, updatedAt: "2026-01-01T00:00:00.000Z" });
     const store = {
       listTasks: vi.fn().mockResolvedValue([task]),

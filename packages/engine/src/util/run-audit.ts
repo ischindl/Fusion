@@ -2026,6 +2026,18 @@ export type DatabaseMutationType =
   /** Metadata: { taskId, branch, worktree, checkedOutBy, executionStartedAt, executionAgeMs, graceMs, liveWorktreeBoundBranch, reason } */
   | "task:reclaim-self-owned-branch-conflict-no-action"
   | "task:orphan-detected-no-action"
+  /*
+  FNXC:OrphanWipSlotRelease 2026-12-15-18:36 (RUFU-1209):
+  The GRANTED/routed disposition of the proof-gated orphan-WIP owner
+  (`recoverOrphanedExecutions`). The withheld half keeps its existing meaning on
+  `task:orphan-detected-no-action` (now carrying a closed `refusal` code). Metadata is
+  ids/fixed enums only: { taskId, disposition, outcome, authorityVerdict? }, where
+  disposition is `failed-park` | `execution-rearm`, outcome is `granted` | `refused`,
+  and authorityVerdict is the re-arm authority's own outcome token (never paraphrased).
+  Paths, branch names, error prose, and the park sentence never enter the row; the
+  operator sentence lives on the card's own row and History line.
+  */
+  | "task:orphan-wip-slot-released"
   | "task:reattach-orphaned-execution"
   /** Metadata: { taskId, cycleCount, windowMs, lastMoveSource } */
   | "task:dispatch-oscillation-terminalized"
