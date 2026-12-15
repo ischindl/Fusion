@@ -91,6 +91,30 @@ describe("archive history serialization", () => {
     expect(entry.branch).toBe("fusion/fn-8561");
   });
 
+  /*
+  FNXC:CrossRepoProvisioning 2026-12-13-09:05 (RUFU-847):
+  A restored cross-repo card must keep its lane anchor. If the declaration were treated as runtime
+  ownership and dropped at archive time, the revived card would be silently re-provisioned in the
+  project checkout — the exact mis-anchor this card removes. The declaration rides the restoration
+  contract like baseBranch; runtime checkout state (worktree, workspaceWorktrees) stays excluded.
+  */
+  it("carries the targetRepository declaration across archive/restore", async () => {
+    const task = {
+      ...archiveEntryToTask(populatedEntry()),
+      column: "done",
+      targetRepository: "/srv/repos/cross-repo",
+    } as Task;
+    const store = {
+      readPromptForArchive: vi.fn().mockResolvedValue("# Prompt"),
+      buildArchivedAgentLogFields: vi.fn().mockResolvedValue({}),
+    };
+
+    const entry = await taskToArchiveEntryImpl(store as never, task, "2026-07-24T10:00:00.000Z");
+
+    expect(entry.targetRepository).toBe("/srv/repos/cross-repo");
+    expect(archiveEntryToTask(entry).targetRepository).toBe("/srv/repos/cross-repo");
+  });
+
   it("keeps cold-only activity proofs for full and slim archive round-trips", async () => {
     const timingEvents = [
       { timestamp: "2026-07-20T10:05:00.000Z", action: "[timing] Active segment: 1250ms" },

@@ -309,6 +309,12 @@ branch, baseCommitSha, and landedSha are untouched by the repair, and the old wo
 never deleted by this lane — deletion stays an operator decision taken after the rows are repointed.
 -->
 
+### Cross-repo declaration refusal (`worktree:target-repository-refused`, RUFU-847)
+
+`worktree:target-repository-refused` records one bounded row per refused cross-repo declaration at the acquisition chokepoint: a card declared `targetRepository` and the declared repository cannot host its lane (missing directory, not a git repository, an unusable configured `worktreesDir`, or a relative/`~`-prefixed declaration refused before any probe). It is deliberately outside the curated delivery-pipeline catalogue and has no table row here; it is documented as prose, in the same exception pattern as `worktree:pin-rederived` and the RUFU-346/RUFU-283 family.
+
+The row exists so a repeated doomed dispatch is countable after the fact: the loud half of the refusal (the named path and the remedy sentence) lives on the card's History line via `store.logEntry`, and the row carries only `{ taskId, reason, outcome }` where `reason` is one closed `TargetRepositoryRefusalCode` and `outcome` is the fixed `"refused"`. The refused PATH never enters the row or its metadata, because an operator-authored absolute host path in the audit store would carry the whole deployment layout with it. The refusal is terminal for the dispatch: no branch, no worktree, and no `task.worktree`/`task.branch` write happens in either repository before the throw, so a second attempt refuses identically instead of degrading into project-repository acquisition. Emission uses the FN-9175 bounded seam under `domain: "git"`; an absent, throwing, or hanging sink leaves the refusal and the card-log line identical.
+
 ### Vanished task-directory detection
 
 `task:vanished-approved-work` records one finding from `reconcile-vanished-task-dirs` (RUFU-283): a `.fusion/tasks/<ID>/task.json` mirror whose id resolves on **no** board read. It exists because RUFU-225 kept its mirror, its `in-review` column, an `APPROVE_WITH_NOTES` code-review verdict and 3 unmerged commits while resolving on no board read, and the board's silence was the only report — the integrity report is row-only (`status: "ok"` was correct), and FN-6783's orphan re-import needs a fully absent id plus a 7-day window the mirror never reached.

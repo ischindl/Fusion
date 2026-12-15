@@ -163,6 +163,7 @@ import {
   */
   NODE_PLANNING_CAPACITY_VERSION,
   NODE_EXECUTION_ATTRIBUTION_VERSION,
+  TARGET_REPOSITORY_VERSION,
 } from "../../postgres/schema-applier.js";
 import { ProjectPartitionRekeyError, rekeyFallbackProjectPartition } from "../../postgres/migration-stamping.js";
 import type { PluginSchemaInitHook } from "../../postgres/plugin-schema-hook.js";
@@ -313,8 +314,12 @@ describe("schema-applier: immutable migration identities", () => {
 
     FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): bumped to 0103 with the ceiling — the
     `tasks.executed_node_id` + `tasks.planned_node_id` execution-attribution columns.
+
+    FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104): bumped to 0104
+    with the ceiling — the `tasks.target_repository` per-card declaration column. RUFU-1458 took slot
+    0103 on `main` first while this card sat in review; slot numbers are never reused.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0103");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0104");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so
@@ -2608,6 +2613,11 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       fixtures DO carry central.nodes and list both slots.
       */
       NODE_EXECUTION_ATTRIBUTION_VERSION,
+      /* FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104): the 0104
+         marker IS recorded even in this fixture — the apply block runs whenever the marker is
+         absent and the SQL's own `to_regclass` guard makes it a no-op where `project.tasks` is
+         missing, while the bookkeeping insert still lands, so every expected list states 0104. */
+      TARGET_REPOSITORY_VERSION,
       /*
       FNXC:MigrationProbeAbsentRelation 2026-11-25-11:05 (RUFU-1015): RUFU-551's branch expected 0097 to be
       deliberately ABSENT from this ledger, because on its base `seedVersion0000Automation` hand-built a
@@ -3083,6 +3093,8 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): 0102 + 0103 join the ledger tail. */
       NODE_PLANNING_CAPACITY_VERSION,
       NODE_EXECUTION_ATTRIBUTION_VERSION,
+      /* FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104): 0104 joins the ledger tail. */
+      TARGET_REPOSITORY_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);
@@ -3248,6 +3260,8 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
       /* FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): 0102 + 0103 join the ledger tail. */
       NODE_PLANNING_CAPACITY_VERSION,
       NODE_EXECUTION_ATTRIBUTION_VERSION,
+      /* FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104): 0104 joins the ledger tail. */
+      TARGET_REPOSITORY_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);

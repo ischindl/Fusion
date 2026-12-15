@@ -79,6 +79,7 @@ export const tasks = projectSchema.table("tasks", {
   reviewLevel: integer("review_level"),
   currentStep: integer("current_step").default(0),
   worktree: text("worktree"),
+  targetRepository: text("target_repository"),
   blockedBy: text("blocked_by"),
   overlapBlockedBy: text("overlap_blocked_by"),
   fileScopeLeaseRelease: jsonb("file_scope_lease_release"),

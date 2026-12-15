@@ -2477,6 +2477,15 @@ export interface Task {
   noCommitsExpected?: boolean;
   worktree?: string;
   /**
+   * STAS-286: Absolute path to the git repository the card's code lives in, when it is
+   * NOT the board project's own checkout (e.g. a card scoped to the Fusion engine repo).
+   * Provisioning anchors the worktree + branch in this repository instead of the project
+   * root, and the executor liveness gate + completion invariant resolve the lane against
+   * it. Absent = the project's own checkout (today's behavior, no git probe). Settable
+   * only through the operator/API surface, never the agent task-creation tool.
+   */
+  targetRepository?: string;
+  /**
    * Workspace mode only. Keyed by repo path relative to workspace rootDir.
    * Each entry records the on-disk worktree path and git branch for one sub-repo.
    *
@@ -3428,6 +3437,9 @@ export interface TaskCreateInput {
    */
   forceResurrect?: boolean;
   description: string;
+  /** STAS-286: absolute path to the git repository the card's code lives in when it is not
+   *  the board project's own checkout. Operator/API-only; never wired to the agent tool. */
+  targetRepository?: string;
   /** Configured merge target/base branch for this task (task intent).
    *  Defaults to the project default branch when omitted. */
   baseBranch?: string;

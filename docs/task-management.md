@@ -734,9 +734,19 @@ Task branch fields are intentionally distinct:
 
 - `task.branch` — the actual working branch used for the task worktree (for example `fusion/fn-1234` or a conflict-suffixed variant).
 - `task.baseBranch` — the task's configured merge target/base branch intent. For workspace tasks it is verified in each sub-repository at acquisition; each resolved (or fallback) selection is pinned in that repository's worktree entry. Editing it after worktrees exist affects only future acquisition and never retargets existing member worktrees.
+- `task.targetRepository` — an optional absolute path to a repository that is **not** the board project's own checkout, for cards whose code lives there. When set, provisioning anchors the task's worktree, branch, and persisted `task.worktree` in that repository instead of the project checkout, and every later containment decision (liveness, completion invariants, step lanes, recovery) judges the lane inside that same repository. It is declared by an operator over the dashboard task API only — the agent-facing task-creation tool does not accept it. Workspace mode wins over it (a card with a workspace context provisions in the workspace and the declaration is ignored with a log line), it is ignored for a target equal to the project root, and a target that cannot host the lane (missing path, not a git worktree top-level, or an absolute/`~`-rooted `worktreesDir` setting) fails the run loudly rather than falling back to the project checkout. A cross-repository branch cannot be landed into the project trunk automatically; see "Cross-repository landing" below.
 - `task.executionStartBranch` — internal execution provenance used when scheduler/executor temporarily start from a dependency branch; this is transient and cleared during execution resets/recovery.
 
 `PrInfo.baseBranch` is unchanged and continues to represent pull-request target branch metadata.
+
+### Cross-repository landing
+
+A task lane anchored in a declared `targetRepository` carries history that the project trunk's
+ancestry checks cannot evaluate — the two repositories share no common commit, so "is this branch
+merged into trunk" is neither true nor false there. Landing such a branch is therefore refused as
+too dangerous to decide, and the refusal names the operator decision it needs: land it inside the
+target repository, or route the two repositories through a workspace. Nothing is merged, squashed,
+or grafted without that ruling.
 
 ### Dependency reconciliation guidance
 

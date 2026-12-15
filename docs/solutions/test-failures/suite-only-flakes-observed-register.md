@@ -1273,3 +1273,19 @@ narrower reruns of the same file (alone and beside its two sibling timeout files
 - **Observed tree/SHA:** RUFU-734 worktree at `83163c1c52` plus an uncommitted one-line fixture fix in `verdictless-pre-merge-gate-rerun.test.ts`, observed 2026-12-12 ~02:38 UTC: one eight-file batch invocation reported `Tests 1 failed | 151 passed (152)`; the standalone rerun (03:40Z) reported `19 passed (19)`, and a three-file timeout-family rerun exited 0. Same bytes both ways — non-deterministic, load-correlated (eight vitest files fanned out on one host).
 - **Why recorded rather than quarantined:** first sighting; the file holds the RUFU-684 durable-countability suite (19 cases) and file-level quarantine would evict all of them over one load-correlated red in a case whose failure is a harness pump waiting for a lane to reach a session — a timing premise, not an assertion about the sink bound. No timeout widened, no retry added, no assertion relaxed or deleted, no `.skip`.
 - **What a second sighting should do:** reproduce under the same batch load before attributing; if it reproduces standalone, inspect the `pump` helper's wait premise (whether `lane plan-review` can miss the primary-session window under host contention) rather than the disposition assertions.
+
+<!--
+FNXC:FlakeRegister 2026-12-13-09:17 (RUFU-847):
+First sighting recorded during RUFU-847 Step 12 verification. The red landed in a file this card
+EXTENDED (ledger lists + migration guards); the batch ran four pg-heavy files at once on a heavily
+loaded host (llama-server, qemu VMs, two other fusion serve processes), and the immediately
+following `-t`-filtered rerun of the same case was green in 12.6 s against the 15 s budget.
+-->
+
+## Entry: schema-applier 0039-upgrade baseline timeout under four-file pg batch load (first sighting)
+
+- **File:** `packages/core/src/__tests__/postgres/schema-applier.test.ts` (118 cases; 1 red, 117 green)
+- **Exact case:** `schema-applier: VAL-SCHEMA-001 final-schema parity (table counts) > upgrades a database recorded through 0039 with both lifecycle outbox tables` — `Error: Test timed out in 15000ms.` at `schema-applier.test.ts:1107` (a wall-clock timeout inside the full-baseline apply, not an assertion about the schema).
+- **Observed tree/SHA:** RUFU-847 worktree at `dc0238d37a`, observed 2026-12-13 ~09:14 UTC: one four-file pg batch invocation (`task-target-repository.pg.test.ts` + `schema-applier.test.ts` + `archive-entry-serialization.test.ts` + `migration-wiring-integrity.test.ts`) reported `Tests 1 failed | 117 passed (118)`; the `-t`-filtered rerun of the same case at 09:16 UTC reported green in 12.6 s against the 15 s budget. Same bytes both ways — non-deterministic, load-correlated (four pg harnesses plus a saturated host).
+- **Why recorded rather than quarantined:** first sighting; the file holds the entire migration-ledger and ceiling contract (118 cases, including this card's 0102/0103 ledger appends), and file-level quarantine would evict all of them over one load-correlated timeout in a case whose premise is a full baseline apply finishing inside 15 s. No timeout widened, no retry added, no assertion relaxed or deleted, no `.skip`.
+- **What a second sighting should do:** reproduce under the same four-file batch load before attributing; if it reproduces standalone, measure the baseline apply duration on this host (the 0102/0103 `DO $$` guards add negligible SQL) and check whether the 15 s budget is simply below the host's real apply time — a budget question for the file owner, not an appeasement target.

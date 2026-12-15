@@ -346,8 +346,12 @@ describe("artifact retraction wiring (no PostgreSQL backend required)", () => {
     FNXC:NodeExecutionAttribution 2026-12-13-12:30 (RUFU-1458): bumped for 0103, the
     `tasks.executed_node_id` + `tasks.planned_node_id` execution-attribution columns. Nothing about
     0097 above changes.
+
+    FNXC:CrossRepoProvisioning 2026-12-15-08:56 (RUFU-847, renumbered 0103 -> 0104): bumped for 0104,
+    the `tasks.target_repository` per-card declaration column — RUFU-1458 took slot 0103 on `main`
+    first; slot numbers are never reused. Nothing about 0097 above changes.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0103");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0104");
   });
 
   it("maps every column the migration adds, in BOTH row mappers, so a tombstone can never read as live", () => {

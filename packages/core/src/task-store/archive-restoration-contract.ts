@@ -41,6 +41,10 @@ export const ARCHIVE_RESTORABLE_TASK_FIELDS = [
   "tokenUsage",
   "noCommitsExpected",
   "baseBranch",
+  /* FNXC:CrossRepoProvisioning 2026-12-13-09:05 (RUFU-847): the targetRepository declaration is durable
+     operator policy (like baseBranch), not runtime ownership — a restored cross-repo card must keep its
+     lane anchor instead of being silently re-provisioned in the project checkout. */
+  "targetRepository",
   "branchContext",
   "autoMerge",
   "baseCommitSha",
@@ -90,6 +94,7 @@ export const ARCHIVE_RESTORABLE_PERSISTENCE_COLUMNS: Readonly<Record<ArchiveRest
   ],
   noCommitsExpected: ["noCommitsExpected"],
   baseBranch: ["baseBranch"],
+  targetRepository: ["targetRepository"],
   // branchContext has no standalone PostgreSQL column; it remains snapshot/file provenance only.
   branchContext: [],
   autoMerge: ["autoMerge"],

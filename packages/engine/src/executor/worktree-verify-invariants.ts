@@ -14,6 +14,7 @@ import {
 } from "../worktree/worktree-pool.js";
 import { resolveWorktreesDir } from "../worktree/worktree-paths.js";
 import type { MainCheckoutResolutionSource } from "../worktree/workspace-main-checkout-resolution.js";
+import { resolveTaskRepositoryRoot } from "../worktree/worktree-repository.js";
 import {
   canonicalFusionBranchName,
   resolveTaskWorkingBranch,
@@ -405,16 +406,26 @@ export async function verifyWorktreeInvariants(
       ?? deps.getActiveWorktreePaths(task.id)[0]
       ?? null;
 
+  /*
+   * STAS-286: measure the completion invariant against the repository the lane
+   * was actually provisioned in. An undeclared card resolves to deps.rootDir
+   * unchanged (behavioral no-op); a cross-repo card is verified inside its
+   * declared target repository, so a correctly anchored lane is not rejected as
+   * `wrong_toplevel` and the diff-base / merge-target resolution below follows
+   * the same repository.
+   */
+  const repoRoot = resolveTaskRepositoryRoot(authoritativeVerificationTask, deps.rootDir);
+
   if (!worktreePath) {
     return {
       ok: false,
       reason: "wrong_toplevel",
       observed: "missing task.worktree",
-      expected: `registered task worktree under ${resolveWorktreesDir(deps.rootDir, settings)}/*`,
+      expected: `registered task worktree under ${resolveWorktreesDir(repoRoot, settings)}/*`,
     };
   }
 
-  const expectedRoot = canonicalizePath(deps.rootDir);
+  const expectedRoot = canonicalizePath(repoRoot);
   let expectedWorktreeRealpath: string;
   try {
     expectedWorktreeRealpath = canonicalizePath(worktreePath);
@@ -423,7 +434,7 @@ export async function verifyWorktreeInvariants(
       ok: false,
       reason: "wrong_toplevel",
       observed: `unresolvable task.worktree (${worktreePath}): ${error instanceof Error ? error.message : String(error)}`,
-      expected: `resolvable task worktree under ${resolveWorktreesDir(deps.rootDir, settings)}/*`,
+      expected: `resolvable task worktree under ${resolveWorktreesDir(repoRoot, settings)}/*`,
     };
   }
 
@@ -458,11 +469,11 @@ export async function verifyWorktreeInvariants(
       const violatesCheckoutBoundary = externalExecutionRoute.configured
         ? observedTopLevel !== expectedWorktreeRealpath
         : observedTopLevel === expectedRoot
-          || !isInsideWorktreesDir(deps.rootDir, observedTopLevel, settings)
+          || !isInsideWorktreesDir(repoRoot, observedTopLevel, settings)
           || observedTopLevel !== expectedWorktreeRealpath;
       if (violatesCheckoutBoundary) {
-        if (!externalExecutionRoute.configured && allowReanchor && observedTopLevel !== expectedRoot && isInsideWorktreesDir(deps.rootDir, observedTopLevel, settings)) {
-          const reanchor = await detectNestedWorktreeRoot(deps.rootDir, worktreePath, settings);
+        if (!externalExecutionRoute.configured && allowReanchor && observedTopLevel !== expectedRoot && isInsideWorktreesDir(repoRoot, observedTopLevel, settings)) {
+          const reanchor = await detectNestedWorktreeRoot(repoRoot, worktreePath, settings);
           if (reanchor.reanchored) {
             await deps.store.updateTask(task.id, { worktree: reanchor.root });
             executorLog.log(`${task.id}: re-anchored nested task.worktree ${worktreePath} -> ${reanchor.root}`);
@@ -503,7 +514,7 @@ export async function verifyWorktreeInvariants(
           worktreePath,
           observedBranch,
           expectedBranch: branchName,
-          rootDir: deps.rootDir,
+          rootDir: repoRoot,
         });
         if (autocorrectResult.status !== "failed") {
           const auditor = createRunAuditor(deps.store, deps.getRunContextFor(task.id));
