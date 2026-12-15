@@ -66,6 +66,23 @@ git-churn flag, and a tighter trigger over a per-candidate git cost is how RUFU-
 gathered, so a permanently-unprovable claim costs zero git and its audit row is re-asserted on a window.
 Neither bound changes a verdict: they decide only how much of the backlog one pass looks at.
 */
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+THE INVARIANT THIS SWEEP NOW CARRIES: an expired lease on a planning-lane claim (owner `triage:` or the
+planning-continuation-dispatch prefix) is a CANDIDATE, and before any verdict the planner-log freshness leg
+decides PROTECT / DECIDE / WITHHOLD on evidence the row itself cannot carry:
+- a triage-lane agent-log row inside the shared 40-minute floor (PLANNER_LOG_SILENCE_FLOOR_MS, co-owned with
+  RUFU-470's abandoned-planning clock) -> PROTECT: `live-planner-log`, zero probes, zero writes. The planner
+  is producing work right now; the sweep never cancels visibly live work.
+- the log silent past the floor -> DECIDE: the existing evidence/verdict flow runs unchanged, so a dead
+  holder is still reclaimed (RUFU-1222's population never regresses; the leg grants no immunity).
+- the reader refuses (`undefined`: unwired, absent method, throwing read, empty log, unparseable newest row)
+  -> WITHHOLD: `candidate-gate`, nothing closed. Unprovable is never a closed claim (RUFU-476).
+`state=running` is NEVER liveness: every answer is an evidence-based timestamp, never the row state. The
+motivating measurement (RUFU-1154, 2026-12-03): a live planner with a 14-second-old agent-log row sat on a
+claim whose last renewal write was 2h07m earlier, because the renewal failure was a host condition inside
+this process (owned by RUFU-1099/RUFU-1324) and the sweep is the only layer that outlives the planner.
+*/
 import {
   buildTaskExternalBlockPatch,
   isTerminalStepResult,
@@ -79,12 +96,19 @@ import {
 } from "@fusion/core";
 import {
   EXPIRED_CLAIM_SWEEP_NAME,
+  PLANNER_LOG_SILENCE_FLOOR_MS,
   WORK_ITEM_CLAIM_LAPSE_GRACE_MS,
   WORK_ITEM_CLAIM_UNATTRIBUTED_FLOOR_MS,
   classifyWorkItemClaimLiveness,
   workItemClaimRetirementError,
   type WorkItemClaimLiveness,
 } from "../workflows/claim-liveness.js";
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325): the dispatch-owner prefix is CONSUMED from its
+exported constant, never re-spelled (RUFU-466 identical-literal rule): the discriminator that decides which
+claim owners are planning-lane claims must agree with the writer that authors those owners.
+*/
+import { PLANNING_CONTINUATION_DISPATCH_LEASE_OWNER_PREFIX } from "../agents/planning-execution-liveness.js";
 import { inspectLaneLegLocal, type LaneLegLocalState } from "../worktree/lane-legs.js";
 import { createUnmergedCommitProbe } from "../notification/vanished-task-detection.js";
 import { deliverMailboxMessageOnce } from "../notification/mailbox-delivery.js";
@@ -206,6 +230,13 @@ export const CLAIM_RESOLUTION_OUTCOMES = [
   card, and the card cannot repair it.
   */
   "candidate-unpaid",
+  /*
+  FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325): the planning-lane freshness leg read the holder's
+  planner agent-log and found activity inside the shared silence floor, so the claim's holder is PROVABLY
+  still working and this pass writes nothing. Same discipline as `live-session` and `already-settled`: it is an
+  answer that declines to act, never a disposition of the row.
+  */
+  "live-planner-log",
 ] as const;
 
 export type ClaimResolutionOutcome = (typeof CLAIM_RESOLUTION_OUTCOMES)[number];
@@ -269,6 +300,37 @@ export function decideClaimVerdict(evidence: ClaimEvidence): ClaimVerdict {
     return { action: "retire", proof: "lane-leg-clean" };
   }
   return { action: "park", proof: "proof-unavailable" };
+}
+
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+WHICH claims the freshness leg speaks for: the planning lane's own owners. Triage holds its planning claim as
+`triage:<card>:<runId>`, and the planning-continuation dispatch inherits/installs as
+`planning-continuation-dispatch:<item>:<attempt>` — the prefix is consumed from its exported constant so the
+discriminator and the writer cannot drift. Every other owner (executor, heartbeat, null) is NOT a planning-lane
+claim and its flow is byte-identical to before this leg: the freshness leg never consults a reader for it.
+*/
+export function isPlanningLaneClaimOwner(leaseOwner: string | null | undefined): boolean {
+  return leaseOwner?.startsWith("triage:") === true
+    || leaseOwner?.startsWith(PLANNING_CONTINUATION_DISPATCH_LEASE_OWNER_PREFIX) === true;
+}
+
+/** The freshness leg's three-way answer. Tri-state by contract: `unprovable` is an answer that refuses.
+ *
+ * FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325): exported alongside `decideClaimVerdict` so the
+ * tri-state is unit-testable without a store (the file's existing discipline). `fresh` = the planner is
+ * producing work right now, so the sweep withholds; `silent` = the log is quiet past the shared floor, so the
+ * existing evidence/verdict flow runs unchanged and a dead holder is still reclaimed (RUFU-1222); `unprovable`
+ * = the reader refused, so no closed claim is ever made on unprovable evidence (RUFU-476: absence of evidence
+ * is never proof — the withheld direction costs waits, not work).
+ */
+export function decidePlannerLogLeg(
+  answer: number | undefined,
+  nowMs: number,
+  silenceFloorMs: number,
+): "fresh" | "silent" | "unprovable" {
+  if (answer === undefined || !Number.isFinite(answer)) return "unprovable";
+  return nowMs - answer <= silenceFloorMs ? "fresh" : "silent";
 }
 
 /** Store surface the sweep needs, kept narrow so a test can fake exactly these. */
@@ -338,6 +400,19 @@ export interface ReconcileExpiredClaimsDeps {
   passStartedAtMs?: number;
   /** Wall bound for ONE candidate's proof; production reads `EXPIRED_CLAIM_CANDIDATE_BOUND_MS`. */
   candidateBoundMs?: number;
+  /*
+  FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+  Newest triage-lane agent-log activity timestamp for the card, or `undefined` when the question cannot be
+  answered (reader absent, store method absent, throwing read, empty log, unparseable newest row). The answer
+  is an EVIDENCE-BASED timestamp, never the row state: `state=running` is not liveness. Production wires this
+  to the SAME reader the RUFU-470 abandoned-planning sweep consumes (`getPlanningSessionLastActivityAt`, the
+  `createAgentLogLaneActivityReader(store, "triage")` seam), so one reader and one lane-attribution rule answer
+  both clocks. An absent dep makes every planning-lane answer unprovable, which withholds via `candidate-gate`
+  — the fail-open-to-occupied direction: withholding costs waits, retiring costs in-flight work.
+  */
+  plannerLogFreshness?: (taskId: string) => Promise<number | undefined>;
+  /** Silence floor the freshness leg measures against; defaults to the shared `PLANNER_LOG_SILENCE_FLOOR_MS`. */
+  plannerLogSilenceFloorMs?: number;
   /*
   Race one candidate's proof against the candidate bound. Injectable so the test asserts the refusal without a
   timer: production resolves `settled: false` when the bound expires first, and a test resolves it directly.
@@ -616,6 +691,54 @@ export async function reconcileExpiredWorkItemClaims(
         await emitClaimAudit(deps, task.id, claim, liveness, "proof-unavailable", "already-parked", nowMs);
       }
       continue;
+    }
+
+    /*
+    FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+    THE PLANNER-LOG FRESHNESS LEG — the evidence leg the in-process liveness triple cannot be.
+
+    Measured (RUFU-1154, 2026-12-03): a planner mid-session with 890 agent-log lines and a last work row
+    14 seconds old sat on a claim whose last renewal write was 2h07m earlier, because no renewal write ever
+    landed after install (the measured host condition — engine event-loop starvation — is owned by RUFU-1099/
+    RUFU-1324). The sweep's verdict for that row shape (no branch named, no lane leg, no terminal gate
+    verdict) is `retire` via `lane-leg-clean`, a verdict that cannot distinguish "still working on the spec"
+    from "never started", and the in-process liveness triple is provably blind to a worktree-less planner
+    (FN-299/RUFU-470: the planner registers no active path and no executing lock). The sweep is the only layer
+    that outlives the planner's process, so the sweep is the layer that owns this protection: before deciding
+    anything about a planning-lane claim, read the ONE durable fact that survived the incident — the card's
+    triage-lane agent-log.
+
+    Placement is the contract: AFTER the cheap guards (tombstone, pause, in-process liveness, durable re-read,
+    standing fence) and BEFORE `gatherClaimEvidence`, so a withheld candidate consumes zero git probes and
+    zero proof budget beyond being counted `processed` (RUFU-1298/RUFU-1344 accounting). `state=running` is
+    never liveness: the answer is an evidence-based timestamp. A silent log past the shared floor falls through
+    UNCHANGED, so the dead-holder reclaim (RUFU-1222's population) does not regress — the leg protects liveness,
+    it never grants immunity.
+    */
+    if (isPlanningLaneClaimOwner(claim.leaseOwner)) {
+      const freshnessAnswer = deps.plannerLogFreshness
+        ? await deps.plannerLogFreshness(task.id).catch(() => undefined)
+        : undefined;
+      const legVerdict = decidePlannerLogLeg(
+        freshnessAnswer,
+        nowMs,
+        deps.plannerLogSilenceFloorMs ?? PLANNER_LOG_SILENCE_FLOOR_MS,
+      );
+      if (legVerdict === "fresh") {
+        // The planner is producing work right now. Withhold: no probe, no write, no fence, no notice.
+        outcomes.push("live-planner-log");
+        continue;
+      }
+      if (legVerdict === "unprovable") {
+        // A closed claim is never made on unprovable evidence; withholding costs waits, retiring costs work.
+        outcomes.push("candidate-gate");
+        deps.log?.warn?.(
+          `${EXPIRED_CLAIM_SWEEP_NAME}: ${task.id} claim ${claim.id} planner-log unprovable - withheld,`
+          + " nothing written (unprovable is never a closed claim)",
+        );
+        continue;
+      }
+      // "silent": the existing evidence/verdict flow runs unchanged below.
     }
 
     const evidence = await (deps.raceCandidateProof ?? raceWithinCandidateBound(candidateBoundMs))(

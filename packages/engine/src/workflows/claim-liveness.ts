@@ -71,6 +71,17 @@ the card to, and that sentence must be the same literal the owner declares for i
 export const WORK_ITEM_CLAIM_STALE_OCCUPANCY_CODE = "stale-claim";
 export const EXPIRED_CLAIM_SWEEP_NAME = "reconcile-expired-work-item-claims";
 
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+ONE shared silence floor for the planner lane's agent-log clock, in the leaf both consumers already import.
+RUFU-470's abandoned-planning sweep measured this floor at 40 minutes and requires it as a stated last-session
+row bound; RUFU-1325's expired-claim freshness leg measures the SAME fact (is the planner still producing work
+right now) on the SAME reader seam. Two private copies of one measured number is the RUFU-466 drift shape: the
+clocks would disagree silently and the two lanes would disagree about which planner is alive. `SelfHealing-
+Manager.ABANDONED_PLANNING_SESSION_SILENCE_MS` aliases this constant; the value is never changed, only shared.
+*/
+export const PLANNER_LOG_SILENCE_FLOOR_MS = 40 * 60_000;
+
 
 export type WorkItemClaimLiveness = "live" | "lapsed" | "unattributed";
 

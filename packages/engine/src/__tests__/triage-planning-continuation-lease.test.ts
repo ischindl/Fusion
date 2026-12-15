@@ -353,6 +353,50 @@ describe("triage planning continuation lease", () => {
   });
 
   /*
+  FNXC:PlanningContinuationLease 2026-12-15-21:16 (RUFU-1325):
+  The owner-fencing assertion the RUFU-1154 card requires: a DEAD run's renewal timer cannot extend a row
+  owned by a SUCCESSOR owner. The CAS `expectedLeaseOwner` refusal must leave the successor's row
+  byte-identical — its lease expiry is the successor's business, never the dead run's. Test-only; the
+  production renewal mechanism in triage.ts is unchanged.
+  */
+  it("the renewal write is owner-fenced: a dead run's timer leaves a successor-owned row untouched", async () => {
+    const h = harness();
+    let finishPrompt: (() => void) | undefined;
+    mockPromptWithFallback.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finishPrompt = resolve;
+    }));
+    const planning = h.processor.specifyTask(h.current);
+    await waitForCall(h.replace);
+    await waitForCall(mockPromptWithFallback);
+    const deadRunOwner = String(h.workItem!.leaseOwner);
+    // A successor takes the row over while the dead run's interval timer is still pending.
+    const successorExpiry = new Date(Date.now() + 5 * PLANNING_CONTINUATION_LEASE_MS).toISOString();
+    h.replaceWorkItem({
+      ...h.workItem!,
+      state: "running",
+      leaseOwner: "workflow-dispatch:new-attempt",
+      leaseExpiresAt: successorExpiry,
+    });
+    const rowBeforeTick = h.workItem;
+
+    // The dead run's renewal tick fires. The fake transition honors expectedLeaseOwner exactly as the
+    // store's CAS does: the patch names the DEAD owner, the row names the successor, so nothing applies.
+    await vi.advanceTimersByTimeAsync(PLANNING_CONTINUATION_LEASE_MS / 3);
+    expect(h.transitions).toHaveBeenCalledWith("wi-plan", "running", expect.objectContaining({
+      expectedLeaseOwner: deadRunOwner,
+    }));
+    // The refusal leaves the successor's row BYTE-IDENTICAL: same owner, same expiry, same updatedAt.
+    expect(h.workItem).toEqual(rowBeforeTick);
+    expect(h.workItem!.leaseExpiresAt).toBe(successorExpiry);
+
+    h.processor.markStuckAborted(h.current.id);
+    finishPrompt?.();
+    await planning;
+    expect(h.workItem!.leaseOwner).toBe("workflow-dispatch:new-attempt");
+    expect(h.workItem!.leaseExpiresAt).toBe(successorExpiry);
+  });
+
+  /*
   FNXC:PlanningContinuationDispatch 2026-09-06-01:58:
   Exercise the missing dispatch-first ordering through both production boundaries. The runtime must
   first persist its running claim; a later real specifyTask call must observe that claim under the

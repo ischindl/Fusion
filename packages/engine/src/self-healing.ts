@@ -602,7 +602,7 @@ import {
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
 /* FNXC:WorkItemClaimLease 2026-11-26-10:05 (RUFU-1222): the lane that answers an un-renewed claim, and
 the ONE classifier every liveness question about a claim row now asks. */
-import { isWorkItemClaimLive } from "./workflows/claim-liveness.js";
+import { isWorkItemClaimLive, PLANNER_LOG_SILENCE_FLOOR_MS } from "./workflows/claim-liveness.js";
 import {
   EXPIRED_CLAIM_SWEEP_NAME,
   reconcileExpiredWorkItemClaims,
@@ -14899,6 +14899,19 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         scanOffset: this.expiredClaimScanCursor,
         messageStore: this.options.messageStore,
         log: { warn: (line) => log.warn(line) },
+        /*
+        FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+        PRIMARY WIRING: the freshness leg reuses the ALREADY production-wired triage-lane reader
+        (`createAgentLogLaneActivityReader(this.taskStore, "triage")` at runtimes/in-process-runtime.ts,
+        RUFU-470), so both silence clocks share ONE reader instance and one lane-attribution rule - the
+        RUFU-215 "one literal read site" discipline. The option's contract is the card's newest triage-lane
+        activity timestamp with `undefined` = UNPROVABLE, which is exactly what the leg's tri-state consumes;
+        it is not confined to the abandoned-planning population. Absent option -> the dep is undefined ->
+        every planning-lane answer is unprovable -> `candidate-gate` withhold (fail-open-to-occupied).
+        The factory-instantiation fallback recorded in the plan was NOT needed: the option's contract covers
+        this consumer without dual-purposing any population filter.
+        */
+        plannerLogFreshness: this.options.getPlanningSessionLastActivityAt,
         isTaskExecutionLive: (taskId) => activeSessionRegistry
           .pathsForTask(taskId)
           .some((path) => activeSessionRegistry.isPathActive(path))
@@ -18727,8 +18740,13 @@ durable record of "the automatic revival was spent here" stays distinguishable f
    * How long the PLANNER-lane agent log must have produced nothing before silence counts as
    * abandonment. Required in addition to the claim ceiling because AC1 asks for a stated last-session
    * row bound: claim age alone would name a planner that is still streaming a long tool chain.
+   *
+   * FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325): aliased to the shared leaf constant so the
+   * expired-claim sweep's freshness leg and this sweep measure ONE floor with ONE literal (RUFU-466).
+   * The value is the same 40 minutes RUFU-470 measured; the static member stays so every existing
+   * reference keeps resolving.
    */
-  static readonly ABANDONED_PLANNING_SESSION_SILENCE_MS = 40 * 60_000;
+  static readonly ABANDONED_PLANNING_SESSION_SILENCE_MS = PLANNER_LOG_SILENCE_FLOOR_MS;
 
   /**
    * FNXC:AbandonedPlanningClaim 2026-11-06-03:55 (RUFU-470):

@@ -245,3 +245,105 @@ describe("the release gate's granting read consumes the same predicate", () => {
     expect(source).not.toMatch(/item\.kind === "task"/);
   });
 });
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+The (alive planner, dead lease) shape at the seed surface. MEASURED TRUTH, recorded honestly: the advisory
+pre-check excludes a proven-non-live running row (RUFU-1222 clause 6) and the store's in-transaction
+partition then retires that row and installs a successor - so WITHOUT a freshness leg the seed WOULD dispose
+of a live planner's claim (the second-planner hazard). The optional injected freshness leg closes that: fresh
+or unprovable refuses with the existing `active-continuation` token (the bail union is type-linked to consumer
+mappings; a new token would be a consumer compile change this card does not ask for), silent past the shared
+floor proceeds unchanged, and the caller's own retirePredecessorId is never guarded.
+*/
+describe("the seed's freshness guard for the (alive planner, dead lease) shape (RUFU-1325)", () => {
+  /** The RUFU-1154 row shape at the seed seam: running, triage-owned, lease expired. */
+  function lapsedPlannerClaim(): WorkflowWorkItem {
+    return orphan("task", {
+      id: "WI-task-planner",
+      nodeId: PLAN_REVIEW_GROUP_ID,
+      state: "running",
+      leaseOwner: "triage:RUFU-1315:triage-RUFU-1315-1796297849235-mwnw",
+      leaseExpiresAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+      sourceColumn: "todo",
+      targetColumn: "todo",
+    });
+  }
+
+  function recordingStore(items: WorkflowWorkItem[]) {
+    const seed = vi.fn(async () => ({ seeded: true as const, workItemId: "WI-PLAN" }));
+    const store = {
+      listWorkflowWorkItemsForTask: async () => items,
+      seedStrandedPlanReviewContinuation: seed,
+    } as unknown as TaskStore;
+    return { store, seed };
+  }
+
+  it("without the leg the seed reaches the store op: the hazard is real, measured, and left as today's behavior", async () => {
+    const { store, seed } = recordingStore([lapsedPlannerClaim()]);
+    const result = await seedPreReleasePlanReviewContinuation(store, task(), workflowIr(), { atomic: true });
+    // Measured: the pre-check excludes the proven-non-live row, so the conditional store op is reached and
+    // the in-transaction partition disposes of the row. Default (leg absent) is today's behavior by design.
+    expect(result).toMatchObject({ seeded: true });
+    expect(seed).toHaveBeenCalledTimes(1);
+  });
+
+  it("fresh planner log: the seed refuses with the honest named bail and installs nothing", async () => {
+    const { store, seed } = recordingStore([lapsedPlannerClaim()]);
+    const result = await seedPreReleasePlanReviewContinuation(store, task(), workflowIr(), {
+      atomic: true,
+      plannerLogFreshness: async () => Date.now() - 60_000,
+    });
+    expect(result).toMatchObject({ seeded: false, reason: "active-continuation" });
+    expect(seed).not.toHaveBeenCalled();
+  });
+
+  it("unprovable planner log: refuse too - unprovable is never a disposed claim", async () => {
+    const { store, seed } = recordingStore([lapsedPlannerClaim()]);
+    const result = await seedPreReleasePlanReviewContinuation(store, task(), workflowIr(), {
+      atomic: true,
+      plannerLogFreshness: async () => undefined,
+    });
+    expect(result).toMatchObject({ seeded: false, reason: "active-continuation" });
+    expect(seed).not.toHaveBeenCalled();
+  });
+
+  it("silent past the shared floor: a genuinely abandoned planner is still recovered", async () => {
+    const { store, seed } = recordingStore([lapsedPlannerClaim()]);
+    const result = await seedPreReleasePlanReviewContinuation(store, task(), workflowIr(), {
+      atomic: true,
+      plannerLogFreshness: async () => Date.now() - 41 * 60_000,
+    });
+    expect(result).toMatchObject({ seeded: true });
+    expect(seed).toHaveBeenCalledTimes(1);
+  });
+
+  it("a non-planning owner is never guarded by the triage log (discriminator excludes it)", async () => {
+    // Executor-owned lapsed row: the freshness leg is not consulted, and the seed behaves as today.
+    const { store, seed } = recordingStore([orphan("task", {
+      id: "WI-task-exec",
+      nodeId: PLAN_REVIEW_GROUP_ID,
+      state: "running",
+      leaseOwner: "executor:run-1315",
+      leaseExpiresAt: new Date(Date.now() - 60 * 60_000).toISOString(),
+    })]);
+    const freshness = vi.fn(async () => Date.now() - 60_000);
+    const result = await seedPreReleasePlanReviewContinuation(store, task(), workflowIr(), {
+      atomic: true,
+      plannerLogFreshness: freshness,
+    });
+    expect(freshness).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ seeded: true });
+  });
+
+  it("the caller's own predecessor is retired by the handoff, never guarded", async () => {
+    const { store, seed } = recordingStore([lapsedPlannerClaim()]);
+    const result = await seedPreReleasePlanReviewContinuation(store, task(), workflowIr(), {
+      atomic: true,
+      retirePredecessorId: "WI-task-planner",
+      plannerLogFreshness: async () => Date.now() - 60_000,
+    });
+    // The spec-complete handoff retires its OWN row; a fresh log must not block the designed transition.
+    expect(result).toMatchObject({ seeded: true });
+    expect(seed).toHaveBeenCalledTimes(1);
+  });
+});

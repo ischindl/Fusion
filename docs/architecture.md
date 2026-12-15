@@ -5042,6 +5042,14 @@ and NOTHING is written for it — no retire, no park, and never a
 `WORK_ITEM_CLAIM_PROOF_UNAVAILABLE` fence. That fence means "git could not be asked", and here git was asked and
 answered too slowly for our budget; authoring it against the card would hand a human a defect they cannot repair.
 
+**A planning-lane claim is also measured against its holder's agent-log before any verdict (RUFU-1325).** A
+claim owned by `triage:` or the planning-continuation-dispatch prefix is withheld (`live-planner-log`) while the
+card's triage-lane agent-log shows activity inside the shared 40-minute floor (`PLANNER_LOG_SILENCE_FLOOR_MS`,
+one literal with the RUFU-470 abandoned-planning clock); a silent log falls through to the existing evidence
+flow unchanged, and an unprovable reader answer withholds. `state=running` is never liveness: the answer is an
+evidence-based timestamp, and the leg protects liveness without granting immunity. Mechanics and the measured
+RUFU-1154 incident: [docs/run-audit.md](run-audit.md) → The planner-log freshness leg.
+
 Documented in [docs/run-audit.md](run-audit.md) → The claim nobody was renewing.
 
 ## PostgreSQL test-naming invariant (RUFU-869)

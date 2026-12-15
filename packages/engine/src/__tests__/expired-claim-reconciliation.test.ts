@@ -40,6 +40,8 @@ import {
   EXPIRED_CLAIM_PROOF_BUDGET_PER_PASS,
   EXPIRED_CLAIM_SCAN_WALL_BOUND_MS,
   decideClaimVerdict,
+  decidePlannerLogLeg,
+  isPlanningLaneClaimOwner,
   reconcileExpiredWorkItemClaims,
   type ClaimEvidence,
   type ExpiredClaimStore,
@@ -53,6 +55,7 @@ import {
   WORK_ITEM_CLAIM_LAPSE_GRACE_MS,
   WORK_ITEM_CLAIM_LEASE_MS,
   WORK_ITEM_CLAIM_RENEW_INTERVAL_MS,
+  PLANNER_LOG_SILENCE_FLOOR_MS,
   workItemClaimExpiry,
   workItemClaimRetirementError,
 } from "../workflows/claim-liveness.js";
@@ -181,6 +184,10 @@ interface SweepArgs {
   proofNeverSettles?: boolean;
   /** Signature memo for the `already-parked` window; pass the SAME Map across passes to test the window. */
   memo?: Map<string, number>;
+  /** RUFU-1325: the planner-log freshness reader answer for the candidate's card. */
+  plannerLogFreshness?: (taskId: string) => Promise<number | undefined>;
+  /** RUFU-1325: silence floor override for the freshness leg. */
+  plannerLogSilenceFloorMs?: number;
 }
 
 /** One pass with every external fact injected: the leg probe, the delivery probe, the clock, the notice sink. */
@@ -201,6 +208,8 @@ async function runSweep(args: SweepArgs): Promise<ExpiredClaimSweepResult> {
       ? { raceCandidateProof: async () => ({ settled: false as const }) }
       : {}),
     alreadyParkedMemo: args.memo,
+    ...(args.plannerLogFreshness ? { plannerLogFreshness: args.plannerLogFreshness } : {}),
+    ...(args.plannerLogSilenceFloorMs !== undefined ? { plannerLogSilenceFloorMs: args.plannerLogSilenceFloorMs } : {}),
     inspectLeg: async () => {
       f.legs.push("leg");
       return args.legState ?? "own-checkout";
@@ -804,5 +813,157 @@ describe("tombstone claims - a claim whose card is gone retires, so it cannot re
     const pass2 = await runSweep({ store: f, unmerged: null });
     expect(pass2.candidates).toBe(3);
     expect(pass2.outcomes).toEqual(["retired-tombstone", "retired-tombstone", "parked"]);
+  });
+});
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+The planner-log freshness leg. THE MEASURED FAILURE (RUFU-1154, 2026-12-03): a live planner (agent-log growing,
+last work row 14 s old, 890 lines) sat on a claim whose lease expired 2h07m earlier because no renewal write
+landed after install; the sweep's verdict for that shape is `retire` via `lane-leg-clean`, and the in-process
+liveness triple is provably blind to a worktree-less planner (FN-299/RUFU-470). The leg reads the ONE durable
+fact that survived the incident - the triage-lane agent-log - and withholds while it is fresh. `state=running`
+is never liveness: every case here is an evidence-based timestamp, and a silent log past the shared floor still
+flows to the existing reclaim (RUFU-1222's population must not regress).
+*/
+describe("decidePlannerLogLeg - the tri-state answer (RUFU-1325)", () => {
+  const FLOOR = PLANNER_LOG_SILENCE_FLOOR_MS;
+  it("fresh: newest row inside the shared silence floor", () => {
+    expect(decidePlannerLogLeg(NOW - 60_000, NOW, FLOOR)).toBe("fresh");
+  });
+  it("silent: newest row older than the floor - the existing evidence flow must run", () => {
+    expect(decidePlannerLogLeg(NOW - FLOOR - 1, NOW, FLOOR)).toBe("silent");
+  });
+  it("unprovable: undefined (reader refused) and non-finite answers never read as either", () => {
+    expect(decidePlannerLogLeg(undefined, NOW, FLOOR)).toBe("unprovable");
+    expect(decidePlannerLogLeg(Number.NaN, NOW, FLOOR)).toBe("unprovable");
+  });
+  it("the shared floor is the RUFU-470 measured 40 minutes", () => {
+    expect(FLOOR).toBe(40 * 60_000);
+  });
+});
+
+describe("isPlanningLaneClaimOwner - the discriminator (RUFU-1325)", () => {
+  it("covers the triage owner template and the dispatch prefix, and excludes everything else", () => {
+    expect(isPlanningLaneClaimOwner("triage:RUFU-1154:triage-RUFU-1154-1796297849235-mwnw")).toBe(true);
+    expect(isPlanningLaneClaimOwner("planning-continuation-dispatch:wri_7c9f:0")).toBe(true);
+    expect(isPlanningLaneClaimOwner("executor:RUFU-1222")).toBe(false);
+    expect(isPlanningLaneClaimOwner("heartbeat:RUFU-1222")).toBe(false);
+    expect(isPlanningLaneClaimOwner(null)).toBe(false);
+    expect(isPlanningLaneClaimOwner(undefined)).toBe(false);
+  });
+});
+
+describe("reconcileExpiredWorkItemClaims - the planner-log freshness leg (RUFU-1325)", () => {
+  const PLANNER_CLAIM_OWNER = "triage:RUFU-1222:triage-RUFU-1222-1796297849235-mwnw";
+
+  it("(a) fresh log: a running triage-owned claim with an expired lease is withheld, zero probes, zero writes", async () => {
+    const f = fakeStore({
+      claim: claim({ leaseOwner: PLANNER_CLAIM_OWNER, nodeId: "plan" }),
+    });
+    const freshness = vi.fn(async () => NOW - 14_000);
+    const result = await runSweep({
+      store: f,
+      legState: "missing-directory",
+      unmerged: 0,
+      plannerLogFreshness: freshness,
+    });
+
+    expect(result.outcomes).toEqual(["live-planner-log"]);
+    expect(freshness).toHaveBeenCalledWith("RUFU-1222");
+    // Withheld BEFORE evidence: zero git probes, zero leg reads for this candidate.
+    expect(f.probes).toEqual([]);
+    expect(f.legs).toEqual([]);
+    // Withheld means NOTHING written: no retire, no fence, no History, no audit, no notice.
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated).toHaveLength(0);
+    expect(f.calls.logged).toHaveLength(0);
+    expect(f.calls.audit).toHaveLength(0);
+    expect(f.messages).toHaveLength(0);
+    // The candidate is still counted as examined (RUFU-1298/RUFU-1344 accounting).
+    expect(result.examinedClaimIds).toContain("wri_rufu_1222");
+    expect(result.deferred).toBe(0);
+  });
+
+  it("(b) silent log past the floor: the existing reclaim proceeds unchanged (no RUFU-1222 regression)", async () => {
+    const f = fakeStore({
+      claim: claim({ leaseOwner: PLANNER_CLAIM_OWNER, nodeId: "plan" }),
+    });
+    const freshness = vi.fn(async () => NOW - PLANNER_LOG_SILENCE_FLOOR_MS - 60_000);
+    const result = await runSweep({
+      store: f,
+      legState: "missing-directory",
+      unmerged: 0,
+      plannerLogFreshness: freshness,
+    });
+
+    expect(freshness).toHaveBeenCalledWith("RUFU-1222");
+    // The dead-holder reclaim is untouched: the evidence flow runs and retires with proof.
+    expect(result.outcomes).toEqual(["retired-clean"]);
+    expect(f.calls.retired).toHaveLength(1);
+    expect(f.calls.retired[0]).toMatchObject({ expectedLeaseOwner: PLANNER_CLAIM_OWNER });
+    expect(f.calls.retired[0].lastError).toContain("delivery-contained");
+  });
+
+  it("(c) unprovable reader answer: withhold via candidate-gate, nothing written", async () => {
+    const f = fakeStore({
+      claim: claim({ leaseOwner: PLANNER_CLAIM_OWNER, nodeId: "plan" }),
+    });
+    const result = await runSweep({
+      store: f,
+      legState: "missing-directory",
+      unmerged: 0,
+      plannerLogFreshness: async () => undefined,
+    });
+
+    expect(result.outcomes).toEqual(["candidate-gate"]);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.calls.updated).toHaveLength(0);
+    expect(f.calls.logged).toHaveLength(0);
+    expect(f.probes).toEqual([]);
+  });
+
+  it("(d) executor-owned claim: the freshness reader is NEVER consulted (discriminator excludes it)", async () => {
+    const f = fakeStore(); // default fixture: executor:RUFU-1222
+    const freshness = vi.fn(async () => NOW - 14_000);
+    const result = await runSweep({
+      store: f,
+      legState: "missing-directory",
+      unmerged: 0,
+      plannerLogFreshness: freshness,
+    });
+
+    expect(freshness).not.toHaveBeenCalled();
+    // The non-planning flow is byte-identical: it retires as before.
+    expect(result.outcomes).toEqual(["retired-clean"]);
+  });
+
+  it("(e) dispatch-owner claim with a fresh log is withheld like the triage owner", async () => {
+    const f = fakeStore({
+      claim: claim({
+        leaseOwner: "planning-continuation-dispatch:wri_rufu_1222:0",
+        nodeId: "plan",
+      }),
+    });
+    const result = await runSweep({
+      store: f,
+      legState: "missing-directory",
+      unmerged: 0,
+      plannerLogFreshness: async () => NOW - 60_000,
+    });
+
+    expect(result.outcomes).toEqual(["live-planner-log"]);
+    expect(f.calls.retired).toHaveLength(0);
+  });
+
+  it("(f) an unwired reader withholds a planning-lane claim instead of retiring it", async () => {
+    // Dep absent = every planning-lane answer unprovable = candidate-gate withhold (fail-open-to-occupied).
+    const f = fakeStore({
+      claim: claim({ leaseOwner: PLANNER_CLAIM_OWNER, nodeId: "plan" }),
+    });
+    const result = await runSweep({ store: f, legState: "missing-directory", unmerged: 0 });
+
+    expect(result.outcomes).toEqual(["candidate-gate"]);
+    expect(f.calls.retired).toHaveLength(0);
+    expect(f.probes).toEqual([]);
   });
 });

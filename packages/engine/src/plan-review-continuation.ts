@@ -16,7 +16,13 @@ import {
 // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): one claim-lapse decision, consumed
 // here as a row predicate over rows this pre-check already hydrated — the same decision the store's seed
 // transaction makes in SQL, never a second opinion about the same row.
-import { workItemClaimOccupancyWindows } from "./workflows/claim-liveness.js";
+import { workItemClaimOccupancyWindows, PLANNER_LOG_SILENCE_FLOOR_MS } from "./workflows/claim-liveness.js";
+/*
+FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325): the freshness leg's two pure helpers are imported from
+the sweep that owns them, so the seed seam and the expired-claim sweep cannot disagree about which owners are
+planning-lane claims or what the tri-state answer means (RUFU-466).
+*/
+import { decidePlannerLogLeg, isPlanningLaneClaimOwner } from "./self-healing/expired-claim-reconciliation.js";
 import { resolvePreReleasePlanReviewNode } from "./execution/hold-release.js";
 import {
   classifyPersistedPlanHandoff,
@@ -66,7 +72,17 @@ export async function seedPreReleasePlanReviewContinuation(
   store: TaskStore,
   task: Task,
   ir: WorkflowIr,
-  options: { atomic?: boolean; retirePredecessorId?: string } = {},
+  options: {
+    atomic?: boolean;
+    retirePredecessorId?: string;
+    /*
+    FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325): optional injected freshness leg. Absent = today's
+    behavior; present, the seed refuses to dispose of a planning-lane claim whose planner agent-log is fresh
+    or unprovable (see the guard below).
+    */
+    plannerLogFreshness?: (taskId: string) => Promise<number | undefined>;
+    plannerLogSilenceFloorMs?: number;
+  } = {},
 ): Promise<{
   seeded: boolean;
   reason?: PlanReviewSeedBailReason;
@@ -132,6 +148,46 @@ export async function seedPreReleasePlanReviewContinuation(
     */
     && !isWorkItemClaimProvenNonLive(item, workItemClaimOccupancyWindows()));
   if (active.length > 0) return { seeded: false, reason: "active-continuation" };
+  /*
+  FNXC:PlannerLogLiveness 2026-12-15-21:16 (RUFU-1325):
+  THE SEED-SIDE FRESHNESS GUARD — the second surface the RUFU-1154 incident shape reaches.
+
+  Measured at this seam: the advisory pre-check above EXCLUDES a proven-non-live running row (RUFU-1222
+  clause 6, correct for a dead session), and the store's in-transaction partition (`partitionUnclaimed-
+  Continuations` under the task advisory lock) then RETIRES that row (`claim-read-unclaimed:`) and installs
+  the successor. For a DEAD planner that is the designed hand-off; for a LIVE planner whose lease simply
+  lapsed (the RUFU-1154 shape: agent-log growing, no renewal write after install) it cancels the claim of a
+  session that is still working and opens the door to a second planner on the same card.
+
+  The guard: when a freshness leg is wired, any running planning-lane claim (triage: or the dispatch prefix —
+  the same discriminator the sweep consumes) that the pre-check would exclude as proven-non-live is re-asked
+  through the planner's OWN agent-log. Fresh or unprovable -> refuse with `active-continuation` (an honest
+  named bail: the card has an active continuation; the existing token is reused deliberately because
+  `PlanReviewSeedBailReason` is type-linked to the consumers' quiet-park mappings, and a new token would be
+  a consumer compile change this card does not ask for). Silent past the shared floor -> the seed proceeds
+  exactly as today, so a genuinely abandoned planner is still recovered.
+
+  The caller's own predecessor (`retirePredecessorId`) is NEVER guarded: retiring it is the spec-complete
+  handoff's own designed transition, not a third party cancelling live work. Default (leg absent) is today's
+  behavior unchanged.
+  */
+  if (options.plannerLogFreshness) {
+    const windows = workItemClaimOccupancyWindows();
+    const disposedPlanningClaims = items.filter((item) =>
+      item.state === "running"
+      && item.id !== options.retirePredecessorId
+      && isPlanningLaneClaimOwner(item.leaseOwner)
+      && isWorkItemClaimProvenNonLive(item, windows));
+    if (disposedPlanningClaims.length > 0) {
+      const answer = await options.plannerLogFreshness(task.id).catch(() => undefined);
+      const leg = decidePlannerLogLeg(
+        answer,
+        Date.now(),
+        options.plannerLogSilenceFloorMs ?? PLANNER_LOG_SILENCE_FLOOR_MS,
+      );
+      if (leg !== "silent") return { seeded: false, reason: "active-continuation" };
+    }
+  }
   // FNXC:StrandedHoldContinuation 2026-07-26-16:10:
   // A terminal predecessor is still part of this task's durable run history.
   // Use all items (not the zero active count) for the identity suffix so a

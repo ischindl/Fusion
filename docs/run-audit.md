@@ -4105,6 +4105,34 @@ added the fourth; the first three are RUFU-1222's):
   and a vanished card has no reader — so this audit row is the entire trace, and `proof: card-absent` names
   why no History exists.
 
+### The planner-log freshness leg (RUFU-1325)
+
+Before the sweep decides anything about a **planning-lane** claim — a `running` `kind:"task"` row whose
+`lease_owner` starts with `triage:` or with the planning-continuation-dispatch prefix — it consults the
+planner's own agent-log freshness through the SAME production reader the abandoned-planning sweep consumes
+(`createAgentLogLaneActivityReader(store, "triage")`, wired via `SelfHealingOptions.getPlanningSessionLast-
+ActivityAt`), and the SAME shared 40-minute silence floor (`PLANNER_LOG_SILENCE_FLOOR_MS`, one literal with
+`SelfHealingManager.ABANDONED_PLANNING_SESSION_SILENCE_MS`). The measured failure (RUFU-1154, 2026-12-03): a
+live planner with a 14-second-old agent-log row sat on a claim whose last renewal write was 2h07m earlier,
+because the renewal failure was a host condition inside the engine process; the sweep's verdict for that row
+shape (`lane-leg-clean`) cannot distinguish "still working" from "never started", and the in-process liveness
+triple is provably blind to a worktree-less planner (FN-299). Three answers, all evidence-based — `state=running`
+is never liveness:
+
+- **fresh** (newest triage-lane row inside the floor) → the sweep withholds: outcome `live-planner-log`,
+  zero git probes, zero writes of any kind — no retire, no park, no History, no audit row. It is an internal
+  pass outcome like `live-session`, so the `task:work-item-claim-reconciled` row vocabulary is UNCHANGED;
+- **silent** (past the floor) → the existing evidence/verdict flow runs unchanged: a dead holder is still
+  reclaimed (the RUFU-1222 population never regresses; the leg grants no immunity);
+- **unprovable** (`undefined`: reader unwired, absent method, throwing read, empty log, unparseable newest
+  row) → withhold via the existing `candidate-gate` outcome. Unprovable is never a closed claim (RUFU-476).
+
+The leg sits after the cheap guards (tombstone, pause, in-process liveness, durable re-read, standing fence)
+and before `gatherClaimEvidence`, so a withheld candidate consumes no proof budget beyond being counted
+`processed` (RUFU-1298/RUFU-1344 accounting). No new run-audit event type exists: the withheld outcome writes
+nothing. The same freshness leg guards the seed seam (`seedPreReleasePlanReviewContinuation`) as an optional
+injected dep — fresh or unprovable refuses with the existing `active-continuation` bail, silent proceeds.
+
 ### What a budget refusal does NOT write (RUFU-1344)
 
 The pass has two ways to stop early and they are deliberately not the same fact. Running out of the per-candidate
