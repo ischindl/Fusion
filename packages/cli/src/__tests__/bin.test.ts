@@ -124,6 +124,7 @@ const commandMocks = vi.hoisted(() => ({
   runProjectShow: vi.fn(),
   runProjectInfo: vi.fn(),
   runProjectSetDefault: vi.fn(),
+  runProjectClearDefault: vi.fn(),
   /*
   FNXC:ProjectNodeAssignment 2026-12-08-10:37 (RUFU-1328): bin.ts now destructures
   runProjectSetNode from ./commands/project.js, so the mock-completeness gate
@@ -404,6 +405,7 @@ vi.mock("../commands/project.js", () => ({
   runProjectShow: commandMocks.runProjectShow,
   runProjectInfo: commandMocks.runProjectInfo,
   runProjectSetDefault: commandMocks.runProjectSetDefault,
+  runProjectClearDefault: commandMocks.runProjectClearDefault,
   runProjectSetNode: commandMocks.runProjectSetNode,
   runProjectDetect: commandMocks.runProjectDetect,
 }));

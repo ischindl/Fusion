@@ -7,6 +7,7 @@
  * - remove: Unregister a project
  * - show: Show project details
  * - set-default: Set default project
+ * - clear-default: Clear the default project (idempotent)
  * - set-node: Set or clear the project's runtime node assignment
  * - detect: Detect project from current directory
  */
@@ -39,7 +40,7 @@ import { resolve, isAbsolute, relative, basename, join } from "node:path";
 import { existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { promptOutputStream } from "../output.js";
-import { detectProjectFromCwd, setDefaultProject, DEFAULT_PROJECT_TOKEN } from "../project-context.js";
+import { detectProjectFromCwd, setDefaultProject, clearDefaultProject, DEFAULT_PROJECT_TOKEN } from "../project-context.js";
 import { maybeInstallClaudeSkillForNewProject } from "./claude-skills-runner.js";
 import { retryOnLock } from "../lock-retry.js";
 
@@ -777,6 +778,49 @@ export async function runProjectSetDefault(name: string): Promise<void> {
     */
     console.log(`    Used by: --project ${DEFAULT_PROJECT_TOKEN}, and the project headless hosts boot.`);
     console.log(`    Not used by: plain 'fn …' commands — those always target the folder you are standing in.`);
+    console.log();
+  } finally {
+    await central.close();
+  }
+}
+
+/*
+FNXC:ProjectDefaultClear 2026-12-15-17:17:
+The teardown half of `fn project set-default`. The clear is a real deletion (the
+settings store's null-as-delete sentinel, not an empty write), "nothing set" is a
+SUCCESS rather than an error, and the project that WAS the default is named in the
+output so the action is auditable. The raw stored id is read BEFORE clearing so an
+unregistered default can still be named by id. This command changes no resolution
+precedence: the default remains reachable only through `--project @default` and the
+boot-time host binding, and after the clear plain `fn …` commands keep targeting the
+folder the operator stands in.
+*/
+export async function runProjectClearDefault(): Promise<void> {
+  // Read the raw stored id first: `getDefaultProject()` returns undefined for an
+  // unregistered id, and auditability requires naming the previous default even then.
+  const globalStore = new GlobalSettingsStore();
+  await globalStore.init();
+  const priorDefaultId = (await globalStore.getSettings()).defaultProjectId;
+
+  if (!priorDefaultId) {
+    console.log();
+    console.log(`  ✓ No default project set — nothing to clear`);
+    console.log();
+    return;
+  }
+
+  const central = new CentralCore();
+  await central.init();
+  try {
+    const prior = await central.getProject(priorDefaultId);
+    await clearDefaultProject();
+    // Name the project when it is still registered; fall back to the raw id so a
+    // default pointing at a deleted project is still auditable instead of crashing.
+    const label = prior?.name ?? priorDefaultId;
+    console.log();
+    console.log(`  ✓ Cleared default project '${label}'`);
+    console.log(`    --project ${DEFAULT_PROJECT_TOKEN} no longer has a target.`);
+    console.log(`    Plain 'fn …' commands keep targeting the folder you are standing in.`);
     console.log();
   } finally {
     await central.close();

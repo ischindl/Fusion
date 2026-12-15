@@ -218,7 +218,7 @@ async function loadCommandHandlers() {
   const { runKnowledgeGraphBuild } = await import("./commands/knowledge-graph.js");
   const { runMissionCreate, runMissionList, runMissionShow, runMissionDelete, runMissionActivateSlice, runMissionLinkGoal, runMissionUnlinkGoal, runMissionGoals } = await import("./commands/mission.js");
   const { runGoalsList, runGoalsCreate, runGoalsArchive, runGoalsCitations } = await import("./commands/goals.js");
-  const { runProjectList, runProjectAdd, runProjectRemove, runProjectShow, runProjectInfo, runProjectSetDefault, runProjectSetNode, runProjectDetect } = await import("./commands/project.js");
+  const { runProjectList, runProjectAdd, runProjectRemove, runProjectShow, runProjectInfo, runProjectSetDefault, runProjectClearDefault, runProjectSetNode, runProjectDetect } = await import("./commands/project.js");
   const { runNodeList, runNodeConnect, runNodeDisconnect, runNodeShow, runNodeHealth, runMeshStatus } = await import("./commands/node.js");
   const {
     runCloudPairStart,
@@ -348,6 +348,7 @@ async function loadCommandHandlers() {
     runProjectShow,
     runProjectInfo,
     runProjectSetDefault,
+    runProjectClearDefault,
     runProjectSetNode,
     runProjectDetect,
     runNodeList,
@@ -509,6 +510,8 @@ PR:
   fn project info [name]               Show project details (alias for show)
   fn project set-default | default <name>
                                       Set default project
+  fn project clear-default | clear
+                                      Clear the default project (idempotent)
   fn project set-node <project> <node> [--clear] [--force] [--json]
                                       Set or clear the project's runtime node assignment
                                       (RemoteNodeRuntime consequence applies whole-project; --force accepts it)
@@ -1343,6 +1346,7 @@ export async function main() {
     runProjectShow,
     runProjectInfo,
     runProjectSetDefault,
+    runProjectClearDefault,
     runProjectDetect,
     runProjectSetNode,
     runNodeList,
@@ -1668,6 +1672,18 @@ export async function main() {
             break;
           }
           /*
+          FNXC:ProjectDefaultClear 2026-12-15-17:17:
+          Teardown of the stored default project. Idempotent by design: clearing with
+          nothing set is a success that says so, never an error. The command changes no
+          resolution precedence - the default is only ever reached through the
+          `--project @default` token and the boot-time host binding.
+          */
+          case "clear-default":
+          case "clear": {
+            await runProjectClearDefault();
+            break;
+          }
+          /*
           FNXC:ProjectNodeAssignment 2026-12-08-10:37 (RUFU-1328):
           `fn project set-node` writes RegisteredProject.nodeId — the same field the dashboard's
           Projects settings surface writes. --clear reverts to undefined; a remote target is
@@ -1687,7 +1703,7 @@ export async function main() {
             break;
           default:
             console.error(`Unknown subcommand: project ${subcommand || ""}`);
-            console.log("Try: fn project list | add | remove | show | info | set-default | set-node | detect");
+            console.log("Try: fn project list | add | remove | show | info | set-default | clear-default | set-node | detect");
             process.exit(1);
         }
         break;

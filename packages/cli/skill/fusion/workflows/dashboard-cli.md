@@ -89,6 +89,7 @@ fn task create "Fix bug" --project api-service
 fn project list              # List all registered projects
 fn project add my-app /path  # Register a project
 fn project set-default main  # Set default project
+fn project clear-default    # Clear the default project (idempotent)
 ```
 
 </process>

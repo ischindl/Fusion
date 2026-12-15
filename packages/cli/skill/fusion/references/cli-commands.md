@@ -121,6 +121,7 @@ fn project add my-app /path/to/app         # Register project
 fn project remove my-app [--force]         # Unregister project
 fn project show my-app                     # Show project details
 fn project set-default my-app              # Set default project
+fn project clear-default                   # Clear the default project (idempotent)
 fn project detect                          # Detect current project
 
 # Use --project flag with any command

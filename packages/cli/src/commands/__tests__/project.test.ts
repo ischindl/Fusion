@@ -41,6 +41,7 @@ const mockClose = vi.fn();
 const mockQuestion = vi.fn();
 const mockRlClose = vi.fn();
 const mockSetDefaultProject = vi.fn();
+const mockClearDefaultProject = vi.fn();
 const mockDetectProjectFromCwd = vi.fn();
 const mockFormatProjectLine = vi.fn();
 const mockGetSettings = vi.fn();
@@ -133,6 +134,7 @@ vi.mock("../../project-context.js", () => ({
   formatProjectLine: mockFormatProjectLine,
   detectProjectFromCwd: mockDetectProjectFromCwd,
   setDefaultProject: mockSetDefaultProject,
+  clearDefaultProject: mockClearDefaultProject,
   // FNXC:DefaultProjectNotARouter 2026-10-20-19:46 (RUFU-572): `set-default` now names the reserved token in
   // its own output and rejects it as an argument, so the module mock must expose it.
   DEFAULT_PROJECT_TOKEN: "@default",
@@ -183,6 +185,7 @@ describe("project commands", () => {
     expect(typeof project.runProjectShow).toBe("function");
     expect(typeof project.runProjectInfo).toBe("function");
     expect(typeof project.runProjectSetDefault).toBe("function");
+    expect(typeof project.runProjectClearDefault).toBe("function");
     expect(typeof project.runProjectDetect).toBe("function");
   });
 
@@ -457,6 +460,52 @@ describe("project commands", () => {
     const errors = consoleErrorSpy.mock.calls.map((call) => String(call[0])).join("\n");
     expect(errors).toContain("@default");
     expect(errors).toContain("fn project set-default <name>");
+  });
+
+  /*
+  FNXC:ProjectDefaultClear 2026-12-15-17:17:
+  The teardown half of set-default. The clear must name the project it removed (so
+  the action is auditable), say that `--project @default` has no target afterwards,
+  and treat "nothing set" as a success rather than an error. An unregistered default
+  id is still named - by id - instead of crashing.
+  */
+  it("runProjectClearDefault names the cleared project and states the @default consequence", async () => {
+    mockGetSettings.mockResolvedValue({ defaultProjectId: "proj-1" });
+    mockGetProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/demo", status: "active", isolationMode: "in-process" });
+
+    const { runProjectClearDefault } = await import("../project.js");
+    await runProjectClearDefault();
+
+    expect(mockClearDefaultProject).toHaveBeenCalled();
+    const output = consoleSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).toContain("Cleared default project 'demo'");
+    expect(output).toContain("--project @default");
+    expect(output).toContain("no longer has a target");
+    expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  it("runProjectClearDefault succeeds and says so when no default is set", async () => {
+    // beforeEach already resolves settings to {}; no default exists.
+    const { runProjectClearDefault } = await import("../project.js");
+    await runProjectClearDefault();
+
+    const output = consoleSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).toContain("No default project set");
+    // Nothing-set is a success, never a refusal: the suite's process.exit mock throws.
+    expect(exitSpy).not.toHaveBeenCalled();
+  });
+
+  it("runProjectClearDefault names the raw id when the default points at an unregistered project", async () => {
+    mockGetSettings.mockResolvedValue({ defaultProjectId: "proj-gone" });
+    mockGetProject.mockResolvedValue(undefined);
+
+    const { runProjectClearDefault } = await import("../project.js");
+    await runProjectClearDefault();
+
+    expect(mockClearDefaultProject).toHaveBeenCalled();
+    const output = consoleSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).toContain("Cleared default project 'proj-gone'");
+    expect(exitSpy).not.toHaveBeenCalled();
   });
 
   it("runProjectDetect prints detected project without absolute path leakage", async () => {

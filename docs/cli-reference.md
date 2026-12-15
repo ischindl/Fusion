@@ -143,7 +143,7 @@ $ cd ~/code/Fusion && fn task create "Fix checkout button"
 - `Path:` is the **absolute** card directory (`<projectPath>/.fusion/tasks/<id>/`), so it can be pasted into another shell; it used to be the cwd-relative `.fusion/tasks/<id>/`, which was simply false for a card filed into another project.
 - An invalid `--project` value is an error and creates **nothing** — routing is evaluated while resolving the project, before any row is written. `--project @default` with no default set is an error naming the fix (`fn project set-default <name>`), and a default naming an unregistered project is reported as stale rather than silently ignored.
 
-**The stored default project is read in two places only.** `fn project set-default <name>` writes `defaultProjectId` into the global settings file. Boot-time runtime-directory resolution (`resolveHostRuntimeProjectPath()`) reads it once at startup, and `--project @default` dereferences it on request. It never picks a target for a one-shot command.
+**The stored default project is read in two places only.** `fn project set-default <name>` writes `defaultProjectId` into the global settings file, and `fn project clear-default` removes it again. Boot-time runtime-directory resolution (`resolveHostRuntimeProjectPath()`) reads it once at startup, and `--project @default` dereferences it on request. It never picks a target for a one-shot command.
 
 Every card-minting command builds the `Project:` line through one shared routing module, so the wording cannot drift between them, and every `fn` command resolves its project through the one `resolveProject()` helper in `packages/cli/src/project-context.ts` — precedence is decided in exactly one place. The pi extension's `fn_task_create` tool resolves the session's own working directory, so a configured default never reroutes its cards.
 
@@ -1428,11 +1428,14 @@ fn project add my-app /path/to/app --isolation child-process
 fn project show my-app
 fn project info my-app
 fn project set-default my-app
+fn project clear-default
 fn project detect
 fn project remove my-app --force
 ```
 
-Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default`, `set-node`, `detect`.
+Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default`, `clear-default|clear`, `set-node`, `detect`.
+
+`fn project clear-default` (alias `clear`) removes the stored `defaultProjectId` from the global settings file. It names the project it removed (or the raw id when that project is no longer registered), is idempotent - clearing with no default set is a success that prints `No default project set` - and afterwards `--project @default` has no target until a new default is set. Plain `fn …` commands are unaffected either way: they always target the folder you are standing in.
 
 `fn project list` and `fn project show/info` report `In-Flight Agents` from live task state: in-progress executors plus triage planners whose task is in `triage` with `status === "planning"` and is not paused. The readout intentionally ignores stale persisted `projectHealth.inFlightAgentCount` bookkeeping.
 

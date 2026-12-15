@@ -389,14 +389,23 @@ export async function setDefaultProject(projectId: string, globalDir?: string): 
 
 /**
  * Clear the default project setting.
+ *
+ * FNXC:ProjectDefaultClear 2026-12-15-17:17:
+ * A clear is a key DELETION, not an empty write. `GlobalSettingsStore.updateSettings()`
+ * merges the patch into the settings already on disk and only treats `null` as the
+ * delete sentinel, so the previous shape - destructure `defaultProjectId` out of a
+ * copy of the current settings and re-write the copy - handed a patch in which the
+ * key was merely ABSENT, and an absent key is preserved from disk. The clear was a
+ * no-op against any settings file that held the setting. The null sentinel is the
+ * store's own documented deletion path and is the only correct clear here; the
+ * exported name and signature are unchanged, and this stays a single awaited write.
  */
 export async function clearDefaultProject(globalDir?: string): Promise<void> {
   const globalStore = new GlobalSettingsStore(globalDir);
   await globalStore.init();
-  const current = await globalStore.getSettings();
-   
-  const { defaultProjectId: _, ...rest } = current;
-  await globalStore.updateSettings(rest as Record<string, unknown>);
+  // `null` is the store's documented delete sentinel; `GlobalSettings` types the field
+  // as `string | undefined`, so the cast is bounded to the sentinel value itself.
+  await globalStore.updateSettings({ defaultProjectId: null as unknown as string });
 }
 
 /**

@@ -74,6 +74,15 @@ vi.mock("@fusion/core", () => ({
   could not distinguish "lock retry failed" from "the mock is incomplete".
   */
   resolveWorkflowIrForTask: vi.fn(async () => undefined),
+  /*
+  FNXC:CliTests 2026-12-15-17:17:
+  `getTaskCounts` batches each page's workflow selections through
+  `prefetchWorkflowSelections` before enriching (the CLI twin of the dashboard's
+  resolver). This factory is a complete replacement, so the absent name made the
+  call throw into getTaskCounts's fail-soft catch, which reported empty counts —
+  the lock-retry case below could not tell "retry worked" from "mock incomplete".
+  */
+  prefetchWorkflowSelections: vi.fn(async () => {}),
   enrichRunningAgentTaskShape: vi.fn((task: unknown) => task),
   ensureMemoryFileWithBackend: vi.fn(),
   readProjectIdentity: vi.fn().mockReturnValue(undefined),
@@ -104,6 +113,7 @@ vi.mock("../../project-context.js", () => ({
   formatProjectLine: vi.fn((project: { name: string }, isDefault: boolean) => `${isDefault ? "* " : "  "}${project.name}`),
   detectProjectFromCwd: vi.fn(),
   setDefaultProject: vi.fn(),
+  clearDefaultProject: vi.fn(),
 }));
 
 import { runProjectList } from "../project.js";

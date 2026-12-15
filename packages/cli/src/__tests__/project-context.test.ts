@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { tmpdir } from "node:os";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   resolveProject,
@@ -299,6 +299,104 @@ pgDescribe("project-context (PostgreSQL-backed detection)", () => {
       await expect(resolveProject("@default", unrelatedDir, homeDir)).rejects.toThrow(
         /No default project is set.*fn project set-default/s,
       );
+    });
+
+    /*
+    FNXC:ProjectDefaultClear 2026-12-15-17:17:
+    The clear half of `fn project set-default` must be a real key deletion, not an
+    empty write. `GlobalSettingsStore.updateSettings()` merges the patch into what
+    is already on disk and only treats `null` as delete, so a helper that rewrites
+    "current settings minus the key" preserves the key from disk and the clear is a
+    no-op. These cases pin the deletion on the raw file (a persisted "" or null
+    instead of an absent key fails), the idempotent second clear, and the dual-source
+    integrity of the central column, which the CLI clear must never write.
+    */
+    it("clearDefaultProject deletes the stored defaultProjectId key from disk, idempotently", async () => {
+      const pathA = createMockProject("clear-a");
+      const pathB = createMockProject("clear-b");
+      const projectA = await central.registerProject({ name: "clear-a", path: resolve(pathA) });
+      const projectB = await central.registerProject({ name: "clear-b", path: resolve(pathB) });
+      createdProjectIds.push(projectA.id, projectB.id);
+
+      const settingsPath = join(homeDir, "settings.json");
+
+      // Dual-source integrity BEFORE the round-trip: the CLI clear never writes the
+      // central column, so it must read undefined here and after the whole cycle.
+      expect(await central.getDefaultProjectId()).toBeUndefined();
+
+      await setDefaultProject(projectB.id, homeDir);
+      expect(await getDefaultProject(homeDir)).toBeDefined();
+      // The key is genuinely on disk before the clear - otherwise the deletion
+      // proof below would pass against a file that never held it.
+      const before = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(before.defaultProjectId).toBe(projectB.id);
+
+      await clearDefaultProject(homeDir);
+
+      expect(await getDefaultProject(homeDir)).toBeUndefined();
+      // Real deletion, not an empty-string or null write: the key must be absent.
+      const after = JSON.parse(readFileSync(settingsPath, "utf8")) as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(after, "defaultProjectId")).toBe(false);
+
+      // Idempotency: a second clear succeeds and changes no bytes.
+      const bytesAfterFirstClear = readFileSync(settingsPath);
+      await clearDefaultProject(homeDir);
+      expect(readFileSync(settingsPath)).toEqual(bytesAfterFirstClear);
+
+      // Dual-source integrity AFTER the round-trip: still never written.
+      expect(await central.getDefaultProjectId()).toBeUndefined();
+    });
+
+    /*
+    FNXC:ProjectDefaultClear 2026-12-15-17:17:
+    The symptom-verification pair, both directions, under the contract in force
+    (RUFU-572: the default is a name reachable through `--project @default`, never
+    an implicit router). While set: plain resolve from A's folder lands on A and the
+    spelled token reaches B. After the clear: `@default` refuses with the sentence
+    naming the fix command, plain resolve STILL lands on A - the clear removed a
+    name, not a folder - and the settings file carries no key at all.
+    */
+    it("returns to pure cwd routing after a clear: @default refuses, plain resolve still lands on cwd", async () => {
+      const pathA = createMockProject("both-a");
+      const pathB = createMockProject("both-b");
+      const projectA = await central.registerProject({ name: "both-a", path: resolve(pathA) });
+      const projectB = await central.registerProject({ name: "both-b", path: resolve(pathB) });
+      createdProjectIds.push(projectA.id, projectB.id);
+      await setDefaultProject(projectB.id, homeDir);
+
+      // While the default is set, cwd beats it for plain commands and only the token crosses over.
+      const before = await resolveProject(undefined, pathA, homeDir);
+      try {
+        expect(before.projectName).toBe("both-a");
+        expect(before.resolvedFrom).toBe("cwd");
+      } finally {
+        await closeProjectStore(before);
+      }
+      const viaToken = await resolveProject("@default", pathA, homeDir);
+      try {
+        expect(viaToken.projectName).toBe("both-b");
+      } finally {
+        await closeProjectStore(viaToken);
+      }
+
+      await clearDefaultProject(homeDir);
+
+      // After the clear, the token has no target and the refusal names the fix command.
+      await expect(resolveProject("@default", pathA, homeDir)).rejects.toThrow(
+        /No default project is set.*fn project set-default/s,
+      );
+      // Plain resolution is untouched by the clear: it still lands on the cwd project.
+      const after = await resolveProject(undefined, pathA, homeDir);
+      try {
+        expect(after.projectName).toBe("both-a");
+        expect(after.resolvedFrom).toBe("cwd");
+      } finally {
+        await closeProjectStore(after);
+      }
+
+      // The clear is a real deletion: no key, not an empty or null write.
+      const raw = JSON.parse(readFileSync(join(homeDir, "settings.json"), "utf8")) as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(raw, "defaultProjectId")).toBe(false);
     });
 
     it("clears a default that points at a deleted project and refuses @default", async () => {

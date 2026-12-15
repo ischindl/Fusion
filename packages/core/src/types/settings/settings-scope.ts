@@ -596,9 +596,10 @@ export interface GlobalSettings {
   notificationProviders?: NotificationProviderConfig[];
   /** User-defined OpenAI/Anthropic-compatible API providers. */
   customProviders?: CustomProvider[];
-  /** The default project ID for CLI operations when --project flag is not provided.
-   *  Used to determine which project to operate on when not in a project directory.
-   *  Set via `fn project set-default <name>`. */
+  /** The project that `--project @default` dereferences, plus the boot-time host
+   *  runtime-directory binding. It is never an implicit fallback for a one-shot
+   *  `fn` command: plain commands always target the current directory.
+   *  Set via `fn project set-default <name>`, removed via `fn project clear-default`. */
   defaultProjectId?: string;
   /*
   FNXC:PlatformHandoff 2026-12-10-14:40 (RUFU-227):

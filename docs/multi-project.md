@@ -314,6 +314,7 @@ fn project add my-app /path/to/app
 fn project list
 fn project show my-app
 fn project set-default my-app
+fn project clear-default
 fn project detect
 fn project remove my-app --force
 ```
@@ -371,6 +372,8 @@ Nothing asks for confirmation. An explicit `--project` is the operator's own ins
 
 - **Boot-time host runtime directory** (`resolveHostRuntimeProjectPath()`): the dashboard/daemon/engine resolve their runtime dir from the default project once, at startup. That binding is unchanged.
 - **`--project @default`**: the token dereferences the stored name in `resolveProject()` and nowhere else, so the default is reachable but never implicit. `@default` with no default set is an actionable error, and a default naming an unregistered project is reported as stale. See [CLI reference — Project routing visibility](./cli-reference.md#project-routing-visibility).
+
+The stored value is written by `fn project set-default <name>` and removed by `fn project clear-default` (alias `clear`). The clear is idempotent - running it with no default set is a success that says so - and it names the project it removed, so the action is auditable. Clearing changes no routing rule: plain `fn …` commands keep targeting the folder you are standing in, and `--project @default` simply has no target until a new default is set.
 
 ## Request tenancy: a request that names a project mutates only that project
 
