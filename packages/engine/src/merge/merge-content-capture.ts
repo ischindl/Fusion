@@ -211,8 +211,35 @@ export async function captureMergeContentDescriptor(
   } catch {
     integrationBranch = undefined;
   }
-  const baseRef = task.worktree
-    ? await resolveDiffBaseRef(task.worktree, {
+  /*
+  FNXC:MergeDoorCheckoutFallback 2026-12-15-00:31 (RUFU-1479):
+  Recovery clears stale worktree pointers but keeps the re-derivable branch
+  (auto-recover-worktree-session.ts), and `probeSingularReviewDiffFingerprint`'s FIRST line
+  (`if (!worktreePath)` -> `unavailable`/`missing-worktree-or-base`) short-circuits before the RUFU-521
+  branch legs ever run - so a card with a recorded fingerprinted approval and no checkout pointer was
+  refused `unprovable-content` forever. Measured 2026-12-15: 9 of 11 in-review cards on the rufu board
+  sat in exactly that shape (RUFU-847 and siblings) with no lane re-acquiring before the content proof.
+  A commit-to-commit `git diff base..branch` needs neither a dedicated checkout nor the branch checked
+  out anywhere - local refs are shared across every worktree of the repository - so when the pointer is
+  gone but the effective branchRef is named, measure from the project checkout (`deps.workspaceRootDir`).
+  Two invariants:
+  1. Negative-contract preservation: for a card with NO worktree pointer, every `unavailable` answer
+     keeps the pre-fallback reason `missing-worktree-or-base` byte-for-byte (the zero-commit approval
+     keys on that literal; the RUFU-365/RUFU-384 discharge depends on it structurally). The fallback
+     only ever ADDS positive measurements (fingerprint/empty).
+  2. The correctness gate is unchanged: the fingerprint comparison against the recorded approval remains
+     the only authority. A fallback measurement from the wrong repository (a cross-repo card whose branch
+     is not in this one) cannot resolve the ref -> the refusal stands; a resolved-but-different diff
+     cannot match the recorded fingerprint.
+  */
+  const branchRef = options?.branchRef === undefined ? task.branch : options.branchRef;
+  const recordedWorktree = task.worktree?.trim() || undefined;
+  const fallbackRoot = !recordedWorktree && branchRef?.trim() && deps.workspaceRootDir?.trim()
+    ? deps.workspaceRootDir
+    : undefined;
+  const measurementPath = recordedWorktree ?? fallbackRoot;
+  const baseRef = measurementPath
+    ? await resolveDiffBaseRef(measurementPath, {
         baseCommitSha: recordedReviewBase?.baseSha ?? task.baseCommitSha,
         ...(integrationBranch !== undefined ? { integrationBranch } : {}),
         /*
@@ -237,30 +264,38 @@ export async function captureMergeContentDescriptor(
   already measured `entry.branch` here and at `merger-ai.ts`'s per-repository leg; this closes the
   singular half of that same rule.
   */
-  const branchRef = options?.branchRef === undefined ? task.branch : options.branchRef;
   const probe = await probeSingularReviewDiffFingerprint({
-    worktreePath: task.worktree,
+    worktreePath: measurementPath,
     recordedBaseCommitSha: baseRef,
     branchRef: branchRef ?? undefined,
     ...(integrationBranch !== undefined ? { integrationBranch } : {}),
   });
+  /*
+  FNXC:MergeDoorCheckoutFallback 2026-12-15-00:31 (RUFU-1479):
+  Invariant 1 made structural: a no-worktree card's unavailable answers keep the pre-fallback reason
+  byte-for-byte, so the zero-commit approval's `CORE_MISSING_CHECKOUT_DIFF_REASON` key and the
+  RUFU-365/RUFU-384 discharge keep answering exactly what they answered before this fallback existed.
+  */
+  const settledProbe = !recordedWorktree && probe.state === "unavailable"
+    ? ({ state: "unavailable", reason: "missing-worktree-or-base" } as const)
+    : probe;
   /*
   FNXC:ReviewInputBaseIdentity 2026-12-12-00:55 (RUFU-734):
   When the base the probe actually measured differs from the base recorded with the approval, that is
   a platform defect signal (one deduped audit row + one History line), never a merge-blocker sentence
   for a human: the door's own classification stays byte-identical and the recovery lane owns the park.
   */
-  if (recordedReviewBase && options?.store && probe.state !== "unavailable" && probe.baseSha !== recordedReviewBase.baseSha) {
+  if (recordedReviewBase && options?.store && settledProbe.state !== "unavailable" && settledProbe.baseSha !== recordedReviewBase.baseSha) {
     emitReviewInputBaseDrift({
       store: options.store,
       taskId: task.id,
       ...(recordedReviewBase.workflowStepId ? { workflowStepId: recordedReviewBase.workflowStepId } : {}),
       recordedBaseSha: recordedReviewBase.baseSha,
-      ...(probe.baseSha ? { resolvedBaseSha: probe.baseSha } : {}),
-      ...(probe.baseProvenance ? { resolvedProvenance: probe.baseProvenance } : {}),
+      ...(settledProbe.baseSha ? { resolvedBaseSha: settledProbe.baseSha } : {}),
+      ...(settledProbe.baseProvenance ? { resolvedProvenance: settledProbe.baseProvenance } : {}),
     });
   }
-  return { kind: "singular", diff: probe };
+  return { kind: "singular", diff: settledProbe };
 }
 
 /*
