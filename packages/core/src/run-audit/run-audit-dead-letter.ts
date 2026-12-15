@@ -357,6 +357,23 @@ export async function readRunAuditDeadLetterEntries(deps: {
   }
 }
 
+/** One quarantine append's outcome, index-aligned with the queue entry it was attempted for. */
+type RunAuditDeadLetterQuarantineOutcome =
+  | { written: true }
+  | { written: false; reason: "quarantine-cap" | "quarantine-write-failure" };
+
+/** Per-line quarantine append seam. The production default is this module's own O_APPEND write. */
+type RunAuditDeadLetterLineAppender = (path: string, line: string) => Promise<void>;
+
+/*
+FNXC:RunAuditQuarantine 2026-12-15-13:31 (RUFU-1400):
+The return is a PER-ENTRY, index-aligned outcome array, not `{ written, suppressed }` counts. Counts cannot
+answer WHICH entries were refused: the caller needs each suppressed entry's identity to un-add it from the
+settled set before the spill rewrite, and a mid-list failure with later successes misattributes per-code
+counts under a queue-order counting assumption. The optional `appendLine` seam exists so a test can fail one
+mid-list append while later entries succeed; the production path is byte-identical (the default IS the
+appendFile write this function always made).
+*/
 /**
  * Appends rows to the quarantine file, one write per line under its own byte cap.
  *
@@ -370,18 +387,19 @@ async function appendRunAuditDeadLetterQuarantine(deps: {
   rootDir: string;
   env?: NodeJS.ProcessEnv;
   entries: Array<{ row: RunAuditDeadLetterRow; code: RunAuditUninsertableCode }>;
-}): Promise<{ written: number; suppressed: number }> {
+  appendLine?: RunAuditDeadLetterLineAppender;
+}): Promise<RunAuditDeadLetterQuarantineOutcome[]> {
   const env = deps.env ?? process.env;
   const path = runAuditDeadLetterQuarantinePath(deps.rootDir);
   const maxBytes = bytesFrom(env.FUSION_RUN_AUDIT_DEAD_LETTER_QUARANTINE_MAX_BYTES, RUN_AUDIT_DEAD_LETTER_QUARANTINE_MAX_BYTES);
+  const append = deps.appendLine ?? ((linePath, line) => appendFile(linePath, line, "utf8"));
   let bytes = 0;
   try {
     bytes = (await stat(path)).size;
   } catch {
     bytes = 0;
   }
-  let written = 0;
-  let suppressed = 0;
+  const outcomes: RunAuditDeadLetterQuarantineOutcome[] = [];
   for (const { row, code } of deps.entries) {
     const line = `${JSON.stringify({
       ...row,
@@ -391,20 +409,20 @@ async function appendRunAuditDeadLetterQuarantine(deps: {
     })}\n`;
     const lineBytes = Buffer.byteLength(line, "utf8");
     if (bytes + lineBytes > maxBytes) {
-      suppressed += 1;
+      outcomes.push({ written: false, reason: "quarantine-cap" });
       continue;
     }
     try {
       await mkdir(dirname(path), { recursive: true });
-      await appendFile(path, line, "utf8");
+      await append(path, line);
       bytes += lineBytes;
-      written += 1;
+      outcomes.push({ written: true });
     } catch {
       // A quarantine file that cannot be written leaves the row in the spill file; see the caller.
-      suppressed += 1;
+      outcomes.push({ written: false, reason: "quarantine-write-failure" });
     }
   }
-  return { written, suppressed };
+  return outcomes;
 }
 
 /**
@@ -453,6 +471,8 @@ export async function replayRunAuditDeadLetter(deps: {
   maxRows?: number;
   env?: NodeJS.ProcessEnv;
   log?: { warn: (message: string) => void };
+  /** Per-line quarantine append seam for behavioral tests; the production path uses the default O_APPEND write. */
+  appendLine?: RunAuditDeadLetterLineAppender;
 }): Promise<RunAuditDeadLetterReplayResult> {
   const log = deps.log ?? defaultLog;
   const read = await readRunAuditDeadLetterEntries(deps);
@@ -473,13 +493,19 @@ export async function replayRunAuditDeadLetter(deps: {
   const stripEnvelope = ({ spilledAt: _s, reason: _r, pid: _p, ...row }: RunAuditDeadLetterRow) => row;
   /** Entries whose rows are proven durable, or set aside; the file rewrite removes exactly these lines. */
   const settled = new Set<RunAuditDeadLetterEntry>();
-  const quarantine: Array<{ row: RunAuditDeadLetterRow; code: RunAuditUninsertableCode }> = [];
+  /*
+  FNXC:RunAuditQuarantine 2026-12-15-13:31 (RUFU-1400):
+  The queue carries each entry's ORIGINATING reference beside row and code, because a suppressed append must
+  be removable from `settled` by identity before the rewrite runs. A count-only queue cannot un-add what it
+  cannot name.
+  */
+  const quarantine: Array<{ entry: RunAuditDeadLetterEntry; row: RunAuditDeadLetterRow; code: RunAuditUninsertableCode }> = [];
 
   // (1) The uninsertable class is identified from the row's own columns, before any transaction is spent.
   const offerable: Array<RunAuditDeadLetterEntry & { row: RunAuditDeadLetterRow }> = [];
   for (const entry of considered) {
     if (!entry.uninsertableCode) { offerable.push(entry); continue; }
-    quarantine.push({ row: entry.row, code: entry.uninsertableCode });
+    quarantine.push({ entry, row: entry.row, code: entry.uninsertableCode });
     settled.add(entry);
   }
 
@@ -517,7 +543,7 @@ export async function replayRunAuditDeadLetter(deps: {
             */
             break;
           }
-          quarantine.push({ row: entry.row, code: "constraint-violation" });
+          quarantine.push({ entry, row: entry.row, code: "constraint-violation" });
           settled.add(entry);
           result.retained -= 1;
         }
@@ -527,17 +553,37 @@ export async function replayRunAuditDeadLetter(deps: {
 
   // (3) Quarantine what the schema can never accept, and only count what actually left the spill file.
   if (quarantine.length > 0) {
-    const appended = await appendRunAuditDeadLetterQuarantine({ rootDir: deps.rootDir, env: deps.env, entries: quarantine });
+    const outcomes = await appendRunAuditDeadLetterQuarantine({
+      rootDir: deps.rootDir,
+      env: deps.env,
+      entries: quarantine,
+      appendLine: deps.appendLine,
+    });
     result.quarantinePath = runAuditDeadLetterQuarantinePath(deps.rootDir);
-    // A row the quarantine file refused is NOT settled: it stays in the spill, owed a later pass.
-    let accounted = 0;
-    for (const item of quarantine) {
-      if (accounted >= appended.written) break;
-      accounted += 1;
-      result.quarantined += 1;
-      result.quarantineCodes[item.code] = (result.quarantineCodes[item.code] ?? 0) + 1;
+    /*
+    FNXC:RunAuditQuarantine 2026-12-15-13:31 (RUFU-1400):
+    Per-entry outcomes, not a queue-order count. A row the quarantine file REFUSED is NOT settled: it is
+    un-added from `settled` here, so its line is not in `settledLines` when the rewrite runs, stays
+    byte-identical in the canonical spill file, and is owed a later pass — exactly what this loop always
+    claimed. Pre-fix the suppressed entries stayed settled and the rename-aside + rebuild DELETED them from
+    the canonical file while they were never written to quarantine; their only other copy is the `.replayed-*`
+    archive, which `RUN_AUDIT_DEAD_LETTER_ARCHIVE_KEEP` prunes and `rm`s — delayed destruction of durable
+    audit evidence. Each suppressed row is counted `retained` (per-entry, so a mid-list failure with later
+    successes attributes per-code counts to the RIGHT entries); no `dropped` counter is added — the RUFU-453
+    accounting contract keeps its shape: every considered row is settled (durable or actually quarantined)
+    or un-settled (retained, physically on disk).
+    */
+    for (let index = 0; index < quarantine.length; index += 1) {
+      const item = quarantine[index]!;
+      const outcome = outcomes[index]!;
+      if (outcome.written) {
+        result.quarantined += 1;
+        result.quarantineCodes[item.code] = (result.quarantineCodes[item.code] ?? 0) + 1;
+      } else {
+        settled.delete(item.entry);
+        result.retained += 1;
+      }
     }
-    result.retained += appended.suppressed;
   }
 
   if (result.retained === result.considered) {
