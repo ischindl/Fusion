@@ -216,6 +216,28 @@ Delivery evidence itself is only ever inserted, never rewritten. The single exce
 - Recovery is visible: each inserted orphan emits a store warning, a `task:reconcile-orphaned-task-dir` run-audit event, and a `task:created` lifecycle event so live boards can render the recovered card.
 - On-disk retention matters for scan safety. `deleteTask()` leaves `.fusion/tasks/{ID}/task.json` and `agent-log.jsonl` on disk for forensics while marking the row `deletedAt`; the reconcile must skip those soft-deleted IDs. Legacy archive snapshots can also leave a `task.json` behind, so their reserved IDs remain guarded.
 
+### task.json mirror authority (RUFU-997)
+
+<!--
+FNXC:MirrorAuthority 2026-12-12-19:10 (RUFU-997):
+Measured incident: a one-shot CLI process with DATABASE_URL unset booted the per-user embedded
+PostgreSQL, minted ids the production board already used (RUFU-928/RUFU-929), printed `Created …`
+plus the production checkout's card path, and overwrote those ids' task.json mirrors with foreign
+card bodies while the authoritative production rows stayed intact — the mirror-without-row shape
+RUFU-283 reports. The operator's manual remediation was exactly a same-id overwrite of the poisoned
+mirrors from the authoritative rows, which is why the core seam converges on a same-id disagreement
+instead of refusing it.
+-->
+
+PostgreSQL is the sole authority; `.fusion/tasks/{ID}/task.json` is a compatibility mirror written by the store that owns the row it mirrors. The single rename funnel, `writeTaskJsonFileImpl` (the only `task.json` rename in `packages/core/src`, so one guard covers the CLI, engine, dashboard, merger, and agent-tool lanes), enforces two rules before the rename:
+
+- **A foreign body is refused.** When the directory's card id (the directory's last path segment, derived the way `getTaskIdFromDir` does) parses and differs from the task being written, no card's body may be written into another card's folder: the existing mirror stays byte-identical and one warning carries the token `MIRROR-AUTHORITY-REFUSAL` (ids and directory only, never card bodies). A same-id write is never refused.
+- **An id-matched disagreement is announced, then converged.** When the ids match but `createdAt` disagrees at whole-second granularity, one warning carries the token `MIRROR-AUTHORITY-DISAGREEMENT` and the mirror is rewritten from the authoritative row. This is deliberately not a refusal: the mirror is repaired best-effort after commit, and refusing would strand a poisoned mirror with no automated remedy while the row is correct — the operator's own recorded remediation of RUFU-928/RUFU-929 was precisely such an overwrite.
+
+An absent mirror, a matching identity, and unparseable existing content all keep the write's existing behaviour. Cost: one extra read and parse per mirror write, beside the existing stringify, write, and rename.
+
+Refusal by tree-versus-database mismatch lives one layer up, where the pairing is known: the CLI write gate refuses a card write against an embedded board when this checkout's newest card mirrors are unanimous-unknown to it (with the `FUSION_ALLOW_FOREIGN_BOARD_TREE=1` override; see [cli-reference.md](cli-reference.md) → Project routing visibility), and the card-minting commands refuse a freshly created card whose own mirror describes a different card — the id-collision report the RUFU-928/929 incident produced.
+
 ### Agent log storage + soft-delete visibility (FN-5143 / FN-5911)
 
 - Agent logs are stored outside PostgreSQL. Each task appends newline-delimited JSON records to `<rootDir>/.fusion/tasks/{ID}/agent-log.jsonl`.

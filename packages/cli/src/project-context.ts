@@ -5,7 +5,7 @@
  * for operating on tasks across multiple registered projects.
  */
 
-import { buildConsumerId, createTaskStoreForBackend, type AsyncDataLayer, type RegisteredProject, type TaskStore, CentralCore, GlobalSettingsStore, hasProjectIdentity, isValidSqliteDatabaseFile } from "@fusion/core";
+import { buildConsumerId, createTaskStoreForBackend, type AsyncDataLayer, type RegisteredProject, type ResolvedBackend, type TaskStore, CentralCore, GlobalSettingsStore, hasProjectIdentity, isValidSqliteDatabaseFile } from "@fusion/core";
 import { resolve, dirname, basename } from "node:path";
 
 /*
@@ -75,12 +75,31 @@ export interface ProjectContext {
    * Equal to `projectPath` when the operator is standing inside the target project.
    */
   cwdProject?: CwdProjectSnapshot;
+  /**
+   * The PostgreSQL backend this context's store actually booted with (embedded vs external,
+   * with the runtime URL the lifecycle produced). Optional so hand-built and test-injected
+   * contexts keep working; `undefined` means the context genuinely does not know its board,
+   * and downstream consumers must treat it as unknown (no printed line, no gate) rather
+   * than guess.
+   */
+  backend?: ResolvedBackend;
 }
 
 /** Cache of TaskStore instances by project ID to avoid re-initialization */
 const storeCache = new Map<string, TaskStore>();
 interface ProjectStoreOwner {
   backendShutdown: () => Promise<void>;
+  /**
+   * FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997):
+   * The resolved backend descriptor the factory booted this store with. `createLocalStore`
+   * used to discard `boot.backend` and keep only the shutdown handle, so no CLI output,
+   * log line, or guard could say which database a command just wrote; a `fn task create`
+   * without DATABASE_URL silently minted cards into the per-user embedded cluster while
+   * printing the production checkout's card path. Retaining it here (beside the shutdown
+   * handle, per-store, in the same WeakMap) is what lets `context.backend` name the board
+   * every write gate reads.
+   */
+  backend?: ResolvedBackend;
   central?: CentralCore;
   closePromise?: Promise<void>;
 }
@@ -228,6 +247,8 @@ export async function resolveProject(
         store,
         resolvedFrom: "cwd",
         cwdProject,
+        /* FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997): carry the booted backend identity so the write gate and the `Board:` line read what the store actually opened, not a fresh env resolution. */
+        backend: getStoreBackend(store),
       };
     }
 
@@ -253,6 +274,8 @@ export async function resolveProject(
       */
       resolvedFrom: "flag",
       cwdProject,
+      /* FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997): same carried identity as the cwd branch above. */
+      backend: getStoreBackend(store),
     };
   } finally {
     if (!centralRetained) await central.close();
@@ -514,8 +537,24 @@ export async function createLocalStore(
     consumerId: buildConsumerId("cli"),
   });
   /* FNXC:PostgresCliLifecycle 2026-07-14-18:07: CLI project contexts return only TaskStore, so retain the factory owner handle in a WeakMap and release it whenever closeProjectStore closes that context. */
-  storeOwners.set(boot.taskStore, { backendShutdown: boot.shutdown });
+  /* FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997): keep `boot.backend` beside the shutdown handle so the backend identity survives the factory boundary. */
+  storeOwners.set(boot.taskStore, { backendShutdown: boot.shutdown, backend: boot.backend });
   return boot.taskStore;
+}
+
+/**
+ * FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997):
+ * Read the backend a factory-booted store was created with. Returns `undefined` for any
+ * store this module did not boot (test-injected, plugin-built), which callers MUST treat
+ * as "backend unknown" — no gate, no printed line — never as a mode.
+ *
+ * Deliberately NOT imported by `commands/task.ts`: that file's consumers replace the whole
+ * `../project-context.js` module in 19+ test factories, and a new named import consumed by
+ * task.ts would break every one of them with a missing-export error. `task.ts` reads
+ * `context.backend` instead, which `resolveProject`/`asLocalProjectContext` populate here.
+ */
+export function getStoreBackend(store: TaskStore): ResolvedBackend | undefined {
+  return storeOwners.get(store)?.backend;
 }
 
 /**
@@ -667,5 +706,7 @@ export function asLocalProjectContext(store: TaskStore): ProjectContext {
     store,
     resolvedFrom: "cwd-fallback",
     cwdProject: { id: "", name: projectName, path: cwd },
+    /* FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997): the fallback store is factory-booted via createLocalStore, so its backend identity is recoverable here; a foreign-built store simply yields undefined. */
+    backend: getStoreBackend(store),
   };
 }

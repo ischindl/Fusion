@@ -116,7 +116,9 @@ describe("fn task reconcile reports the commit-free discharge as success", () =>
     // RUFU-504's rule at the CLI surface: no sha, no merge strategy is claimed for a card that authored neither.
     expect(printed).not.toMatch(/at [0-9a-f]{7,}/);
     expect(printed).not.toContain("via squash");
-    expect(errorLines).toEqual([]);
+    // RUFU-795/RUFU-997 print routing and backend diagnostics on stderr before any store read;
+    // the promise kept here is that no ERROR sentence joins those named channels on a success arm.
+    expect(errorLines.filter((line) => !line.startsWith("  Project:") && !line.startsWith("Board:"))).toEqual([]);
   });
 
   it("still prints the not-landed refusal for a card that owes a commit", async () => {

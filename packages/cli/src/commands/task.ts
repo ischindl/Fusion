@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, describeBackendForLog, resolveBackend, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
@@ -26,7 +26,7 @@ import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, mergeLane
 import { createInterface } from "node:readline/promises";
 import type { PlanningQuestion, PlanningSummary } from "@fusion/core";
 import { createSession, createTaskFromPlanSession, ensureDurablePlanningSessionStore, getSession as getPlanningSession, submitResponse, validateSession, RateLimitError, SessionNotFoundError, InvalidSessionStateError } from "@fusion/dashboard/planning";
-import { watchFile, unwatchFile, statSync, existsSync, readFileSync } from "node:fs";
+import { watchFile, unwatchFile, statSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import * as dashboard from "@fusion/dashboard";
 import {
@@ -61,6 +61,13 @@ import {
   cardDirectoryPath,
   evaluateProjectRouting,
   unregisteredCwdProjectWarning,
+  describeBoardBackendLine,
+  evaluateBoardTreeOwnership,
+  describeBoardOwnershipRefusal,
+  boardOwnershipConfirmPrompt,
+  FOREIGN_BOARD_OVERRIDE_ENV,
+  type BoardOwnershipRefusalFacts,
+  type SampledMirror,
 } from "../project-routing.js";
 import { findNodeByNameOrId } from "./node.js";
 import { retryOnLock, LockRetryExhaustedError } from "../lock-retry.js";
@@ -272,7 +279,299 @@ identify. One definition, in `project-context.ts`.
  * `new TaskStore(process.cwd())`), reusing `asLocalProjectContext` for the
  * fallback so `closeProjectStore` always receives a well-formed context.
  */
-async function getBoardCommandContext(projectName?: string): Promise<ProjectContext> {
+async function getBoardCommandContext(projectName?: string, writes = false): Promise<ProjectContext> {
+  /*
+  FNXC:BoardBackendIdentity 2026-12-12-17:40 (RUFU-997):
+  The single board-write gate for every `fn task *` command. Resolution is unchanged (the internal
+  resolver below); this wrapper adds exactly two things for WRITE intent and nothing for reads:
+  the `Board:` line naming the database the store actually booted with (from `context.backend`,
+  never a fresh `resolveBackend()` that could disagree with the opened store), and the foreign-tree
+  refusal when this checkout's own card mirrors prove the resolved database is not the one that
+  owns it. Reads stay silent so `fn task list`/`show` pay nothing; stderr keeps `--quiet`'s stdout
+  contract, the same channel the unregistered-cwd warning and RUFU-795's backend lines use.
+  */
+  const context = await resolveBoardCommandContext(projectName);
+  if (writes) {
+    await gateBoardWriteIntent(context);
+  }
+  return context;
+}
+
+/*
+FNXC:BoardBackendIdentity 2026-12-12-17:40 (RUFU-997):
+How many of the tree's NEWEST card mirrors the probe samples, ordered by numeric sequence, highest
+first. Sequence, never mtime: a fresh checkout resets every mirror's mtime, so mtime ordering would
+sample an arbitrary slice of a healthy tree and read it as disagreement evidence. 8 is generous for
+a probe that costs one non-recursive readdir, at most 8 small parses, one `getTaskPresence` round
+trip (RUFU-455's lock-free set predicate — tombstones included, so soft-delete/archive stragglers
+never read as foreign-board evidence), and at most 8 lock-free `getTaskRow` reads for the
+whole-second `createdAt` comparison that catches the repeat-incident shape (the embedded store
+knows the id, but its row disagrees with the mirror's row).
+*/
+const BOARD_TREE_SAMPLE_SIZE = 8;
+
+/*
+FNXC:BoardBackendIdentity 2026-12-12-17:40 (RUFU-997):
+Local copy of the core allocator's id grammar (`TASK_ID_PATTERN` in
+`packages/core/src/tasks/distributed-task-id.ts` is module-private, not exported). A mirror folder
+name that does not match is skipped, never counted.
+*/
+const BOARD_TASK_ID_PATTERN = /^([A-Z][A-Z0-9]*)-(\d+)$/;
+
+interface BoardProbeFacts {
+  sampledMirrors: SampledMirror[];
+  /** The tree's newest id per prefix, sequence-descending, for the refusal text. */
+  newestPerPrefix: Array<{ prefix: string; id: string; sequence: number }>;
+  /** True when the store's allocator sits PAST the tree's newest sequence for the top prefix. */
+  allocatorAhead?: boolean;
+  /** The allocator's own high-water state for the top prefix, when it answered. */
+  allocator?: { prefix: string; nextSequence: number };
+}
+
+/*
+FNXC:BoardBackendIdentity 2026-12-12-17:40 (RUFU-997):
+Gather the facts the pure decision needs, from evidence this one-shot process legitimately holds:
+this tree's own mirrors and this store's own allocator state. Never a probe against any other
+database — a CLI process cannot know which board is "real", and inventing a cross-database probe
+would be the false-refusal class this card must not create.
+
+Fail-open contract: every read that can fail (readdir, presence, allocator, row) degrades to
+"no gate" (`null` / `undefined`), never to a refusal. A probe whose infrastructure cannot answer
+is exactly the "backend unknown" shape and must not block a legitimate write.
+*/
+async function probeBoardTreeOwnership(store: TaskStore, projectPath: string): Promise<BoardProbeFacts | null> {
+  const tasksDir = join(projectPath, ".fusion", "tasks");
+  if (!existsSync(tasksDir)) return null; // fresh project: no mirrors to disagree with
+  let entries: string[];
+  try {
+    entries = readdirSync(tasksDir); // NON-recursive: a task tree is one level deep
+  } catch {
+    return null;
+  }
+  const parsed: Array<{ id: string; prefix: string; sequence: number; mirror?: { parseable: boolean; createdAt?: string } }> = [];
+  for (const entry of entries) {
+    const match = entry.match(BOARD_TASK_ID_PATTERN);
+    if (!match) continue;
+    let mirror: { parseable: boolean; createdAt?: string };
+    try {
+      const raw = JSON.parse(readFileSync(join(tasksDir, entry, "task.json"), "utf8")) as { createdAt?: unknown };
+      mirror = { parseable: true, createdAt: typeof raw?.createdAt === "string" ? raw.createdAt : undefined };
+    } catch {
+      // An unparseable mirror is SKIPPED, never counted: a corrupt mirror must never lock a legitimate rewrite.
+      mirror = { parseable: false };
+    }
+    parsed.push({ id: match[0], prefix: match[1], sequence: Number(match[2]), mirror });
+  }
+  parsed.sort((a, b) => b.sequence - a.sequence);
+  const newestPerPrefix: BoardProbeFacts["newestPerPrefix"] = [];
+  for (const item of parsed) {
+    if (!newestPerPrefix.some((row) => row.prefix === item.prefix)) {
+      newestPerPrefix.push({ prefix: item.prefix, id: item.id, sequence: item.sequence });
+    }
+  }
+  const kept = parsed.slice(0, BOARD_TREE_SAMPLE_SIZE);
+  if (kept.length === 0) {
+    return { sampledMirrors: [], newestPerPrefix };
+  }
+  let presence: Map<string, string | null>;
+  try {
+    // ONE round trip for every kept id (RUFU-455); tombstones count as PRESENT by design.
+    const rows = await store.getTaskPresence(kept.map((item) => item.id));
+    presence = new Map(rows.map((row) => [row.id, row.deletedAt]));
+  } catch {
+    return null; // presence unreadable -> cannot prove disagreement -> fail open
+  }
+  const sampledMirrors: SampledMirror[] = [];
+  for (const item of kept) {
+    if (!item.mirror || !item.mirror.parseable) {
+      // `present` is deliberately omitted: an unparseable mirror is SKIPPED by the decision,
+      // never counted, so its presence fact is unrepresentable rather than false.
+      sampledMirrors.push({ id: item.id, parseable: false, present: false });
+      continue;
+    }
+    const present = presence.has(item.id);
+    let createdAtMismatch: boolean | undefined;
+    if (present && item.mirror.createdAt) {
+      try {
+        // Lock-free persisted-row read (NOT `getTask`, which hydrates and locks per id); bounded
+        // by the sample size. A failed row read leaves the mirror counted only on absence.
+        const row = await store.getTaskRow(item.id);
+        if (row?.createdAt) {
+          createdAtMismatch =
+            Math.floor(new Date(row.createdAt).getTime() / 1000) !==
+            Math.floor(new Date(item.mirror.createdAt).getTime() / 1000);
+        }
+      } catch {
+        createdAtMismatch = undefined;
+      }
+    }
+    sampledMirrors.push(
+      createdAtMismatch === undefined
+        ? { id: item.id, parseable: true, present }
+        : { id: item.id, parseable: true, present, createdAtMismatch },
+    );
+  }
+  return { sampledMirrors, newestPerPrefix };
+}
+
+/*
+FNXC:BoardBackendIdentity 2026-12-12-17:40 (RUFU-997):
+Print the resolved board, then decide tree-versus-database agreement. The decision is the pure
+`evaluateBoardTreeOwnership` (unit-tested without a database); this function owns the IO around it.
+
+Refusal discipline: `--yes` does NOT satisfy this refusal (inert on card minting since RUFU-572);
+only `FUSION_ALLOW_FOREIGN_BOARD_TREE=1` or an interactive `y` does. The refusal exits through
+`closeBoardContextAndExit` because `process.exit()` skips pending `finally` blocks, and it is never
+retried because `retryOnLock` only retries lock errors — the exit fires inside the resolution retry
+but leaves no retryable error behind.
+*/
+async function gateBoardWriteIntent(context: ProjectContext): Promise<void> {
+  const backendLine = describeBoardBackendLine(context.backend);
+  if (backendLine) {
+    console.error(backendLine);
+  }
+  // Unknown backend (test-injected or hand-built context) and every external backend are never gated.
+  if (!context.backend || context.backend.mode !== "embedded") return;
+  let facts: BoardProbeFacts | null;
+  try {
+    facts = await probeBoardTreeOwnership(context.store, context.projectPath);
+  } catch {
+    return; // fail open: a broken probe must not block a legitimate write
+  }
+  if (!facts || facts.sampledMirrors.length === 0) return;
+  const override = process.env[FOREIGN_BOARD_OVERRIDE_ENV] === "1";
+  let decision = evaluateBoardTreeOwnership({
+    mode: context.backend.mode,
+    sampledMirrors: facts.sampledMirrors,
+    override,
+  });
+  if (decision.verdict === "foreign-tree" && facts.newestPerPrefix.length > 0) {
+    // Allocator state is consulted ONLY after the unanimous-unknown precondition holds, once for
+    // the tree's top prefix. An absent or unreadable state must never fail the command.
+    const top = facts.newestPerPrefix[0];
+    try {
+      const state = await context.store.getDistributedTaskIdAllocator().getDistributedTaskIdState({ prefix: top.prefix });
+      facts.allocator = { prefix: top.prefix, nextSequence: state.nextSequence };
+      if (state.nextSequence > top.sequence) {
+        // The store has committed sequences PAST the tree's newest: this tree may be a stale
+        // snapshot of THIS board, not a foreign one.
+        facts.allocatorAhead = true;
+        decision = evaluateBoardTreeOwnership({
+          mode: context.backend.mode,
+          sampledMirrors: facts.sampledMirrors,
+          allocatorAhead: true,
+          override,
+        });
+      }
+    } catch {
+      // Allocator unreadable: keep the pre-allocator verdict, omit the allocator line.
+    }
+  }
+  if (!decision.refuse) {
+    if (override && (decision.verdict === "foreign-tree" || decision.verdict === "id-collision")) {
+      console.error(
+        `⚠ ${FOREIGN_BOARD_OVERRIDE_ENV}=1 is set: proceeding against the resolved board although this checkout's card mirrors disagree (${decision.disagreeingIds.join(", ")}).`,
+      );
+    }
+    return;
+  }
+  console.error(
+    describeBoardOwnershipRefusal({
+      backend: context.backend,
+      treePath: context.projectPath,
+      disagreeingIds: decision.disagreeingIds,
+      newestPerPrefix: facts.newestPerPrefix,
+      allocator: facts.allocator,
+      verdict: decision.verdict === "id-collision" ? "id-collision" : "foreign-tree",
+    }),
+  );
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    const rl = createInterface({ input: process.stdin, /* FNXC:CliQuietMode 2026-07-16-00:00: Readline prompts bypass the quiet stdout gate so interactive questions remain visible. */
+      output: promptOutputStream() });
+    let answer = "";
+    try {
+      answer = (await rl.question(boardOwnershipConfirmPrompt())).trim().toLowerCase();
+    } finally {
+      rl.close();
+    }
+    if (answer === "y" || answer === "yes") return;
+    console.error("Board write cancelled.");
+  } else {
+    console.error(
+      `Refusing to write to a foreign board in non-interactive mode. Set ${FOREIGN_BOARD_OVERRIDE_ENV}=1 to override; --yes does NOT override this refusal.`,
+    );
+  }
+  await closeBoardContextAndExit(context, 1);
+  return;
+}
+
+/*
+FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997):
+The card-minting assertion: right after a card is created, its own mirror folder must describe THAT
+.card. The measured incident minted RUFU-928/RUFU-929 into the embedded DB while the production
+checkout already held different cards at those ids; a freshly minted card has no legitimate reason
+to find a foreign body at its own path, so this is exactly the collision the operator asked to be
+reported, and the command fails with the shared Step-2 refusal text instead of printing `Created`.
+
+An absent or unparseable mirror is NOT refused here: the mirror's existence and convergence are the
+core write seam's responsibility (writeTaskJsonFileImpl, MIRROR-AUTHORITY-* tokens); this assert
+only refuses a PARSEABLE mirror whose id or whole-second createdAt disagrees with the row just
+committed. The refusal facts (backend, tree, ids, allocator high-water) are built through the same
+`describeBoardOwnershipRefusal` the pre-flight uses, so the two sentences cannot disagree; the tree
+scan and allocator read are best-effort enrichment that never fail the command on their own.
+*/
+async function assertMintedMirrorAgreesWithRow(context: ProjectContext, task: Task): Promise<void> {
+  const mirrorPath = join(context.projectPath, ".fusion", "tasks", task.id, "task.json");
+  let mirror: { id?: unknown; createdAt?: unknown } | null;
+  try {
+    mirror = JSON.parse(readFileSync(mirrorPath, "utf8"));
+  } catch {
+    return; // absent/unparseable: the core mirror seam owns that shape, not this assert
+  }
+  if (!mirror || typeof mirror !== "object") return;
+  const idAgrees = mirror.id === task.id;
+  const createdAgrees =
+    typeof mirror.createdAt !== "string" ||
+    typeof task.createdAt !== "string" ||
+    Math.floor(new Date(mirror.createdAt).getTime() / 1000) === Math.floor(new Date(task.createdAt).getTime() / 1000);
+  if (idAgrees && createdAgrees) return;
+
+  const facts: BoardOwnershipRefusalFacts = {
+    backend: context.backend,
+    treePath: context.projectPath,
+    disagreeingIds: [task.id],
+    newestPerPrefix: [],
+    mintedId: task.id,
+    verdict: "id-collision",
+  };
+  try {
+    const probed = await probeBoardTreeOwnership(context.store, context.projectPath);
+    if (probed && probed.newestPerPrefix.length > 0) {
+      facts.newestPerPrefix = probed.newestPerPrefix;
+      const top = probed.newestPerPrefix[0];
+      try {
+        const state = await context.store.getDistributedTaskIdAllocator().getDistributedTaskIdState({ prefix: top.prefix });
+        facts.allocator = { prefix: top.prefix, nextSequence: state.nextSequence };
+      } catch {
+        // Allocator unreadable: omit the line; it must never fail the command.
+      }
+    }
+  } catch {
+    // Best-effort enrichment only.
+  }
+  // The refusal must be visible where the operator reads (stderr), not only inside the thrown
+  // message: every other refusal on this path (the pre-flight gate) prints before exiting, and
+  // `Created` must never print while this sentence exists.
+  const refusal = describeBoardOwnershipRefusal(facts);
+  console.error(refusal);
+  throw new Error(refusal);
+}
+
+/**
+ * The project-resolution body of `getBoardCommandContext` (unchanged since RUFU-795), split out so
+ * the write gate can wrap every resolution branch with one shared pre-flight.
+ */
+async function resolveBoardCommandContext(projectName?: string): Promise<ProjectContext> {
   /*
   FNXC:TaskStoreLightBoot 2026-09-26-19:31 (RUFU-275):
   One-shot board reads/commands boot LIGHT — the archive-reintegration and forced-patchnode
@@ -399,13 +698,13 @@ function failBoardCommand(error: unknown): never {
  */
 async function withBoardWrite<T>(
   projectName: string | undefined,
-  context: { id: string; action: string },
+  context: { id: string; action: string; writes?: boolean },
   fn: (ctx: ProjectContext) => Promise<T>,
 ): Promise<T> {
   try {
     return await retryOnLock(
       async () => {
-        const ctx = await getBoardCommandContext(projectName);
+        const ctx = await getBoardCommandContext(projectName, context.writes !== false);
         try {
           return await fn(ctx);
         } finally {
@@ -422,10 +721,10 @@ async function withBoardWrite<T>(
   }
 }
 
-/** Resolve project/store context, retrying ONLY the resolution step (which can itself hit `database is locked` inside `TaskStore.init()`). Used by multi-step commands that must not retry already-committed writes. */
-async function resolveBoardContext(projectName: string | undefined, id: string, action = "resolve project"): Promise<ProjectContext> {
+/** Resolve project/store context, retrying ONLY the resolution step (which can itself hit `database is locked` inside `TaskStore.init()`). Used by multi-step commands that must not retry already-committed writes. `writes` threads the board-write gate intent: true runs the foreign-board gate and prints the `Board:` line, false is a pure read. */
+async function resolveBoardContext(projectName: string | undefined, id: string, writes: boolean, action = "resolve project"): Promise<ProjectContext> {
   try {
-    return await retryOnLock(() => getBoardCommandContext(projectName), { id, action });
+    return await retryOnLock(() => getBoardCommandContext(projectName, writes), { id, action });
   } catch (error) {
     if (error instanceof LockRetryExhaustedError) {
       failBoardCommand(error);
@@ -728,7 +1027,7 @@ export async function runTaskCreate(descriptionArg?: string, attachFiles?: strin
   // the create step — so a later step's lock error never re-runs the
   // already-committed create. The store is closed in a `finally` covering
   // every exit path.
-  const context = await resolveBoardContext(projectName, "create", "resolve project");
+  const context = await resolveBoardContext(projectName, "create", true, "resolve project");
   const store = context.store;
   try {
     /*
@@ -867,6 +1166,15 @@ export async function runTaskCreate(descriptionArg?: string, attachFiles?: strin
     const resolvedTask = task.task;
     const linkedExisting = task.linkedExisting;
 
+    /*
+    FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): a FRESHLY minted card must not find a
+    foreign body at its own mirror path (the RUFU-928/929 shape). Skipped for a linked-existing
+    canonical: that card was minted earlier and its mirror is not this command's to re-prove.
+    */
+    if (!linkedExisting) {
+      await assertMintedMirrorAgreesWithRow(context, resolvedTask);
+    }
+
     let resolvedNode: { id: string; name?: string } | undefined;
     if (nodeName) {
       try {
@@ -961,7 +1269,7 @@ export async function runTaskList(projectName?: string) {
   // This command always calls `process.exit(0)` at the end (both branches),
   // so the store must be closed explicitly before each exit — `finally`
   // does not run past `process.exit()` (MEMORY.md).
-  const context = await resolveBoardContext(projectName, "list", "resolve project");
+  const context = await resolveBoardContext(projectName, "list", false, "resolve project");
   const tasks = await retryBoardCall(context, "list", "list tasks", () => context.store.listTasks({ slim: true }));
 
   if (tasks.length === 0) {
@@ -1232,7 +1540,7 @@ export function formatSpecLockCensusRows(rows: readonly LockCensusRow[], exclude
  */
 export async function runTaskLockCensus(options: { json?: boolean } = {}, projectName?: string): Promise<void> {
   const json = options.json === true;
-  const context = await resolveBoardContext(projectName, "lock-census", "resolve project");
+  const context = await resolveBoardContext(projectName, "lock-census", false, "resolve project");
   try {
     const tasks = await retryBoardCall(context, "lock-census", "list tasks", () => context.store.listTasks());
     const membership = await selectSpecLockCensusTasks(
@@ -1418,7 +1726,7 @@ export function formatStaleVerdictCensusRows(rows: readonly StaleVerdictCensusRo
  */
 export async function runTaskStaleVerdictCensus(options: { json?: boolean } = {}, projectName?: string): Promise<void> {
   const json = options.json === true;
-  const context = await resolveBoardContext(projectName, "stale-verdict-census", "resolve project");
+  const context = await resolveBoardContext(projectName, "stale-verdict-census", false, "resolve project");
   try {
     const tasks = await retryBoardCall(context, "stale-verdict-census", "list tasks", () => context.store.listTasks());
     const candidates = selectStaleVerdictCandidates(tasks as unknown as Task[]);
@@ -1682,7 +1990,7 @@ export async function runTaskUntitled(
   has to say so on both axes: `includeDeleted` is the option that admits tombstone rows (VAL-DATA-006).
   */
   const listOptions = options.all ? { includeArchived: true, includeDeleted: true } : {};
-  const context = await resolveBoardContext(projectName, "untitled", "resolve project");
+  const context = await resolveBoardContext(projectName, "untitled", true, "resolve project");
   try {
     const readCensus = async () =>
       selectUntitledTaskRows((await retryBoardCall(context, "untitled", "list tasks", () =>
@@ -2022,7 +2330,7 @@ export async function runTaskLogs(id: string, options: LogsOptions = {}, project
   // Step 1 audit decision, the store is kept open for the life of the
   // follow session (not retry-wrapped further) and closed explicitly in the
   // SIGINT handler, since `process.exit()` skips pending `finally` blocks.
-  const context = await resolveBoardContext(projectName, id, "resolve project");
+  const context = await resolveBoardContext(projectName, id, false, "resolve project");
 
   let entries: AgentLogEntry[];
   try {
@@ -2220,7 +2528,7 @@ export async function runTaskShow(id: string, projectName?: string) {
   // (`retryOnLock`); not-found and other errors propagate immediately
   // without looping. FN-7734 promoted this shape into the shared
   // `withBoardWrite` helper so every other `fn task` subcommand reuses it.
-  await withBoardWrite(projectName, { id, action: "read task" }, async (context) => {
+  await withBoardWrite(projectName, { id, action: "read task", writes: false }, async (context) => {
     await runTaskShowWithStore(id, context.store);
   });
 }
@@ -2412,19 +2720,18 @@ export function formatApprovalBlockerRefusal(id: string, detail: PreMergeGateApp
 
 /** Reconcile an in-review card after its already-landed branch was deliberately cleaned up. */
 export async function runTaskReconcile(id: string, projectName?: string, options: { reopen?: boolean } = {}) {
-  const context = await resolveBoardContext(projectName, id, "resolve project");
+  const context = await resolveBoardContext(projectName, id, true, "resolve project");
   /*
-  FNXC:HostDotenvBackendGuard 2026-12-07-22:52 (RUFU-795):
+  FNXC:HostDotenvBackendGuard 2026-12-12-17:40 (RUFU-795, unified by RUFU-997):
   RUFU-795's third operator channel: `fn task reconcile` used to print nothing until the reconciliation
-  itself answered, so a process that died before the store read left no trace at all — the card's id was
-  never read, no write was threatened, but neither operator nor agent could see that the command had run.
-  The target line (project routing, one format shared with create/duplicate/refine) plus the resolved
-  backend mode now go to stderr BEFORE any store read, on every outcome. Their absence is therefore
-  itself the evidence that the process died before resolution — and a failure that happens after this
-  point always names which project and which backend it was working against.
+  itself answered, so a process that died before the store read left no trace at all. The target line
+  (project routing, one format shared with create/duplicate/refine) goes to stderr BEFORE any store
+  read, on every outcome; the backend half RUFU-795 printed here from a FRESH `resolveBackend()` call
+  is now the unified `Board:` line the write gate prints from the BACKEND THE STORE ACTUALLY BOOTED
+  WITH (`context.backend`), so the sentence can never name a backend the opened store disagrees with.
+  Their absence is therefore itself the evidence that the process died before resolution.
   */
   console.error(reportCardRouting(context));
-  console.error(`Reconcile target backend: ${describeBackendForLog(resolveBackend())}`);
   try {
     /*
     FNXC:WorkflowRecovery 2026-09-17-06:00 (FN-9304):
@@ -2625,9 +2932,10 @@ verdict line per member, and exits non-zero when any member was refused. It atta
 existing `fusion/<id>` branch; it never creates a fresh branch and never moves the card.
 */
 export async function runTaskWorkspaceRestore(id: string, projectName?: string) {
-  const context = await resolveBoardContext(projectName, id, "resolve project");
+  const context = await resolveBoardContext(projectName, id, true, "resolve project");
+  // FNXC:HostDotenvBackendGuard 2026-12-12-17:40 (RUFU-795, unified by RUFU-997): the ad-hoc fresh-`resolveBackend()`
+  // backend line is replaced by the unified `Board:` line the write gate prints from `context.backend`.
   console.error(reportCardRouting(context));
-  console.error(`Workspace-restore target backend: ${describeBackendForLog(resolveBackend())}`);
   try {
     const manager = new SelfHealingManager(context.store, { rootDir: context.projectPath });
     const verdicts = await manager.restoreWorkspaceMemberWorktrees(id, { source: "manual" });
@@ -2700,7 +3008,7 @@ async function reportLandingProofReopen(
 
 export async function runTaskMerge(id: string, projectName?: string) {
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): resolve context ONCE.
-  const context = await resolveBoardContext(projectName, id, "resolve project");
+  const context = await resolveBoardContext(projectName, id, true, "resolve project");
   const store = context.store;
   const projectPath = context.projectPath;
   const abortController = new AbortController();
@@ -3303,6 +3611,8 @@ export async function runTaskDuplicate(id: string, projectName?: string) {
     // thing this changes about the command's behavior when it fires.
     const targetLine = reportCardRouting(context);
     const newTask = await context.store.duplicateTask(id);
+    // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert.
+    await assertMintedMirrorAgreesWithRow(context, newTask);
 
     console.log();
     console.log(`  ✓ Duplicated ${id} → ${newTask.id}`);
@@ -3338,6 +3648,8 @@ export async function runTaskRefine(id: string, feedbackArg?: string, projectNam
     // See `runTaskDuplicate`: announce the target project before minting the follow-up card.
     const targetLine = reportCardRouting(context);
     const newTask = await context.store.refineTask(id, trimmedFeedback);
+    // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert.
+    await assertMintedMirrorAgreesWithRow(context, newTask);
 
     console.log();
     console.log(`  ✓ Created refinement ${newTask.id} for ${id}`);
@@ -3403,7 +3715,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
   // already-committed earlier one (e.g. double-moving to todo or
   // double-logging the retry entry). The store is closed in a `finally`
   // covering every return path.
-  const context = await resolveBoardContext(projectName, id, "resolve project");
+  const context = await resolveBoardContext(projectName, id, true, "resolve project");
   try {
     // Fetch task and validate it exists
     let task;
@@ -3935,7 +4247,7 @@ export async function runTaskDelete(
   // independently. Every exit path (not-found, cancel, delete failure,
   // success) closes the context first, since `process.exit()` skips pending
   // `finally` blocks.
-  const context = await resolveBoardContext(projectName, id, "resolve project");
+  const context = await resolveBoardContext(projectName, id, true, "resolve project");
 
   // Check if task exists first
   try {
@@ -4100,7 +4412,7 @@ export async function runTaskImportGitHubInteractive(
   // is needed there); only discrete board calls (the initial `listTasks`
   // and each per-issue `createTask`) are retried. The store is closed in a
   // `finally` covering every exit path.
-  const context = await resolveBoardContext(projectName, "import", "resolve project");
+  const context = await resolveBoardContext(projectName, "import", true, "resolve project");
   const store = context.store;
   try {
     const existingTasks = await retryBoardCall(context, "import", "list tasks", () => store.listTasks({ slim: false }));
@@ -4225,6 +4537,8 @@ export async function runTaskImportGitHubInteractive(
         },
         ...(importedIssueGithubTracking ? { githubTracking: importedIssueGithubTracking } : {}),
       }));
+      // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert.
+      await assertMintedMirrorAgreesWithRow(context, task);
 
       const label = cliTaskLabel(task);
       outputResult(`  ✓ Created ${task.id}: ${label}\n`);
@@ -4338,7 +4652,7 @@ export async function runTaskImportFromGitHub(
   // independently — self-correcting on retry via the shared helper against
   // the growing existing-task set, so redoing an earlier iteration after a LATER
   // one's lock error is harmless. Store closed in a `finally`.
-  const context = await resolveBoardContext(projectName, "import", "resolve project");
+  const context = await resolveBoardContext(projectName, "import", true, "resolve project");
   const store = context.store;
   try {
     const existingTasks = await retryBoardCall(context, "import", "list tasks", () => store.listTasks({ slim: false }));
@@ -4401,6 +4715,8 @@ export async function runTaskImportFromGitHub(
         },
         ...(importedIssueGithubTracking ? { githubTracking: importedIssueGithubTracking } : {}),
       }));
+      // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert.
+      await assertMintedMirrorAgreesWithRow(context, task);
 
       const label = cliTaskLabel(task);
       outputResult(`  ✓ Created ${task.id}: ${label}\n`);
@@ -4438,7 +4754,7 @@ export async function runTaskImportFromGitLab(
   // self-correcting via the `isGitLabAlreadyImported` check, so redoing an
   // earlier iteration after a LATER one's lock error is harmless. Store
   // closed in a `finally`.
-  const context = await resolveBoardContext(projectName, "import", "resolve project");
+  const context = await resolveBoardContext(projectName, "import", true, "resolve project");
   const store = context.store;
   try {
     const client = await createGitLabClientForStore(store);
@@ -4477,6 +4793,8 @@ export async function runTaskImportFromGitLab(
         source: { sourceType: "gitlab_import", sourceMetadata: provenance.sourceMetadata },
       }));
       await retryBoardCall(context, task.id, "log entry", () => store.logEntry(task.id, resource === "merge-requests" ? "Imported merge request from GitLab" : "Imported from GitLab", item.webUrl));
+      // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert.
+      await assertMintedMirrorAgreesWithRow(context, task);
       existingTasks.push(task);
       created += 1;
       /*
@@ -4559,7 +4877,7 @@ export async function runTaskComment(id: string, message?: string, author = "use
 
 export async function runTaskComments(id: string, projectName?: string) {
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): single board read.
-  await withBoardWrite(projectName, { id, action: "read comments" }, async (context) => {
+  await withBoardWrite(projectName, { id, action: "read comments", writes: false }, async (context) => {
     const task = await context.store.getTask(id);
     const comments = task.comments || [];
 
@@ -4906,7 +5224,7 @@ export async function runTaskPlan(
   // on every exit path (all `process.exit()` calls, the SIGINT handler, and
   // both `return` paths), since `process.exit()` skips pending `finally`
   // blocks (MEMORY.md).
-  const context = await resolveBoardContext(projectName, "plan", "resolve project");
+  const context = await resolveBoardContext(projectName, "plan", true, "resolve project");
   const store = context.store;
 
   // Create (or resume) the planning session
@@ -5117,6 +5435,10 @@ export async function runTaskPlan(
           */
           const { task, alreadyCreated } = await retryBoardCall(context, "plan", "create task", () =>
             createTaskFromPlanSession(sessionId, store, { baseBranch: baseBranch?.trim() || undefined }));
+          // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert (fresh creates only).
+          if (!alreadyCreated) {
+            await assertMintedMirrorAgreesWithRow(context, task);
+          }
 
           console.log();
           outputResult(`  ${alreadyCreated ? "✓ Task already created from this plan:" : "✓ Created"} ${task.id}: ${cliTaskLabel(task)}\n`);

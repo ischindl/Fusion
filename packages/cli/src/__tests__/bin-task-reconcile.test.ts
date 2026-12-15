@@ -147,7 +147,10 @@ describe("fn task reconcile --reopen", () => {
     // The work's whereabouts are named, because the reopen clears the false claim and the branch is all
     // that is left of the delivery: an operator must be able to see what survives the move.
     expect(printed).toContain("fusion/rufu-294");
-    expect(errorLines).toEqual([]);
+    // RUFU-795 put the routing and backend diagnostics on stderr BEFORE any store read, and
+    // RUFU-997 unified the backend half into the gated `Board:` line. The promise this case
+    // keeps is that no ERROR sentence joins those named diagnostic channels on a success arm.
+    expect(errorLines.filter((line) => !line.startsWith("  Project:") && !line.startsWith("Board:"))).toEqual([]);
   });
 
   it("refuses to reopen a card whose delivery IS proven, and says the board is right", async () => {
@@ -159,7 +162,8 @@ describe("fn task reconcile --reopen", () => {
     const printed = logLines.join("\n");
     expect(printed).toContain("stays closed");
     expect(printed).toContain("squash-commit-recorded");
-    expect(errorLines).toEqual([]);
+    // Diagnostic-channel filter: see the reopen case above (RUFU-795/RUFU-997 stderr contract).
+    expect(errorLines.filter((line) => !line.startsWith("  Project:") && !line.startsWith("Board:"))).toEqual([]);
     expect(reconcileLandedReviewTask).not.toHaveBeenCalled();
   });
 

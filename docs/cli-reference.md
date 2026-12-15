@@ -147,6 +147,30 @@ $ cd ~/code/Fusion && fn task create "Fix checkout button"
 
 Every card-minting command builds the `Project:` line through one shared routing module, so the wording cannot drift between them, and every `fn` command resolves its project through the one `resolveProject()` helper in `packages/cli/src/project-context.ts` — precedence is decided in exactly one place. The pi extension's `fn_task_create` tool resolves the session's own working directory, so a configured default never reroutes its cards.
 
+<!--
+FNXC:BoardBackendIdentity 2026-12-12-19:10 (RUFU-997):
+Measured incident: `fn task create` in the production checkout with DATABASE_URL unset booted the
+per-user embedded PostgreSQL, minted ids the production board already used, printed `Created …` plus
+the production checkout's card path, and overwrote those ids' task.json mirrors with foreign card
+bodies while the authoritative production rows stayed intact. Nothing in the output distinguished it
+from the good run; only an env var differed.
+-->
+
+**The board backend is named on every write.** Every `fn task` command that writes a card prints which board database it actually resolved to, on **stderr** (so `--quiet` keeps its stdout contract), before the mutation:
+
+- An external backend prints `Board: external backend resolved (DATABASE_URL set): <redacted connection string>` — the redaction never includes the password.
+- The personal per-user embedded cluster (printed only when `DATABASE_URL` is unset) prints `Board: embedded backend - the personal per-user PostgreSQL cluster …: <redacted runtime URL>` — naming the instance the store actually booted with, never a fresh resolution that could disagree with the opened store.
+- A context that genuinely does not know its board (a test-injected or hand-built store with no recorded backend) prints no line and is never gated — unknown is not evidence of a foreign board.
+
+**A write into a foreign board is refused.** If the folder you are standing in clearly belongs to a different board than the database the command resolved to — every sampled card mirror in this tree's `.fusion/tasks/` is unknown to the resolved store (and the store's id allocator is not past the tree's newest sequence) — the command **stops before mutating anything** with an error naming the resolved backend, the tree path, the disagreeing card ids, the allocator's high-water mark, and the remedy: run the command with the same environment as the service that owns this board (its `EnvironmentFile`, meaning `DATABASE_URL`, and `DATABASE_MIGRATION_URL` when the runtime URL is a pooler), then verify with `fn task list`. The same 1-of-1 refusal fires when a freshly minted card finds a different card's body already sitting in its own folder.
+
+- `--yes` does **not** override this refusal (it is inert on card minting since RUFU-572).
+- `FUSION_ALLOW_FOREIGN_BOARD_TREE=1` is the explicit override for the rare deliberate case: it degrades the refusal to a warning naming the disagreeing ids and proceeds.
+- The gate only fires for embedded backends. External backends, fresh projects (no `.fusion/tasks/`), trees with partially disagreeing mirrors (the soft-delete/archive straggler shape), and contexts with an unknown backend always proceed.
+- Reads (`fn task list`, `fn task logs`, `fn task show`, …) never pay the gate and never print the `Board:` line.
+
+Separately, the core mirror-write seam refuses to write one card's body into another card's `task.json` folder (leaving the existing mirror untouched, with a `MIRROR-AUTHORITY-REFUSAL` warning) and announces `MIRROR-AUTHORITY-DISAGREEMENT` before converging an id-matched mirror whose creation time disagrees with its row. See [storage.md](storage.md) for the invariant.
+
 ### Timestamp format
 
 Machine-facing timestamps are **UTC and locale-independent**, on every surface an agent or a script reads. Absolute stamps are always:

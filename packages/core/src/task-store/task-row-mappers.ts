@@ -12,7 +12,7 @@
 import {TaskStore} from "../store.js";
 import {TaskDeletedError} from "./errors.js";
 import {randomUUID} from "node:crypto";
-import {mkdir, writeFile, rename, unlink} from "node:fs/promises";
+import {mkdir, writeFile, rename, unlink, readFile} from "node:fs/promises";
 import {join} from "node:path";
 import type {Task, RunAuditEvent, MergeQueueEntry, MergeRequestRecord, CompletionHandoffMarker, WorkflowWorkItem, PrEntity, PrConflictState, PrChecksRollup, PrReviewDecision} from "../types.js";
 import "../builtin-traits.js";
@@ -21,6 +21,7 @@ import {fromJson} from "../db/db.js";
 import {generateTaskLineageId} from "../tasks/task-lineage.js";
 import {type TaskRow, type TaskPersistSerializationContext, type TaskColumnDescriptor, TASK_COLUMN_DESCRIPTORS, TASK_COLUMN_DESCRIPTOR_BY_COLUMN} from "../task-store/persistence.js";
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
+import {createLogger} from "../process/logger.js";
 import {readTaskRow as readTaskRowAsync} from "../task-store/async/async-persistence.js";
 import {findArchivedTaskEntry} from "../task-store/async/async-archive-lineage.js";
 import type {PrEntityRow, RunAuditEventRow, MergeQueueRow, MergeRequestRow, CompletionHandoffMarkerRow, WorkflowWorkItemRow} from "../task-store/row-types.js";
@@ -100,9 +101,77 @@ export function normalizeTaskFromDiskImpl(store: TaskStore, task: Task): Task {
     return task;
   }
 
+/*
+FNXC:MirrorAuthority 2026-12-12-18:20 (RUFU-997):
+Invariant: a `task.json` compatibility mirror is written by the store that owns the row it mirrors,
+and it never silently disagrees with that row. Measured incident: a one-shot CLI process with
+DATABASE_URL unset booted the per-user embedded PostgreSQL, minted ids the production board already
+used (RUFU-928/RUFU-929), and wrote those foreign card bodies into the production checkout's mirror
+folders while the authoritative production rows stayed intact — the exact mirror-without-row shape
+RUFU-283 reports.
+
+This function is the ONLY rename onto `task.json` in packages/core/src (the sole write funnel: every
+one of the ~25 production `store.writeTaskJsonFile` callers plus `atomicWriteTaskJsonImpl2` in
+workflow-task-create-ops.ts ends here), so one guard covers the CLI, engine, dashboard, merger and
+agent-tool lanes at zero extra cost. The agent/extension lanes are covered HERE rather than by the
+CLI pre-flight on purpose: a readdir plus a presence query per tool call is a hot-path cost, and the
+CLI pre-flight only exists where the tree-to-database pairing is known.
+
+The two rules and why neither may be stricter:
+1. REFUSE a foreign body: when the directory's card id (derived the way `getTaskIdFromDirImpl`
+derives it — the directory's last path segment) parses as a task id and differs from `task.id`, no
+card's body may be written into another card's folder. The existing mirror is left byte-identical
+and one warning carries the token `MIRROR-AUTHORITY-REFUSAL` (ids and directory only, never bodies).
+   What a refusal leaves behind for the restore/reset/resurrect/`task-id-integrity.ts`/orphan-reconcile
+callers: their writes target a directory whose name IS the row's own id (they move or rewrite a card
+under its own id), so a refusal only fires when a DIFFERENT id's body is being pushed in — which none
+of them does. A same-id write is never refused.
+2. ANNOUNCE, then CONVERGE: ids match but `createdAt` disagrees at whole-second granularity → log
+   `MIRROR-AUTHORITY-DISAGREEMENT` and write from the row as today. NOT a refusal, deliberately:
+   PostgreSQL is authoritative and the compatibility mirror is repaired best-effort after commit
+   (`reset-lifecycle.ts` states exactly that). Refusing here would have blocked the operator's own
+   recorded remediation of RUFU-928/929 (a production-store `fn task log` overwriting a stale mirror)
+   and would strand a poisoned mirror with no automated remedy while the row is correct. This seam
+   cannot tell "wrong board" from "my mirror was stale"; the refusal lives where the tree-to-database
+   pairing is known (the CLI pre-flight and the mint assert), and this seam supplies the loud,
+   greppable, testable signal for lanes the CLI never gates.
+
+Absent mirror, matching identity, and unparseable existing content all keep today's behaviour. Cost:
+one extra read and parse per mirror write, beside the existing stringify, write and rename.
+*/
+const MIRROR_TASK_ID_PATTERN = /^[A-Z][A-Z0-9]*-\d+$/;
+const mirrorAuthorityLog = createLogger("core-mirror-authority");
+
 export async function writeTaskJsonFileImpl(store: TaskStore, dir: string, task: Task): Promise<void> {
     store.clearStartupSlimListMemo();
     const taskJsonPath = join(dir, "task.json");
+    // FNXC:MirrorAuthority 2026-12-12-18:20 (RUFU-997): the two guard rules before the rename.
+    // A failed guard read (ENOENT, malformed JSON) degrades to today's behaviour: the guard
+    // refuses/announces on evidence it can read, never on a failed read.
+    try {
+      const dirId = store.getTaskIdFromDir(dir);
+      const existingRaw = await readFile(taskJsonPath, "utf8");
+      const existing = JSON.parse(existingRaw) as { id?: unknown; createdAt?: unknown };
+      if (typeof dirId === "string" && MIRROR_TASK_ID_PATTERN.test(dirId) && dirId !== task.id) {
+        mirrorAuthorityLog.warn(
+          `MIRROR-AUTHORITY-REFUSAL: refusing to write card ${task.id} into directory ${dir} owned by card ${dirId}; the existing mirror is preserved untouched.`,
+        );
+        return;
+      }
+      if (
+        dirId === task.id &&
+        typeof existing?.createdAt === "string" &&
+        typeof task.createdAt === "string" &&
+        Math.floor(new Date(existing.createdAt).getTime() / 1000) !==
+          Math.floor(new Date(task.createdAt).getTime() / 1000)
+      ) {
+        mirrorAuthorityLog.warn(
+          `MIRROR-AUTHORITY-DISAGREEMENT: mirror for card ${task.id} in ${dir} disagrees with the row at whole-second createdAt granularity; converging the mirror from the authoritative row.`,
+        );
+      }
+    } catch {
+      // Absent mirror / unreadable existing content: keep today's behaviour (write from the row).
+    }
     // Use a unique tmp filename per write so concurrent writers to the same task
     // don't race on a shared `task.json.tmp` (one rename consumes it, the other
     // ENOENTs). See FN-4122/FN-4123/FN-4148 for the reproducer.

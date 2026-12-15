@@ -274,24 +274,40 @@ describe("runTaskReconcile", () => {
   });
 
   /*
-  FNXC:HostDotenvBackendGuard 2026-12-07-23:20 (RUFU-795):
+  FNXC:HostDotenvBackendGuard 2026-12-13-00:00 (RUFU-795, unified by RUFU-997):
   The third operator channel of RUFU-795: the target line (project routing) plus the resolved backend
-  mode go to stderr BEFORE any store read, on every outcome — their absence is itself the evidence that
+  go to stderr BEFORE any store read, on every outcome — their absence is itself the evidence that
   the process died before resolution, and a refusal after this point always names which project and
-  which backend it worked against.
+  which backend it worked against. RUFU-997 REPLACED the ad-hoc `Reconcile target backend:` line with
+  the unified `Board:` line the write gate prints from the BOOTED context backend, so these cases now
+  supply a context carrying an embedded-shaped `backend` (the default mock carries none, and an
+  unknown backend prints no line by design) and assert the unified line instead. The embedded probe
+  fails open here: the file-level `node:fs` mock makes `existsSync` return undefined, so the foreign-tree
+  gate returns null and only the announce is observable.
   */
-  it("announces the project target and backend mode on stderr before any outcome", async () => {
+  const embeddedBackend = () => ({
+    mode: "embedded" as const,
+    runtimeUrl: null,
+    migrationUrl: null,
+    migrationUrlOverridden: false,
+    directSessionUrl: null,
+    directSessionProvenance: null,
+  });
+
+  it("announces the project target and board backend on stderr before any outcome", async () => {
+    resolveProject.mockResolvedValueOnce({ store: {}, projectPath: "/project", projectName: "test-project", backend: embeddedBackend() });
     reconcile.mockResolvedValue({ outcome: "already-complete" });
     await runTaskReconcile("RUFU-795", "project");
     expect(error).toHaveBeenCalledWith(expect.stringContaining("Project: test-project"));
-    expect(error).toHaveBeenCalledWith(expect.stringContaining("Reconcile target backend: embedded backend resolved"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Board: embedded backend"));
   });
 
-  it("announces the target and backend even when the reconciliation refuses", async () => {
+  it("announces the target and board backend even when the reconciliation refuses", async () => {
+    resolveProject.mockResolvedValueOnce({ store: {}, projectPath: "/project", projectName: "test-project", backend: embeddedBackend() });
     reconcile.mockResolvedValue({ outcome: "not-landed", baseBranch: "main" });
     await expect(runTaskReconcile("RUFU-795", "project")).rejects.toThrow("exit:1");
     expect(error).toHaveBeenCalledWith(expect.stringContaining("Project: test-project"));
-    expect(error).toHaveBeenCalledWith(expect.stringContaining("Reconcile target backend:"));
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Board: embedded backend"));
   });
 
   /*

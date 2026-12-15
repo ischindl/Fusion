@@ -112,8 +112,10 @@ describe("fn task reconcile reports a post-merge re-seed as the success it is", 
     expect(printed).toContain("Resumed RUFU-306");
     // The gate is named, so the operator knows which evidence is now pending rather than guessing.
     expect(printed).toContain("post-merge-verification");
-    // A success arm must never leak onto the error stream.
-    expect(errorLines.join("\n")).toBe("");
+    // A success arm must never leak an ERROR onto the error stream. The routing and backend
+    // diagnostics (RUFU-795's stderr lines, RUFU-997's unified `Board:` line) are named channels,
+    // not errors, and are filtered out here.
+    expect(errorLines.filter((line) => !line.startsWith("  Project:") && !line.startsWith("Board:"))).toEqual([]);
   });
 
   it("keeps the not-idle deferral a refusal with its own sentence and a nonzero exit", async () => {

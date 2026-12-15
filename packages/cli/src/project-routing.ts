@@ -23,6 +23,7 @@
  */
 
 import { join } from "node:path";
+import { describeBackendForLog, redactConnectionString, type ResolvedBackend } from "@fusion/core";
 import type { ProjectResolutionSource } from "./project-context.js";
 
 /** Everything the report needs; a hand-built context simply omits the provenance field. */
@@ -100,4 +101,192 @@ export function unregisteredCwdProjectWarning(cwd: string, projectPath: string):
     "Register it with `fn project add <name> <path>` or pass `--project <name>` to target a " +
     "registered one."
   );
+}
+
+/*
+FNXC:BoardBackendIdentity 2026-12-12-16:20 (RUFU-997):
+Measured incident: `fn task create` in the production checkout with DATABASE_URL unset booted the
+per-user embedded PostgreSQL, minted ids the production board already used (RUFU-928/RUFU-929),
+printed `Created RUFU-928` plus the production checkout's card path, and overwrote those ids'
+task.json mirrors with foreign card bodies while the authoritative production row stayed intact.
+Nothing in the output distinguished it from the good run; only an env var differed. The three
+exports below are the CLI's single board-identity surface: one backend-line formatter (replacing
+RUFU-795's two ad-hoc `describeBackendForLog(resolveBackend())` lines, which resolved a FRESH
+backend instead of the one the store actually booted with), one pure tree-versus-database decision,
+and one refusal/confirm text builder. Everything here is pure data-in/text-out so the acceptance
+matrix is unit-testable without a database; the probe that gathers the facts lives in commands/task.ts.
+*/
+
+/**
+ * Name the board database a command actually resolved to, concretely enough to be missed.
+ *
+ * External mode reuses `describeBackendForLog` so the migration-override and direct-session
+ * facts stay one spelling. Embedded mode CANNOT: that formatter's embedded branch is one fixed
+ * sentence that discards the runtime URL the lifecycle produced, so this formatter redacts and
+ * prints `backend.runtimeUrl` itself — otherwise the "name the board" requirement is unmet
+ * exactly where it matters (the incident's board was the embedded one). `undefined` backend
+ * (test-injected or hand-built context) returns "": no line, no gate — a context that does not
+ * know its board must not pretend otherwise.
+ *
+ * Never emits a password: every URL fragment goes through `redactConnectionString`.
+ */
+export function describeBoardBackendLine(backend: ResolvedBackend | undefined): string {
+  if (!backend) return "";
+  if (backend.mode === "embedded") {
+    const target = backend.runtimeUrl
+      ? redactConnectionString(backend.runtimeUrl)
+      : "DATABASE_URL unset";
+    return `Board: embedded backend - the personal per-user PostgreSQL cluster, started only because DATABASE_URL is unset: ${target}`;
+  }
+  return `Board: ${describeBackendForLog(backend)}`;
+}
+
+/** The closed verdict set of the tree-versus-database decision. */
+export type BoardTreeOwnershipVerdict = "unknown" | "fresh-tree" | "owned" | "foreign-tree" | "id-collision";
+
+/**
+ * One sampled mirror directory, with the two facts the decision needs from the store side.
+ *
+ * - `parseable: false` marks an unreadable/unparsable `task.json`; such mirrors are SKIPPED and
+ *   never counted, because a corrupt mirror must never lock a legitimate rewrite.
+ * - `present: false` marks an id the resolved store's presence read omitted. A soft-delete
+ *   tombstone counts as PRESENT (the presence predicate returns tombstones rather than hiding
+ *   them), so archive/soft-delete stragglers in this tree never read as foreign-board evidence.
+ * - `createdAtMismatch: true` marks a present id whose row creation time disagrees with the
+ *   mirror's at whole-second granularity; that also counts as disagreement.
+ */
+export interface SampledMirror {
+  id: string;
+  parseable: boolean;
+  present: boolean;
+  createdAtMismatch?: boolean;
+}
+
+export interface BoardTreeOwnershipInput {
+  /** The booted backend's mode; `undefined` = unknown, never gated. */
+  mode: "embedded" | "external" | undefined;
+  /** Newest-first sample of the tree's card mirrors (the probe owns sampling; this stays pure). */
+  sampledMirrors: SampledMirror[];
+  /** The id this command is about to mint; a disagreeing mirror at exactly this id is a 1-of-1 collision. */
+  mintedId?: string;
+  /** True when the store's allocator has committed sequences PAST the tree's newest — the tree may be a stale snapshot of THIS board. */
+  allocatorAhead?: boolean;
+  /** FUSION_ALLOW_FOREIGN_BOARD_TREE=1: degrades a refusal to a warning, never upgrades one. */
+  override?: boolean;
+}
+
+export interface BoardTreeOwnershipDecision {
+  verdict: BoardTreeOwnershipVerdict;
+  /** True when the command must stop BEFORE mutating. The override downgrades a refusal to a warning. */
+  refuse: boolean;
+  /** The disagreeing ids, newest-first, for the refusal text. */
+  disagreeingIds: string[];
+}
+
+function mirrorDisagrees(mirror: SampledMirror): boolean {
+  return !mirror.present || mirror.createdAtMismatch === true;
+}
+
+/**
+ * Decide whether this checkout's card mirrors belong to the database the command resolved to.
+ *
+ * The unanimity rule is the design's centre: `foreign-tree` fires only when EVERY parseable
+ * sampled mirror disagrees AND the store's allocator is not ahead of the tree's newest sequence.
+ * A single agreeing mirror (a soft-delete tombstone, an archive straggler, a partially pruned
+ * tree) collapses the verdict to `owned` — a false refusal on a live lane is as damaging as the
+ * silence this card fixes, so the gate demands unanimous evidence. Only `embedded` mode is ever
+ * gated: an external backend is the operator's explicit DATABASE_URL and an unknown backend is
+ * a context that cannot answer, and neither may be refused on this evidence.
+ */
+export function evaluateBoardTreeOwnership(input: BoardTreeOwnershipInput): BoardTreeOwnershipDecision {
+  const { mode, sampledMirrors, mintedId, allocatorAhead, override } = input;
+  if (mode !== "embedded") {
+    return { verdict: "unknown", refuse: false, disagreeingIds: [] };
+  }
+  const counted = sampledMirrors.filter((mirror) => mirror.parseable);
+  if (counted.length === 0) {
+    // A fresh project has no mirrors to disagree with; nothing to decide.
+    return { verdict: "fresh-tree", refuse: false, disagreeingIds: [] };
+  }
+  const disagreeing = counted.filter(mirrorDisagrees);
+  const disagreeingIds = disagreeing.map((mirror) => mirror.id);
+  if (mintedId && disagreeing.some((mirror) => mirror.id === mintedId)) {
+    // A mirror at the exact id being minted that describes another card is the RUFU-928/929
+    // shape: 1-of-1, no unanimity threshold.
+    return { verdict: "id-collision", refuse: override !== true, disagreeingIds };
+  }
+  if (disagreeing.length === counted.length && allocatorAhead !== true) {
+    return { verdict: "foreign-tree", refuse: override !== true, disagreeingIds };
+  }
+  return { verdict: "owned", refuse: false, disagreeingIds };
+}
+
+/** Environment variable that degrades a foreign-board refusal to a warning (the deliberate-case door). */
+export const FOREIGN_BOARD_OVERRIDE_ENV = "FUSION_ALLOW_FOREIGN_BOARD_TREE";
+
+export interface BoardOwnershipRefusalFacts {
+  /** The booted backend identity; rendered through `describeBoardBackendLine` so the line cannot drift. */
+  backend: ResolvedBackend | undefined;
+  /** Absolute path of the tree whose mirrors disagreed. */
+  treePath: string;
+  /** The disagreeing ids (from the decision). */
+  disagreeingIds: string[];
+  /** The tree's newest id per prefix, so the operator can see the sequence the tree stopped at. */
+  newestPerPrefix: Array<{ prefix: string; id: string; sequence: number }>;
+  /** The store allocator's own high-water state for the tree's prefix, when it answered. */
+  allocator?: { prefix: string; nextSequence: number };
+  /** Set when the command was minting: the id whose mirror collided. */
+  mintedId?: string;
+  verdict: "foreign-tree" | "id-collision";
+}
+
+/**
+ * Build the refusal/confirm sentence. It must name: the resolved backend WITH instance identity;
+ * the tree path; the disagreeing ids and the tree's newest id per prefix; the allocator's own
+ * nextSequence for that prefix when it answered (absent state must never fail the command, so it
+ * is simply omitted); that the board the operator actually runs already knows those ids; the
+ * remedy (run with the same environment as the service that owns this board — its
+ * EnvironmentFile, meaning DATABASE_URL and DATABASE_MIGRATION_URL when the runtime URL is a
+ * pooler — then verify with `fn task list`); and the explicit override. The operator's private
+ * file paths never enter shipped source: the remedy names the mechanism (the service unit's
+ * EnvironmentFile), not one operator's file.
+ */
+export function describeBoardOwnershipRefusal(facts: BoardOwnershipRefusalFacts): string {
+  const lines: string[] = [];
+  const backendLine = describeBoardBackendLine(facts.backend);
+  if (backendLine) lines.push(backendLine);
+  lines.push(
+    facts.verdict === "id-collision"
+      ? `Board write refused: card ${facts.mintedId ?? facts.disagreeingIds[0]} is being minted, but this checkout already holds a DIFFERENT card in that id's folder.`
+      : "Board write refused: this checkout's card mirrors belong to a different board than the database this command resolved to.",
+  );
+  lines.push(`  Tree: ${facts.treePath}`);
+  if (facts.disagreeingIds.length > 0) {
+    lines.push(`  Ids the resolved board does not know (or whose row disagrees): ${facts.disagreeingIds.join(", ")}`);
+  }
+  for (const newest of facts.newestPerPrefix) {
+    lines.push(`  Tree's newest ${newest.prefix} id: ${newest.id} (sequence ${newest.sequence})`);
+  }
+  if (facts.allocator) {
+    lines.push(`  This board's id allocator for ${facts.allocator.prefix} sits at nextSequence ${facts.allocator.nextSequence}.`);
+  }
+  lines.push(
+    "  The board you actually run - the one that owns this checkout's card mirrors - already knows these card ids. " +
+    "Writing here would mint duplicate ids into a board nobody operates and overwrite the mirrors of the real cards.",
+  );
+  lines.push(
+    "  Remedy: run this command with the same environment as the service that owns this board " +
+    "(its EnvironmentFile: DATABASE_URL, and DATABASE_MIGRATION_URL when the runtime URL is a pooler), " +
+    "then verify with `fn task list`.",
+  );
+  lines.push(
+    `  Deliberate override: ${FOREIGN_BOARD_OVERRIDE_ENV}=1 proceeds anyway. ` +
+    "Note: --yes does NOT override this refusal.",
+  );
+  return lines.join("\n");
+}
+
+/** The interactive confirm question paired with the refusal text (TTY-only; non-interactive refuses). */
+export function boardOwnershipConfirmPrompt(): string {
+  return "Proceed against the resolved board anyway? [y/N] ";
 }
