@@ -3,6 +3,15 @@ FNXC:MergeQueue 2026-07-15-10:05:
 Pure decision helpers for wedged-merge reclaim and merge-generation settle.
 Keeps status-aware silence policy and generation gating unit-testable without booting ProjectEngine.
 */
+/*
+FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+The merging-phase silence floor is now ONE number owned by core: the stall classifier's
+transient-merge arm conditions on the same bound the wedged-merge reclaim lane refuses to cross, so
+the two lanes can never disagree about whether a merge is alive. The exported engine name and its
+value are unchanged; only the definition moved (merge-reclaim-policy.test.ts pins the value and the
+core/engine drift pin pins the equality).
+*/
+import { DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS } from "@fusion/core";
 
 /** Transient merge-activity statuses set by the AI/PR merge pipeline. */
 export const MERGE_ACTIVITY_STATUSES = new Set([
@@ -18,8 +27,11 @@ export const MERGING_PHASE_STATUSES = new Set(["merging", "merging-pr", "merging
 /**
  * Minimum silence before reclaiming a live merge still in the `merging*` phase.
  * Monorepo install/test can exceed default taskStuckTimeoutMs as a single tool call with no agent logs.
+ *
+ * Defined as core's `DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS` (RUFU-1052) so the bound exists once and
+ * the stall classifier's transient-merge arm and this reclaim lane share it.
  */
-export const DEFAULT_MERGING_PHASE_SILENCE_FLOOR_MS = 45 * 60_000;
+export const DEFAULT_MERGING_PHASE_SILENCE_FLOOR_MS = DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS;
 
 export function resolveMergingPhaseSilenceFloorMs(
   stuckTimeoutMs: number,

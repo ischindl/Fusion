@@ -655,7 +655,7 @@ The detached verification owner for aged chat-requested verification rows. The m
 reject/reclaim logic; this file owns the sweep registration and the pass-level failure audit.
 */
 import { runDetachedVerificationSweep } from "./execution/detached-verification-runner.js";
-import { shouldReclaimWedgedMerge } from "./merge/merge-reclaim-policy.js";
+import { shouldReclaimWedgedMerge, MERGING_PHASE_STATUSES, resolveMergingPhaseSilenceFloorMs } from "./merge/merge-reclaim-policy.js";
 import { resolveRemediationCheckout } from "./executor/resolve-remediation-checkout.js";
 import { isDefiniteEmptyCodeReviewRevise } from "./executor/review-empty-content-close.js";
 import { evaluateWorkflowMergeBoundary } from "./executor/evaluate-workflow-merge-boundary.js";
@@ -3678,17 +3678,57 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return this.options.staleMergingStatusMinAgeMs ?? DEFAULT_STALE_MERGING_STATUS_MIN_AGE_MS;
   }
 
+  /*
+  FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+  Three legs, in cost order: the in-process single-flight claim, the durable merge-queue peek, and
+  the broader `isMergePending` predicate the same options block already declares (doc at its
+  declaration: it covers the dequeue-to-rawMerge window where NONE of the narrower signals fire yet,
+  plus the cross-node merge-dispatch lease). The third leg is what the stall ladder's false-verdict
+  incident needed: the standard graph merge dispatch path never writes the durable row (Step 1
+  measurement), so the durable leg alone is structurally blind for a whole card class, and the
+  in-process claim empties at the abort/deadline/restart seams while the merge body still runs.
+
+  Wiring semantics (option doc): "Undefined = not pending" — an unwired provider keeps today's
+  two-leg answer byte-identical. Production always wires it (project-engine.ts start ->
+  setMergePendingProvider), and the production provider FAILS CLOSED on an unreadable cross-node
+  durable probe: it returns true (conservatively pending) on a probe throw, and false only when the
+  store exposes no lease inspector at all (Step 1 measurement). So a probe outage defers recovery,
+  it never claims a card is unowned.
+
+  Consumer census (grep at this revision; every consumer is a defer/continue/skip guard, so the
+  widening is STRICTLY MORE CONSERVATIVE at each — a pending merge defers the recovery instead of
+  claiming the card is unowned):
+  - isFalseCompletionHandoffExhaustionWhileMergeOwned: the exhaustion-clear exemption now also
+    requires the broader pending answer — a pending merge keeps the exemption off its card.
+  - stranded-review-continuation sweep (:14622): a pending merge defers the stranding verdict.
+  - reconcileOrphanedPreMergeGateRows pass-through wrappers (:15088, :15103): the shared reconciler's
+    ownership veto becomes broader — a pending merge is never treated as orphaned.
+  - review-revision park repair (:16601): a pending merge defers the park repair.
+  - mergeable-review recovery ownership flags (:23720) and verdictless-gate re-route (:23957): a
+    pending merge stays out of the unowned/mergeable set.
+  - surfaceInReviewStalls guard (:24702): THE incident fix — a pending merge no longer reads as
+    ownerless while the merge body runs.
+  - surfaceInReviewStalled isEligibleAsync (:25178): the read-side sibling ladder defers too.
+  - completion-handoff-limbo recovery (:30319) and phantom-executor-binding reclaim (:32337): a
+    pending merge defers both recoveries.
+  */
   private async isMergeLaneOwned(taskId: string): Promise<boolean> {
     if (this.options.getActiveMergeTaskId?.() === taskId) return true;
 
     try {
       const queue = await this.store.peekMergeQueue();
-      return queue.some((entry) => entry.taskId === taskId);
+      if (queue.some((entry) => entry.taskId === taskId)) return true;
     } catch (err: unknown) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       log.warn(`Unable to inspect merge queue ownership for ${taskId}: ${errorMessage}`);
-      return false;
     }
+
+    // FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): the broader dequeue-to-land owner
+    // answer. Undefined-safe by contract ("Undefined = not pending"), so an unwired provider
+    // returns false here and keeps the two-leg behavior.
+    if (await this.options.isMergePending?.(taskId) === true) return true;
+
+    return false;
   }
 
   private async isFalseCompletionHandoffExhaustionWhileMergeOwned(task: Task): Promise<boolean> {
@@ -24688,6 +24728,27 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         if (hasUserAutoMergeHold(task)) continue;
         const reviewColumns = stallLanes.get(task.id) ?? stallReviewColumns;
         const requiredPreMergeStepIds = stallGateIds.get(task.id);
+        /*
+        FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+        Measured merge-lane liveness for the classifier's transient-merge arm, taken ONCE per card and
+        shared by the candidate call and the fenced re-classification below (both need the same
+        measurement; the fenced compute callback is synchronous and transaction-shaped, so the reads
+        live here, outside it). Cost discipline: the two reads run ONLY for cards whose status is one
+        of the three transient merge statuses — a handful of cards per pass at most — each a bounded
+        read (the existing 80-row merger lane window; one pending-probe call), never a new read path.
+
+        The floor is the SAME value the wedged-merge reclaim path resolves: taskStuckTimeoutMs raised
+        to the shared 45-minute merging-phase silence floor (resolveMergingPhaseSilenceFloorMs), so the
+        stall ladder and the reclaim lane can never disagree about whether a merge is alive.
+        */
+        let mergeLanePending: boolean | undefined;
+        let mergeAgentLastActivityMs: number | null | undefined;
+        let mergeAgentLivenessFloorMs: number | undefined;
+        if (task.status && MERGING_PHASE_STATUSES.has(task.status)) {
+          mergeLanePending = await this.options.isMergePending?.(task.id) === true ? true : undefined;
+          mergeAgentLastActivityMs = await this.getLastMergerAgentActivityMs(task.id);
+          mergeAgentLivenessFloorMs = resolveMergingPhaseSilenceFloorMs(timeoutMs);
+        }
         const selectedSignal = getInReviewStallReason(task, {
           reviewColumns,
           requiredPreMergeStepIds,
@@ -24698,6 +24759,9 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           maxAutoMergeRetries,
           engineActiveSinceMs: settings.engineActiveSinceMs,
           engineActivationGraceMs: settings.engineActivationGraceMs,
+          mergeLanePending,
+          mergeAgentLastActivityMs,
+          mergeAgentLivenessFloorMs,
         });
         if (!selectedSignal || await this.isMergeLaneOwned(task.id)) continue;
 
@@ -24750,6 +24814,12 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             maxAutoMergeRetries,
             engineActiveSinceMs: settings.engineActiveSinceMs,
             engineActivationGraceMs: settings.engineActivationGraceMs,
+            /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): the SAME per-card measurement
+               taken above the fenced apply — one measurement, two classifier calls, no disagreement
+               between the candidate and the fenced answer. */
+            mergeLanePending,
+            mergeAgentLastActivityMs,
+            mergeAgentLivenessFloorMs,
           });
           if (!signal) return null;
 

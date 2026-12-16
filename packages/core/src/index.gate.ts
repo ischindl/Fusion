@@ -2211,6 +2211,10 @@ export {
   IN_REVIEW_STALL_LOG_PREFIX,
   IN_REVIEW_STALL_TERMINAL_LOG_PREFIX,
   DEFAULT_STALE_MERGING_MIN_AGE_MS,
+  /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): mirrored into the GATE barrel so a gate
+     slice that resolves `@fusion/core` through index.gate.ts still sees the shared silence floor.
+     A helper exported only from the main barrel is a TypeError at the first call there. */
+  DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS,
   DEFAULT_IN_REVIEW_STALL_DEADLOCK_THRESHOLD,
   resolveInReviewStallDeadlockThreshold,
   DEFAULT_MAX_AUTO_MERGE_RETRIES,

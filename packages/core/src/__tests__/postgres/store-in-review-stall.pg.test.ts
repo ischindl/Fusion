@@ -39,11 +39,12 @@ pgTest("TaskStore inReviewStall hydration (PostgreSQL)", () => {
       paused?: boolean;
       mergeDetails?: Record<string, unknown>;
       status?: string;
+      updatedAtMinutesAgo?: number;
     },
   ) {
     const store = h.store();
     const now = Date.now();
-    const updatedAt = new Date(now - 6 * 60_000).toISOString();
+    const updatedAt = new Date(now - (overrides.updatedAtMinutesAgo ?? 6) * 60_000).toISOString();
     await store.createTaskWithReservedId(
       { description: id, column: "in-review" },
       { taskId: id, createdAt: updatedAt, updatedAt, applyDefaultWorkflowSteps: false },
@@ -88,6 +89,39 @@ pgTest("TaskStore inReviewStall hydration (PostgreSQL)", () => {
     const detailed = await store.getTask("FN-7344");
     expect(detailed.inReviewStall).toBeUndefined();
     expect(detailed.inReviewStalled).toBeUndefined();
+  });
+
+  /*
+  FNXC:MergeLivenessStall 2026-12-16-00:20 (RUFU-1052):
+  The discriminating read-side fixture for the measured merge-liveness leg. The card's last merger row
+  is 20 minutes old: OUTSIDE the 5-minute freshness window `hasFreshAgentLogActivitySinceTaskUpdate`
+  answers from (so the pre-RUFU-1052 read side would hydrate `transient-merge-status-no-owner` here),
+  but INSIDE the shared 45-minute merging-phase silence floor the classifier now consumes, so the
+  transient-merge arm is suppressed and the badge stays undefined on the list path and the by-id path.
+  The row is seeded straight into the in-memory buffer (no disk row), which is exactly the shape the
+  bounded reader returns for a card whose log lives only in the write-back window.
+  */
+  it("omits merge-stalled hydration when last merger row is inside the 45-minute floor but past the 5-minute freshness window", async () => {
+    await seedTask("FN-7345", { updatedAtMinutesAgo: 30 });
+    const store = h.store();
+    const now = Date.now();
+    (store.agentLogBuffer as Array<Record<string, unknown>>).push({
+      taskId: "FN-7345",
+      timestamp: new Date(now - 20 * 60_000).toISOString(),
+      text: "clean-room pytest still running",
+      type: "tool",
+      detail: null,
+      lane: "merger",
+      agent: "merger",
+      durationMs: null,
+      timeToFirstTokenMs: null,
+    });
+
+    const listed = (await store.listTasks({ slim: true })).find((entry) => entry.id === "FN-7345");
+    expect(listed?.inReviewStall).toBeUndefined();
+
+    const detailed = await store.getTask("FN-7345");
+    expect(detailed.inReviewStall).toBeUndefined();
   });
 
   it("omits merge-stalled hydration while the task is already queued for merge", async () => {

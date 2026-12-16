@@ -159,10 +159,36 @@ export interface InReviewStallContext {
   in-flight pipeline at the stall threshold would be a new failure this parity change introduced.
   */
   requiredPreMergeStepIds?: ReadonlySet<string>;
+  /*
+  FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+  Measured merge-lane liveness inputs for the transient-merge arm only. The engine ladder's two owner
+  signals (the in-process active-merge claim and the durable merge-queue peek) are both empty for a
+  clean-room AI merge for the whole merge body: the standard dispatch path never writes the durable row
+  (measured: only the merger.ts reuse handoff, the self-healing re-enqueue, and the reconcile lane
+  write it), and the in-process claim empties at the abort/deadline/restart/deferral seams while the
+  merger's observable footprint — durable agent-log rows and spawned verification subprocesses under
+  `.ai-merge/` — survives them. `mergeLanePending` is the broader pending answer (queued OR
+  dequeue-to-land OR cross-node dispatch lease) and `mergeAgentLastActivityMs` is the last merger
+  agent-log activity instant; both are OPTIONAL and absent/null/older keeps today's behavior, so a
+  genuinely ownerless merge is still badged, observed, and parkable.
+  */
+  mergeLanePending?: boolean;
+  mergeAgentLastActivityMs?: number | null;
+  /** Silence bound the merger agent-log liveness check compares against. Default DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS. */
+  mergeAgentLivenessFloorMs?: number;
 }
 
 /** Keep aligned with engine DEFAULT_STALE_MERGING_STATUS_MIN_AGE_MS. */
 export const DEFAULT_STALE_MERGING_MIN_AGE_MS = 5 * 60_000;
+/*
+FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+Keep aligned with engine DEFAULT_MERGING_PHASE_SILENCE_FLOOR_MS (merge-reclaim-policy.ts), which
+re-exports this constant so the number exists once: the stall ladder and the wedged-merge reclaim lane
+must never disagree about whether a merge is alive. 45 minutes is the bound the reclaim lane already
+refuses to cross for a `merging*` status, chosen because a monorepo clean-room suite can legitimately
+run for tens of minutes (the motivating incident carried a `timeout 3000` = 50 min verification).
+*/
+export const DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS = 45 * 60_000;
 export const DEFAULT_IN_REVIEW_STALL_DEADLOCK_THRESHOLD = 10;
 export function resolveInReviewStallDeadlockThreshold(settings?: { inReviewStallDeadlockThreshold?: unknown } | null): number {
   return resolveNonNegativeInteger(
@@ -270,6 +296,15 @@ export const IN_REVIEW_STALL_DEADLOCK_LOG_PREFIX = "In-review stall auto-dispose
 export const IN_REVIEW_STALL_TERMINAL_LOG_PREFIX = "In-review stall terminal disposed [";
 
 const TRANSIENT_MERGE_STATUSES = new Set(["merging", "merging-pr", "merging-fix"]);
+
+/*
+FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+Exported so the read-side badge hydration (task-store/reads.ts) consults the SAME transient status
+set as this classifier instead of re-spelling it. One definition, two consumers.
+*/
+export function isTransientMergeStatus(status: string | undefined | null): boolean {
+  return status != null && TRANSIENT_MERGE_STATUSES.has(status);
+}
 const FAILED_TASK_MERGE_BLOCKER_PREFIX = "task is marked 'failed':";
 
 export function classifyProviderError(error: string): ProviderErrorClassification {
@@ -452,6 +487,12 @@ export function getInReviewStallReason(
   const observedAt = new Date(now).toISOString();
   const staleMergingMinAgeMs = context.staleMergingMinAgeMs ?? DEFAULT_STALE_MERGING_MIN_AGE_MS;
   const maxAutoMergeRetries = resolveMaxAutoMergeRetries(context);
+  /*
+  FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): set only inside the transient-merge arm
+  below, and consumed by the generic `merge-blocker` fallthrough for the SAME status. Declared here
+  because two arms of one question must share one measurement — see the arm's FNXC block.
+  */
+  let mergeLaneLive = false;
 
   if (task.mergeDetails?.mergeConfirmed === true) {
     return undefined;
@@ -466,12 +507,44 @@ export function getInReviewStallReason(
   }
 
   if (task.status && TRANSIENT_MERGE_STATUSES.has(task.status)) {
+    /*
+    FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+    ARM-SCOPED suppression — only the two merge-owner answers for a transient-status card are
+    conditioned (the `transient-merge-status-no-owner` return below AND the generic
+    `merge-blocker` fallthrough for this same status, whose sentence is the same false owner claim
+    phrased as the door's blocking-status refusal); every OTHER arm keeps its answer, and this is
+    deliberately not an early return above the ladder (the `merge-retries-exhausted` arm below is the
+    in-file precedent for arm-scoped suppression). Measured incident (STAS-458, 2026-11-15):
+    a live clean-room merge — merger agent-log tool rows seconds old and a live `pytest` process under
+    `.ai-merge/` — still surfaced `transient-merge-status-no-owner`, because `updatedAt` is untouched
+    for a whole clean-room suite and both owner queue signals were empty for the whole body (Step 1
+    measurement: the durable row is never written by the standard dispatch path, and the in-process
+    claim empties at the abort/deadline/restart seams while the footprint survives).
+
+    The liveness answer is a MEASUREMENT, not a presumption: the broader pending predicate
+    (`mergeLanePending`) or a merger agent-log row younger than the shared merging-phase silence
+    bound. The bound is the same one the wedged-merge reclaim lane refuses to cross
+    (DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS = engine DEFAULT_MERGING_PHASE_SILENCE_FLOOR_MS), so the
+    two lanes can never disagree about whether a merge is alive. Absent, null, unparseable, or older
+    input keeps today's behavior: a genuinely ownerless merge still surfaces.
+    */
+    const mergeAgentLivenessFloorMs = context.mergeAgentLivenessFloorMs ?? DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS;
+    const lastMergeActivityMs = context.mergeAgentLastActivityMs;
+    mergeLaneLive =
+      context.mergeLanePending === true
+      || (
+        typeof lastMergeActivityMs === "number"
+        && Number.isFinite(lastMergeActivityMs)
+        && lastMergeActivityMs > 0
+        && now - lastMergeActivityMs < mergeAgentLivenessFloorMs
+      );
     const updatedAtMs = Date.parse(task.updatedAt);
     const activationFloorMs = getActivationFloorMs(context);
     const effectiveUpdatedAtMs = Number.isFinite(updatedAtMs)
       ? activationFloorMs !== undefined ? Math.max(updatedAtMs, activationFloorMs) : updatedAtMs
       : Number.NaN;
-    if (Number.isFinite(effectiveUpdatedAtMs) && Math.max(0, now - effectiveUpdatedAtMs) >= staleMergingMinAgeMs) {
+    if (!mergeLaneLive
+      && Number.isFinite(effectiveUpdatedAtMs) && Math.max(0, now - effectiveUpdatedAtMs) >= staleMergingMinAgeMs) {
       const minutes = Math.max(1, Math.floor(staleMergingMinAgeMs / 60_000));
       return {
         code: "transient-merge-status-no-owner",
@@ -718,6 +791,22 @@ export function getInReviewStallReason(
           observedAt,
         };
       }
+    }
+
+    /*
+    FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+    The generic fallthrough for a transient-status card whose merge lane is measurably live reports
+    the SAME false owner claim as the suppressed transient arm — `task is marked 'merging'` IS the
+    door's blocking-status refusal of the in-flight status, i.e. "this merge status has no owner",
+    phrased by the merge door instead of by the stall ladder. Suppressing only the transient return
+    would move the false observation to this code and park the healthy card at the threshold exactly
+    as before, so the two merge-owner answers for this status are suppressed together, on the one
+    measurement computed in the transient arm above. The specific arms above keep their answers for
+    every card (human wait, authored revision, owed-verdict gates, terminal provider error), and
+    `merge-retries-exhausted` — which sits ABOVE this point — still fires on an exhausted budget.
+    */
+    if (task.status && TRANSIENT_MERGE_STATUSES.has(task.status) && mergeLaneLive) {
+      return undefined;
     }
 
     return {

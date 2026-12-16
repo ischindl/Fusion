@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS } from "@fusion/core";
 import {
   canStartNextMergeBody,
   DEFAULT_MERGING_PHASE_SILENCE_FLOOR_MS,
@@ -13,6 +14,17 @@ Pure-policy unit tests for status-aware silence reclaim and generation settle ga
 
 describe("merge-reclaim-policy", () => {
   const stuck = 15 * 60_000;
+
+  /*
+  FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+  The reclaim lane's merging-phase silence floor and the in-review stall classifier's merger-liveness
+  floor are now ONE number: `DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS` in core, re-exported under the
+  reclaim lane's own name. This pin is what stops a future edit from moving one floor alone and leaving
+  the two lanes measuring the same merge against different silences.
+  */
+  it("keeps the reclaim floor aligned with the core merge-liveness floor (RUFU-1052 drift pin)", () => {
+    expect(DEFAULT_MERGING_PHASE_SILENCE_FLOOR_MS).toBe(DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS);
+  });
 
   describe("shouldReclaimWedgedMerge", () => {
     it("does not reclaim below stuckTimeout for any status", () => {

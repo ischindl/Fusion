@@ -33,7 +33,7 @@ import * as schema from "../postgres/schema/index.js";
 import { and, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import "../builtin-traits.js";
 import {allowsAutoMergeProcessing} from "../merge/task-merge.js";
-import {getInReviewStallReason, DEFAULT_STALE_MERGING_MIN_AGE_MS, type InReviewStallContext} from "../tasks/in-review-stall.js";
+import {getInReviewStallReason, DEFAULT_STALE_MERGING_MIN_AGE_MS, isTransientMergeStatus, type InReviewStallContext} from "../tasks/in-review-stall.js";
 import {getAgentLogFilePath, readLatestTaskLaneActivityMs} from "../agents/agent-log-file-store.js";
 import {DEFAULT_IN_REVIEW_STALLED_THRESHOLD_MS, getInReviewStalledSignal, type InReviewStalledContext} from "../tasks/in-review-stalled.js";
 import {getStalePausedReviewSignal, type StalePausedReviewContext} from "../tasks/stale-paused-review.js";
@@ -208,6 +208,32 @@ function hasFreshAgentLogActivitySinceTaskUpdate(
   }
 
   return Math.max(0, now - latestAgentLogMs) < DEFAULT_STALE_MERGING_MIN_AGE_MS;
+}
+
+/*
+FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+Read-side merge-lane liveness for the classifier's transient-merge arm. Returns the last agent-log
+activity instant for a card in a transient merge status, so the badge and the engine's stall ladder
+answer the owner question from the same measured input instead of the badge staying silent on one
+side while the ladder observes on the other.
+
+Deliberately NOT merger-lane-filtered, unlike the engine's getLastMergerAgentActivityMs: this site
+serves ALL stall codes, not only the merge arm, and the bounded all-lane read
+(getLatestAgentLogActivityMs) is the same read hasFreshAgentLogActivitySinceTaskUpdate already uses —
+forking a merger-only reader here would be a second definition of merge liveness inside core. The
+45-minute merging-phase floor inside the classifier is what makes the wider lane scope safe: a row
+from any lane older than the bound does not keep a transient card alive.
+
+The read side's "pending" answer is the durable merge-queue suppression the hydration sites already
+apply around these calls (mergeQueuedTaskIds / isMergeQueued), so no separate mergeLanePending field
+is passed here; the engine ladder owns the in-process pending answer.
+*/
+function getMergeAgentLastActivityMsForStall(
+  store: TaskStore,
+  task: Pick<Task, "id" | "status">,
+): number | null | undefined {
+  if (!isTransientMergeStatus(task.status)) return undefined;
+  return getLatestAgentLogActivityMs(store, task.id) ?? null;
 }
 
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
@@ -727,6 +753,10 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
           autoMerge: allowsAutoMergeProcessing(task, settings),
           engineActiveSinceMs: settings.engineActiveSinceMs,
           engineActivationGraceMs: settings.engineActivationGraceMs,
+          /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): measured merge-lane liveness for the
+             transient-merge arm; the read side's pending answer is the mergeQueuedTaskIds suppression
+             wrapping this call (see the helper's FNXC block). */
+          mergeAgentLastActivityMs: getMergeAgentLastActivityMsForStall(store, task),
         });
       task.inReviewStalled = mergeQueuedTaskIds.has(task.id)
         ? undefined
@@ -1894,6 +1924,9 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
         autoMerge: allowsAutoMergeProcessing(task, settings),
         engineActiveSinceMs: settings.engineActiveSinceMs,
         engineActivationGraceMs: settings.engineActivationGraceMs,
+        /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): measured merge-lane liveness; the
+           read side's pending answer is the isMergeQueued suppression wrapping this call. */
+        mergeAgentLastActivityMs: getMergeAgentLastActivityMsForStall(store, task),
       });
       task.stalePausedReview = getStalePausedReviewSignal(task, {
         now,
@@ -2890,6 +2923,9 @@ export async function listTasksModifiedSinceImpl(store: TaskStore, since: string
         autoMerge: allowsAutoMergeProcessing(task, settings),
         engineActiveSinceMs: settings.engineActiveSinceMs,
         engineActivationGraceMs: settings.engineActivationGraceMs,
+        /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): measured merge-lane liveness; the
+           read side's pending answer is the isMergeQueued suppression wrapping this call. */
+        mergeAgentLastActivityMs: getMergeAgentLastActivityMsForStall(store, task),
       });
       task.stalePausedReview = getStalePausedReviewSignal(task, {
         now,
@@ -3076,6 +3112,9 @@ const logFreeHistory = await gateLogFreeEnvelopeRows(
     autoMerge: allowsAutoMergeProcessing(task, settings),
     engineActiveSinceMs: settings.engineActiveSinceMs,
     engineActivationGraceMs: settings.engineActivationGraceMs,
+    /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): measured merge-lane liveness; the
+       read side's pending answer is the isMergeQueued suppression wrapping this call. */
+    mergeAgentLastActivityMs: getMergeAgentLastActivityMsForStall(store, task),
   });
   task.inReviewStalled = isMergeQueued ? undefined : getInReviewStalledSignal(badgeSourceTask, {
     now,
@@ -3291,6 +3330,9 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
         autoMerge: allowsAutoMergeProcessing(task, settings),
         engineActiveSinceMs: settings.engineActiveSinceMs,
         engineActivationGraceMs: settings.engineActivationGraceMs,
+        /* FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052): measured merge-lane liveness; the
+           read side's pending answer is the isMergeQueued suppression wrapping this call. */
+        mergeAgentLastActivityMs: getMergeAgentLastActivityMsForStall(store, task),
       });
       task.inReviewStalled = isMergeQueued ? undefined : getInReviewStalledSignal(task, {
         now,

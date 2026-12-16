@@ -7148,6 +7148,14 @@ describe("SelfHealingManager", () => {
   });
 
   describe("surfaceInReviewStalls", () => {
+    /*
+    FNXC:MergeLivenessStall 2026-12-16-00:30 (RUFU-1052):
+    This factory is the genuinely-ownerless shape the transient-merge arm must KEEP badging: no merger
+    agent-log rows, and the shared fake store carries no `getAgentLogs` method at all. The lane reader
+    answers an absent method with UNPROVABLE (`undefined` -> null), never by throwing, so these fixtures
+    keep firing for the measured reason - no liveness input - not for an incidental read failure. The
+    live-clean-room counter-shape lives in self-healing-in-review-stall-merge-liveness.test.ts.
+    */
     function staleMergingTask(overrides: Record<string, unknown> = {}) {
       return {
         id: "FN-4110",

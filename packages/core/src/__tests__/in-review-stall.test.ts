@@ -9,6 +9,7 @@ import {
   countPriorStallDeadlockParks,
   countRecentIdenticalStallEntries,
   DEFAULT_MAX_AUTO_MERGE_RETRIES,
+  DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS,
   DEFAULT_STALE_MERGING_MIN_AGE_MS,
   getInReviewStallReason,
   getLatestFailedPreMergeStepProgressAt,
@@ -452,6 +453,113 @@ describe("getInReviewStallReason", () => {
       updatedAt: new Date(NOW - DEFAULT_STALE_MERGING_MIN_AGE_MS - 60_000).toISOString(),
     }, { now: NOW });
     expect(signal?.code).toBe("transient-merge-status-no-owner");
+  });
+
+  /*
+  FNXC:MergeLivenessStall 2026-12-15-23:55 (RUFU-1052):
+  The transient-merge arm is conditioned on measured merge-lane liveness. A live clean-room merge
+  (merger agent-log row seconds old, or the broader pending predicate) must produce NO observation of
+  `transient-merge-status-no-owner` even when `updatedAt` is older than the 5-minute age floor — the
+  intake incident (STAS-458) had exactly that shape while a `pytest` process ran under `.ai-merge/`.
+  The suppression is ARM-SCOPED: every other arm keeps its answer with the same live inputs.
+  */
+  it("suppresses transient-merge-status-no-owner for a live merger agent-log row (RUFU-1052)", () => {
+    const signal = getInReviewStallReason({
+      ...baseTask,
+      status: "merging",
+      mergeRetries: 0,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    }, { now: NOW, mergeAgentLastActivityMs: NOW - 30_000 });
+    expect(signal).toBeUndefined();
+  });
+
+  it("still surfaces transient-merge-status-no-owner when the last merger row is older than the liveness floor (RUFU-1052)", () => {
+    const signal = getInReviewStallReason({
+      ...baseTask,
+      status: "merging",
+      mergeRetries: 0,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    }, { now: NOW, mergeAgentLastActivityMs: NOW - (DEFAULT_MERGE_AGENT_LIVENESS_FLOOR_MS + 5 * 60_000) });
+    expect(signal?.code).toBe("transient-merge-status-no-owner");
+  });
+
+  it("still surfaces transient-merge-status-no-owner when the merger activity is null or absent (RUFU-1052)", () => {
+    const stale = {
+      ...baseTask,
+      status: "merging" as string | undefined,
+      mergeRetries: 0,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    };
+    expect(getInReviewStallReason(stale, { now: NOW, mergeAgentLastActivityMs: null })?.code)
+      .toBe("transient-merge-status-no-owner");
+    expect(getInReviewStallReason(stale, { now: NOW })?.code)
+      .toBe("transient-merge-status-no-owner");
+  });
+
+  it("suppresses transient-merge-status-no-owner when the merge lane is pending (RUFU-1052)", () => {
+    const signal = getInReviewStallReason({
+      ...baseTask,
+      status: "merging",
+      mergeRetries: 0,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    }, { now: NOW, mergeLanePending: true });
+    expect(signal).toBeUndefined();
+  });
+
+  it("keeps merge-retries-exhausted firing with live merge inputs (arm-scope pin, RUFU-1052)", () => {
+    const signal = getInReviewStallReason({
+      ...baseTask,
+      status: "merging",
+      mergeRetries: DEFAULT_MAX_AUTO_MERGE_RETRIES,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    }, { now: NOW, mergeAgentLastActivityMs: NOW - 30_000, mergeLanePending: true });
+    expect(signal?.code).toBe("merge-retries-exhausted");
+  });
+
+  it("keeps merge-blocker firing for a non-transient card with live merge inputs (arm-scope pin, RUFU-1052)", () => {
+    // A blocking status OUTSIDE the transient merge set keeps its merge-blocker answer even when a
+    // merge-lane liveness input is present: the suppression is scoped to the transient statuses whose
+    // merge-owner answer the measurement disproves.
+    const signal = getInReviewStallReason({
+      ...baseTask,
+      status: "needs-replan",
+      updatedAt: new Date(NOW - DEFAULT_STALE_MERGING_MIN_AGE_MS - 60_000).toISOString(),
+    }, { now: NOW, mergeAgentLastActivityMs: NOW - 30_000, mergeLanePending: true });
+    expect(signal?.code).toBe("merge-blocker");
+  });
+
+  it("suppresses the merge-blocker fallthrough for a transient card with live merge inputs (RUFU-1052)", () => {
+    // `task is marked 'merging'` is the door's blocking-status refusal of the in-flight status — the
+    // same false owner claim as the transient arm. With a measured live merge lane, neither merge-owner
+    // answer may fire; a genuinely ownerless transient card (no liveness input) still gets both.
+    const live = {
+      ...baseTask,
+      status: "merging" as string | undefined,
+      mergeRetries: 0,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    };
+    expect(getInReviewStallReason(live, { now: NOW, mergeAgentLastActivityMs: NOW - 30_000 })).toBeUndefined();
+    expect(getInReviewStallReason(live, { now: NOW })).not.toBeUndefined();
+  });
+
+  it("honors a custom mergeAgentLivenessFloorMs override (RUFU-1052)", () => {
+    const stale = {
+      ...baseTask,
+      status: "merging" as string | undefined,
+      mergeRetries: 0,
+      updatedAt: new Date(NOW - 6 * 60_000).toISOString(),
+    };
+    // A 10-minute floor: a 12-minute-old merger row is no longer live, and the signal fires.
+    expect(getInReviewStallReason(stale, {
+      now: NOW,
+      mergeAgentLastActivityMs: NOW - 12 * 60_000,
+      mergeAgentLivenessFloorMs: 10 * 60_000,
+    })?.code).toBe("transient-merge-status-no-owner");
+    // The same row against the shared 45-minute default floor stays live.
+    expect(getInReviewStallReason(stale, {
+      now: NOW,
+      mergeAgentLastActivityMs: NOW - 12 * 60_000,
+    })).toBeUndefined();
   });
 
   /*
