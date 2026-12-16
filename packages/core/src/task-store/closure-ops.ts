@@ -30,6 +30,14 @@ import {
 import { classifyClosurePauseHold, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED } from "../tasks/task-external-block.js";
 import { buildAutoPauseClearPatch } from "../tasks/manual-retry-reset.js";
 import { readOperatorChatCarry } from "../tasks/operator-chat-carry.js";
+/*
+FNXC:OutsideWorkflowClosure 2026-12-15-04:33 (RUFU-1373):
+The blocking-status vocabulary is imported, never restated: the closure clear keys on the SAME exported
+set the merge door's blocking-status arm consumes (task-merge.ts). `moves.ts` already imports this module,
+so no new layer cycle appears. Authoring a second status list here, or a matcher over `task.error`
+prose, would be the drift this card exists to avoid.
+*/
+import { BLOCKING_TASK_STATUSES } from "../merge/task-merge.js";
 
 const closureLog = createLogger("closure-ops");
 
@@ -808,6 +816,24 @@ export async function closeTaskOutsideWorkflowImpl(
   */
   const recordOnly = task.column === completeColumn;
   /*
+  FNXC:OutsideWorkflowClosure 2026-12-15-04:33 (RUFU-1373):
+  The `recordOnly` gap RUFU-1405 left. A card already standing in its complete lane with a blocking
+  status — the finalize-park shape: `status: "failed"` + `AI merge finalization blocked ...` prose —
+  and no pause got the closure record but KEPT the stale stamp, because the record-only write spread
+  only the three pause clears and all three are empty for a non-paused row. Measured on RUFU-780
+  (2026-12-05) and generalized here: RUFU-1405's record-based door discharge delivered the CROSSING
+  case (the record stamped on the move draft discharges `getTaskMergeBlocker`'s blocking-status arm,
+  and `clearDoneTransientFields` clears the mirror before the transaction persists), but a card in
+  `done` never crosses, so the mirror survived the close forever. The discharge is the SAME
+  authorization the ladder already admitted — no new reason list, no matcher over `task.error` — and
+  it lands in the ONE `updateTask` that writes the record, so record and cleared mirror cannot split.
+  Only `status`/`error` are cleared (updateTask's clear spelling, the pause arms' own): never `paused`,
+  `pausedReason`, `userPaused`, `externalBlock`, `worktree`, `mergeRetries`, or `awaitingApprovalReason`
+  — `fn task retry`'s budget reset must never become the price of a close.
+  */
+  const statusMirrorDischarged = typeof task.status === "string" && BLOCKING_TASK_STATUSES.has(task.status);
+  const statusMirrorClear: Record<string, unknown> = statusMirrorDischarged ? { status: null, error: null } : {};
+  /*
   FNXC:OutsideWorkflowClosure 2026-12-03-14:53 (RUFU-1308):
   An admitted engine park comes off the row in the same statement that writes the record when the record
   itself is the only write (`recordOnly`). Where a real crossing is needed the pause clear is a follow-up
@@ -818,7 +844,7 @@ export async function closeTaskOutsideWorkflowImpl(
   runs strictly after the crossing is durable.
   */
   if (recordOnly) {
-    await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear, ...engineFreezeClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
+    await store.updateTask(input.taskId, { ...engineParkClear, ...operatorClosureClear, ...engineFreezeClear, ...statusMirrorClear, sourceMetadataPatch: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } }, input.runContext);
   } else {
     if (engineAuthoredFreeze) {
       try {
@@ -905,7 +931,18 @@ export async function closeTaskOutsideWorkflowImpl(
       // The freeze row is evidence a claim sweep wrote, so name that it came off and why it may come back.
       ? `; discharged this card's engine freeze \`${task.externalBlock?.code ?? "external-block"}\` (origin ${task.externalBlock?.origin}), which this closure's operator authorization releases`
       : "";
-  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})${fenceClause}`;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-15-04:33 (RUFU-1373):
+  A discharged status mirror is named by its STATUS VALUE only — never the `task.error` prose the park
+  carried — because the clause is the row's own explanation of a badge coming off, and the error
+  sentence is the park's vocabulary, not the closure's. In both shapes the mirror is cleared by the
+  closure's own write (crossing: the record-on-draft discharge plus the Done-transient clear;
+  recordOnly: the same `updateTask` that writes the record), so the clause is shape-independent.
+  */
+  const statusMirrorClause = statusMirrorDischarged
+    ? `; discharged this card's stale engine status mirror '${task.status}'`
+    : "";
+  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})${fenceClause}${statusMirrorClause}`;
   try {
     await store.logEntryOnce(input.taskId, {
       action: historyLine,
