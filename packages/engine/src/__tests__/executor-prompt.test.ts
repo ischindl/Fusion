@@ -402,6 +402,39 @@ describe("buildExecutionPrompt", () => {
     expect(result).toContain("The following comments were added by the user during execution");
   });
 
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:47 (RUFU-920):
+  The intro follows the rows' author class: human-only keeps the historical sentence, mixed and
+  agent-only sections get the honest one, and the per-row author lines stay byte-identical in all three.
+  */
+  it("uses the honest intro when the steering section is mixed-author", () => {
+    const task = createMockTaskDetail({
+      steeringComments: [
+        { id: "1", text: "operator words", createdAt: new Date().toISOString(), author: "user" as const },
+        { id: "2", text: "agent words", createdAt: new Date().toISOString(), author: "agent-bfca6568" as const },
+      ],
+    });
+    const result = buildExecutionPrompt(task);
+
+    expect(result).toContain("The following comments were added during execution by another agent");
+    expect(result).not.toContain("added by the user during execution");
+    expect(result).toContain("**user**");
+    expect(result).toContain("**agent-bfca6568**");
+  });
+
+  it("uses the honest intro when the steering section is agent-only", () => {
+    const task = createMockTaskDetail({
+      steeringComments: [
+        { id: "1", text: "agent words", createdAt: new Date().toISOString(), author: "agent" as const },
+      ],
+    });
+    const result = buildExecutionPrompt(task);
+
+    expect(result).toContain("The following comments were added during execution by another agent");
+    expect(result).not.toContain("added by the user during execution");
+    expect(result).toContain("**agent**");
+  });
+
   it("formats multiple steering comments correctly", () => {
     const now = new Date();
     const task = createMockTaskDetail({
@@ -492,9 +525,15 @@ describe("buildExecutionPrompt", () => {
     // Verify section header exists
     expect(result).toContain("## Steering Comments");
 
-    // Verify explanatory header text
-    expect(result).toContain("The following comments were added by the user during execution");
+    /*
+    FNXC:CommentAuthor 2026-12-16-01:47 (RUFU-920):
+    This fixture mixes a human row and an agent row, so the honest intro is the new truth: a section that
+    is not human-only no longer claims every word came from the user. The human-only case above still pins
+    the historical sentence byte-for-byte.
+    */
+    expect(result).toContain("The following comments were added during execution by another agent");
     expect(result).toContain("Consider adjusting your approach or replanning remaining steps based on this feedback");
+    expect(result).not.toContain("added by the user during execution");
 
     // Verify all three comments appear with correct author badges
     expect(result).toContain("**user**");

@@ -5075,7 +5075,7 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   async addTaskComment(id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string }): Promise<Task> {
     return addTaskCommentImpl(this, id, text, author, options);
   }
-  async addSteeringComment(id: string, text: string, author: "user" | "agent" = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
+  async addSteeringComment(id: string, text: string, author: string = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
     return addSteeringCommentImpl(this, id, text, author, runContext, options);
   }
   async updateTaskComment(id: string, commentId: string, text: string): Promise<Task> {

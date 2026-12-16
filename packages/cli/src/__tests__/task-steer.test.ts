@@ -40,6 +40,15 @@ describe("runTaskSteer", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    /*
+    FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+    Pin the shell class for every case: the runner itself may be an agent shell, and the author resolver
+    reads the ambient markers. The default here is the OPERATOR terminal, which is the class every
+    pre-existing "user" assertion below means to exercise; the agent-class cases stub a marker explicitly.
+    */
+    vi.stubEnv("PI_SESSION_ID", "");
+    vi.stubEnv("PI_SESSION_FILE", "");
+    vi.stubEnv("FUSION_AGENT_SESSION", "");
     mockConsoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
     mockConsoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     mockQuestion.mockReset();
@@ -52,6 +61,7 @@ describe("runTaskSteer", () => {
   afterEach(() => {
     mockConsoleLog.mockRestore();
     mockConsoleError.mockRestore();
+    vi.unstubAllEnvs();
   });
 
   function setupTaskStoreMock(overrides: Record<string, unknown> = {}) {
@@ -328,6 +338,62 @@ describe("runTaskSteer", () => {
       expect.stringContaining("Message is required")
     );
     expect(mockAddComment).not.toHaveBeenCalled();
+
+    exitSpy.mockRestore();
+  });
+
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  The steer arms of the author contract. An operator terminal keeps storing "user" (the cases above);
+  an agent shell lands its own agent id, and an agent shell that names nobody (or a human) is refused with
+  COMMENT_AUTHOR_UNPROVEN, exit 1, and ZERO steering writes - the RUFU-693 shape where an agent's steering
+  re-triaged the card as operator input.
+  */
+  it("persists the agent id when an agent shell names its own author", async () => {
+    setupTaskStoreMock();
+    mockAddComment.mockResolvedValueOnce({ id: "FN-013", title: "Agent steer" });
+    vi.stubEnv("PI_SESSION_ID", "sess-920");
+
+    await runTaskSteer("FN-013", "focus here", undefined, undefined, "agent-bfca6568");
+
+    expect(mockAddComment).toHaveBeenCalledWith("FN-013", "focus here", "agent-bfca6568");
+  });
+
+  it("refuses an agent shell that names no author: no row, exit 1, loud code", async () => {
+    setupTaskStoreMock();
+    const logEntryOnce = vi.fn().mockResolvedValue(true);
+    setupTaskStoreMock({ logEntryOnce });
+    vi.stubEnv("PI_SESSION_ID", "sess-920");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`Process.exit called with ${code}`);
+    });
+
+    await expect(runTaskSteer("FN-014", "focus here")).rejects.toThrow();
+
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(mockConsoleError).toHaveBeenCalledWith(
+      expect.stringContaining("COMMENT_AUTHOR_UNPROVEN"),
+    );
+    expect(logEntryOnce).toHaveBeenCalledWith("FN-014", expect.objectContaining({
+      dedupeKey: "comment-author-unproven:FN-014",
+    }));
+
+    exitSpy.mockRestore();
+  });
+
+  it("refuses an agent shell that names a human author", async () => {
+    setupTaskStoreMock();
+    vi.stubEnv("FUSION_AGENT_SESSION", "1");
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation((code) => {
+      throw new Error(`Process.exit called with ${code}`);
+    });
+
+    await expect(runTaskSteer("FN-015", "focus here", undefined, undefined, "alex")).rejects.toThrow();
+
+    expect(mockAddComment).not.toHaveBeenCalled();
+    expect(mockConsoleError).toHaveBeenCalledWith(
+      expect.stringContaining("COMMENT_AUTHOR_UNPROVEN"),
+    );
 
     exitSpy.mockRestore();
   });

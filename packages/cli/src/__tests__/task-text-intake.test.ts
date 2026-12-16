@@ -70,13 +70,30 @@ describe("parseTaskTextIntake refuses an unknown flag instead of publishing it",
     expect(error).not.toContain("Recognised flags: .");
     expect(error).toContain("It accepts no flags at all");
   });
-  it("names the command to fix and lists only the flags that command actually accepts", () => {
-    const refused = parseTaskTextIntake("steer", ["FN-1", "--author", "bob"]);
-    expectRefusal(refused, "--author");
-    expect(refused.error).toContain("fn task steer");
-    expect(refused.error).toContain("--body-stdin");
-    // `--author` is comment-only: it must not appear in the accepted list steer prints.
-    expect(refused.error).not.toContain("Recognised flags: --author");
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  This case used to pin the OLD contract - steer had no `--author` flag and the parser refused it as an
+  unknown flag. Step 3 of RUFU-920 adds `valueFlags: ["--author"]` to the steer spec in TASK_TEXT_COMMANDS,
+  so steer now parses the flag into `intake.author` (the resolver consumes the RAW value; the parser keeps
+  its strictness - unknown flags, misplaced flags, the `Nothing was written.` tail, and the single-value
+  rule are unchanged for steer). The flag's VALUE is excluded from the joined message by the same
+  value-flag machinery comment uses.
+  */
+  it("parses --author on steer into its own slot instead of refusing the flag", () => {
+    const parsed = parseTaskTextIntake("steer", ["FN-1", "focus here", "--author", "agent-bfca6568"]);
+
+    expect(parsed).not.toHaveProperty("error");
+    const intake = parsed as typeof parsed & { positionals: string[]; textPositionals: string[]; author?: string };
+    expect(intake.positionals).toEqual(["FN-1", "focus here"]);
+    expect(intake.textPositionals).toEqual(["focus here"]);
+    expect(intake.author).toBe("agent-bfca6568");
+  });
+
+  it("keeps the single-value and no-value refusals on steer after --author joins its flag table", () => {
+    // The parser's strictness is NOT widened beyond the steer flag entry: a value flag with nothing after
+    // it, and the same flag twice, are still refusals on steer exactly as they are on comment.
+    expectRefusal(parseTaskTextIntake("steer", ["FN-1", "hi", "--author"]), "--author");
+    expectRefusal(parseTaskTextIntake("steer", ["FN-1", "hi", "--author", "a", "--author", "b"]), "--author");
   });
 
   it("refuses a switch given an inline value rather than guessing what the value meant", () => {

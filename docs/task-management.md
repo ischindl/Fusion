@@ -950,6 +950,11 @@ The per-task detail read (`getTask`, `packages/core/src/task-store/reads.ts`) hy
 - Review item bodies render markdown by default, and users can switch between **Markdown** and **Plain** modes from the Review tab action bar; the preference persists locally per user.
 - **Comments remains the general discussion surface**; Review remains the actionable review surface.
 - **Steering comments** (`fn task steer`) are execution guidance for the running agent.
+- **Author identity (RUFU-920).** A CLI note written from an agent session is never stored under the
+  operator's identity: in an agent-class shell (`PI_SESSION_ID` / `PI_SESSION_FILE` / `FUSION_AGENT_SESSION`
+  present) `fn task comment` and `fn task steer` require `--author agent-<id>` (or `agent` / `system`) and
+  refuse anything else with `COMMENT_AUTHOR_UNPROVEN` — exit 1, one History line on the card, no comment row.
+  From an operator terminal the behavior is unchanged: comments author as `$USER`, steering as `user`.
 
 Steering comments can be injected mid-run into active executor sessions.
 

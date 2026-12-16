@@ -969,7 +969,11 @@ export async function runGraphCustomNode(
         }
         // FNXC:NonInteractiveGit 2026-09-11-22:40 (RUFU-210): raw custom-node commands are an
         // autonomous git lane; the floor rides the same env object as FUSION_NODE_PROMPT.
-        const env = prompt ? applyNonInteractiveGitEnv({ ...process.env, FUSION_NODE_PROMPT: prompt }) : undefined;
+        // FNXC:CommentAuthor 2026-12-16-01:47 (RUFU-920): the agent-session marker rides the same
+        // object, or a raw-CLI graph-node shell still reads as a human terminal to the CLI author
+        // resolver (reader: packages/cli/src/comment-author.ts; engine cannot import the CLI, so the
+        // shared truth is the literal plus one test on each side pinning the name).
+        const env = prompt ? applyNonInteractiveGitEnv({ ...process.env, FUSION_NODE_PROMPT: prompt, FUSION_AGENT_SESSION: "1" }) : undefined;
         const out = await deps.runRawCliCommand(
           live,
           typeof cfg.name === "string" && cfg.name.trim() ? cfg.name : node.id,
@@ -1107,7 +1111,9 @@ export async function runGraphCustomNode(
       // FNXC:NonInteractiveGit 2026-09-11-22:40 (RUFU-210): the prompt-mode branch below gets
       // the floor via buildInjectedRuntimeEnv; the CLI branch builds its env here and must not
       // be the one unhardened custom-node lane.
-      nodeEnv = applyNonInteractiveGitEnv({ ...process.env, FUSION_NODE_PROMPT: prompt });
+      // FNXC:CommentAuthor 2026-12-16-01:47 (RUFU-920): the agent-session marker rides this env too,
+      // or a CLI-kind graph node stays an unclassified agent shell (reader: packages/cli/src/comment-author.ts).
+      nodeEnv = applyNonInteractiveGitEnv({ ...process.env, FUSION_NODE_PROMPT: prompt, FUSION_AGENT_SESSION: "1" });
     } else if (mode === "prompt" && !(workspaceConfig && declaredReviewKind === "code")) {
       const injected = await deps.buildInjectedRuntimeEnv(live.id, worktreePath, executionTarget.branch ?? undefined);
       nodeEnv = injected.env;

@@ -465,7 +465,7 @@ Usage:
   fn task boost <id>                  Move a waiting task to the head of its queue (FN-509 Boost)
   fn task comment <id> [message]      Add task comment (prompts if message omitted)
   fn task comments <id>               List task comments
-  fn task steer <id> [message]        Add steering comment (prompts if message omitted)
+  fn task steer <id> [message]        Add steering comment (prompts if message omitted; [--author <name>])
   fn task set-node <id> <node-name-or-id>  Set a per-task node override
   fn task clear-node <id>                Clear a per-task node override
   fn task retry <id>                  Retry a failed task (clears error, moves to todo)
@@ -2260,10 +2260,16 @@ export async function main() {
               console.error("Usage: fn task comment <id> [message] [--author <name>] [--body-file <path> | --body-stdin]");
               process.exit(1);
             }
+            /*
+            FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+            The RAW intake author is forwarded; the `process.env.USER` fallback this case used to build here
+            is gone. The author resolver (comment-author.ts) owns every default: an operator terminal keeps
+            $USER, an agent session must name its own agent author or the write is refused.
+            */
             await runTaskComment(
               intake.id,
               intake.text,
-              intake.author || process.env.USER || "user",
+              intake.author,
               projectName,
               intake.bodySource,
             );
@@ -2284,8 +2290,15 @@ export async function main() {
             running executor.
             */
             const intake = await takeTaskTextArgs("steer", args.slice(2));
-            if (!intake.id) { console.error("Usage: fn task steer <id> [message] [--body-file <path> | --body-stdin]"); process.exit(1); }
-            await runTaskSteer(intake.id, intake.text, projectName, intake.bodySource);
+            if (!intake.id) { console.error("Usage: fn task steer <id> [message] [--author <name>] [--body-file <path> | --body-stdin]"); process.exit(1); }
+            /*
+            FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+            The RAW intake author is forwarded as the new TRAILING argument; runTaskSteer's 4th parameter is
+            RUFU-780's bodySource, not an author, so inserting the author earlier would silently reinterpret
+            an existing argument. The resolver (comment-author.ts) owns every default: an operator terminal
+            keeps storing "user", an agent session must name its own agent author or the write is refused.
+            */
+            await runTaskSteer(intake.id, intake.text, projectName, intake.bodySource, intake.author);
             break;
           }
           case "set-node": {

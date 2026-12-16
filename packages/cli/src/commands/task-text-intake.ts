@@ -186,7 +186,15 @@ function commandSpec(
  */
 export const TASK_TEXT_COMMANDS: Record<TaskTextCommand, TaskTextCommandSpec> = {
   comment: commandSpec("task comment", { valueFlags: ["--author"], idPositionals: 1 }),
-  steer: commandSpec("task steer", { idPositionals: 1 }),
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  `--author` joins steer's value flags: the author resolver needs the RAW explicit author to decide whether
+  an agent shell may name its own agent identity, and this table is the SINGLE flag authority (RUFU-780
+  removed hand-rolled argv arithmetic from both dispatch cases). The parser's strictness contract is NOT
+  widened beyond this one entry: unknown-flag and misplaced-flag refusals, the `Nothing was written.` tail,
+  and the single-value rule all still hold for steer.
+  */
+  steer: commandSpec("task steer", { valueFlags: ["--author"], idPositionals: 1 }),
   log: commandSpec("task log", { idPositionals: 1 }),
   // A title is one line by contract, so a file or stdin body has no meaning here; `describeTaskTitleRejection`
   // stays the authority on title SHAPE, this table is the authority on FLAGS.

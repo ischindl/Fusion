@@ -406,7 +406,14 @@ export interface SteeringComment {
   id: string;
   text: string;
   createdAt: string;
-  author: "user" | "agent";
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  Widened from `"user" | "agent"` so an agent shell can store its OWN agent id on a steering row instead of
+  the operator's. Every reader compares against the literals (`author === "user"`), so widening the stored
+  vocabulary is backward-compatible; the core write defaults stay `"user"` (a daemon or HTTP process has no
+  agent shell, and the dashboard await-input gate answer relies on that default).
+  */
+  author: string;
 }
 
 export interface TaskComment {

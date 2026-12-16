@@ -1655,6 +1655,25 @@ describe("fn task text commands refuse invalid argv before any write", () => {
   });
 
   /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  The steer dispatch now forwards the RAW intake author as the new TRAILING argument (runTaskSteer's 4th
+  parameter is RUFU-780's bodySource). The intake parser owns excluding the flag and its value from the
+  message; this case pins that the dispatch forwards the author and the message stays clean.
+  */
+  it("forwards the steer --author value as the trailing argument and keeps it out of the message", async () => {
+    await runBin(["task", "steer", "FN-1", "--author", "agent-x", "focus here"]);
+
+    expect(commandMocks.runTaskSteer).toHaveBeenCalledTimes(1);
+    const call = commandMocks.runTaskSteer.mock.calls[0];
+    expect(call[0]).toBe("FN-1");
+    expect(call[1]).toBe("focus here");
+    // The 4th parameter is bodySource; the author is the 5th and trailing.
+    expect(call[4]).toBe("agent-x");
+    expect(String(call[1])).not.toContain("--author");
+    expect(String(call[1])).not.toContain("agent-x");
+  });
+
+  /*
   FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
   One case for the log/rename pair, which is the whole dispatcher-level budget this card allows itself.
   `log` had the same fail-open slice as comment and steer, so a misspelt switch became the log entry; `rename`

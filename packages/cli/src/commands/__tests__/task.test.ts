@@ -331,6 +331,17 @@ function makeTask(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  Pin the agent-shell class markers for EVERY case in this file. The test runner itself runs inside an
+  agent shell (PI_SESSION_ID is set in the executor's own environment, and after RUFU-920 Step 4
+  FUSION_AGENT_SESSION=1 rides every task-scoped env), so an unpinned comment/steer case would pass on CI
+  and fail for Fusion's own agents. Each case that means the agent class stubs a marker to a real value;
+  the default here is the operator terminal.
+  */
+  vi.stubEnv("PI_SESSION_ID", "");
+  vi.stubEnv("PI_SESSION_FILE", "");
+  vi.stubEnv("FUSION_AGENT_SESSION", "");
   vi.mocked(isFirstPlanningToWipAdmission).mockReturnValue(false);
   vi.mocked(admitTaskToWip).mockReset();
   vi.mocked(resolveProject).mockRejectedValue(new Error("No project context"));
@@ -350,6 +361,10 @@ beforeEach(() => {
     titleTokens: [],
   });
   vi.mocked(findNearDuplicates).mockReturnValue([]);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe("runTaskShow", () => {
@@ -1638,7 +1653,11 @@ describe("project-aware task command behavior", () => {
     env: Record<string, string | undefined>,
     run: () => Promise<void>,
   ): Promise<void> => {
-    const keys = ["PI_SESSION_ID", "PI_SESSION_FILE"] as const;
+    // FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920): the fixture scrubs EXACTLY the keys the class
+    // predicate reads - the pi markers AND the engine-injected FUSION_AGENT_SESSION - so the class it pins
+    // stays the class it exercises under any ambient env (the executor's own verification env carries the
+    // new marker from RUFU-920 Step 4 onward).
+    const keys = ["PI_SESSION_ID", "PI_SESSION_FILE", "FUSION_AGENT_SESSION"] as const;
     const saved = new Map<string, string | undefined>(keys.map((key) => [key, process.env[key]]));
     for (const key of keys) delete process.env[key];
     Object.assign(process.env, env);
@@ -1933,6 +1952,76 @@ describe("project-aware task command behavior", () => {
     expect(printed).toContain(
       `Error: Comment must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters (source: --body-file notes/long.md) Nothing was written.`,
     );
+  });
+
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  The three arms of the author contract at the store boundary, each pinning its shell class explicitly
+  (the ambient env carries the executor's own markers, so nothing here reads an unpinned process.env).
+  */
+  it("runTaskComment persists the agent id when an agent shell names its own author", async () => {
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-920" }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-920" })) } as unknown as TaskStore,
+    });
+    vi.stubEnv("PI_SESSION_ID", "sess-920");
+
+    await runTaskComment("FN-920", "hello from the agent", "agent-bfca6568", "demo-project");
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-920", "hello from the agent", "agent-bfca6568");
+  });
+
+  it("runTaskComment refuses an agent shell that names no author: no row, exit 1, loud code", async () => {
+    const addTaskComment = vi.fn();
+    const logEntryOnce = vi.fn().mockResolvedValue(true);
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-920" })), logEntryOnce } as unknown as TaskStore,
+    });
+    vi.stubEnv("PI_SESSION_ID", "sess-920");
+    const printed: string[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
+    });
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit:${code}`);
+    }) as (code?: number) => never);
+    try {
+      await expect(runTaskComment("FN-920", "hello", undefined, "demo-project")).rejects.toThrow("process.exit:1");
+    } finally {
+      errorSpy.mockRestore();
+      exitSpy.mockRestore();
+    }
+    expect(addTaskComment).not.toHaveBeenCalled();
+    expect(logEntryOnce).toHaveBeenCalledWith("FN-920", expect.objectContaining({
+      dedupeKey: "comment-author-unproven:FN-920",
+      action: expect.stringContaining("COMMENT_AUTHOR_UNPROVEN"),
+    }));
+    expect(printed.join("\n")).toContain("COMMENT_AUTHOR_UNPROVEN");
+  });
+
+  it("runTaskComment keeps the operator's name from a plain terminal even when the runner is an agent shell", async () => {
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-920" }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-920" })) } as unknown as TaskStore,
+    });
+
+    await withShellEnv({ USER: "alex", LOGNAME: "alex" }, async () => {
+      await runTaskComment("FN-920", "hello from the operator", undefined, "demo-project");
+    });
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-920", "hello from the operator", "alex");
   });
 
   /*

@@ -1627,6 +1627,15 @@ legitimate.
   A multi-line body goes through `--body-file <path>` or `--body-stdin`, which hand over the bytes verbatim;
   passing one through the shell is how backticks and quotes were lost (RUFU-259). See
   [CLI reference: text from a file or stdin](cli-reference.md#text-from-a-file-or-stdin).
+- **An author is who wrote it, or the write is refused.** A comment or steering note written from an agent
+  session is never stored under the operator's identity (RUFU-920). The CLI classifies its shell from the
+  session markers (`PI_SESSION_ID`, `PI_SESSION_FILE`, `FUSION_AGENT_SESSION` — the engine stamps the last one
+  on every agent-injected runtime); in an agent-class shell `fn task comment` / `fn task steer` accept
+  `--author` only when it names an agent (`agent`, `agent-<id>`, `system`), otherwise the write is refused
+  with `COMMENT_AUTHOR_UNPROVEN`, a deduped History line on the card, exit 1, and no row. An operator-shaped
+  `--author` (`"user"`, a human login) is refused in an agent shell the same way. An operator terminal keeps
+  the current behavior byte for byte: `$USER` for comments, `user` for steering. The dashboard routes are
+  unchanged — the dashboard UI authors through its own resolved caller.
 
 What the woken agent can read back:
 

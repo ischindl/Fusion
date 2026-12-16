@@ -31,6 +31,25 @@ import type { MoveTaskOptions } from "@fusion/core";
 /** Session-identity markers exported by the hosting coding-agent shell (see header). */
 const SESSION_ID_MARKERS = ["PI_SESSION_ID", "PI_SESSION_FILE"] as const;
 
+/*
+FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+The agent-shell CLASS predicate now also reads the engine-injected marker `FUSION_AGENT_SESSION` (value
+"1"), so a non-pi task session (graph-node CLI shells) is classified as an agent shell too. The marker
+proves the CLASS only: `SESSION_ID_MARKERS` stays a pi-only list and `moveCallerPrincipal.sessionId` is
+never invented from `FUSION_AGENT_SESSION` - a principal id of "1" in a RUFU-406 row would be a fabrication.
+The daemon's own process env deliberately does NOT carry the marker, keeping daemon board writes operator-class.
+*/
+const AGENT_SHELL_MARKERS = [...SESSION_ID_MARKERS, "FUSION_AGENT_SESSION"] as const;
+
+/**
+ * True when the environment marks this process as spawned inside an agent shell: any pi session marker or
+ * the engine-injected `FUSION_AGENT_SESSION`, after trimming (a blank value proves nothing). Single class
+ * predicate for the CLI - `comment-author.ts` imports this rather than growing a second one.
+ */
+export function isAgentShellSession(env: Record<string, string | undefined>): boolean {
+  return AGENT_SHELL_MARKERS.some((marker) => !!env[marker]?.trim());
+}
+
 export type MoveCallerClassification = {
   moveCallerSurface: NonNullable<MoveTaskOptions["moveCallerSurface"]>;
   moveCallerPrincipal?: { sessionId?: string };
@@ -43,6 +62,9 @@ export type MoveCallerClassification = {
 export function classifyCliMoveCaller(
   env: Record<string, string | undefined> = process.env,
 ): MoveCallerClassification {
+  // The surface class comes from the widened predicate (pi markers OR the engine marker, RUFU-920);
+  // the principal stays pi-only, so the engine marker proves the class and never a session id.
+  if (!isAgentShellSession(env)) return { moveCallerSurface: "operator-cli" };
   for (const marker of SESSION_ID_MARKERS) {
     const value = env[marker]?.trim();
     if (!value) continue;
@@ -53,7 +75,8 @@ export function classifyCliMoveCaller(
     const sessionId = marker === "PI_SESSION_FILE" ? basenameSessionId(value) : value;
     return { moveCallerSurface: "agent-cli", moveCallerPrincipal: sessionId ? { sessionId } : {} };
   }
-  return { moveCallerSurface: "operator-cli" };
+  // Agent shell proved by the engine marker alone: class is agent-cli, principal carries no session id.
+  return { moveCallerSurface: "agent-cli" };
 }
 
 /** `…/2026-10-10T21-54-06-556Z_01a127cf-….jsonl` → `2026-10-10T21-54-06-556Z_01a127cf-…`. */

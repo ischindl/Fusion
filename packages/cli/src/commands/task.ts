@@ -16,6 +16,7 @@ still holds a running session, which is exactly what the trio refuses.
 */
 import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
+import { resolveCommentAuthor } from "../comment-author.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads through the SAME three core
@@ -4811,7 +4812,7 @@ export async function runTaskImportFromGitLab(
   }
 }
 
-export async function runTaskComment(id: string, message?: string, author = "user", projectName?: string, bodySource?: string) {
+export async function runTaskComment(id: string, message?: string, author?: string, projectName?: string, bodySource?: string) {
   // Interactive prompt runs BEFORE store resolution (not a board call).
   let text = message;
   if (text === undefined) {
@@ -4840,9 +4841,40 @@ export async function runTaskComment(id: string, message?: string, author = "use
 
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): single board write.
   await withBoardWrite(projectName, { id, action: "add comment" }, async (context) => {
+    /*
+    FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+    Resolve the author BEFORE the write, never from `process.env.USER` at the call site: an agent shell
+    (pi markers or the engine-injected FUSION_AGENT_SESSION) must name its own agent author or be refused
+    with COMMENT_AUTHOR_UNPROVEN - one loud stderr block, a deduped History row, exit 1, and no comment row.
+    The parameter default `author = "user"` is deliberately GONE: leaving it would make an omitted
+    --author indistinguishable from an explicit `--author user` and silently strand the operator's $USER
+    fallback. `withBoardWrite` re-runs this whole callback after a lock error, so the History row uses the
+    deduped seam; a failing log write must never mask the refusal. The comment write is skipped on this
+    path, so neither log seam is called inside another locked operation.
+    */
+    const resolution = resolveCommentAuthor({ kind: "comment", explicit: author, env: process.env });
+    if (!resolution.ok) {
+      console.error(
+        `Error: [${resolution.code}] this shell is an agent session, so a comment cannot be authored as the operator.\n` +
+        "  Remedy: pass --author agent-<your agent id>, or run this from an operator terminal. Nothing was written.",
+      );
+      const store = context.store as unknown as Partial<TaskStore>;
+      const refusalLog = store.logEntryOnce
+        ? store.logEntryOnce(id, {
+            action: `Comment refused: ${resolution.code}`,
+            outcome: "agent shell did not name an agent author; no comment written",
+            dedupeKey: `comment-author-unproven:${id}`,
+            windowMs: 60_000,
+          })
+        : store.logEntry?.(id, `Comment refused: ${resolution.code}`, "agent shell did not name an agent author; no comment written");
+      await Promise.resolve(refusalLog).catch(() => undefined);
+      await closeBoardContextAndExit(context, 1);
+      return;
+    }
+    const resolvedAuthor = resolution.author;
     let task;
     try {
-      task = await context.store.addTaskComment(id, trimmed, author || "user");
+      task = await context.store.addTaskComment(id, trimmed, resolvedAuthor);
     } catch (err) {
       /*
       FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
@@ -4873,7 +4905,7 @@ export async function runTaskComment(id: string, message?: string, author = "use
       comment: {
         id: latestComment?.id ?? "",
         text: trimmed,
-        author: author || "user",
+        author: resolvedAuthor,
         createdAt: latestComment?.createdAt,
         kind: "comment",
       },
@@ -4914,7 +4946,7 @@ export async function runTaskComments(id: string, projectName?: string) {
   });
 }
 
-export async function runTaskSteer(id: string, message?: string, projectName?: string, bodySource?: string) {
+export async function runTaskSteer(id: string, message?: string, projectName?: string, bodySource?: string, explicitAuthor?: string) {
   // Get message interactively if not provided as argument — BEFORE store
   // resolution (not a board call).
   let text = message;
@@ -4940,9 +4972,37 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
   // preserves the existing ENOENT→not-found translation (a non-lock error,
   // so it propagates immediately without retry-looping).
   await withBoardWrite(projectName, { id, action: "add steering comment" }, async (context) => {
+    /*
+    FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+    Same contract as `fn task comment`, mirrored rather than shared by parameter order: resolve before the
+    write, refuse an agent shell that does not name its own agent author with COMMENT_AUTHOR_UNPROVEN (loud
+    stderr, deduped History row, exit 1, no steering row), and pass the RESOLVED author to both the store
+    write and the RUFU-259 delivery payload - both hard-coded "user" before this change, which is how an
+    agent's steering re-triaged RUFU-693 as operator input. The operator arm still stores "user".
+    */
+    const resolution = resolveCommentAuthor({ kind: "steer", explicit: explicitAuthor, env: process.env });
+    if (!resolution.ok) {
+      console.error(
+        `Error: [${resolution.code}] this shell is an agent session, so a steering comment cannot be authored as the operator.\n` +
+        "  Remedy: pass --author agent-<your agent id>, or run this from an operator terminal. Nothing was written.",
+      );
+      const store = context.store as unknown as Partial<TaskStore>;
+      const refusalLog = store.logEntryOnce
+        ? store.logEntryOnce(id, {
+            action: `Steering comment refused: ${resolution.code}`,
+            outcome: "agent shell did not name an agent author; no steering comment written",
+            dedupeKey: `comment-author-unproven:${id}`,
+            windowMs: 60_000,
+          })
+        : store.logEntry?.(id, `Steering comment refused: ${resolution.code}`, "agent shell did not name an agent author; no steering comment written");
+      await Promise.resolve(refusalLog).catch(() => undefined);
+      await closeBoardContextAndExit(context, 1);
+      return;
+    }
+    const resolvedAuthor = resolution.author;
     let task;
     try {
-      task = await context.store.addSteeringComment(id, trimmed, "user");
+      task = await context.store.addSteeringComment(id, trimmed, resolvedAuthor);
     } catch (err) {
       if (typeof err === "object" && err !== null && (err as Record<string, unknown>).code === "ENOENT") {
         console.error(`Error: Task not found: ${id}`);
@@ -4977,7 +5037,7 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
       comment: {
         id: latestSteering?.id ?? "",
         text: latestSteering?.text ?? trimmed,
-        author: "user",
+        author: resolvedAuthor,
         createdAt: latestSteering?.createdAt,
         kind: "steering",
       },

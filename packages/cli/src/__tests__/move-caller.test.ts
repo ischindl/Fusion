@@ -82,6 +82,30 @@ describe("classifyCliMoveCaller", () => {
       moveCallerPrincipal: {},
     });
   });
+
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
+  The engine-injected `FUSION_AGENT_SESSION` marker (value "1") joins the class predicate so a non-pi task
+  session is not read as a human terminal. The marker proves the CLASS and nothing else: inventing a
+  `sessionId: "1"` principal from it would put a fabricated id in a RUFU-406 row, so the principal is absent.
+  */
+  it("labels the engine marker alone as agent-cli without inventing a session principal", () => {
+    expect(classifyCliMoveCaller({ FUSION_AGENT_SESSION: "1" })).toEqual({
+      moveCallerSurface: "agent-cli",
+    });
+  });
+
+  it("treats a blank engine marker as absent, matching the pi-marker rule", () => {
+    expect(classifyCliMoveCaller({ FUSION_AGENT_SESSION: "  " })).toEqual({
+      moveCallerSurface: "operator-cli",
+    });
+  });
+
+  it("prefers the pi session id as principal when both marker families are present", () => {
+    expect(
+      classifyCliMoveCaller({ FUSION_AGENT_SESSION: "1", PI_SESSION_ID: "real-session" }),
+    ).toEqual({ moveCallerSurface: "agent-cli", moveCallerPrincipal: { sessionId: "real-session" } });
+  });
 });
 
 describe("cliMoveCallerOptions", () => {

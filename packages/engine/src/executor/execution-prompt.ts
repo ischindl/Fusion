@@ -10,7 +10,7 @@ import type {
   WorkflowFieldDefinition,
 } from "@fusion/core";
 /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 delivers the approved operator note as implementation context. */
-import { buildExecutionMemoryInstructions, buildMemoryPreSteeringNudge, formatAgentTimestamp, formatApprovedHumanPlanNoteSection, isFastExecutionMode, isFollowUpTask, resolveTaskOutputLanguage, type WorkspaceConfig } from "@fusion/core";
+import { buildExecutionMemoryInstructions, buildMemoryPreSteeringNudge, formatAgentTimestamp, formatApprovedHumanPlanNoteSection, isFastExecutionMode, isFollowUpTask, resolveTaskOutputLanguage, taskCommentAuthorType, type WorkspaceConfig } from "@fusion/core";
 import { buildFastLanePrompt } from "../execution/step-session-executor.js";
 import { executorLog } from "../logger.js";
 import type { PluginRunner } from "../plugins/plugin-runner.js";
@@ -197,11 +197,23 @@ git log --oneline
   let steeringSection = "";
   if (task.steeringComments && task.steeringComments.length > 0) {
     const recentComments = [...task.steeringComments].slice(-10);
+    /*
+    FNXC:CommentAuthor 2026-12-16-01:47 (RUFU-920):
+    The intro states who wrote the rows, derived from the rows' own author class via the repo's existing
+    `taskCommentAuthorType` vocabulary. Before RUFU-920 every CLI steering row landed as "user" regardless
+    of who typed it, so the operator sentence was safe; now an agent row carries its agent id and must not
+    be presented as the operator's words. All-human rows keep the historical sentence byte-identical;
+    mixed or non-human-only sections get the honest one. The per-row `**author**` lines are unchanged.
+    */
+    const allHuman = recentComments.every((comment) => taskCommentAuthorType(comment.author) === "user");
+    const intro = allHuman
+      ? "The following comments were added by the user during execution. Consider adjusting your approach or replanning remaining steps based on this feedback."
+      : "The following comments were added during execution by another agent. Consider adjusting your approach or replanning remaining steps based on this feedback.";
     const lines = [
       "",
       "## Steering Comments",
       "",
-      "The following comments were added by the user during execution. Consider adjusting your approach or replanning remaining steps based on this feedback.",
+      intro,
       "",
     ];
     for (const comment of recentComments) {

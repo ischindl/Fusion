@@ -1301,6 +1301,7 @@ fn task comment FN-001 "Reviewed with QA" --author "alex"
 fn task comment FN-001 --body-file notes/repro.md
 fn task comments FN-001
 fn task steer FN-001 "Reuse existing auth middleware"
+fn task steer FN-001 "Reuse existing auth middleware" --author agent-bfca6568
 ```
 
 Both `comment` and `steer` report what happened to the body, not just that a row was written: the output names
@@ -1308,6 +1309,16 @@ the agent the note was delivered to, or says plainly that no agent was available
 still saved, and the miss is recorded on the card and in run-audit). The CLI process has no heartbeat monitor, so
 it never wakes anyone — the delivered inbox record is read on the recipient's next heartbeat tick. An agent that
 needs the text can read it back with `fn_task_show` `commentIds`.
+
+**Author identity (RUFU-920).** A note written from an agent session is never stored under the operator's
+identity. The CLI classifies its shell from environment markers (`PI_SESSION_ID`, `PI_SESSION_FILE`,
+`FUSION_AGENT_SESSION`; the engine stamps the last one on every agent-injected runtime): in an agent-class
+shell, `comment` and `steer` accept `--author` only when it names an agent (`agent`, `agent-<id>`, or
+`system`) — otherwise the write is refused with `COMMENT_AUTHOR_UNPROVEN` on stderr, a deduped History line on
+the card, exit 1, and no comment row. An operator terminal (no marker) keeps the current behavior byte for
+byte: `comment` authors as `$USER` (falling back to `LOGNAME`, then `user`) and `steer` authors as `user`.
+The same refusal fires when an agent passes an operator-shaped `--author` (`"user"`, a human login): a
+recognized agent id is the only author an agent shell may claim.
 
 ### Completion, maintenance, and history
 

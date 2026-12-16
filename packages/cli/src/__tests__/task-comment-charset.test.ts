@@ -59,6 +59,17 @@ let consoleLog: ReturnType<typeof vi.spyOn>;
 let exitSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
+  /*
+  FNXC:CommentAuthor 2026-12-16-01:47 (RUFU-920):
+  Pin the shell class to the OPERATOR terminal: this file exercises the stored-text refusal, which only
+  fires once the write is admitted, and these cases pass an explicit "user" author - the operator arm's
+  contract. The runner itself may be an agent shell (pi markers, and FUSION_AGENT_SESSION=1 from RUFU-920
+  Step 4 onward), so an unpinned read of process.env would refuse these writes with COMMENT_AUTHOR_UNPROVEN
+  before the charset seam is ever reached.
+  */
+  vi.stubEnv("PI_SESSION_ID", "");
+  vi.stubEnv("PI_SESSION_FILE", "");
+  vi.stubEnv("FUSION_AGENT_SESSION", "");
   fakeStore = {
     getSettings: vi.fn(async () => ({})),
     addTaskComment: vi.fn(async () => {
@@ -87,6 +98,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function stderrText(): string {

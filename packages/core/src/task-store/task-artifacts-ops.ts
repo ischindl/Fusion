@@ -888,7 +888,7 @@ listener consumes recent entries, which a newest-N bound cannot starve.
 */
 export const MAX_STEERING_COMMENTS = 200;
 
-export async function addSteeringCommentImpl(store: TaskStore, id: string, text: string, author: "user" | "agent" = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
+export async function addSteeringCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
     /*
     Read OUTSIDE the lock on purpose: `store.addComment` below takes the per-task lock, so holding it
     across that call would deadlock against it. A racing pair of identical writes costs one duplicate
