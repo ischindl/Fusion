@@ -24,7 +24,7 @@ The tool body below owns schema-shaped refusals only; candidacy, content proof, 
 import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type HeartbeatReviewVerdict } from "./review/record-review-verdict.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
-import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, searchProjectMemoryWikiPages, formatStashWikiRecallBlock, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashWikiRecallResult, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError } from "@fusion/core";
+import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, DEFAULT_MEMORY_GET_LINES, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, formatMemoryWindowNotice, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, MAX_MEMORY_GET_LINES, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, searchProjectMemoryWikiPages, formatStashWikiRecallBlock, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashWikiRecallResult, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError, resolveMemoryWindow } from "@fusion/core";
 import { scheduleStashMemoryFileIndexRefresh } from "./memory/stash-file-index-refresh.js";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
@@ -926,7 +926,7 @@ export const memoryGetParams = Type.Object({
   */
   path: Type.String({ description: "Memory path from fn_memory_search, e.g. .fusion/memory/MEMORY.md, .fusion/memory/YYYY-MM-DD.md, or .fusion/memory/ARCHIVE-YYYY-MM-DD.md (the cold tier budget maintenance retired oldest entries into; readable here, never writable)" }),
   startLine: Type.Optional(Type.Number({ description: "1-based start line (default: 1)" })),
-  lineCount: Type.Optional(Type.Number({ description: "Number of lines to read (default: 120, max: 400)" })),
+  lineCount: Type.Optional(Type.Number({ description: `Number of lines to read (default: ${DEFAULT_MEMORY_GET_LINES}, max: ${MAX_MEMORY_GET_LINES})` })),
 });
 
 export const webFetchParams = Type.Object({
@@ -1517,7 +1517,14 @@ function resolveAgentMemoryPath(rootDir: string, agentId: string, path: string):
   };
 }
 
-async function getAgentMemoryWindow(rootDir: string, agentMemory: AgentMemoryContext, path: string, startLine = 1, lineCount = 40) {
+/*
+FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346):
+The agent lane adopts the published window instead of enforcing a rival one. The old private default (40)
+and clamp (200) contradicted the `default: 120, max: 400` description this same tool published, so an
+above-cap ask was served a silent excerpt. `resolveMemoryWindow` (core-owned) settles the count, the
+local literals are gone, and the resolution fields ride the result so the renderer can announce a clamp.
+*/
+async function getAgentMemoryWindow(rootDir: string, agentMemory: AgentMemoryContext, path: string, startLine = 1, lineCount?: number) {
   const resolved = resolveAgentMemoryPath(rootDir, agentMemory.agentId, path);
   if (!resolved) {
     return null;
@@ -1526,9 +1533,9 @@ async function getAgentMemoryWindow(rootDir: string, agentMemory: AgentMemoryCon
   const content = await readFile(resolved.absPath, "utf-8");
   const lines = content.split("\n");
   const start = Math.max(1, Math.floor(startLine));
-  const count = Math.max(1, Math.min(Math.floor(lineCount), 200));
+  const window = resolveMemoryWindow(lineCount);
   const startIndex = Math.min(start - 1, lines.length);
-  const endIndex = Math.min(startIndex + count, lines.length);
+  const endIndex = Math.min(startIndex + window.effectiveLines, lines.length);
   return {
     path: resolved.displayPath,
     content: lines.slice(startIndex, endIndex).join("\n"),
@@ -1536,6 +1543,9 @@ async function getAgentMemoryWindow(rootDir: string, agentMemory: AgentMemoryCon
     endLine: endIndex,
     totalLines: lines.length,
     backend: "agent-memory",
+    ...(window.requestedLines !== undefined ? { requestedLines: window.requestedLines } : {}),
+    effectiveLines: window.effectiveLines,
+    ...(window.windowClamped ? { windowClamped: true } : {}),
   };
 }
 
@@ -7527,6 +7537,27 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
   };
 }
 
+/*
+FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346):
+The announcement renders only when the reduction actually hid content: when the served window reaches
+EOF the caller has everything that exists, and a `[window clamped]` sentence would be false there (a
+file shorter than the cap is EOF, not a clamp). The rule's structured fields still report the clamp
+fact - only the sentence is withheld.
+*/
+function renderMemoryWindowNotice(result: {
+  windowClamped?: boolean;
+  requestedLines?: number;
+  effectiveLines?: number;
+  endLine?: number;
+  totalLines?: number;
+}): string | null {
+  if (result.windowClamped !== true) return null;
+  if (typeof result.endLine === "number" && typeof result.totalLines === "number" && result.endLine >= result.totalLines) {
+    return null;
+  }
+  return formatMemoryWindowNotice(result);
+}
+
 export function createMemoryGetTool(rootDir: string, settings?: MemoryToolSettings, options?: MemoryToolOptions): ToolDefinition {
   return {
     name: "fn_memory_get",
@@ -7546,10 +7577,17 @@ export function createMemoryGetTool(rootDir: string, settings?: MemoryToolSettin
         ? await getAgentMemoryWindow(rootDir, options.agentMemory, params.path, params.startLine, params.lineCount)
         : null;
       if (agentResult) {
+        /*
+        FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346):
+        A served window that was reduced says so. The notice text is core-owned and rendered verbatim;
+        null means the rule did not bind (omitted count, untouched ask, EOF-short file) and nothing is
+        printed, because the silent excerpt is what made the wrong number harmless-looking.
+        */
+        const agentNotice = renderMemoryWindowNotice(agentResult);
         return {
           content: [{
             type: "text" as const,
-            text: `${agentResult.path}:${agentResult.startLine}-${agentResult.endLine} (${agentResult.totalLines} total lines, ${agentResult.backend})\n\n${agentResult.content}`,
+            text: `${agentResult.path}:${agentResult.startLine}-${agentResult.endLine} (${agentResult.totalLines} total lines, ${agentResult.backend})${agentNotice ? `\n\n${agentNotice}` : ""}\n\n${agentResult.content}`,
           }],
           details: agentResult,
         };
@@ -7588,10 +7626,11 @@ export function createMemoryGetTool(rootDir: string, settings?: MemoryToolSettin
           },
         };
       }
+      const projectNotice = renderMemoryWindowNotice(result);
       return {
         content: [{
           type: "text" as const,
-          text: `${result.path}:${result.startLine}-${result.endLine} (${result.totalLines} total lines, ${result.backend})\n\n${result.content}`,
+          text: `${result.path}:${result.startLine}-${result.endLine} (${result.totalLines} total lines, ${result.backend})${projectNotice ? `\n\n${projectNotice}` : ""}\n\n${result.content}`,
         }],
         details: result,
       };

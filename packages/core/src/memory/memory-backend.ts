@@ -88,8 +88,67 @@ export const QMD_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const DAILY_MEMORY_RE = /^\d{4}-\d{2}-\d{2}\.md$/;
 const AGENT_MEMORY_WORKSPACE_PATH = ".fusion/agent-memory";
 const MAX_MEMORY_SNIPPET_CHARS = 700;
-const DEFAULT_MEMORY_GET_LINES = 120;
-const MAX_MEMORY_GET_LINES = 400;
+/*
+FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346):
+One published line window, two readers, and a clamp that announces itself. These two numbers are the
+contract `fn_memory_get` publishes in its `lineCount` parameter description (the engine derives that
+string from these constants, it does not restate them), and they are the numbers the file lane enforces.
+The agent-memory read lane used to enforce a private 200 ceiling with a 40 default while the description
+said 120/400 - the published text was one lane's reality stated to another lane's callers, and an
+above-cap ask was served a silent excerpt. The rule now lives here, once, exported from both barrels so
+the engine and the gate lane cannot measure `undefined`.
+*/
+export const DEFAULT_MEMORY_GET_LINES = 120;
+export const MAX_MEMORY_GET_LINES = 400;
+
+/**
+ * The resolved outcome of one window ask (RUFU-1346).
+ * `effectiveLines` is the window size the rule settles on; `requestedLines` is present only when the
+ * caller supplied a usable numeric ask; `windowClamped` is true only when that supplied ask was changed
+ * by the rule (above the cap or below the 1-line floor); `usedDefault` is true when the ask was unusable
+ * (absent, NaN, or a non-number) and the published default was served instead of an empty window.
+ */
+export interface MemoryWindowResolution {
+  effectiveLines: number;
+  requestedLines?: number;
+  windowClamped: boolean;
+  usedDefault: boolean;
+}
+
+/**
+ * The one window rule both read lanes call (RUFU-1346). A usable ask is floored to whole lines and
+ * bounded to [1, MAX_MEMORY_GET_LINES]; an unusable ask (undefined, NaN, non-number) yields the
+ * published DEFAULT_MEMORY_GET_LINES and never an empty window - the pre-fix `Math.floor(NaN)`
+ * arithmetic produced a silent empty window, which is the defect class this function removes.
+ */
+export function resolveMemoryWindow(requestedLineCount?: number): MemoryWindowResolution {
+  if (typeof requestedLineCount !== "number" || !Number.isFinite(requestedLineCount)) {
+    return { effectiveLines: DEFAULT_MEMORY_GET_LINES, windowClamped: false, usedDefault: true };
+  }
+  const floored = Math.floor(requestedLineCount);
+  const effectiveLines = Math.min(Math.max(1, floored), MAX_MEMORY_GET_LINES);
+  // Clamped means the RULE changed the ask: above the published cap, or below the 1-line floor.
+  // Fractional truncation (1.7 -> 1) is neither, so it is not announced.
+  const windowClamped = floored < 1 || floored > MAX_MEMORY_GET_LINES;
+  return { effectiveLines, requestedLines: floored, windowClamped, usedDefault: false };
+}
+
+/**
+ * The clamp announcement, owned here so the wording cannot drift between lanes (RUFU-1346). Returns the
+ * sentence when a supplied ask was clamped, and null otherwise: an omitted count and an untouched ask
+ * are not clamps - the default is the published number, so serving it is not a surprise worth spending
+ * a line of an agent's context on every read. The engine renders this verbatim; it never paraphrases.
+ */
+export function formatMemoryWindowNotice(window: {
+  effectiveLines?: number;
+  requestedLines?: number;
+  windowClamped?: boolean;
+}): string | null {
+  if (window.windowClamped !== true || typeof window.requestedLines !== "number" || typeof window.effectiveLines !== "number") {
+    return null;
+  }
+  return `[window clamped to ${window.effectiveLines} lines] asked for ${window.requestedLines}; the published memory window is default ${DEFAULT_MEMORY_GET_LINES} lines, max ${MAX_MEMORY_GET_LINES}. To read the rest, call again with startLine set one past endLine.`;
+}
 const QMD_COLLECTION_PREFIX = "fusion-memory";
 
 type ExecFileAsync = (
@@ -161,6 +220,18 @@ export interface MemoryGetResult {
   endLine: number;
   totalLines: number;
   backend: string;
+  /*
+  FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346):
+  Optional window-report fields so a backend that does no windowing (the stash stub reports none) keeps
+  meaning "this lane cut nothing" rather than "no clamp happened", and so no backend double or fake
+  store in the test corpus breaks on a required field. Populated from resolveMemoryWindow's resolution.
+  */
+  /** The caller's usable ask, when one was supplied (floored to whole lines). */
+  requestedLines?: number;
+  /** The window size the rule settled on, independent of how many lines the file actually had. */
+  effectiveLines?: number;
+  /** True only when a supplied ask was changed by the rule; drives the [window clamped] announcement. */
+  windowClamped?: boolean;
 }
 
 export interface MemorySearchOptions {
@@ -1221,10 +1292,11 @@ async function getMemoryFile(rootDir: string, options: MemoryGetOptions, backend
 
   const lines = content.split("\n");
   const startLine = Math.max(1, Math.floor(options.startLine ?? 1));
-  const requestedCount = Math.max(1, Math.floor(options.lineCount ?? DEFAULT_MEMORY_GET_LINES));
-  const lineCount = Math.min(requestedCount, MAX_MEMORY_GET_LINES);
+  // RUFU-1346: one call to the shared rule replaces the private requestedCount/clamp arithmetic, so the
+  // file lane and the agent lane serve the same window and report the same clamp facts.
+  const window = resolveMemoryWindow(options.lineCount);
   const startIndex = Math.min(startLine - 1, lines.length);
-  const endIndex = Math.min(startIndex + lineCount, lines.length);
+  const endIndex = Math.min(startIndex + window.effectiveLines, lines.length);
 
   return {
     path: displayPath,
@@ -1233,6 +1305,9 @@ async function getMemoryFile(rootDir: string, options: MemoryGetOptions, backend
     endLine: endIndex,
     totalLines: lines.length,
     backend,
+    ...(window.requestedLines !== undefined ? { requestedLines: window.requestedLines } : {}),
+    effectiveLines: window.effectiveLines,
+    ...(window.windowClamped ? { windowClamped: true } : {}),
   };
 }
 

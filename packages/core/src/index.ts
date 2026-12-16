@@ -4144,6 +4144,14 @@ export {
   // to tell "there is no memory to read" apart from "nothing matched the words", so the honest
   // discriminator for the project file lane is exported rather than re-derived engine-side.
   hasProjectMemoryContent,
+  // FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346): the published line-window rule and its
+  // clamp announcement, exported so the engine's fn_memory_get lane adopts them instead of enforcing a
+  // rival 40/200 window under a 120/400 description. Both barrels must carry them: a value missing
+  // from the reduced gate barrel binds undefined at the engine-core merge-gate consumer.
+  DEFAULT_MEMORY_GET_LINES,
+  MAX_MEMORY_GET_LINES,
+  resolveMemoryWindow,
+  formatMemoryWindowNotice,
 } from "./memory/memory-backend.js";
 
 /*
@@ -4352,6 +4360,8 @@ export type {
   MemoryFileInfo,
   MemoryGetOptions,
   MemoryGetResult,
+  // FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346): the resolved window shape joins MemoryGetResult's optional report fields.
+  MemoryWindowResolution,
   MemorySearchOptions,
   MemorySearchResult,
   // FNXC:MemoryTestInstrument 2026-12-14-22:45 (RUFU-1349): the two-lane search's pre-merge sizes, the

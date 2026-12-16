@@ -956,6 +956,11 @@ Runtime behavior:
   - `.fusion/agent-memory/{agentId}/ARCHIVE-YYYY-MM-DD.md` (the cold tier budget maintenance retires
     oldest verbatim sections into — still searchable, never injected into the prompt)
 - `fn_memory_get` is intentionally bounded to those same files only.
+- `fn_memory_get` serves a bounded line window: an omitted `lineCount` reads the published default
+  (120 lines), and a request above the published maximum (400 lines) is capped. When the cap binds, the
+  answer says so out loud with a `[window clamped to N lines]` line naming both the ask and the served
+  count - a truncated read is never indistinguishable from a complete one. Files shorter than the
+  window and windows past end-of-file serve what exists silently, because there the limit did not bind.
 - The cold tier is **read-only through every memory tool**: `fn_memory_append` takes a `scope`, never a
   path, and each scope's write resolver refuses the archive filename outright, so an agent — or an AI
   compaction — can read the retired record but cannot rewrite it. Budget maintenance is the only writer.

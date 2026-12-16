@@ -3454,6 +3454,13 @@ export {
   listAgentMemoryFiles,
   readAgentMemoryFile,
   writeAgentMemoryFile,
+  // FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346): mirror of index.ts - the published
+  // line-window rule and its clamp announcement. The engine-core merge-gate project aliases @fusion/core
+  // to the bundle built from THIS barrel, so a name added only to index.ts binds undefined there.
+  DEFAULT_MEMORY_GET_LINES,
+  MAX_MEMORY_GET_LINES,
+  resolveMemoryWindow,
+  formatMemoryWindowNotice,
 } from "./memory/memory-backend.js";
 
 export {
@@ -3568,6 +3575,8 @@ export type {
   MemoryFileInfo,
   MemoryGetOptions,
   MemoryGetResult,
+  // FNXC:MemoryWindowContract 2026-12-16-06:48 (RUFU-1346): mirror of index.ts's type list.
+  MemoryWindowResolution,
   MemorySearchOptions,
   MemorySearchResult,
   // FNXC:MemoryTestInstrument 2026-12-14-22:45 (RUFU-1349): the two-lane search's pre-merge sizes, the
