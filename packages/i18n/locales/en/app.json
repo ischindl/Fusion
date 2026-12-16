@@ -8192,6 +8192,40 @@
     "queued": {
       "headline": "Waiting to be picked up",
       "suggestedAction": "No action needed; reorder or assign the card if a different one should run first."
+    },
+    "merge-pass-running": {
+      "badgeLabel": "Merge pass running",
+      "headline": "A merge pass is running for this card ({{waited}})",
+      "headlineUnspecified": "A merge pass is running for this card",
+      "description": "A merge pass is open for this card and has not landed yet. The elapsed time is model latency and tool execution, not a refusal: no gate stopped the merge.",
+      "suggestedAction": "Nothing needs fixing: the pass lands on its own, and if it stops advancing its residue is reaped and named as an abandoned pass."
+    },
+    "merge-land-claim-queued": {
+      "badgeLabel": "Waiting for integration",
+      "headline": "Waiting for the integration landing claim held by {{holder}}",
+      "headlineUnspecified": "Waiting for the integration landing claim",
+      "description": "Another card holds the integration-landing claim for this branch, so this card's landing waits behind it. The wait ends when the holder lands or its claim is reclaimed.",
+      "suggestedAction": "Wait for the holding card to land, or open the holder's card to see what it is doing."
+    },
+    "merge-cooldown-hold": {
+      "badgeLabel": "Merge cooldown",
+      "headline": "Waiting out the merge cooldown until {{until}}",
+      "headlineUnspecified": "Waiting out the merge cooldown",
+      "description": "Merge retry attempts are exhausted, so no pass is running: the card waits out the cooldown before another attempt. Nobody is working on it right now, and that is by design.",
+      "suggestedAction": "Nothing needs fixing: the card waits out the cooldown on its own and the merge lane re-attempts when it has."
+    },
+    "merge-tip-rebuilding": {
+      "badgeLabel": "Rebuilding merge",
+      "headline": "Rebuilding the merge candidate on the new tip ({{rebuilds}}/{{rebuildLimit}})",
+      "headlineUnspecified": "Rebuilding the merge candidate on the new tip",
+      "description": "The integration branch advanced while this card was merging, so its reviewed candidate is being rebuilt on the new tip before it lands.",
+      "suggestedAction": "Nothing needs fixing: the rebuild finishes on its own and the pass lands on the new tip."
+    },
+    "merge-pass-abandoned": {
+      "badgeLabel": "Merge abandoned",
+      "headline": "The last merge pass was abandoned",
+      "description": "The previous merge pass ended without landing, and a recovery sweep cleared its stale merge stamp. No pass is running for this card right now.",
+      "suggestedAction": "If this card still needs to land, retry it or merge it yourself."
     }
   },
   "workflowNodes": {

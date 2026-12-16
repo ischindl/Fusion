@@ -371,6 +371,11 @@ async function hydrateTaskStallReason(
     now: number;
     settings: Settings;
     suppressed: boolean;
+    /*
+    FNXC:MergeWindowPhase 2026-12-09-17:58 (RUFU-1392): merge-queue membership, threaded separately
+    from `suppressed` so the derivation can lift suppression ONLY for the merge-window phase family.
+    */
+    mergeQueued: boolean;
     reviewColumns: ReadonlySet<string>;
     lifecycle: LifecycleColumns | undefined;
     irCache: Map<string, WorkflowIr>;
@@ -386,7 +391,15 @@ async function hydrateTaskStallReason(
     localColumnByTaskId: ReadonlyMap<string, string>;
   },
 ): Promise<TaskStallReason | undefined> {
-  if (options.suppressed) return undefined;
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-17:58 (RUFU-1392):
+  This gate used to `return undefined` on `options.suppressed` before the derivation ran, which threw
+  the answer away even when the answer WAS the merge-window phase (a streaming merge agent writes the
+  fresh-log rows that set this flag, and merge-queue membership sets the other half). The narrowing
+  now lives in the ONE authority — `deriveTaskStallReason`'s suppressed arm — so this hydration stops
+  pre-empting it. `suppressed` stays authoritative for every pre-existing code: the derivation's arm
+  returns the phase or `undefined`, never another answer, while suppressed.
+  */
   const layer = store.asyncLayer!;
   const satisfactionColumnsByTaskId = new Map<string, { terminal: ReadonlySet<string>; review: ReadonlySet<string> }>();
   const resolveSatisfactionLanes = async (depId: string): Promise<void> => {
@@ -463,6 +476,12 @@ async function hydrateTaskStallReason(
     autoMergeAllowed: allowsAutoMergeProcessing(task, options.settings),
     planningColumns,
     suppressed: options.suppressed,
+    /*
+    FNXC:MergeWindowPhase 2026-12-09-17:58 (RUFU-1392): thread the queue membership the call sites
+    already computed, so a queued card in a review lane can name its merge-window phase while every
+    other answer stays suppressed exactly as RUFU-174 required.
+    */
+    mergeQueued: options.mergeQueued,
     resolveDependency,
     satisfactionColumnsByTaskId,
   } satisfies TaskStallReasonContext);
@@ -791,6 +810,8 @@ export async function getTaskImpl(store: TaskStore, id: string, options?: { acti
         now,
         settings,
         suppressed: mergeQueuedTaskIds.has(task.id) || hasFreshAgentLogActivity,
+        /* FNXC:MergeWindowPhase 2026-12-09-17:58 (RUFU-1392): queue membership threaded for the phase arm. */
+        mergeQueued: mergeQueuedTaskIds.has(task.id),
         reviewColumns: reviewColumnsForTask,
         lifecycle: await resolveTaskLifecycleColumns(store, task.id, detailIrCache, detailSelectionCache),
         irCache: detailIrCache,
@@ -1993,6 +2014,8 @@ export async function listTasksImpl(store: TaskStore, options?: ListTasksOptions
         now,
         settings,
         suppressed: isMergeQueued || hasFreshAgentLogActivity,
+        /* FNXC:MergeWindowPhase 2026-12-09-17:58 (RUFU-1392): queue membership threaded for the phase arm. */
+        mergeQueued: isMergeQueued,
         reviewColumns: reviewColumnsForRow,
         lifecycle: rowLifecycle,
         irCache: listPassIrCache,
@@ -2882,14 +2905,20 @@ export async function listTasksModifiedSinceImpl(store: TaskStore, since: string
            pass, off the same warm IR cache, and gated on the waiver answer above — see `resolveRetryRefusalForTask`. */
         retryRefusalByTaskId.set(task.id, await resolveRetryRefusalForTask(store, task, reviewBypassByTaskId.get(task.id), irCache, selectionCache));
         const reviewColumnsForRow = reviewColumnsByTaskId.get(task.id) ?? new Set<string>(["in-review"]);
-        if (mergeQueuedTaskIds.has(task.id) || hasFreshAgentLogActivitySinceTaskUpdate(store, task, now, reviewColumnsForRow)) {
-          stallReasonByTaskId.set(task.id, undefined);
-          continue;
-        }
+        /*
+        FNXC:MergeWindowPhase 2026-12-09-18:02 (RUFU-1392):
+        This arm used to pre-empt the row with `undefined` and `continue` before the hydrator ran at
+        all, so a suppressed merge-queued card could never name its phase even through the narrow arm.
+        It now passes `suppressed: true` INTO the hydrator instead of skipping the row: the same narrow
+        arm inside `deriveTaskStallReason` decides, and a suppressed card with no episode still answers
+        `undefined` exactly as the pre-emption did.
+        */
         stallReasonByTaskId.set(task.id, await hydrateTaskStallReason(store, task, {
           now,
           settings,
-          suppressed: false,
+          suppressed: mergeQueuedTaskIds.has(task.id) || hasFreshAgentLogActivitySinceTaskUpdate(store, task, now, reviewColumnsForRow),
+          /* FNXC:MergeWindowPhase 2026-12-09-18:02 (RUFU-1392): queue membership threaded for the phase arm. */
+          mergeQueued: mergeQueuedTaskIds.has(task.id),
           reviewColumns: reviewColumnsForRow,
           lifecycle: lifecycleByTaskId.get(task.id),
           irCache,
@@ -3356,6 +3385,8 @@ export async function searchTasksImpl(store: TaskStore, query: string, options?:
         now,
         settings,
         suppressed: isMergeQueued || hasFreshAgentLogActivity,
+        /* FNXC:MergeWindowPhase 2026-12-09-17:58 (RUFU-1392): queue membership threaded for the phase arm. */
+        mergeQueued: isMergeQueued,
         reviewColumns: reviewColumnsForRow,
         lifecycle: rowLifecycle,
         irCache: searchPassIrCache,

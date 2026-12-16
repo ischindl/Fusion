@@ -78,6 +78,23 @@ import {
   mergeLaneDeclineState,
   readMergeLaneDecline,
 } from "../merge/merge-lane-decline.js";
+/*
+FNXC:MergeWindowPhase 2026-12-09-18:20 (RUFU-1392): the episode writer and the five gate sentences are
+imported from the module that OWNS them, so these cases exercise the shipped episode shape rather than a
+hand-typed imitation of it.
+*/
+import {
+  mergeWindowPhaseWrite,
+  MERGE_WINDOW_REFRESH_FLOOR_MS,
+} from "../tasks/merge-window-phase.js";
+import {
+  MERGE_PASS_RUNNING_STALL_REASON,
+  MERGE_LAND_CLAIM_QUEUED_STALL_REASON,
+  MERGE_COOLDOWN_HOLD_STALL_REASON,
+  MERGE_TIP_REBUILDING_STALL_REASON,
+  MERGE_PASS_ABANDONED_STALL_REASON,
+} from "../tasks/task-stall-reason.js";
+import { MERGE_WINDOW_PHASE_METADATA_KEY, type TaskMergeWindowPhaseEpisode } from "../types.js";
 
 const NOW = Date.parse("2026-09-01T12:00:00.000Z");
 
@@ -1369,5 +1386,263 @@ describe("deriveTaskStallReason - a queued marker with no receipt is owned by no
         { queuedAuthoredByEpisodeWriter: true },
       )).toBe(true);
     });
+  });
+});
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-18:20 (RUFU-1392):
+The open merge window must explain itself. Every case below drives ONE authority — the same derivation
+every board surface hydrates — so a surface cannot drift into answering a phase the card face never
+renders, and the precedence matrix pins that the family never outranks an existing answer.
+*/
+describe("deriveTaskStallReason — merge-window phase (RUFU-1392)", () => {
+  function phaseEpisode(overrides: Partial<TaskMergeWindowPhaseEpisode> = {}): TaskMergeWindowPhaseEpisode {
+    return {
+      code: "merge-pass-running",
+      provenance: "merge-pass-entry",
+      firstAt: new Date(NOW - 120_000).toISOString(),
+      lastAt: new Date(NOW - 30_000).toISOString(),
+      ...overrides,
+    };
+  }
+
+  function cardWithPhase(overrides: Partial<Task> = {}): Task {
+    return makeTask({
+      sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode() },
+      ...overrides,
+    });
+  }
+
+  it("a review-lane card with an episode answers its phase where it previously answered nothing", async () => {
+    const stall = await deriveTaskStallReason(cardWithPhase(), ctx());
+    expect(stall?.code).toBe("merge-pass-running");
+    expect(stall?.reason).toBe(MERGE_PASS_RUNNING_STALL_REASON);
+    expect(stall?.observedAt).toBe(isoNow);
+  });
+
+  it("RUFU-1380 symptom: a review card with status 'merging' and NO episode still answers nothing — the family is proven by the episode, never by a status word", async () => {
+    // RUFU-1380's card sat INSIDE the merge pump window: merge-queue membership (and later fresh
+    // agent-log rows) suppressed every stall answer for the whole dead window. The fix keeps that
+    // suppression for every pre-existing code, so a merge-active status WITHOUT the family's episode
+    // still asserts nothing — an absence of evidence is never a claim of work.
+    const suppressed = await deriveTaskStallReason(
+      makeTask({ status: "merging" }),
+      ctx({ suppressed: true, mergeQueued: true }),
+    );
+    expect(suppressed).toBeUndefined();
+    // Unsophisticated reading: with suppression lifted the door's own refusal (blocking status
+    // "merging") still answers and outranks any phase. The status word alone is never a phase.
+    const unsuppressed = await deriveTaskStallReason(makeTask({ status: "merging" }), ctx());
+    expect(unsuppressed?.code).toBe("merge-blocker");
+  });
+
+  it("each evidence shape asserts its own code — never a running guess for a bounded or terminal fact", async () => {
+    const queued = await deriveTaskStallReason(
+      cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-land-claim-queued", provenance: "land-claim-contention" }) } }),
+      ctx(),
+    );
+    expect(queued?.code).toBe("merge-land-claim-queued");
+    expect(queued?.reason).toBe(MERGE_LAND_CLAIM_QUEUED_STALL_REASON);
+
+    const cooldown = await deriveTaskStallReason(
+      cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-cooldown-hold", provenance: "retry-cooldown", untilAt: new Date(NOW + 300_000).toISOString() }) } }),
+      ctx(),
+    );
+    expect(cooldown?.code).toBe("merge-cooldown-hold");
+    expect(cooldown?.reason).toBe(MERGE_COOLDOWN_HOLD_STALL_REASON);
+
+    const rebuilding = await deriveTaskStallReason(
+      cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-tip-rebuilding", provenance: "tip-advance-rebuild", rebuildCount: 2, maxRebuilds: 5 }) } }),
+      ctx(),
+    );
+    expect(rebuilding?.code).toBe("merge-tip-rebuilding");
+    expect(rebuilding?.reason).toBe(MERGE_TIP_REBUILDING_STALL_REASON);
+
+    const abandoned = await deriveTaskStallReason(
+      cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-pass-abandoned", provenance: "stale-merge-status" }) } }),
+      ctx(),
+    );
+    expect(abandoned?.code).toBe("merge-pass-abandoned");
+    expect(abandoned?.reason).toBe(MERGE_PASS_ABANDONED_STALL_REASON);
+  });
+
+  it("dead-window shape: a stale-merge-status episode names the abandoned pass, never a running one — and keeps answering after the stamp is cleared", async () => {
+    // `recoverStaleMergingStatus` CLEARS the stamp it diagnoses, so the card that owes the operator
+    // the explanation is the one that no longer carries the merge-active status. The derivation must
+    // not require the status to render the phase.
+    const cleared = await deriveTaskStallReason(
+      makeTask({
+        status: undefined,
+        sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-pass-abandoned", provenance: "stale-merge-status" }) },
+      }),
+      ctx(),
+    );
+    expect(cleared?.code).toBe("merge-pass-abandoned");
+
+    // While the stale stamp is still on the row the door's own refusal outranks the phase — but the
+    // phase is never a running guess: whatever answers, it is not merge-pass-running.
+    const stamped = await deriveTaskStallReason(
+      makeTask({
+        status: "merging",
+        sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-pass-abandoned", provenance: "stale-merge-status" }) },
+      }),
+      ctx(),
+    );
+    expect(stamped?.code).not.toBe("merge-pass-running");
+  });
+
+  it("a merge-active status WITHOUT the family's episode asserts nothing, before and after a later pass clears it", async () => {
+    const withStatus = await deriveTaskStallReason(makeTask({ status: "merging" }), ctx({ suppressed: true }));
+    expect(withStatus).toBeUndefined();
+
+    // The landed patch nulls the episode key; the status word alone is never a phase.
+    const cleared = await deriveTaskStallReason(
+      makeTask({ status: undefined, sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: null } }),
+      ctx(),
+    );
+    expect(cleared).toBeUndefined();
+  });
+
+  describe("precedence — the family never outranks an existing answer", () => {
+    it("merge-blocker keeps answering over the phase", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ workflowStepResults: [failedCodeReview] }),
+        ctx(),
+      );
+      expect(stall?.code).toBe("merge-blocker");
+    });
+
+    it("pre-merge-gate-pending keeps answering over the phase", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ workflowStepResults: [] }),
+        ctx({ requiredPreMergeStepIds: new Set(["code-review"]) }),
+      );
+      expect(stall?.code).toBe("pre-merge-gate-pending");
+    });
+
+    it("held-human-review keeps answering over the phase", async () => {
+      const stall = await deriveTaskStallReason(cardWithPhase(), ctx({ autoMergeAllowed: false }));
+      expect(stall?.code).toBe("held-human-review");
+    });
+
+    it("the phase answers where the existing authorities would otherwise be silent", async () => {
+      const stall = await deriveTaskStallReason(cardWithPhase(), ctx());
+      expect(stall).toBeDefined();
+    });
+  });
+
+  describe("suppression parity — the narrow arm at every hydration site", () => {
+    it("a suppressed review-lane card with an episode STILL names its phase (fresh agent-log or merge-queued suppression)", async () => {
+      const stall = await deriveTaskStallReason(cardWithPhase(), ctx({ suppressed: true }));
+      expect(stall?.code).toBe("merge-pass-running");
+    });
+
+    it("a suppressed card with NO episode answers undefined exactly as the old blanket gate did", async () => {
+      const stall = await deriveTaskStallReason(makeTask(), ctx({ suppressed: true }));
+      expect(stall).toBeUndefined();
+    });
+
+    it("suppression lifts ONLY the phase family: a suppressed merge-blocker card with an episode answers the phase, and one without it answers nothing", async () => {
+      const withEpisode = await deriveTaskStallReason(
+        cardWithPhase({ workflowStepResults: [failedCodeReview] }),
+        ctx({ suppressed: true }),
+      );
+      expect(withEpisode?.code).toBe("merge-pass-running");
+      const withoutEpisode = await deriveTaskStallReason(
+        makeTask({ workflowStepResults: [failedCodeReview] }),
+        ctx({ suppressed: true }),
+      );
+      expect(withoutEpisode).toBeUndefined();
+    });
+
+    it("a terminal-lane card with an episode answers undefined, suppressed or not", async () => {
+      for (const suppressed of [true, false]) {
+        const stall = await deriveTaskStallReason(
+          cardWithPhase({ column: "done" }),
+          ctx({ suppressed, lifecycleColumns: { complete: new Set(["done"]) } as never }),
+        );
+        expect(stall).toBeUndefined();
+      }
+    });
+
+    it("a card outside every review lane answers undefined with the episode present", async () => {
+      const stall = await deriveTaskStallReason(cardWithPhase({ column: "in-progress" }), ctx());
+      expect(stall).toBeUndefined();
+    });
+
+    it("a renamed review lane keeps answering the phase", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ column: "awaiting-merge" }),
+        ctx({ reviewColumns: new Set(["awaiting-merge", "review"]) }),
+      );
+      expect(stall?.code).toBe("merge-pass-running");
+    });
+
+    it("mergeQueued on a card WITH an episode answers the phase; on a card WITHOUT it answers nothing", async () => {
+      const withEpisode = await deriveTaskStallReason(cardWithPhase(), ctx({ mergeQueued: true }));
+      expect(withEpisode?.code).toBe("merge-pass-running");
+      const withoutEpisode = await deriveTaskStallReason(makeTask(), ctx({ mergeQueued: true }));
+      expect(withoutEpisode).toBeUndefined();
+    });
+  });
+
+  describe("episode clocks — the cooldown expires, the dead writer is reaped, the age is the episode's own", () => {
+    it("an expired cooldown names no phase instead of a stale hold", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-cooldown-hold", provenance: "retry-cooldown", untilAt: new Date(NOW - 1_000).toISOString() }) } }),
+        ctx(),
+      );
+      expect(stall).toBeUndefined();
+    });
+
+    it("a cooldown without any untilAt names no phase", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-cooldown-hold", provenance: "retry-cooldown" }) } }),
+        ctx(),
+      );
+      expect(stall).toBeUndefined();
+    });
+
+    it("a reaped writer (lastAt frozen past the escalation floor) stops claiming the window", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ lastAt: new Date(NOW - 45 * 60_000).toISOString(), firstAt: new Date(NOW - 60 * 60_000).toISOString() }) } }),
+        ctx(),
+      );
+      expect(stall).toBeUndefined();
+    });
+
+    it("the abandoned terminal record survives an arbitrary age — no reap, no expiry", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({ sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ code: "merge-pass-abandoned", provenance: "stale-merge-status", firstAt: new Date(NOW - 72 * 3600_000).toISOString(), lastAt: new Date(NOW - 72 * 3600_000).toISOString() }) } }),
+        ctx(),
+      );
+      expect(stall?.code).toBe("merge-pass-abandoned");
+    });
+
+    it("waitedMs is measured from the episode's own firstAt, never from the row clock", async () => {
+      const stall = await deriveTaskStallReason(
+        cardWithPhase({
+          updatedAt: new Date(NOW).toISOString(),
+          sourceMetadata: { [MERGE_WINDOW_PHASE_METADATA_KEY]: phaseEpisode({ firstAt: new Date(NOW - 20 * 60_000).toISOString(), lastAt: new Date(NOW - 30_000).toISOString() }) },
+        }),
+        ctx(),
+      );
+      expect(stall?.code).toBe("merge-pass-running");
+      expect(stall?.waitedMs).toBe(20 * 60_000);
+    });
+  });
+
+  it("the write decision stays inside the refresh floor and rotates firstAt on a code change (episode-level contract)", () => {
+    const first = mergeWindowPhaseWrite(undefined, { code: "merge-pass-running", provenance: "merge-pass-entry" }, NOW);
+    expect(first).toBeDefined();
+    // Same episode inside the floor: a refresh adds no information, so no write is proposed.
+    const refreshed = mergeWindowPhaseWrite(first!, { code: "merge-pass-running", provenance: "merge-pass-entry" }, NOW + 60_000);
+    expect(refreshed).toBeUndefined();
+    // A code change rotates the window even inside the floor.
+    const rotated = mergeWindowPhaseWrite(first!, { code: "merge-land-claim-queued", provenance: "land-claim-contention" }, NOW + 60_000);
+    expect(rotated?.firstAt).toBe(new Date(NOW + 60_000).toISOString());
+    // Past the floor the first observation is preserved.
+    const aged = mergeWindowPhaseWrite(first!, { code: "merge-pass-running", provenance: "merge-pass-entry" }, Date.parse(first!.lastAt) + MERGE_WINDOW_REFRESH_FLOOR_MS + 1);
+    expect(aged?.firstAt).toBe(first!.firstAt);
   });
 });

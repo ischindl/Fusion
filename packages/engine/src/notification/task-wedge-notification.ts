@@ -700,6 +700,33 @@ const STALL_WEDGE_ACTIONS: Record<TaskStallReasonCode, string | null> = {
   "plan-recovery-backoff": null,
   "plan-no-admission": null,
   "recoverable-work": null,
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-20:50 (RUFU-1392):
+  The five merge-window phase codes are deliberately silent, one decision per code below. A wedge alert
+  says "a human must act on this card now", and a merge window in progress is not a stuck card: each
+  phase already names itself on the card face (the fixed sentence from `MERGE_WINDOW_PHASE_SENTENCES`)
+  and in one History line per published episode, so alerting would announce work the engine is
+  performing or a wait that has an owner — the exact defect the `dependency-blocker` and planning-lane
+  exclusions were written for. The merge door's own terminal states (`merge-blocker`,
+  `pre-merge-gate-pending`, `held-human-review`) keep their alert sentences above: this table's silence
+  covers the window's PHASES, never its failures.
+
+  Every one of the five is also silent through this arm twice over: `describeTaskWedgeFromStallReason`
+  already bails on any non-empty `task.status`, and a card inside a merge window carries a merge-active
+  status (`merging`/`merging-pr`/`merging-fix`), so even a non-null entry here could never reach a
+  merge-active card through this path — the null below decides the review-lane residual population the
+  helper does see.
+  */
+  // A pass is open and running: the elapsed time is model latency, not a refusal, and nobody is being waited on.
+  "merge-pass-running": null,
+  // The landing queues behind a named holder card: the wait has an owner that announces its own progress.
+  "merge-land-claim-queued": null,
+  // The cooldown is a scheduled engine wait that ends at its own instant; no human action shortens it usefully.
+  "merge-cooldown-hold": null,
+  // The pass itself is carrying forward a rebuild on a new tip: work in flight, not a stuck card.
+  "merge-tip-rebuilding": null,
+  // A terminal record of a pass that ended without landing; the next pass or the landed patch retires it.
+  "merge-pass-abandoned": null,
 };
 
 /**

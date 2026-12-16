@@ -4849,9 +4849,9 @@
     },
     "release-sweep-budget-starved": {
       "badgeLabel": "等待釋放掃描",
-      "headline": "",
-      "headlineUnspecified": "",
-      "description": "",
+      "headline": "調度器的釋放掃描尚未輪到這張卡片（已等待 {{waited}}）",
+      "headlineUnspecified": "調度器的釋放掃描尚未輪到這張卡片",
+      "description": "這張卡片已完成規劃，其計劃審查已排隊，但每次釋放卡片的掃描都先處理了其他卡片便在那裡結束。沒有關卡拒絕它，也沒有泳道已滿。",
       "suggestedAction": "這張卡片無需修復：該掃描每個週期都會重試，因此請縮短它正在競爭的規劃泳道（完成或歸檔其中的卡片），讓它更早輪到這張卡片。"
     },
     "wip-admission-throttled": {
@@ -4947,6 +4947,40 @@
       "badgeLabel": "Rate limited",
       "description": "The engine will retry automatically at {{retryAt}} — nothing needs fixing.",
       "headline": "The provider is rate limiting this agent"
+    },
+    "merge-pass-running": {
+      "badgeLabel": "合併進行中",
+      "headline": "此卡片的合併正在進行（已等待 {{waited}}）",
+      "headlineUnspecified": "此卡片的合併正在進行",
+      "description": "此卡片的合併已啟動，尚未落地。已用時長為模型延遲與工具執行，而非拒絕：沒有關卡阻止合併。",
+      "suggestedAction": "無需修復：合併會自行落地；若停止推進，其殘留將被回收並標記為已放棄的合併。"
+    },
+    "merge-land-claim-queued": {
+      "badgeLabel": "等待整合",
+      "headline": "等待 {{holder}} 持有的整合分支落地认领",
+      "headlineUnspecified": "等待整合分支落地认领",
+      "description": "另一張卡片持有此分支的落地认领，因此本卡片的落地在其後等待。持有者落地或其认领被回收後，等待結束。",
+      "suggestedAction": "等待持有卡片落地，或打開持有卡片查看其進度。"
+    },
+    "merge-cooldown-hold": {
+      "badgeLabel": "合併冷卻",
+      "headline": "等待合併冷卻結束，直至 {{until}}",
+      "headlineUnspecified": "等待合併冷卻結束",
+      "description": "合併重試次數已用盡，因此沒有合併正在進行：卡片等待冷卻結束後再試。現在沒有人在處理它，這是設計如此。",
+      "suggestedAction": "無需修復：卡片會自行等待冷卻，合併通道會在冷卻結束後重試。"
+    },
+    "merge-tip-rebuilding": {
+      "badgeLabel": "重建合併",
+      "headline": "在新頂點上重建合併候選（{{rebuilds}}/{{rebuildLimit}}）",
+      "headlineUnspecified": "在新頂點上重建合併候選",
+      "description": "整合卡片合併期間，整合分支前進了，因此其已審查候選在落地前於新頂點上重建。",
+      "suggestedAction": "無需修復：重建會自行完成，合併將落地到新頂點。"
+    },
+    "merge-pass-abandoned": {
+      "badgeLabel": "合併已放棄",
+      "headline": "上一次合併已被放棄",
+      "description": "上一次合併未落地即結束，恢復掃描清除了其過期的合併標記。當前沒有正在進行的合併。",
+      "suggestedAction": "如果此卡片仍需落地，請重試或手動合併。"
     }
   },
   "piManager": {

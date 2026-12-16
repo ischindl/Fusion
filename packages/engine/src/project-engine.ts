@@ -42,6 +42,7 @@ import {
   type TraitFlags,
   allowsAutoMergeProcessing,
   resolveEffectiveAutoMerge,
+  clearMergeWindowPhasePatch,
   isOpenWorkflowReviewFinding,
   hasSharedBranchMemberAutoMergeHold,
   compareTasksByQueueOrder,
@@ -101,6 +102,13 @@ import { assemblePlannerOverseerRuntimeSnapshot } from "./overseer/planner-overs
 import { activeSessionRegistry, executingTaskLock } from "./agents/active-session-registry.js";
 import { isTaskExecutionLive } from "./merge/merge-execution-exclusion.js";
 import { isMergeActiveStatus } from "./merge/merge-active-status.js";
+/*
+FNXC:MergeWindowPhase 2026-12-09-10:20 (RUFU-1392):
+The scheduler's two merge-window arms — the integration-land contention wait and the retry-cap
+cooldown hold — author their episodes through the SAME module the merge lane uses, so one spelling
+of the write, one refresh floor, and one read guard serve every producer.
+*/
+import { authorMergeWindowPhase } from "./merge/merge-window-phase.js";
 import { captureMergeContentDescriptor } from "./merge/merge-content-capture.js";
 import { resolveIntegrationBranch } from "./merge/integration-branch.js";
 /*
@@ -5393,6 +5401,34 @@ export class ProjectEngine {
               pullRequestMerge,
               mergeBlocker,
             )) {
+              /*
+              FNXC:MergeWindowPhase 2026-12-09-10:25 (RUFU-1392):
+              The retry-cap/cooldown poll arm. A card at the retry cap whose cooldown has NOT
+              elapsed is refused here every pass, and that refusal is exactly the `merge-cooldown-
+              hold` phase — so the card face learns it from the arm that observes it. The cap is
+              recorded by many failure arms (each writes `mergeRetries: <cap>` with its own error
+              text), so no single first-recording write exists to author beside; this read-guarded
+              poll arm is the sanctioned fallback. The authoring module owns the read guard: a live
+              episode with a future `untilAt` is skipped ENTIRELY, because every accepted write
+              bumps `updatedAt` — the clock `isRetryCooldownElapsed` measures from — and a refresh
+              would restart the cooldown it describes. `untilAt` is the cooldown's own end: the
+              row clock at authoring time plus `AUTO_MERGE_COOLDOWN_MS` (the constant is read, not
+              restated). Best-effort: the authoring module never throws, so a store hiccup here
+              cannot change the merge decision this branch is about to make.
+              */
+              if (
+                (task.mergeRetries ?? 0) >= maxAutoMergeRetries
+                && !this.isRetryCooldownElapsed(task)
+              ) {
+                const cooldownStartMs = task.updatedAt ? Date.parse(task.updatedAt) : Number.NaN;
+                if (Number.isFinite(cooldownStartMs)) {
+                  await authorMergeWindowPhase(store, task, {
+                    code: "merge-cooldown-hold",
+                    provenance: "retry-cooldown",
+                    untilAt: new Date(cooldownStartMs + ProjectEngine.AUTO_MERGE_COOLDOWN_MS).toISOString(),
+                  });
+                }
+              }
               // A queued retry can be rejected after an engine restart or a racing
               // task update. Reinstall the single-flight wake instead of dropping it.
               if (pullRequestMerge) {
@@ -5786,7 +5822,14 @@ export class ProjectEngine {
                 taskId,
                 `Auto-merge retry cooldown elapsed (${Math.round(ProjectEngine.AUTO_MERGE_COOLDOWN_MS / 60000)}m idle); resetting retries for another attempt`,
               );
-              await store.updateTask(taskId, { mergeRetries: 0 });
+              /*
+              FNXC:MergeWindowPhase 2026-12-09-10:30 (RUFU-1392):
+              The cooldown ended and the retry counter resets — the window's hold is over, so the
+              clear folds into the SAME `updateTask` call that already resets `mergeRetries`.
+              No new write, and no instant where a card that just started a fresh attempt still
+              renders the previous cooldown hold.
+              */
+              await store.updateTask(taskId, { mergeRetries: 0, sourceMetadataPatch: clearMergeWindowPhasePatch() });
             }
           }
 
@@ -6609,6 +6652,29 @@ export class ProjectEngine {
                 .logEntry(taskId, waitLine, "IntegrationLandClaimWait")
                 .catch(() => undefined);
             }
+            /*
+            FNXC:MergeWindowPhase 2026-12-09-10:35 (RUFU-1392):
+            Author the wait episode from the measured contention fact: the holder id the claim
+            probe named, and the lease key the wait line already quotes. The dedupe key is the wait
+            line's OWN key (`integration-land-wait:<holder>:<leaseKey>`, same 5-minute window), so
+            both writers land on the SAME once-seam and the card gets exactly one History line for
+            the wait — this module's announcement is deduped against the line just written, never
+            a second sentence. Best-effort: the authoring module never throws, so an outage here
+            cannot turn a budget-neutral wait into a merge failure.
+            */
+            await authorMergeWindowPhase(
+              store,
+              taskId,
+              {
+                code: "merge-land-claim-queued",
+                provenance: "land-claim-contention",
+                holderTaskId,
+              },
+              {
+                dedupeKey: `integration-land-wait:${holderTaskId}:${err instanceof IntegrationLandClaimBusyError ? err.leaseKey : "unknown"}`,
+                announceWindowMs: 5 * 60_000,
+              },
+            );
             if (hasManualResolver) {
               // A human-triggered merge waits inside its own call like the other busy classes: the
               // caller learns who holds the branch instead of hanging on a queue it cannot see.

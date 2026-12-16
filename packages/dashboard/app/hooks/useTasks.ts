@@ -7,7 +7,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import type { Task, Column, ColumnId, TaskCreateInput, MergeResult, GithubIssueAction, AgentLogEntry } from "@fusion/core";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:50: these are AGENT ROLE comparisons, not
 // column guards — the planner LANE keeps the name `triage`; U11 removed only the COLUMN.
-import { PLANNER_AGENT_ROLE, agentLogRowCreditsTaskLane, normalizeColumnId } from "@fusion/core";
+import { PLANNER_AGENT_ROLE, agentLogRowCreditsTaskLane, isMergeWindowPhaseCode, normalizeColumnId } from "@fusion/core";
 import * as api from "../api";
 import type { TaskResetOptions } from "../api/tasks/tasks-lifecycle";
 import type { ArchiveTaskOptions } from "../api/tasks/tasks.js";
@@ -168,7 +168,12 @@ export function hasFreshAgentLog(task: Task, entry: AgentLogActivityEvent): bool
     && logTimestampMs > taskUpdatedAtMs;
 }
 
-function clearInReviewStallForFreshAgentLog(task: Task, entry: AgentLogActivityEvent): Task {
+/*
+FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+Exported like `hasFreshAgentLog` above so the merge-window preservation rule below is testable at its
+own seam, not only through the hook.
+*/
+export function clearInReviewStallForFreshAgentLog(task: Task, entry: AgentLogActivityEvent): Task {
   /*
   FNXC:WorkflowResolvedColumns 2026-07-30-06:20 (batch-dashboard-app — the column check is REDUNDANT,
   and removing it fixes a live bug):
@@ -211,13 +216,26 @@ function clearInReviewStallForFreshAgentLog(task: Task, entry: AgentLogActivityE
   may re-assert it. That bounded heuristic-then-truth cycle is the same asymmetry the three sibling
   badges already accept; without the clear, RUFU-175 would render "why it is standing still" on a
   card whose reviewer is visibly streaming — the exact false-stall display this helper exists to prevent.
+
+  FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+  A merge-window-family stallReason SURVIVES this clear, and the paragraph above is the reason the
+  exception has to be narrow. This clear exists because a streaming reviewer writing agent-log rows must
+  not leave a stale "why it is standing still" sentence on the face — and a merge agent streaming
+  through a merge window writes EXACTLY the rows this clear reacts to. Blank the phase there and the
+  face goes back to the RUFU-1380 symptom one surface over: a 51-to-64-minute merge pass reading as
+  nothing while its agent is visibly working. Core's derivation already allows the phase through this
+  exact suppression input, so preserving it client-side keeps the two halves of one contract. Every
+  OTHER cleared field keeps today's behavior byte-for-byte, and a non-merge-window stallReason is still
+  cleared like everything else.
   */
+  const keepMergeWindowPhase =
+    task.stallReason && isMergeWindowPhaseCode(task.stallReason.code) ? task.stallReason : undefined;
   return {
     ...task,
     inReviewStall: undefined,
     inReviewStalled: undefined,
     stalledReview: undefined,
-    stallReason: undefined,
+    stallReason: keepMergeWindowPhase,
   };
 }
 

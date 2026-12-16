@@ -1,5 +1,5 @@
 import { resumeMissingPostMergeGate } from "./merge/post-merge-gate-reseed.js";
-import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY, agentLogRowCreditsTaskLane } from "@fusion/core";
+import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY, agentLogRowCreditsTaskLane, MERGE_WINDOW_PHASE_METADATA_KEY, mergeWindowPhaseWrite, readMergeWindowPhase } from "@fusion/core";
 import { createAgentLogLaneActivityReader } from "./agents/agent-log-lane-activity-reader.js";
 import type { CheckoutEmptinessProver } from "./worktree/checkout-emptiness.js";
 /*
@@ -8422,13 +8422,39 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           };
           let current: Task;
           if (typeof this.store.updateTaskAtomic === "function") {
-            current = await this.store.updateTaskAtomic(task.id, (live) =>
-              clearIfStillStale(live) ? { status: null } : null,
-            );
+            current = await this.store.updateTaskAtomic(task.id, (live) => {
+              if (!clearIfStillStale(live)) return null;
+              /*
+              FNXC:MergeWindowPhase 2026-12-09-10:10 (RUFU-1392):
+              Every card this sweep proves stale gets the terminal `merge-pass-abandoned` episode
+              authored IN THE SAME atomic write that clears the stamp — no separate write, and the
+              episode lands before (never after) the stamp it explains disappears. The sweep's own
+              "Auto-recovered" History line below stays the card's one sentence for this fact.
+              Key-level patch: sibling provenance keys survive; no status besides the clear, no
+              column, no counter. A second pass finds no stale stamp and writes nothing.
+              */
+              const episode = mergeWindowPhaseWrite(
+                readMergeWindowPhase(live.sourceMetadata),
+                { code: "merge-pass-abandoned", provenance: "stale-merge-status" },
+                Date.now(),
+              );
+              return episode
+                ? { status: null, sourceMetadataPatch: { [MERGE_WINDOW_PHASE_METADATA_KEY]: episode } }
+                : { status: null };
+            });
           } else {
             // Compatibility only for structural test/extension stores; production TaskStore is atomic.
             current = await this.store.getTask(task.id);
-            if (clearIfStillStale(current)) await this.store.updateTask(task.id, { status: null });
+            if (clearIfStillStale(current)) {
+              const episode = mergeWindowPhaseWrite(
+                readMergeWindowPhase(current.sourceMetadata),
+                { code: "merge-pass-abandoned", provenance: "stale-merge-status" },
+                Date.now(),
+              );
+              await this.store.updateTask(task.id, episode
+                ? { status: null, sourceMetadataPatch: { [MERGE_WINDOW_PHASE_METADATA_KEY]: episode } }
+                : { status: null });
+            }
           }
           if (previousStatus === undefined) continue;
 

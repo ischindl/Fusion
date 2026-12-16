@@ -4849,9 +4849,9 @@
     },
     "release-sweep-budget-starved": {
       "badgeLabel": "해제 패스 대기 중",
-      "headline": "",
-      "headlineUnspecified": "",
-      "description": "",
+      "headline": "스케줄러의 해제 패스가 아직 이 카드에 도달하지 않았습니다 ({{waited}} 경과)",
+      "headlineUnspecified": "스케줄러의 해제 패스가 아직 이 카드에 도달하지 않았습니다",
+      "description": "이 카드는 계획되었고 계획 검토가 대기 중이지만, 카드를 해제하는 모든 패스가 다른 카드에 먼저 도달한 뒤 거기서 끝났습니다. 어떤 게이트도 이를 거부하지 않았고 어느 레인도 가득 차지 않았습니다.",
       "suggestedAction": "이 카드에서 고칠 것은 없습니다: 패스는 주기마다 다시 시도하므로, 경쟁하는 계획 레인을 줄이면(그 카드를 완료하거나 모아두면) 더 빨리 이 카드에 도달합니다."
     },
     "wip-admission-throttled": {
@@ -4947,6 +4947,40 @@
       "badgeLabel": "Rate limited",
       "description": "The engine will retry automatically at {{retryAt}} — nothing needs fixing.",
       "headline": "The provider is rate limiting this agent"
+    },
+    "merge-pass-running": {
+      "badgeLabel": "병합 진행 중",
+      "headline": "이 카드의 병합 패스가 진행 중입니다 ({{waited}} 경과)",
+      "headlineUnspecified": "이 카드의 병합 패스가 진행 중입니다",
+      "description": "이 카드는 병합 패스가 열려 있으며 아직 반영되지 않았습니다. 경과 시간은 모델 지연과 도구 실행이며 거부가 아닙니다: 병합을 막은 게이트는 없습니다.",
+      "suggestedAction": "수정할 것이 없습니다: 패스는 저절로 반영되며, 진행이 멈추면 잔여물은 회수되어 중단된 패스로 표시됩니다."
+    },
+    "merge-land-claim-queued": {
+      "badgeLabel": "통합 대기 중",
+      "headline": "통합 반영 클레임을 기다리는 중 (보유자 {{holder}})",
+      "headlineUnspecified": "통합 반영 클레임을 기다리는 중",
+      "description": "다른 카드가 이 브랜치의 통합 반영 클레임을 보유하고 있어 이 카드의 반영이 그 뒤에 대기합니다. 보유 카드가 반영되거나 클레임이 회수되면 대기가 끝납니다.",
+      "suggestedAction": "보유 카드의 반영을 기다리거나, 해당 카드를 열어 무엇을 하는지 확인하세요."
+    },
+    "merge-cooldown-hold": {
+      "badgeLabel": "병합 쿨다운",
+      "headline": "병합 쿨다운 종료까지 대기 중 ({{until}}까지)",
+      "headlineUnspecified": "병합 쿨다운 종료까지 대기 중",
+      "description": "병합 재시도가 소진되어 진행 중인 패스가 없습니다: 카드가 다음 시도를 위해 쿨다운을 기다립니다. 지금은 아무도 작업하지 않으며, 이것이 설계입니다.",
+      "suggestedAction": "수정할 것이 없습니다: 카드가 쿨다운을 저절로 기다리고, 병합 레인이 시간이 지나면 다시 시도합니다."
+    },
+    "merge-tip-rebuilding": {
+      "badgeLabel": "병합 재구축 중",
+      "headline": "새 팁에서 병합 후보 재구축 중 ({{rebuilds}}/{{rebuildLimit}})",
+      "headlineUnspecified": "새 팁에서 병합 후보 재구축 중",
+      "description": "카드가 병합되는 동안 통합 브랜치가 전진했으므로, 검토된 후보가 반영 전에 새 팁에서 재구축됩니다.",
+      "suggestedAction": "수정할 것이 없습니다: 재구축은 저절로 끝나고 패스는 새 팁에서 반영됩니다."
+    },
+    "merge-pass-abandoned": {
+      "badgeLabel": "병합 중단됨",
+      "headline": "마지막 병합 패스가 중단되었습니다",
+      "description": "이전 병합 패스는 반영되지 않은 채 끝났고, 복구 스윕이 오래된 병합 스탬프를 지웠습니다. 지금은 이 카드에서 진행 중인 패스가 없습니다.",
+      "suggestedAction": "이 카드가 아직 반영되어야 한다면 재시도하거나 직접 병합하세요."
     }
   },
   "piManager": {

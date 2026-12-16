@@ -3,6 +3,7 @@ import {
   PLAN_ADMISSION_STALL_METADATA_KEY,
   PLAN_PREMISE_REJECTION_METADATA_KEY,
   type Task,
+  type MergeWindowPhaseCode,
   type TaskHoldReleaseStarvationCode,
   type TaskHoldReleaseStarvationEpisode,
   type TaskPlanAdmissionStallCode,
@@ -26,6 +27,19 @@ import {
   wipAdmissionStallAgeMs,
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
 } from "./wip-admission-park.js";
+/*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+The merge-window phase episode lives in its own module, read from here through the SAME validator the
+engine writers use, so the derivation can never name a phase the writer would not have recorded. The
+episode CODES reach this file through `../types.js` on purpose: the sentence table is keyed by the code
+union and must fail to compile if the union grows.
+*/
+import {
+  mergeWindowPhaseAgeMs,
+  mergeWindowPhaseIsReapable,
+  readMergeWindowPhase,
+  MERGE_WINDOW_AGE_ESCALATION_MS,
+} from "./merge-window-phase.js";
 import type { LifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
 import {
   getTaskCompletionBlocker,
@@ -148,7 +162,28 @@ export type TaskStallReasonCode =
   to every consumer that branches on `code`.
   */
   /** A planned, release-armed card is repeatedly left unevaluated by the hold/release sweep's budget. */
-  | "release-sweep-budget-starved";
+  | "release-sweep-budget-starved"
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+  The merge window's own phases. An open merge pass is an IN-FLIGHT state the board could not name:
+  the card sat in review reading as ordinary queue while a 51-to-64-minute merge pass ran, queued
+  behind another card's landing claim, held for a retry cooldown, or rebuilding on a moved tip. These
+  five are SEPARATE codes from the merge-lane refusal codes above on that family's own grounds: a
+  refusal names something that must be fixed, a phase names where in a merge window the card is, and
+  collapsing them would send an operator to a remedy for a state the engine is working through. None
+  of them is a fault claim, and none may alert (see `STALL_WEDGE_ACTIONS`) or count as a stalled
+  review: the window is the normal shape of a landing, explained rather than flagged.
+  */
+  /** A merge pass has been entered for this card and has not landed or been reclaimed. */
+  | "merge-pass-running"
+  /** This card's landing is queued behind another card's integration-landing claim. */
+  | "merge-land-claim-queued"
+  /** Merge retries are exhausted; the card waits out the cooldown before another attempt. */
+  | "merge-cooldown-hold"
+  /** The integration branch advanced mid-pass; the reviewed candidate is being rebuilt. */
+  | "merge-tip-rebuilding"
+  /** The last merge pass ended without landing and a recovery sweep found its stale stamp. */
+  | "merge-pass-abandoned";
 
 export interface TaskStallReason {
   code: TaskStallReasonCode;
@@ -357,9 +392,20 @@ export interface TaskStallReasonContext {
   */
   /** Resolved planning-lane column ids (the `intake` and `hold` trait columns). */
   planningColumns?: ReadonlySet<string>;
-  /** Suppression decided by the call site: merge-queued, or fresh `agent:log` activity means an
-   *  agent is actively working the card, so no stall may be asserted. */
+  /** Suppression decided by the call site: fresh `agent:log` activity means an agent is actively
+   *  working the card, so no stall may be asserted. The merge-queued half of RUFU-174's suppression
+   *  moved HERE as `mergeQueued` (RUFU-1392): a queued card may still name its merge-window phase,
+   *  and the derivation applies the queued suppression to every answer EXCEPT that phase. */
   suppressed?: boolean;
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-17:35 (RUFU-1392):
+  True when the task is in the merge queue (the read side's `mergeQueuedTaskIds`). RUFU-174 suppressed
+  EVERY stall answer for such a card; that suppression is preserved here for every existing answer and
+  lifted ONLY for the merge-window phase family, which is the one answer a queued card is allowed to
+  give (the queue membership IS the merge window). Omitted is treated as not-queued, so every existing
+  caller keeps its exact behaviour.
+  */
+  mergeQueued?: boolean;
   /**
    * Lock-free reference resolver for `blockedBy`/`dependencies` targets. Called ONLY when the card
    * reaches the dependency branch, and only once per unresolved reference. A resolver that cannot
@@ -582,6 +628,44 @@ Review disproves, and the exact misdirection this task removes.
 */
 export const WIP_ADMISSION_READINESS_UNRECORDED_STALL_REASON =
   "Waiting to enter work-in-progress: a readiness gate holds this card and recorded no arm, so release is withheld";
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+One fixed sentence per merge-window phase code, exported on the `HELD_HUMAN_REVIEW_STALL_REASON`
+pattern so tests assert the literal instead of restating it. None of them pairs "merge" with "blocked"
+or "failed": a phase names where in a merge window the card is, and the copy must never read as a fault
+claim. The holder id and the rebuild counter never enter a sentence — they are forensics on the episode
+and the dashboard's copy groups render them, while these fixed strings stay translator-stable.
+*/
+
+/** A merge pass is open for this card and has not landed or been reclaimed. */
+export const MERGE_PASS_RUNNING_STALL_REASON =
+  "Merge in progress: a merge pass is open for this card and has not landed yet";
+
+/** This card's landing waits behind another card's integration-landing claim. */
+export const MERGE_LAND_CLAIM_QUEUED_STALL_REASON =
+  "Merge queued: another card holds the integration-landing claim for this branch, so this landing waits for it";
+
+/** Merge retries are exhausted; the card waits out the cooldown before another attempt. */
+export const MERGE_COOLDOWN_HOLD_STALL_REASON =
+  "Merge cooldown: retry attempts are exhausted and this card waits out the cooldown before another attempt";
+
+/** The integration branch advanced mid-pass; the reviewed candidate is being rebuilt on the new tip. */
+export const MERGE_TIP_REBUILDING_STALL_REASON =
+  "Merge rebuilding: the integration branch advanced while this card was merging, so its reviewed candidate is being rebuilt on the new tip";
+
+/** The last merge pass ended without landing and a recovery sweep found its stale stamp. */
+export const MERGE_PASS_ABANDONED_STALL_REASON =
+  "Merge pass abandoned: the last merge pass ended without landing, and a recovery sweep cleared its stale merge stamp";
+
+/** Episode code -> stall reason. A fixed table: an episode code with no entry cannot appear as a stall. */
+export const MERGE_WINDOW_PHASE_SENTENCES: Record<MergeWindowPhaseCode, string> = {
+  "merge-pass-running": MERGE_PASS_RUNNING_STALL_REASON,
+  "merge-land-claim-queued": MERGE_LAND_CLAIM_QUEUED_STALL_REASON,
+  "merge-cooldown-hold": MERGE_COOLDOWN_HOLD_STALL_REASON,
+  "merge-tip-rebuilding": MERGE_TIP_REBUILDING_STALL_REASON,
+  "merge-pass-abandoned": MERGE_PASS_ABANDONED_STALL_REASON,
+};
 
 /** Code union of the persisted episode — the codes the row itself can carry (RUFU-273). */
 type PlanAdmissionEpisodeCode = TaskPlanAdmissionStallCode;
@@ -1355,20 +1439,87 @@ function deriveAdmissionStall(
   return deriveWipAdmissionStall(task, context, observedAt) ?? derivePlanningAdmissionStall(task, context, observedAt);
 }
 
+/*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+ONE derivation for the open merge window, called from the three sites that must agree: the review
+branch of `deriveTaskStallReason` (the queued-card gate AND the phase answer), and every hydration
+that narrows RUFU-174's suppression. The rules, in the order they bind:
+
+1. NO EPISODE, NO ANSWER. A merge-active status with no episode reads as nothing: the phase family is
+   proven by the engine's own episode, never inferred from a status word.
+2. THE COOLDOWN EXPIRES AT ITS OWN CLOCK. `merge-cooldown-hold` answers only while `untilAt` is in
+   the future; an expired cooldown names no phase rather than a stale hold (the retry-cap reset write
+   retires the episode, and an episode that outran its own reset must not outlive the wait it names).
+3. A DEAD WRITER IS REAPED. The writer-driven codes (running, queued, rebuilding) answer only while
+   their last observation is inside `MERGE_WINDOW_AGE_ESCALATION_MS`; a pass whose lane died leaves
+   `lastAt` frozen and its residue stops claiming a window it no longer owns. The cooldown and the
+   abandoned codes are exempt: one is bounded by `untilAt`, the other is a terminal record.
+4. THE AGE IS THE EPISODE'S OWN. `waitedMs` is measured from `firstAt`, never from `updatedAt`
+   (RUFU-350), and only for the codes where an elapsed wait is the fact being named.
+
+Precedence is the caller's, not this function's: every existing review-lane answer in
+`deriveTaskStallReason` is evaluated BEFORE the phase is consulted, so a live refusal keeps refusing
+and the phase answers only at the branch's final return.
+*/
+export function deriveMergeWindowPhase(
+  task: StallableTask,
+  context: TaskStallReasonContext,
+  observedAt: string,
+): TaskStallReason | undefined {
+  const episode = readMergeWindowPhase(task.sourceMetadata);
+  if (!episode) return undefined;
+  const now = context.now ?? Date.now();
+
+  if (episode.code === "merge-cooldown-hold") {
+    // The cooldown names a bounded wait: an expired hold is not a hold.
+    if (!episode.untilAt) return undefined;
+    const untilMs = Date.parse(episode.untilAt);
+    if (!Number.isFinite(untilMs) || untilMs <= now) return undefined;
+    const waitedMs = mergeWindowPhaseAgeMs(episode, now);
+    return {
+      code: episode.code,
+      reason: MERGE_WINDOW_PHASE_SENTENCES[episode.code],
+      observedAt,
+      ...(waitedMs !== undefined ? { waitedMs } : {}),
+    };
+  }
+
+  if (mergeWindowPhaseIsReapable(episode.code)) {
+    // A dead writer's residue: reap once `lastAt` ages past the escalation floor. `lastAt` is the
+    // most recent observation, so a live long pass that re-stamps keeps answering while a frozen one
+    // stops claiming a window it no longer runs.
+    const lastMs = Date.parse(episode.lastAt);
+    if (Number.isFinite(lastMs) && now - lastMs > MERGE_WINDOW_AGE_ESCALATION_MS) return undefined;
+    const waitedMs = mergeWindowPhaseAgeMs(episode, now);
+    return {
+      code: episode.code,
+      reason: MERGE_WINDOW_PHASE_SENTENCES[episode.code],
+      observedAt,
+      ...(waitedMs !== undefined ? { waitedMs } : {}),
+    };
+  }
+
+  // `merge-pass-abandoned` is a terminal record: it answers until the next pass overwrites it or the
+  // landed patch clears it. No reap, no expiry — its existence IS the fact being named.
+  return {
+    code: episode.code,
+    reason: MERGE_WINDOW_PHASE_SENTENCES[episode.code],
+    observedAt,
+  };
+}
+
 /**
  * Derive the canonical stall/hold reason for one task, or `undefined` when the card is moving,
  * terminal, suppressed, or the reason cannot be proven. Never throws: every probe failure degrades
  * to `undefined` (fail-open — a missing diagnostic is acceptable, a broken read is not).
  *
- * Determination order (pinned by unit tests): suppressed > terminal > review lane > dependencies >
- * planning admission.
+ * Determination order (pinned by unit tests): terminal > suppressed (narrowed for the merge-window
+ * phase) > review lane > dependencies > planning admission.
  */
 export async function deriveTaskStallReason(
   task: StallableTask,
   context: TaskStallReasonContext = {},
 ): Promise<TaskStallReason | undefined> {
-  if (context.suppressed) return undefined;
-
   const lifecycle = context.lifecycleColumns;
   const completeLane = lifecycle?.complete;
   /*
@@ -1390,7 +1541,34 @@ export async function deriveTaskStallReason(
   const inReviewLane = reviewColumns
     ? reviewColumns.has(task.column)
     : task.column === LEGACY_REVIEW_COLUMN;
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-17:52 (RUFU-1392):
+  The suppression gate is NARROWED, not removed. Every pre-existing answer stays suppressed (the arm
+  below returns before any of them can fire), but one family is allowed to speak through suppression:
+  the open merge window's phase. The suppression inputs are merge-queue membership and fresh
+  `agent:log` activity — and a streaming merge agent writes exactly those log rows, so the OLD gate
+  would have silenced the phase precisely when the card was inside a live merge pass (the RUFU-1380
+  symptom). The arm still respects the two rules that must hold under suppression: a terminal-lane
+  card answered nothing before and answers nothing now (checked above), and the phase is only
+  reachable inside the review lane — a card outside it falls through to the dependency/planning
+  branches, which never name a merge phase. A suppressed card with no episode answers `undefined`,
+  byte-identical to the old gate.
+  */
+  if (context.suppressed) {
+    if (!inReviewLane) return undefined;
+    return deriveMergeWindowPhase(task, context, observedAt);
+  }
   if (inReviewLane) {
+    /*
+    FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+    RUFU-174 suppressed EVERY stall answer for a merge-queued card. That suppression is preserved here
+    for every existing answer — the gate below returns before any arm can fire — and lifted ONLY for the
+    merge-window phase family: queue membership IS the merge window, so a queued card with a live phase
+    is allowed to name it, while a queued card WITHOUT one stays exactly as suppressed as it was.
+    The phase is computed once here because the gate and the final return must agree on one answer.
+    */
+    const mergePhase = deriveMergeWindowPhase(task, context, observedAt);
+    if (context.mergeQueued === true && !mergePhase) return undefined;
     /*
     The identity gate is passed the SAME resolved lane set, so a renamed review lane is checked
     against its real id and the helper can never emit the "must be in 'in-review'" identity sentence
@@ -1512,6 +1690,15 @@ export async function deriveTaskStallReason(
     if (context.autoMergeAllowed === false) {
       return { code: "held-human-review", reason: HELD_HUMAN_REVIEW_STALL_REASON, observedAt };
     }
+    /*
+    FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+    The phase answers at the branch's FINAL return: every existing answer above (the merge blocker,
+    the never-ran gate, the review-revision wait, the human-hold rung) keeps precedence, so a live
+    refusal keeps refusing and the phase is consulted only when the card is otherwise clean inside the
+    review lane. A card mid-window with no refusal names its phase; a card with no episode answers
+    nothing, exactly as before.
+    */
+    if (mergePhase) return mergePhase;
     return undefined;
   }
 

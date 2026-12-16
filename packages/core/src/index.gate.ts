@@ -2333,6 +2333,34 @@ export {
   WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS,
 } from "./tasks/wip-admission-park.js";
 export type { WipAdmissionStallObservation } from "./tasks/wip-admission-park.js";
+/*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+The merge-window phase episode's pure halves and the derivation, in BOTH barrels (this rule barrel and
+the full barrel) for the reason RUFU-807 states for its own pair: the engine's authoring seam writes the
+episode, the read side derives the phase from it, and the notification and dashboard lanes branch on the
+code, so a helper missing from one barrel is invisible locally and TypeError-red in the CI merge gate.
+*/
+export {
+  readMergeWindowPhase,
+  mergeWindowPhaseWrite,
+  clearMergeWindowPhasePatch,
+  isMergeWindowPhaseCode,
+  mergeWindowPhaseIsReapable,
+  mergeWindowPhaseAgeMs,
+  MERGE_WINDOW_PHASE_CODES,
+  MERGE_WINDOW_REFRESH_FLOOR_MS,
+  MERGE_WINDOW_AGE_ESCALATION_MS,
+} from "./tasks/merge-window-phase.js";
+export type { MergeWindowPhaseObservation } from "./tasks/merge-window-phase.js";
+export {
+  deriveMergeWindowPhase,
+  MERGE_WINDOW_PHASE_SENTENCES,
+  MERGE_PASS_RUNNING_STALL_REASON,
+  MERGE_LAND_CLAIM_QUEUED_STALL_REASON,
+  MERGE_COOLDOWN_HOLD_STALL_REASON,
+  MERGE_TIP_REBUILDING_STALL_REASON,
+  MERGE_PASS_ABANDONED_STALL_REASON,
+} from "./tasks/task-stall-reason.js";
 // FNXC:StallParkReleaseBound 2026-11-23-03:52 (RUFU-877):
 // Mirror of the same block in index.ts, for the reason RUFU-807 states: the engine-core merge-gate vitest
 // project resolves @fusion/core through the bundle built from THIS file, and self-healing.ts plus the
@@ -2416,14 +2444,14 @@ extra sharp edge: the engine writes the key and the CORE operator-reset patch cl
 only from the full barrel would have the gate lane persist `undefined` as a literal property name while
 `buildManualRetryResetPatch` nulls the real one — an operator Retry that silently never lifts the bound.
 */
-export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_MERGE_GATE_REROUTES_PER_WINDOW, MERGE_GATE_REROUTE_WINDOW_MS } from "./types.js";
+export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, MERGE_WINDOW_PHASE_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_MERGE_GATE_REROUTES_PER_WINDOW, MERGE_GATE_REROUTE_WINDOW_MS } from "./types.js";
 export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationReclaimEpisode } from "./types.js";
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types.js";
 /* FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067): BOTH barrels, for the reason RUFU-547 states above - the engine writes this episode and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */
 export type { TaskPromptWriteOutputBudgetEpisode } from "./types.js";
-export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate, TaskWipAdmissionReadinessReason } from "./types.js";
+export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate, TaskWipAdmissionReadinessReason, MergeWindowPhaseCode, MergeWindowPhaseProvenance, TaskMergeWindowPhaseEpisode } from "./types.js";
 /*
 FNXC:WipRefusalAttribution 2026-11-24-16:20 (RUFU-1059): the closed refusal-gate vocabulary in BOTH barrels.
 A persisted `gate` is read back by core and written by the engine, so a lane that cannot name the members cannot

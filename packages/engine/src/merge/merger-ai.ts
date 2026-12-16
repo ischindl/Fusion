@@ -6,10 +6,19 @@ outer leases are per-task and per-sub-repo, so neither one orders two DIFFERENT 
 branch - which is precisely the race that cost RUFU-702 an already-approved squash.
 */
 import {
-  acquireIntegrationLandClaim,
   assertIntegrationLandClaimHeld,
   IntegrationLandClaimBusyError,
+  tryAcquireIntegrationLandClaim,
 } from "./integration-land-claim.js";
+/*
+FNXC:MergeWindowPhase 2026-12-09-09:30 (RUFU-1392):
+ONE authoring module owns every merge-window phase write the merge lane makes. The wrapper below
+reaches for `tryAcquireIntegrationLandClaim` instead of the throwing `acquireIntegrationLandClaim`
+for exactly one reason: the reclaim outcome (`reclaimed-expired`) is invisible through the throwing
+form, and that outcome is the evidence the abandoned-pass episode is authored from. The conflict
+contract is re-stated here verbatim (same error class, same fields, same phase rename).
+*/
+import { authorMergeWindowPhase } from "./merge-window-phase.js";
 import { commitIdentityArgs, resolveCommitIdentity } from "../git-identity.js";
 /*
 FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
@@ -74,6 +83,7 @@ import {
   isOpenWorkflowReviewFinding,
   allowsAutoMergeProcessing,
   resolveEffectiveAutoMerge,
+  clearMergeWindowPhasePatch,
   isFusionDeletableBranch,
   isPreMergeStepsNotRunBlocker,
   PreMergeStepsNotRunError,
@@ -1473,24 +1483,40 @@ export async function landOneRepo(
   */
   const claimRepoKey = repoRelPath ?? "root";
   const acquireLandClaim = (phase: "recovery" | "base" | "land") =>
-    acquireIntegrationLandClaim(store, { taskId, repoKey: claimRepoKey, integrationBranch })
-      .then((claim) => {
-        let open = Boolean(claim);
-        const release = async () => {
-          if (!open) return;
-          open = false;
-          await claim?.release();
-        };
-        return claim ? { claim, phase, release } : undefined;
-      })
-      .catch((error: unknown) => {
-        // Contention is renamed with the burst that met it, so an operator can tell a wait during
-        // base selection from a wait during the advance. The class and its fields are unchanged.
-        if (error instanceof IntegrationLandClaimBusyError) {
+    tryAcquireIntegrationLandClaim(store, { taskId, repoKey: claimRepoKey, integrationBranch })
+      .then(async (result) => {
+        if (result.outcome === "conflict") {
+          // Contention is renamed with the burst that met it, so an operator can tell a wait during
+          // base selection from a wait during the advance. The class and its fields are unchanged.
+          const error = new IntegrationLandClaimBusyError(taskId, result.holderTaskId, result.leaseKey);
           error.phase = phase;
           throw error;
         }
-        throw error;
+        if (result.outcome === "unavailable") return undefined;
+        if (result.outcome === "reclaimed-expired") {
+          /*
+          FNXC:MergeWindowPhase 2026-12-09-09:40 (RUFU-1392):
+          Reclaiming an expired claim is the acquisition-side proof that a previous merge window
+          ended without landing: its holder died holding the claim and the TTL expired. Author the
+          terminal abandoned episode here, where the evidence is measured, rather than waiting for
+          a recovery sweep. Best-effort by contract — `authorMergeWindowPhase` never throws, so an
+          outage here can neither fail nor delay the landing that is about to run. The live pass
+          re-authors `merge-pass-running` at its next observation point (the dependency-sync
+          re-stamp below), so the abandoned record narrates the DEAD window, never this one.
+          */
+          await authorMergeWindowPhase(store, taskId, {
+            code: "merge-pass-abandoned",
+            provenance: "land-claim-ttl-reclaimed",
+          });
+        }
+        const claim = result.claim;
+        let open = true;
+        const release = async () => {
+          if (!open) return;
+          open = false;
+          await claim.release();
+        };
+        return { claim, phase, release };
       });
 
   /*
@@ -1822,6 +1848,15 @@ export async function landOneRepo(
       await log(`[timing] AI merge dependency sync completed: ${depsSyncResult
         ? describeDependencySyncDecision(depsSyncResult)
         : `failed-nonfatal; duration=${Date.now() - depsSyncStartedAt}ms; deps-unavailable`}`);
+      /*
+      FNXC:MergeWindowPhase 2026-12-09-09:50 (RUFU-1392):
+      The dependency-sync timing line is the pass's first durable observation point after the window
+      opened, so it re-stamps `merge-pass-running`. The refresh floor makes this a no-op write when
+      the entry episode is still fresh; past the floor it renews `lastAt`, which is what stops the
+      read side from reaping a LIVE pass whose agent phase runs longer than the age-escalation
+      floor. Same code, same episode: `firstAt` survives, so the window's age stays honest.
+      */
+      await authorMergeWindowPhase(store, taskId, { code: "merge-pass-running", provenance: "merge-pass-entry" });
       }
 
       // 2 + 3. Merge + review loop (corrective passes).
@@ -2595,6 +2630,16 @@ export async function runAiMerge(
   const taskTitle = task.title?.trim() ? task.title.split("\n")[0] : undefined;
 
   await setStatus("merging");
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-09:45 (RUFU-1392):
+  The pass entry IS the window opening: author `merge-pass-running` at the exact point the pass is
+  already logged, so a card sitting in `merging` for 50 minutes reads as "merge in progress" on the
+  face instead of one bare word. The dependency-sync timing arm inside `landOneRepo` re-stamps the
+  same episode at its first observation point, which is what keeps a live pass from being reaped by
+  the age-escalation floor while its writer goes quiet between observations. Best-effort: the
+  authoring module never throws, so a store hiccup here cannot fail the merge.
+  */
+  await authorMergeWindowPhase(store, task, { code: "merge-pass-running", provenance: "merge-pass-entry" });
   try {
   /*
   FNXC:AIMerge 2026-08-28-09:29:
@@ -4212,6 +4257,9 @@ export async function landWorkspaceTask(
   let allLanded = true;
 
   await setStatus("merging");
+  /* FNXC:MergeWindowPhase 2026-12-09-09:45 (RUFU-1392): the workspace sibling of the single-repo
+     pass entry — the window opens here too, authored from the task id the landing closure holds. */
+  await authorMergeWindowPhase(store, taskId, { code: "merge-pass-running", provenance: "merge-pass-entry" });
   /* FNXC:WorkspaceMergeAbort 2026-08-23-08:32: The status writer can synchronously abort this generation; never let a post-abort setup probe turn cancellation into a Git error. */
   throwIfAborted(options.signal, taskId);
   try {
@@ -5033,7 +5081,8 @@ async function finalizeWorkspaceTask(
       : {}),
   };
   fence?.assertOwned("finalization");
-  await store.updateTask(taskId, { mergeDetails });
+  /* FNXC:MergeWindowPhase 2026-12-09-10:00 (RUFU-1392): the workspace sibling of the landed-patch clear — folded into the same write, no new durable write. */
+  await store.updateTask(taskId, { mergeDetails, sourceMetadataPatch: clearMergeWindowPhasePatch() });
   /*
   FNXC:ZeroCommitWorkspaceDelivery 2026-11-02-22:30 (RUFU-451):
   A commit-free close invalidates every "landing failed" breadcrumb the card carries. Those chips were written
@@ -5185,9 +5234,24 @@ async function mergeAndReview(input: {
         dedupeKey: `ai-tip-advance-rebuild:${liveTipSha}:${String(rebuildCount)}`,
         windowMs: TIP_ADVANCE_REBUILD_WINDOW_MS,
       }).catch(() => undefined);
-      return;
+    } else {
+      await store.logEntry(taskId, action, "AiMergeTipAdvance").catch(() => undefined);
     }
-    await store.logEntry(taskId, action, "AiMergeTipAdvance").catch(() => undefined);
+    /*
+    FNXC:MergeWindowPhase 2026-12-09-09:55 (RUFU-1392):
+    The rebuild fact is authored from the EXISTING counter (`rebuildCount`, bounded by
+    `MAX_TIP_ADVANCE_REBUILDS`) — no new counter, no new History line: the sentence above is the
+    card's one line for this rebuild, so the episode is written with `announce:false`. The
+    exhausted verdict keeps the same code (the window IS rebuilding) and only sharpens the
+    provenance, so the read side never grows a sixth phase for a ceiling the rebuild loop already
+    parks on.
+    */
+    await authorMergeWindowPhase(store, taskId, {
+      code: "merge-tip-rebuilding",
+      provenance: exhausted ? "tip-advance-exhausted" : "tip-advance-rebuild",
+      rebuildCount,
+      maxRebuilds: MAX_TIP_ADVANCE_REBUILDS,
+    }, { announce: false });
   };
   /*
   FNXC:AIMergeTipAdvance 2026-11-21-16:15 (RUFU-1100) cause (b): the integration tip merely advanced.
@@ -6047,7 +6111,14 @@ export async function finalizeMerged(
     };
     modifiedFiles = landedFiles.length > 0 ? landedFiles : undefined;
     fence?.assertOwned("finalization");
-    await store.updateTask(taskId, { mergeDetails, modifiedFiles });
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-10:00 (RUFU-1392):
+  "Landed clears the window": the clear folds into the SAME `updateTask` call that already persists
+  `mergeDetails`, so the landing and the episode retirement are one write — no new durable write,
+  and no instant where a landed card still renders a merge-window phase. Key-level patch: every
+  sibling provenance key survives.
+  */
+  await store.updateTask(taskId, { mergeDetails, modifiedFiles, sourceMetadataPatch: clearMergeWindowPhasePatch() });
     if (typeof (store as Partial<TaskStore>).publishTaskOverlapDeliveries === "function") {
       await store.publishTaskOverlapDeliveries(taskId, [{
         blockerTaskId: taskId,

@@ -8,6 +8,7 @@ import {
   STALLED_REVIEW_WINDOW_MS,
   detectStalledReview,
 } from "../tasks/stalled-review-detector.js";
+import { MERGE_WINDOW_PHASE_SENTENCES } from "../tasks/task-stall-reason.js";
 import type { TaskLogEntry } from "../types.js";
 
 function entry(timestamp: string, action: string, outcome?: string): TaskLogEntry {
@@ -150,5 +151,31 @@ describe("detectStalledReview", () => {
     // A resolved set that does NOT contain the card's column must still say "not in review" — the
     // parameter is a real gate, not a widening that makes every card eligible.
     expect(detectStalledReview(task, { now, reviewColumns: new Set(["checking"]) })).toBeUndefined();
+  });
+
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-21:10 (RUFU-1392):
+  A merge-window phase card is NOT a stalled review, and this test pins the only way the phase family
+  could ever reach this count: the episode writers mirror ONE History line per published episode whose
+  text comes from core's MERGE_WINDOW_PHASE_SENTENCES. If a phase sentence ever grew a churn or
+  invalid-transition pattern, every long merge window would fabricate a stalled-review signal from its
+  own announcement. Both heuristics stay inert against every phase sentence (and against the enriched
+  form with holder/until/rebuild/age details). The detector's input type also accepts only
+  column/paused/log, so a stallReason — merge-window phase codes included — cannot reach this count by
+  type at all; that half is a compile-time fact, stated here so the runtime half is read together.
+  */
+  it("does not count a merge-window phase card as a stalled review", () => {
+    for (const sentence of Object.values(MERGE_WINDOW_PHASE_SENTENCES)) {
+      const signal = detectStalledReview({
+        column: "in-review",
+        paused: false,
+        log: [
+          entry("2026-05-12T11:30:00.000Z", sentence),
+          entry("2026-05-12T11:40:00.000Z", `${sentence} (holder FN-9, until 2026-05-12T12:30:00.000Z, rebuild 2/3, open for 12m)`),
+          entry("2026-05-12T11:50:00.000Z", sentence),
+        ],
+      }, { now });
+      expect(signal).toBeUndefined();
+    }
   });
 });

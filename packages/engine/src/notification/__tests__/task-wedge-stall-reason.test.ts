@@ -151,6 +151,35 @@ describe("describeTaskWedgeFromStallReason", () => {
     }))).toBeNull();
   });
 
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-21:00 (RUFU-1392):
+  The five merge-window phase codes are visible-but-not-alertable, the same class RUFU-273 and RUFU-807
+  established: the card face names the phase from the episode, and a merge window in progress is work
+  the engine is performing, not a card a human must rescue. The five are listed HERE (the tested
+  contract) and not only in the exhaustive table, so a future edit cannot move a phase code into the
+  alertable set without a test failing here first. The trio assertions above stay byte-unchanged: the
+  three review-lane codes keep their descriptors while this family keeps its silence. The second
+  assertion pins the table comment's "twice over" claim: a merge-active status bails the helper before
+  the table is even consulted, so the null below decides only the review-lane residual population.
+  */
+  it.each([
+    "merge-pass-running",
+    "merge-land-claim-queued",
+    "merge-cooldown-hold",
+    "merge-tip-rebuilding",
+    "merge-pass-abandoned",
+  ] as TaskStallReasonCode[])("stays silent for the merge-window phase code %s: the card names its own phase and nobody is being waited on", (code) => {
+    expect(describeTaskWedgeFromStallReason(task({
+      column: "in-review",
+      stallReason: stall(code, "Merge-window sentence under test."),
+    }))).toBeNull();
+    // Twice over: a merge-active status bails the helper before the exhaustive table is consulted.
+    expect(describeTaskWedgeFromStallReason(task({
+      status: "merging" as Task["status"],
+      stallReason: stall(code, "Merge-window sentence under test."),
+    }))).toBeNull();
+  });
+
   it("stays silent for any non-empty string status, which its own notification world already owns", () => {
     for (const status of ["failed", "paused", "merging", "merging-pr", "merged", "reviewing", "landing", "awaiting-approval", "awaiting-user-review", "queued", "stuck-killed", "needs-replan"]) {
       expect(

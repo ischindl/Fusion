@@ -983,6 +983,99 @@ WHETHER never; WHEN for one class, measured by the sweep itself.
 export const WIP_ADMISSION_STALL_METADATA_KEY = "wipAdmissionStall" as const;
 
 /*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+The episode register for one card's OPEN MERGE WINDOW, keyed on the same `sourceMetadata` JSONB
+ carrier the RUFU-246/273/393 episode registers use — no new `tasks` column, no migration, and the
+ `sourceMetadataPatch` channel so sibling metadata survives an episode write. The register is a
+ KEY-LEVEL episode, never a lifecycle field: it writes no `status`, no `error`, no `pausedReason`,
+ and no column, because "this card is inside its merge window" is a phase observation, not a state
+ transition. Absent or `null` means no merge-window phase is recorded, which is the state a landed,
+ cleared, or never-merged card returns to.
+
+Why a register and not a derivation: the merge window's phases (pass running, landing claim queued,
+ retry cooldown hold, tip rebuilding, pass abandoned) are facts the ENGINE authors at the moments it
+ observes them; no read-side probe can reconstruct them from the task row alone. RUFU-393 and RUFU-273
+ established the same shape for the two admission lanes, and the same read rules apply: fail-open
+ validation on hydration, age measured from the episode's own clock and never from `updatedAt` (any
+ writer bumps that), and a refresh floor owned by code rather than by a setting.
+*/
+export const MERGE_WINDOW_PHASE_METADATA_KEY = "mergeWindowPhase" as const;
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+The closed five-value vocabulary. Each value maps 1:1 onto a fixed sentence in
+ `tasks/task-stall-reason.ts` and onto one copy group in the dashboard `stall.*` catalogs; the code
+ identity is what every consumer branches on. They are SEPARATE codes from the merge-lane refusal
+ codes (`merge-blocker`, `pre-merge-gate-pending`) on the grounds that family's own: a refusal names
+ something that must be fixed, a phase names where in a healthy (or at least explained) merge window
+ the card is, and collapsing them would send an operator to a remedy for a state the engine is
+ actively working through.
+*/
+export type MergeWindowPhaseCode =
+  /** A merge pass has been entered for this card and has not landed or been reclaimed. */
+  | "merge-pass-running"
+  /** This card's landing is queued behind another card's integration-landing claim. */
+  | "merge-land-claim-queued"
+  /** Merge retries are exhausted; the card waits out the cooldown before another attempt. */
+  | "merge-cooldown-hold"
+  /** The integration branch advanced mid-pass; the reviewed candidate is being rebuilt. */
+  | "merge-tip-rebuilding"
+  /** The last merge pass ended without landing and a recovery sweep found its stale stamp. */
+  | "merge-pass-abandoned";
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392):
+Which engine observation authored the episode. Provenance is forensics, never identity: the face and
+ every consumer branch on `code`, and a writer that only refined its observation must not restart the
+ episode's clock. The values name the AUTHORING SITE, so an operator reading the episode can tell
+ which lane spoke.
+*/
+export type MergeWindowPhaseProvenance =
+  /** `runAiMerge` pass entry (and the dependency-sync timing re-stamp) opened the window. */
+  | "merge-pass-entry"
+  /** A contention arm met `IntegrationLandClaimBusyError` and recorded the wait. */
+  | "land-claim-contention"
+  /** The land-claim acquisition wrapper took the claim after a queued wait. */
+  | "land-claim-acquired"
+  /** The acquisition wrapper reclaimed an expired claim whose holder died. */
+  | "land-claim-ttl-reclaimed"
+  /** The retry-cap/cooldown arms imposed or observed the cooldown hold. */
+  | "retry-cooldown"
+  /** `recordTipAdvanceHistory` carried the candidate onto a new integration tip. */
+  | "tip-advance-rebuild"
+  /** `recordTipAdvanceHistory` exhausted the rebuild ceiling. */
+  | "tip-advance-exhausted"
+  /** `recoverStaleMergingStatus` found a stale merge-active stamp with no live owner. */
+  | "stale-merge-status";
+
+/**
+ * Durable merge-window phase episode for one card (RUFU-1392). Absent or `null` means "no merge
+ * window phase is recorded", which is the state a landed, cleared, or never-merged card returns to.
+ */
+export interface TaskMergeWindowPhaseEpisode {
+  /** Which phase the card is in. Maps 1:1 onto a fixed sentence in `task-stall-reason.ts`. */
+  code: MergeWindowPhaseCode;
+  /** Which engine observation authored (or last refreshed) the episode. Forensics, never identity. */
+  provenance: MergeWindowPhaseProvenance;
+  /** ISO timestamp of the FIRST observation of this episode. Age is derived from THIS field and never
+   *  from `updatedAt` — RUFU-350 measured that naming a card bumps the shared row clock. */
+  firstAt: string;
+  /** ISO timestamp of the most recent refresh. A live writer re-stamps this within the refresh floor;
+   *  a gap past the age escalation floor is how a dead writer's episode is reaped. */
+  lastAt: string;
+  /** `merge-cooldown-hold` only: when the cooldown hold expires. Derivation answers only while this
+   *  is in the future; an expired cooldown names no phase rather than a stale hold. */
+  untilAt?: string;
+  /** `merge-land-claim-queued` only: the task id holding the integration-landing claim, so the card
+   *  face can name WHO the merge waits behind without a database query. */
+  holderTaskId?: string;
+  /** `merge-tip-rebuilding` only: how many consecutive rebuilds have been carried so far. */
+  rebuildCount?: number;
+  /** `merge-tip-rebuilding` only: the rebuild ceiling the counter is measured against. */
+  maxRebuilds?: number;
+}
+
+/*
 FNXC:ExecutionReArmCeiling 2026-11-13-22:33 (RUFU-1027):
 The execution re-arm ladder moved OUT of `mergeDetails` and into `sourceMetadata`, keyed here.
 `cleanupMergeStateForReverification` legitimately writes `mergeDetails: null` on the path every

@@ -1,5 +1,11 @@
 import type { TFunction } from "i18next";
-import type { Task, TaskExternalBlock, TaskStallReason } from "@fusion/core";
+import type {
+  MergeWindowPhaseCode,
+  Task,
+  TaskExternalBlock,
+  TaskMergeWindowPhaseEpisode,
+  TaskStallReason,
+} from "@fusion/core";
 /*
 FNXC:AgentStallDiagnostics 2026-11-19-06:23 (RUFU-247): `PAUSE_REASON_LABELS` joins the value import as
 the relocated table (see the note at its re-export below).
@@ -7,11 +13,14 @@ the relocated table (see the note at its re-export below).
 import {
   formatTaskExternalBlockReason,
   formatWipAdmissionStallWait,
+  isMergeWindowPhaseCode,
   isTaskParkedAgainstRediscovery,
   isUnparsableStepPlanBlocker,
+  mergeWindowPhaseAgeMs,
   OPERATOR_CLOSURE_CLEAR_ACTION,
   OPERATOR_CLOSURE_MESSAGE,
   PAUSE_REASON_LABELS,
+  readMergeWindowPhase,
   readWipAdmissionStallEpisode,
   wipAdmissionCountsDisproveFullness,
   wipAdmissionEpisodeIsReadiness,
@@ -163,7 +172,23 @@ export type StallReasonCode =
   exist. The code identity is what lets the surface say "comes back on its own" instead of "needs a
   person".
   */
-  | "agent-rate-limited";
+  | "agent-rate-limited"
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+  The five merge-window phase codes, carried VERBATIM from `TaskStallReasonCode` for the same reason
+  RUFU-177 carried the review-lane three and RUFU-273 the planning seven: the code identity is what a
+  surface branches on and what `data-stall-code` reports, so folding a phase into `merge-blocker` would
+  erase the difference between "the merge door refuses this card" and "the merge window is running its
+  normal shape". None of the five is a fault claim: a phase names where in a merge window the card is,
+  and the copy must never read as a refusal. The family is dispatched and made face-visible through
+  CORE's single `MERGE_WINDOW_PHASE_CODES` list (imported, never re-declared here), so this union, the
+  server dispatch, and `stallReasonVisibleOnFace` cannot drift from the codes the derivation can emit.
+  */
+  | "merge-pass-running"
+  | "merge-land-claim-queued"
+  | "merge-cooldown-hold"
+  | "merge-tip-rebuilding"
+  | "merge-pass-abandoned";
 
 export interface StallReason {
   code: StallReasonCode;
@@ -583,6 +608,23 @@ function serverStallReason(subject: StallSubject, context: StallContext): StallR
   if (isWipAdmissionStallCode(server.code)) return wipAdmissionReason(server, context, subject);
   // And for the release-sweep starvation code (RUFU-807).
   if (isHoldReleaseStarvationCode(server.code)) return holdReleaseStarvationReason(server, context);
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+  The merge window's phase family, dispatched through CORE's single `MERGE_WINDOW_PHASE_CODES` list and
+  guard (imported, never re-declared here) — the one-list-three-uses discipline the planning/WIP/hold-release
+  families give, with the list owned by core so this union, the dispatch, and `stallReasonVisibleOnFace`
+  cannot drift from the codes the derivation can emit.
+
+  The paused family stays AHEAD of the phase: a paused card shows its pause, not its phase. The server
+  derivation has no paused check of its own (the phase is an observation of the merge window, not a
+  lifecycle claim), so the deferral is made HERE, where precedence is decided: returning `undefined`
+  falls through to the client chain, whose paused family (steps 3-5 below) then answers exactly as it
+  does for every other server code this resolver declines.
+  */
+  if (isMergeWindowPhaseCode(server.code)) {
+    if (subject.paused === true || subject.userPaused === true) return undefined;
+    return mergeWindowPhaseReason(server.code, server, context, subject);
+  }
   switch (server.code) {
     case "merge-blocker":
     // fallthrough: an enabled gate that has not run yet genuinely blocks the merge, so it shares the merge-blocker copy group; only its code (and therefore its test/data attribute) differs.
@@ -770,6 +812,153 @@ function holdReleaseStarvationReason(
       "Nothing on this card needs fixing: the pass re-attempts every cycle, so shorten the planning lane it shares its reach with (finish or archive cards in it) to let it reach this one sooner.",
     ),
   };
+}
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+The merge window's phase facts, read through CORE's shared reader — the dashboard re-implements nothing,
+so this fallback cannot disagree with the server's derivation: it is the same stored episode, mapped to
+the same field names. Shaped like `importWipAdmissionFacts` above for the same reason: a card face
+rendered from a row that predates the wire field (or a surface deriving a stall locally) still has to
+tell the truth about an episode already on the board. The server row carries the MEASURED age only; the
+holder id, the cooldown instant, and the rebuild counter live on the episode alone, and this helper is
+the only place they enter a face. It never fills a gap in: a field the episode did not record stays
+absent, and the copy below renders its non-interpolating variant instead of inventing one.
+*/
+function importMergeWindowPhaseFacts(
+  subject: StallSubject | undefined,
+): TaskMergeWindowPhaseEpisode | undefined {
+  return readMergeWindowPhase(subject?.sourceMetadata);
+}
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+The five merge-window phases, each with its OWN copy group — the same one-cause-one-sentence discipline
+the planning and WIP families give. A single shared "merge window" sentence would have reproduced the
+defect this family exists to remove: before it, a 51-to-64-minute merge pass read as one word ("merging")
+on every face, and "what is the card doing right now?" could only be answered from engine logs.
+
+Every placeholder carries a MEASURED value and nothing else: the holder id, the cooldown instant, and
+the rebuild counter come from the episode the engine authored (never invented here), and the elapsed age
+is measured by core from the episode's OWN `firstAt` — never from `updatedAt`, which any writer bumps
+(RUFU-350). Placeholder names are alphanumeric-only. When a fact is absent the non-interpolating variant
+renders instead — the honesty rule `dependency-block` and the two admission families already apply: a
+literal `{{holder}}` may never reach the DOM, and a blank headline is worse than an unspecified one.
+
+No code here pairs "merge" with "blocked" or "failed": a phase names where in a merge window the card
+is, and the copy must never read as a fault claim — the same rule core's fixed sentences follow.
+*/
+function mergeWindowPhaseReason(
+  code: MergeWindowPhaseCode,
+  server: TaskStallReason,
+  context: StallContext,
+  subject: StallSubject | undefined,
+): StallReason {
+  const { t } = context;
+  const episode = importMergeWindowPhaseFacts(subject);
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+  Age preference order: the server row's own measured `waitedMs` first; the episode's `firstAt` measured
+  against the surface's data clock second (this resolver is pure — no `Date.now()` — so a context without
+  `dataAsOfMs` yields no age rather than a guessed one); neither, and the headline renders without it.
+  */
+  const waitedMs = typeof server.waitedMs === "number"
+    ? server.waitedMs
+    : episode && typeof context.dataAsOfMs === "number"
+      ? mergeWindowPhaseAgeMs(episode, context.dataAsOfMs)
+      : undefined;
+  const waited = waitedMs !== undefined ? formatWipAdmissionStallWait(waitedMs) : undefined;
+  const holder = episode?.holderTaskId;
+  const until = episode?.untilAt;
+  const rebuilds = episode?.rebuildCount;
+  const rebuildLimit = episode?.maxRebuilds;
+
+  switch (code) {
+    case "merge-pass-running":
+      return {
+        code: server.code,
+        badgeLabel: t("stall.merge-pass-running.badgeLabel", "Merge pass running"),
+        headline: waited
+          ? t("stall.merge-pass-running.headline", "A merge pass is running for this card ({{waited}})", { waited })
+          : t("stall.merge-pass-running.headlineUnspecified", "A merge pass is running for this card"),
+        description: t(
+          "stall.merge-pass-running.description",
+          "A merge pass is open for this card and has not landed yet. The elapsed time is model latency and tool execution, not a refusal: no gate stopped the merge.",
+        ),
+        suggestedAction: t(
+          "stall.merge-pass-running.suggestedAction",
+          "Nothing needs fixing: the pass lands on its own, and if it stops advancing its residue is reaped and named as an abandoned pass.",
+        ),
+      };
+    case "merge-land-claim-queued":
+      return {
+        code: server.code,
+        badgeLabel: t("stall.merge-land-claim-queued.badgeLabel", "Waiting for integration"),
+        headline: holder
+          ? t("stall.merge-land-claim-queued.headline", "Waiting for the integration landing claim held by {{holder}}", { holder })
+          : t("stall.merge-land-claim-queued.headlineUnspecified", "Waiting for the integration landing claim"),
+        description: t(
+          "stall.merge-land-claim-queued.description",
+          "Another card holds the integration-landing claim for this branch, so this card's landing waits behind it. The wait ends when the holder lands or its claim is reclaimed.",
+        ),
+        suggestedAction: t(
+          "stall.merge-land-claim-queued.suggestedAction",
+          "Wait for the holding card to land, or open the holder's card to see what it is doing.",
+        ),
+      };
+    case "merge-cooldown-hold":
+      return {
+        code: server.code,
+        badgeLabel: t("stall.merge-cooldown-hold.badgeLabel", "Merge cooldown"),
+        headline: until
+          ? t("stall.merge-cooldown-hold.headline", "Waiting out the merge cooldown until {{until}}", { until })
+          : t("stall.merge-cooldown-hold.headlineUnspecified", "Waiting out the merge cooldown"),
+        description: t(
+          "stall.merge-cooldown-hold.description",
+          "Merge retry attempts are exhausted, so no pass is running: the card waits out the cooldown before another attempt. Nobody is working on it right now, and that is by design.",
+        ),
+        suggestedAction: t(
+          "stall.merge-cooldown-hold.suggestedAction",
+          "Nothing needs fixing: the card waits out the cooldown on its own and the merge lane re-attempts when it has.",
+        ),
+      };
+    case "merge-tip-rebuilding":
+      return {
+        code: server.code,
+        badgeLabel: t("stall.merge-tip-rebuilding.badgeLabel", "Rebuilding merge"),
+        headline: rebuilds !== undefined && rebuildLimit !== undefined
+          ? t("stall.merge-tip-rebuilding.headline", "Rebuilding the merge candidate on the new tip ({{rebuilds}}/{{rebuildLimit}})", { rebuilds, rebuildLimit })
+          : t("stall.merge-tip-rebuilding.headlineUnspecified", "Rebuilding the merge candidate on the new tip"),
+        description: t(
+          "stall.merge-tip-rebuilding.description",
+          "The integration branch advanced while this card was merging, so its reviewed candidate is being rebuilt on the new tip before it lands.",
+        ),
+        suggestedAction: t(
+          "stall.merge-tip-rebuilding.suggestedAction",
+          "Nothing needs fixing: the rebuild finishes on its own and the pass lands on the new tip.",
+        ),
+      };
+    case "merge-pass-abandoned":
+      /*
+      FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+      The terminal record of the family: the last pass ended without landing and a recovery sweep cleared
+      its stale stamp. The copy names exactly that and nothing more — it never claims the engine died —
+      and the operator's levers are the ones that already exist: retry the card, or merge it yourself.
+      */
+      return {
+        code: server.code,
+        badgeLabel: t("stall.merge-pass-abandoned.badgeLabel", "Merge abandoned"),
+        headline: t("stall.merge-pass-abandoned.headline", "The last merge pass was abandoned"),
+        description: t(
+          "stall.merge-pass-abandoned.description",
+          "The previous merge pass ended without landing, and a recovery sweep cleared its stale merge stamp. No pass is running for this card right now.",
+        ),
+        suggestedAction: t(
+          "stall.merge-pass-abandoned.suggestedAction",
+          "If this card still needs to land, retry it or merge it yourself.",
+        ),
+      };
+  }
 }
 
 /*
@@ -1510,6 +1699,19 @@ export function stallReasonVisibleOnFace(
   two ordinary review-lane resting states this names a mechanism that will keep repeating on its own.
   */
   if (isHoldReleaseStarvationCode(stall.code)) return true;
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+  The merge window's phases earn the card face for RUFU-1380's reason: a 51-to-64-minute merge pass read
+  as one word ("merging") on every face, so "what is the card doing right now?" was answerable only from
+  engine logs. A phase is the normal shape of a landing, explained rather than flagged — but it is still
+  the card's own answer, and a detail banner nobody opens leaves the symptom unfixed. This is NOT one of
+  the ordinary-wait cases in the switch below: those are the review lane's resting states, while this
+  family narrates a live merge window. The paused family stays ahead of it through the resolver's
+  deferral (a paused card resolves to its pause, never to a phase), so this line never re-asks about a
+  pause; the ExternalBlockNotice and closure-park suppressions above still drop every code, these
+  included.
+  */
+  if (isMergeWindowPhaseCode(stall.code)) return true;
   switch (stall.code) {
     case "wedge":
     case "dependency-block":

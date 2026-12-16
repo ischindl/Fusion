@@ -9336,6 +9336,40 @@ export default interface Resources {
         "headline": "Merge is blocked",
         "suggestedAction": "Open the Review tab to resolve the merge blocker."
       },
+      "merge-cooldown-hold": {
+        "badgeLabel": "Merge cooldown",
+        "description": "Merge retry attempts are exhausted, so no pass is running: the card waits out the cooldown before another attempt. Nobody is working on it right now, and that is by design.",
+        "headline": "Waiting out the merge cooldown until {{until}}",
+        "headlineUnspecified": "Waiting out the merge cooldown",
+        "suggestedAction": "Nothing needs fixing: the card waits out the cooldown on its own and the merge lane re-attempts when it has."
+      },
+      "merge-land-claim-queued": {
+        "badgeLabel": "Waiting for integration",
+        "description": "Another card holds the integration-landing claim for this branch, so this card's landing waits behind it. The wait ends when the holder lands or its claim is reclaimed.",
+        "headline": "Waiting for the integration landing claim held by {{holder}}",
+        "headlineUnspecified": "Waiting for the integration landing claim",
+        "suggestedAction": "Wait for the holding card to land, or open the holder's card to see what it is doing."
+      },
+      "merge-pass-abandoned": {
+        "badgeLabel": "Merge abandoned",
+        "description": "The previous merge pass ended without landing, and a recovery sweep cleared its stale merge stamp. No pass is running for this card right now.",
+        "headline": "The last merge pass was abandoned",
+        "suggestedAction": "If this card still needs to land, retry it or merge it yourself."
+      },
+      "merge-pass-running": {
+        "badgeLabel": "Merge pass running",
+        "description": "A merge pass is open for this card and has not landed yet. The elapsed time is model latency and tool execution, not a refusal: no gate stopped the merge.",
+        "headline": "A merge pass is running for this card ({{waited}})",
+        "headlineUnspecified": "A merge pass is running for this card",
+        "suggestedAction": "Nothing needs fixing: the pass lands on its own, and if it stops advancing its residue is reaped and named as an abandoned pass."
+      },
+      "merge-tip-rebuilding": {
+        "badgeLabel": "Rebuilding merge",
+        "description": "The integration branch advanced while this card was merging, so its reviewed candidate is being rebuilt on the new tip before it lands.",
+        "headline": "Rebuilding the merge candidate on the new tip ({{rebuilds}}/{{rebuildLimit}})",
+        "headlineUnspecified": "Rebuilding the merge candidate on the new tip",
+        "suggestedAction": "Nothing needs fixing: the rebuild finishes on its own and the pass lands on the new tip."
+      },
       "overlap-block": {
         "badgeLabel": "File overlap",
         "description": "Another active card is editing the same files, so this card is held to avoid a conflict.",

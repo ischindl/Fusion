@@ -13,6 +13,8 @@ import {
   UNPARSABLE_STEP_PLAN_BLOCKER,
   WIP_ADMISSION_STALL_METADATA_KEY,
   STUCK_LOOP_EXHAUSTED_PAUSE_REASON,
+  MERGE_WINDOW_PHASE_METADATA_KEY,
+  formatWipAdmissionStallWait,
 } from "@fusion/core";
 
 import {
@@ -27,6 +29,7 @@ import {
 } from "../stallReason";
 import { getInReviewStallCopy } from "../inReviewStallCopy";
 import { getStalePausedReviewCopy } from "../stalePausedReviewCopy";
+import { clearInReviewStallForFreshAgentLog } from "../../hooks/useTasks.js";
 
 /*
 FNXC:StallReason 2026-09-01-17:48 (RUFU-175):
@@ -1806,6 +1809,21 @@ const faceExpectations: Record<StallReasonCode, readonly [boolean, boolean, bool
   "plan-recovery-backoff": [true, true, true],
   "plan-no-admission": [true, true, true],
   "recoverable-work": [true, true, true],
+  /*
+  FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+  Every merge-window phase is face-visible in all three modes, on the same reasoning as the planning and
+  WIP families above and RUFU-1380's evidence: a 51-to-64-minute merge pass read as one word ("merging")
+  on every face, so "what is the card doing right now?" was answerable only from engine logs. The
+  exhaustive `Record<StallReasonCode, …>` typing is what forces the decision — the code cannot be added
+  to the client union without stating its surface here. They do not depend on a `pausedReason`: the phase
+  is named by the engine's episode, not by a pause the card may not have, and the resolver's deferral
+  keeps a PAUSED card on its pause family instead of a phase.
+  */
+  "merge-pass-running": [true, true, true],
+  "merge-land-claim-queued": [true, true, true],
+  "merge-cooldown-hold": [true, true, true],
+  "merge-tip-rebuilding": [true, true, true],
+  "merge-pass-abandoned": [true, true, true],
 };
 
 describe("stallReasonVisibleOnFace — exhaustive per-code matrix", () => {
@@ -1843,5 +1861,216 @@ describe("stallReasonVisibleOnFace — exhaustive per-code matrix", () => {
       expect(stallReasonVisibleOnFace(parked, makeStall(code)), code).toBe(false);
       expect(stallReasonVisibleOnFace(parked, makeStall(code), { allowDetailOnlyCodes: true }), code).toBe(false);
     }
+  });
+});
+
+/*
+FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+The merge window's phase family, asserted the way every other family here is asserted — by the recorded
+(t("key", "defaultString")) pairs, not by the rendered string. The family exists because a 51-to-64-minute
+merge pass read as one word ("merging") on every face: these tests pin that each phase now names itself
+under its OWN code, that every placeholder carries only a MEASURED value (the server row's `waitedMs`, or
+the engine-authored episode's age/holder/instant/rebuild counter), and that the copy never reads as a
+fault claim — a phase is the normal shape of a landing, not a refusal.
+*/
+
+const MERGE_WINDOW_CODES = [
+  "merge-pass-running",
+  "merge-land-claim-queued",
+  "merge-cooldown-hold",
+  "merge-tip-rebuilding",
+  "merge-pass-abandoned",
+] as const;
+
+function mergeWindowEpisode(code: (typeof MERGE_WINDOW_CODES)[number], over: Record<string, unknown> = {}) {
+  return {
+    [MERGE_WINDOW_PHASE_METADATA_KEY]: {
+      code,
+      provenance: "merge-pass-entry",
+      firstAt: ISO_T,
+      lastAt: ISO_T,
+      ...over,
+    },
+  };
+}
+
+describe("resolveStallReason — the merge window's phase family (RUFU-1392)", () => {
+  it.each(MERGE_WINDOW_CODES)("maps the server's %s answer onto its own copy group under its own code", (code) => {
+    const { t, calls } = makeT();
+    const result = resolveStallReason(
+      subject({ column: "in-review", stallReason: { code, reason: "canonical merge-window sentence from the authority", observedAt: ISO_T } }),
+      { t },
+    );
+    expect(result?.code).toBe(code);
+    const badge = calls.find((c) => c.key === `stall.${code}.badgeLabel`);
+    const desc = calls.find((c) => c.key === `stall.${code}.description`);
+    const action = calls.find((c) => c.key === `stall.${code}.suggestedAction`);
+    expect(badge?.fallback.length).toBeGreaterThan(0);
+    expect(desc?.fallback.length).toBeGreaterThan(0);
+    expect(action?.fallback.length).toBeGreaterThan(0);
+    // A headline renders through exactly one of its two variants, never both, and never uninterpolated.
+    const headlineCalls = calls.filter(
+      (c) => c.key === `stall.${code}.headline` || c.key === `stall.${code}.headlineUnspecified`,
+    );
+    expect(headlineCalls).toHaveLength(1);
+    expect(headlineCalls[0]?.fallback.length).toBeGreaterThan(0);
+    expect(result?.headline).not.toContain("{{");
+    // The authority's free-text diagnostic is policy prose, never rendered verbatim (RUFU-177's rule).
+    expect(calls.some((c) => c.resolved.includes("canonical merge-window sentence"))).toBe(false);
+    // None of the five pairs "merge" with "blocked"/"failed": a phase is not a fault claim.
+    const words = `${badge?.fallback} ${result?.headline} ${desc?.fallback}`.toLowerCase();
+    expect(words).not.toContain("blocked");
+    expect(words).not.toContain("failed");
+  });
+
+  it("gives each phase its own words — no two codes share badge or headline copy", () => {
+    const badges = new Set<string>();
+    const headlines = new Set<string>();
+    for (const code of MERGE_WINDOW_CODES) {
+      const { t } = makeT();
+      const result = resolveStallReason(
+        subject({ column: "in-review", stallReason: { code, reason: "r", observedAt: ISO_T } }),
+        { t },
+      );
+      badges.add(result!.badgeLabel);
+      headlines.add(result!.headline);
+    }
+    expect(badges.size).toBe(MERGE_WINDOW_CODES.length);
+    expect(headlines.size).toBe(MERGE_WINDOW_CODES.length);
+  });
+
+  it("falls back to the episode's own age when the row carries no measured facts", () => {
+    const { t, calls } = makeT();
+    const dataAsOfMs = T_MS + 10 * 60_000;
+    const result = resolveStallReason(
+      subject({
+        column: "in-review",
+        sourceMetadata: mergeWindowEpisode("merge-pass-running") as never,
+        stallReason: { code: "merge-pass-running", reason: "r", observedAt: ISO_T },
+      }),
+      { t, dataAsOfMs },
+    );
+    const headline = calls.find((c) => c.key === "stall.merge-pass-running.headline");
+    expect(headline).toBeDefined();
+    expect(headline?.resolved).not.toContain("{{");
+    // The age came from the episode's firstAt measured against the data clock, via core's formatter.
+    expect(headline?.resolved).toContain(formatWipAdmissionStallWait(10 * 60_000));
+    expect(result?.headline).not.toBe("A merge pass is running for this card");
+  });
+
+  it("names the holder from the episode when the queued phase has one, and stays unspecified without it", () => {
+    const { t, calls } = makeT();
+    resolveStallReason(
+      subject({
+        column: "in-review",
+        sourceMetadata: mergeWindowEpisode("merge-land-claim-queued", { holderTaskId: "FN-77" }) as never,
+        stallReason: { code: "merge-land-claim-queued", reason: "r", observedAt: ISO_T },
+      }),
+      { t },
+    );
+    const withHolder = calls.find((c) => c.key === "stall.merge-land-claim-queued.headline");
+    expect(withHolder?.resolved).toContain("FN-77");
+    expect(withHolder?.resolved).not.toContain("{{");
+
+    const bare = makeT();
+    const bareResult = resolveStallReason(
+      subject({
+        column: "in-review",
+        sourceMetadata: mergeWindowEpisode("merge-land-claim-queued") as never,
+        stallReason: { code: "merge-land-claim-queued", reason: "r", observedAt: ISO_T },
+      }),
+      { t: bare.t },
+    );
+    expect(bare.calls.some((c) => c.key === "stall.merge-land-claim-queued.headlineUnspecified")).toBe(true);
+    expect(bareResult?.headline).not.toContain("{{");
+  });
+
+  it("names the cooldown instant and the rebuild counter from the episode, never inventing either", () => {
+    const { t, calls } = makeT();
+    resolveStallReason(
+      subject({
+        column: "in-review",
+        sourceMetadata: mergeWindowEpisode("merge-cooldown-hold", { untilAt: "2026-01-01T00:30:00.000Z" }) as never,
+        stallReason: { code: "merge-cooldown-hold", reason: "r", observedAt: ISO_T },
+      }),
+      { t },
+    );
+    const until = calls.find((c) => c.key === "stall.merge-cooldown-hold.headline");
+    expect(until?.resolved).toContain("2026-01-01T00:30:00.000Z");
+
+    const rebuild = makeT();
+    resolveStallReason(
+      subject({
+        column: "in-review",
+        sourceMetadata: mergeWindowEpisode("merge-tip-rebuilding", { rebuildCount: 2, maxRebuilds: 3 }) as never,
+        stallReason: { code: "merge-tip-rebuilding", reason: "r", observedAt: ISO_T },
+      }),
+      { t: rebuild.t },
+    );
+    const rebuildHeadline = rebuild.calls.find((c) => c.key === "stall.merge-tip-rebuilding.headline");
+    expect(rebuildHeadline?.resolved).toContain("2/3");
+
+    // Without the counter the unspecified variant renders — a literal "{{rebuilds}}" may never reach the DOM.
+    const absent = makeT();
+    const absentResult = resolveStallReason(
+      subject({
+        column: "in-review",
+        sourceMetadata: mergeWindowEpisode("merge-tip-rebuilding") as never,
+        stallReason: { code: "merge-tip-rebuilding", reason: "r", observedAt: ISO_T },
+      }),
+      { t: absent.t },
+    );
+    expect(absent.calls.some((c) => c.key === "stall.merge-tip-rebuilding.headlineUnspecified")).toBe(true);
+    expect(absentResult?.headline).not.toContain("{{");
+  });
+
+  it("defers a phase to the pause family on a paused card", () => {
+    const { t } = makeT();
+    const phaseStall = { code: "merge-pass-running", reason: "r", observedAt: ISO_T };
+    expect(
+      resolveStallReason(subject({ column: "in-review", paused: true, stallReason: phaseStall }), { t })?.code,
+    ).toBe("engine-paused");
+    expect(
+      resolveStallReason(subject({ column: "in-review", userPaused: true, stallReason: phaseStall }), { t })?.code,
+    ).toBe("user-paused");
+    expect(
+      resolveStallReason(subject({ column: "in-review", paused: true, pausedByAgentId: "agent-1", stallReason: phaseStall }), { t })?.code,
+    ).toBe("agent-paused");
+  });
+
+  it("keeps a merge-window phase across the fresh-agent-log clear while clearing the three sibling badges", () => {
+    /*
+    FNXC:MergeWindowPhase 2026-12-09-20:20 (RUFU-1392):
+    A merge agent streaming through a merge window writes EXACTLY the agent-log rows the clear reacts to,
+    so blanking the phase there would put the RUFU-1380 symptom back on the face one surface over: a
+    51-to-64-minute pass reading as nothing while its agent is visibly working. Core's derivation allows
+    the phase through this exact suppression input; this clear keeps the two halves of one contract.
+    */
+    const task = {
+      id: "FN-1392",
+      updatedAt: ISO_T,
+      inReviewStall: { status: "stalled", reason: "merge in progress" },
+      inReviewStalled: { since: ISO_T },
+      stalledReview: { since: ISO_T },
+      stallReason: { code: "merge-pass-running", reason: "r", observedAt: ISO_T },
+    } as unknown as Parameters<typeof clearInReviewStallForFreshAgentLog>[0];
+    const entry = {
+      taskId: "FN-1392",
+      timestamp: "2026-01-01T00:01:00.000Z",
+      type: "text",
+      agent: "agent-1",
+      lane: "executor",
+    } as unknown as Parameters<typeof clearInReviewStallForFreshAgentLog>[1];
+
+    const cleared = clearInReviewStallForFreshAgentLog(task, entry);
+    expect(cleared.inReviewStall).toBeUndefined();
+    expect(cleared.inReviewStalled).toBeUndefined();
+    expect(cleared.stalledReview).toBeUndefined();
+    expect(cleared.stallReason?.code).toBe("merge-pass-running");
+
+    // A non-merge-window stallReason is still cleared with the badges, like everything else.
+    const other = { ...task, stallReason: serverStall("merge-blocker") };
+    const clearedOther = clearInReviewStallForFreshAgentLog(other, entry);
+    expect(clearedOther.stallReason).toBeUndefined();
   });
 });

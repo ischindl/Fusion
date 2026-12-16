@@ -828,6 +828,25 @@ export {
   wipAdmissionEpisodeIsReadiness,
 } from "./tasks/wip-admission-park.js";
 
+/*
+FNXC:MergeWindowPhaseBrowserLeaf 2026-12-09-21:20 (RUFU-1392):
+The merge-window phase read trio joins `readWipAdmissionStallEpisode` here for the same reason and the
+same reason only: the dashboard's card face reads the phase episode straight off the card's own
+`sourceMetadata`, because no board surface can read run-audit, and the chip must render from the durable
+episode. All three are pure over the JSON blob they are handed — code validation and age arithmetic,
+no gate, no store, no I/O — so nothing engine- or store-shaped crosses into the browser graph. The
+AUTHORING half (`packages/engine/src/merge/merge-window-phase.ts`) stays engine-side; this leaf carries
+the read side only, and the module's single import edge is back to this file, the exact cycle shape
+`wip-admission-park.js` already proves safe. Omitting these is invisible to typecheck and vitest (both
+resolve the package barrel) and fails only `pnpm build` — the trap the note above records, measured on
+this task's own first full build.
+*/
+export {
+  isMergeWindowPhaseCode,
+  mergeWindowPhaseAgeMs,
+  readMergeWindowPhase,
+} from "./tasks/merge-window-phase.js";
+
 export type { OverlapWaitPhase, OverlapWaitDecision, OverlapWaitFreshness, OverlapWaitLandedPath, OverlapWaitDeliverySnapshot, OverlapWaitDeliveryProof, OverlapWaitReceipt, TaskOverlapWait, OverlapWaitClaim, OverlapWaitExecutionIdentity } from "./types/task/task-overlap-wait.js";
 
 /*
@@ -868,6 +887,7 @@ import {
   DETERMINISTIC_SPEC_REJECTION_METADATA_KEY,
   PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY,
   WIP_ADMISSION_STALL_METADATA_KEY,
+  MERGE_WINDOW_PHASE_METADATA_KEY,
   TASK_WIP_REFUSAL_GATES,
   isWipRefusalGate,
   TASK_WIP_ADMISSION_READINESS_REASONS,
@@ -906,6 +926,7 @@ export {
   DETERMINISTIC_SPEC_REJECTION_METADATA_KEY,
   PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY,
   WIP_ADMISSION_STALL_METADATA_KEY,
+  MERGE_WINDOW_PHASE_METADATA_KEY,
   TASK_WIP_REFUSAL_GATES,
   isWipRefusalGate,
   TASK_WIP_ADMISSION_READINESS_REASONS,
@@ -940,6 +961,11 @@ export type { TaskDeterministicSpecRejectionEpisode } from "./types/task/task-co
 /* FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067): the episode the planning lane writes and core's operator-reset patch clears, declared once and named from every barrel that names its sibling. */
 export type { TaskPromptWriteOutputBudgetEpisode } from "./types/task/task-core.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types/task/task-core.js";
+/* FNXC:MergeWindowPhase 2026-12-09-17:31 (RUFU-1392): the merge-window phase episode and its two closed
+ * vocabularies, declared once and named from every barrel that enumerates them — the engine's authoring
+ * seam writes the episode, the read side derives the phase from it, and the dashboard renders copy keyed
+ * on the code, so all three lanes must resolve the same declared vocabulary. */
+export type { MergeWindowPhaseCode, MergeWindowPhaseProvenance, TaskMergeWindowPhaseEpisode } from "./types/task/task-core.js";
 /* FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): the readiness arm's own pair, in the barrels
  * that enumerate `TaskWipRefusalGate` by name - the engine's publish site writes the arm, core's episode
  * reader degrades it, and the dashboard renders copy keyed on it, so all three must resolve one vocabulary. */
