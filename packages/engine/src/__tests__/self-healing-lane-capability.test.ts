@@ -305,7 +305,26 @@ describe("reconcileLaneCapabilityMisbinds review-lane skip", () => {
     expect(card.status).toBeNull();
     expect(card.paused).toBe(false);
     expect(card.externalBlock).toBeUndefined();
-    expect(store.auditEvents.map((entry) => entry.mutationType)).toEqual([]);
+    /*
+    FNXC:LaneCapabilityAccounting 2026-12-16-09:26 (RUFU-989):
+    This assertion used to be `expect(...).toEqual([])` — zero audit events. That encoded the OLD gate:
+    the `-no-action` row required `suppressedCandidateCount > 0`, which the review skip never bumped,
+    so the skip left no trace at all. Under the widened gate the pass examined one card, repaired
+    nothing, and emits exactly ONE named `-no-action` row: still zero writes, still no freeze, but the
+    card is named under `review-lane-owned`. Assert the named row, never weaken to `not.toContain`.
+    */
+    const noActionRows = store.auditEvents.filter(
+      (entry) => entry.mutationType === "task:reconcile-lane-capability-misbind-no-action",
+    );
+    expect(noActionRows).toHaveLength(1);
+    expect(noActionRows[0]?.metadata).toEqual(expect.objectContaining({
+      outcome: "suppressed",
+      scannedCount: 1,
+      repairedCount: 0,
+      frozenCount: 0,
+      candidateIds: ["KUBE-027"],
+    }));
+    expect((noActionRows[0]?.metadata as Record<string, unknown>).deferredBy).toEqual({ "review-lane-owned": 1 });
   });
 
   it("still repairs the same owner when the card is NOT in its review lane (the skip is narrow)", async () => {

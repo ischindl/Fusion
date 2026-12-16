@@ -550,6 +550,16 @@ a blocker that never produces one leaves its waiters held with no claimant at al
 */
 import { reconcileOrphanedFileScopeHolds } from "./self-healing/orphaned-file-scope-holds.js";
 import { reconcileLaneCapabilityMisbinds } from "./self-healing/lane-capability-reconciliation.js";
+/*
+FNXC:LaneCapabilityAccounting 2026-12-16-09:26 (RUFU-989):
+Process-local bound for the whole-sweep `!agentStore` bail's announcement: the bail left NO trace at
+all before this change (RUFU-879's "the sweep never ran" was indistinguishable from "the sweep dropped
+this card"). One row per process, the precedent being the process-local bound beside the durable
+window in review-dispatch-sweep.ts. The globalPause/enginePaused bail inside the sweep module keeps
+emitting nothing (a pause is operator state) and must not be confusable with this row: an absent row
+either means the engine was paused or the sweep never ran in this process.
+*/
+let laneCapabilityAgentStoreBailAnnounced = false;
 /* FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313): the intake TTL sweep runner + pure classifier. */
 import { INTAKE_TTL_SWEEP_NAME, runIntakeTtlRetirementSweep } from "./self-healing/intake-ttl.js";
 /*
@@ -12847,7 +12857,25 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   */
   async reconcileLaneCapabilityMisbinds(): Promise<number> {
     const agentStore = this.options.agentStore;
-    if (!agentStore) return 0;
+    /*
+    FNXC:LaneCapabilityAccounting 2026-12-16-09:26 (RUFU-989):
+    The whole-sweep bail is named once per process: a sweep that cannot run because the host carries
+    no agentStore must not be indistinguishable from a sweep that ran and found nothing. Counts and
+    fixed enums only; the signature and return contract are unchanged.
+    */
+    if (!agentStore) {
+      if (!laneCapabilityAgentStoreBailAnnounced) {
+        laneCapabilityAgentStoreBailAnnounced = true;
+        await emitBoundedRunAudit(this.store, {
+          runId: "lane-capability-reconcile",
+          domain: "database",
+          mutationType: "task:reconcile-lane-capability-misbind-no-action",
+          target: "sweep",
+          metadata: { outcome: "suppressed", scannedCount: 0, deferredBy: { "agent-store-unavailable": 0 } },
+        });
+      }
+      return 0;
+    }
     return reconcileLaneCapabilityMisbinds(
       this.store,
       agentStore,

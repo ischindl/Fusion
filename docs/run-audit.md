@@ -403,7 +403,46 @@ from project.task_reviewer_runs where task_id = '<ID>' and failure_reasons like 
 the refusals (`failure_reasons` is a text column holding a JSON array, and `rework_round` is the attempt number), and
 the sweep's per-tick `emptyClasses()` map reports the card count under `capability-declined`.
 
-The repair half is the self-healing sweep `reconcile-lane-capability-misbind` (registered after the agent-link mirror sweeps), the **only** mutation owner for this defect class. It writes exactly one of three events per outcome, all under the fixed `runId: "lane-capability-reconcile"`: `task:reconcile-lane-capability-misbind-rebound` (`{ outcome: "rebound", taskId, priorAgentId, nextAgentId, column, candidateCount }`) when the card moved to an auto-eligible lane via the `updateTask({ assignedAgentId })` assignment seam; `task:reconcile-lane-capability-decline-frozen` (`{ outcome: "frozen", taskId, priorAgentId, column, code, candidateCount: 0 }`) once per card when no eligible lane exists — the freeze is the named `lane-capability-mismatch` external block, so a re-runs-stable sweep emits it at most once across passes; and `task:reconcile-lane-capability-misbind-no-action` (`{ outcome: "suppressed", suppressedCount }`) at most once per pass when candidates existed but every one hit an absolute guard (live session, pause, user-pause, existing freeze). Metadata is ids/counts/fixed enums only — never decline prose, policy text, or errors. Live-session, paused, and user-paused cards are never touched and no lifecycle column move ever happens; branch, worktree, and step progress survive the rebind by construction. Shape is pinned by `packages/engine/src/__tests__/self-healing-lane-capability.test.ts` and `packages/engine/src/__tests__/lane-capability-reconciliation.pg.test.ts`.
+The repair half is the self-healing sweep `reconcile-lane-capability-misbind` (registered after the agent-link mirror sweeps), the **only** mutation owner for this defect class. It writes exactly one of three events per outcome, all under the fixed `runId: "lane-capability-reconcile"`: `task:reconcile-lane-capability-misbind-rebound` (`{ outcome: "rebound", taskId, priorAgentId, nextAgentId, column, candidateCount }`) when the card moved to an auto-eligible lane via the `updateTask({ assignedAgentId })` assignment seam; `task:reconcile-lane-capability-decline-frozen` (`{ outcome: "frozen", taskId, priorAgentId, column, code, candidateCount: 0 }`) once per card when no eligible lane exists — the freeze is the named `lane-capability-mismatch` external block, so a re-runs-stable sweep emits it at most once across passes; and `task:reconcile-lane-capability-misbind-no-action` (`{ outcome: "suppressed", scannedCount, repairedCount, frozenCount, deferredCount, suppressedCount, deferredBy, candidateIds }`) whenever the pass examined cards and changed none. Metadata is ids/counts/fixed enums only — never decline prose, policy text, or errors. Live-session, paused, and user-paused cards are never touched and no lifecycle column move ever happens; branch, worktree, and step progress survive the rebind by construction. Shape is pinned by `packages/engine/src/__tests__/self-healing-lane-capability.test.ts`, `packages/engine/src/__tests__/lane-capability-reconciliation-silent-exit.test.ts`, and `packages/engine/src/__tests__/lane-capability-reconciliation.pg.test.ts`.
+
+Since RUFU-989 the sweep's accounting is a closed set (RUFU-879 proved the pre-RUFU-989 gate could
+swallow a candidate whole: the `-no-action` row required `suppressedCandidateCount > 0 &&
+repairedCount === 0`, so one success in a pass erased the evidence about every other candidate, and
+every exit outside the absolute guards bumped nothing at all). Every scanned card leaves through exactly one
+reason of the `LaneCapabilityDeferReason` enum — `row-vanished`, `owner-unbound`, `absolute-suppression`,
+`already-frozen`, `live-session`, `review-lane-owned`, `dangling-owner`, `owner-eligible`,
+`planning-lane-owned`, `rebind-not-stuck`, `candidate-threw`, `agent-store-unavailable`, or the
+defensive remainder `unclassified`, which the exit-matrix test proves stays 0 — and the aggregate
+`-no-action` row is written whenever the pass examined cards (`scannedCount > 0`) and repaired and
+frozen none. `deferredBy` counts per reason and sums to `scannedCount`; `candidateIds` names concrete
+cards up to a cap of 20 (anything beyond the cap stays visible in `deferredBy`, never lost); an empty
+batch still names itself through `scannedCount: 0` never emitting, and a non-empty batch that changed
+nothing always names at least one card. `suppressedCount` survives as the absolute-suppression family
+total (`absolute-suppression` + `live-session` + `already-frozen`) for existing readers.
+
+Two defect classes narrate on the card itself, not only in the aggregate row: `candidate-threw` (a
+per-card exception, including its resolver failures) and `rebind-not-stuck` (the post-write check that
+the owner move landed). Each writes one deduped History line through the duck-typed `logEntryOnce`
+seam — dedupe key `lane-capability-reconcile-deferred:<taskId>:<reason>`, 6 h window (the
+RUFU-682/RUFU-382 precedent from `review-dispatch-sweep.ts`), `outcome: "refused"`; a store without
+that seam falls back to `logEntry` behind a process-local episode set, and a throwing narration seam
+is swallowed because the refusal stands in the audit row. The sweep also gained a planning-lane
+exemption (the RUFU-766 review-skip analogue): a card resting in its own workflow's planning lanes
+(intake or hold) under a planning-capable owner is exempted under the named `planning-lane-owned`
+reason — see `docs/architecture.md` § The planning-lane exemption for the decision record. The
+exemption carries no History line and no wedge descriptor of its own: the planning wait is already
+narrated by the `plan-admission-stall`, `planning-fence-park`, and abandoned-planning families.
+
+Two row-volume expectations keep the new rows from reading as anomalies: an ordinary idle pass whose
+board holds deleted, unowned, paused, frozen, live, review-lane, or planning-owned cards emits exactly
+one bounded `-no-action` row per pass (the row is the trace, not an incident), and a pass that changed
+at least one card emits no `-no-action` row at all — the `-rebound`/`-decline-frozen` rows are its
+record. An ABSENT row means one of two things and never "the sweep silently dropped a card": the
+engine was paused (`globalPause`/`enginePaused` — operator state, audited nowhere by design), or the
+sweep never ran in this process. A pass that ran with no agentStore emits its own once-per-process row
+(`scannedCount: 0`, `deferredBy: { "agent-store-unavailable": 0 }`), so "ran without eligibility
+inputs" is distinguishable from "never ran". As before, the dead-letter spill proves nothing about
+inaction: an absent row is never evidence the sweep did not run.
 
 ### The planning fence that terminalized a card it should have retried (RUFU-288)
 

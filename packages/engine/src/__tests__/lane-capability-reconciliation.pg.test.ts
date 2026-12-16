@@ -74,6 +74,13 @@ function fakeAgentStore(agents: Array<{ id: string; role: string; roles: string[
 
 const auditOnlyLane = { id: "lane-audit-only", role: "reviewer", roles: ["reviewer"] };
 const autoExecutorLane = { id: "lane-auto-exec", role: "executor", roles: ["executor"] };
+/*
+FNXC:LaneCapabilityPlanningExemption 2026-12-16-09:26 (RUFU-989):
+The planner lane below carries the planner capability (`triage`) and nothing else: a card resting in
+its own workflow's planning lane under this owner is exempted (the RUFU-766 review-skip analogue),
+while the SAME lane position under a reviewer-only owner stays a candidate — nobody can plan that card.
+*/
+const plannerLane = { id: "lane-planner", role: "triage", roles: ["triage"] };
 
 pgDescribe("lane-capability misbind reconciliation (PostgreSQL)", () => {
   const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
@@ -216,6 +223,52 @@ pgDescribe("lane-capability misbind reconciliation (PostgreSQL)", () => {
     const after = await store.getTask(card.id);
     expect(after?.assignedAgentId).toBe("lane-auto-exec");
     expect(await countAgentsHolding(store, card.id)).toBe(1);
+  });
+
+  it("exempts a planner-owned card in a planning lane and names it in the no-action row", async () => {
+    // RUFU-989: the exact RUFU-879 shape at the PG seam. The default created column is the intake
+    // lane (`triage`) — a planning lane on the default board — and the owner carries the planner
+    // capability, so the sweep must hold the card with the planner and name it, never rebind it.
+    const store = h.store();
+    await seedAgent(store, plannerLane.id, ["triage"]);
+    await seedAgent(store, autoExecutorLane.id, ["executor"]);
+    const card = await strandedCard(store, { assignedAgentId: plannerLane.id });
+
+    const count = await reconcileLaneCapabilityMisbinds(store, fakeAgentStore([plannerLane, autoExecutorLane]), () => false);
+
+    expect(count).toBe(0);
+    const after = await store.getTask(card.id);
+    expect(after?.assignedAgentId).toBe(plannerLane.id);
+    expect(await readLinkedTaskId(store, plannerLane.id)).toBe(card.id);
+    // An accepted emit is not yet a durable row: the buffered sink must be drained first (RUFU-453).
+    await store.flushRunAuditSink();
+    const rows = await adminSqlRef!<Array<{ metadata: Record<string, unknown> }>>`
+      SELECT metadata FROM project.run_audit_events
+      WHERE target = 'sweep' AND mutation_type = 'task:reconcile-lane-capability-misbind-no-action'`;
+    expect(rows).toHaveLength(1);
+    const metadata = rows[0]!.metadata;
+    expect(metadata.candidateIds).toEqual([card.id]);
+    expect((metadata.deferredBy as Record<string, number>)["planning-lane-owned"]).toBe(1);
+  });
+
+  it("rebinds a reviewer-owned card parked in a planning lane (nobody can plan that card)", async () => {
+    // The exemption is planning-CAPABILITY-specific: the same lane position under a reviewer-only
+    // owner stays a candidate, so the rescue pre-dating RUFU-989 survives.
+    const store = h.store();
+    await seedAgent(store, auditOnlyLane.id, ["reviewer"]);
+    await seedAgent(store, autoExecutorLane.id, ["executor"]);
+    const card = await strandedCard(store);
+    // `todo` is the hold lane on the default board — a planning lane, seeded out-of-band because
+    // `updateTask` does not move columns.
+    await adminSqlRef!`UPDATE project.tasks SET "column" = 'todo' WHERE id = ${card.id}`;
+
+    const count = await reconcileLaneCapabilityMisbinds(store, fakeAgentStore([auditOnlyLane, autoExecutorLane]), () => false);
+
+    expect(count).toBe(1);
+    const after = await store.getTask(card.id);
+    expect(after?.assignedAgentId).toBe("lane-auto-exec");
+    expect(after?.column).toBe("todo");
+    expect(await readLinkedTaskId(store, autoExecutorLane.id)).toBe(card.id);
   });
 
   it("survives the drift-recovery sweep: the repaired owner and its mirror are stable (no ping-pong)", async () => {

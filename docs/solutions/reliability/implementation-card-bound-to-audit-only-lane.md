@@ -68,6 +68,14 @@ carried only the deprecated singular `role`, hiding multi-role lanes from the se
    best auto-eligible lane (idle first, then id — deterministic), or freeze the card once with the
    named `lane-capability-mismatch` external block when no eligible lane exists. No lifecycle moves,
    progress preserved, idempotent across passes, and stable under the neighbor drift sweeps.
+4. **Planning-lane exemption and counted accounting (RUFU-989).** The sweep never touches a card
+   resting in its own workflow's PLANNING lanes (intake or hold) under a planning-capable owner — the
+   RUFU-766 review-lane skip's analogue, exiting through the counted `planning-lane-owned` reason
+   (see `docs/architecture.md` § The planning-lane exemption). A reviewer-only or audit-only owner in
+   a planning lane stays a candidate: nobody can plan that card. Every sweep exit now names a closed
+   `LaneCapabilityDeferReason`, the aggregate `-no-action` row names concrete cards (cap 20), and the
+   two defect classes (`candidate-threw`, `rebind-not-stuck`) narrate on the card through a deduped
+   6 h History line.
 
 ## Verification
 
@@ -75,6 +83,8 @@ carried only the deprecated singular `role`, hiding multi-role lanes from the se
 - With CI-shape Postgres: `FUSION_PG_TEST_URL_BASE=... pnpm --filter @fusion/engine exec vitest run src/__tests__/lane-capability-reconciliation.pg.test.ts --silent=passed-only --reporter=dot`
 - Wake-path contract: `heartbeat-executor.test.ts` describe `lane-capability-revalidation`; renamed-board
   eligibility: core `agent-dispatch-renamed-lanes.test.ts`; vocabulary guard: `pnpm check:inert-lane-conversions`.
+- RUFU-989 accounting and planning-lane exemption: `pnpm --filter @fusion/engine exec vitest run src/__tests__/lane-capability-reconciliation-silent-exit.test.ts --silent=passed-only --reporter=dot`
+  (RUFU-879 symptom leg, the full exit matrix, and both directions of the planning-lane exemption).
 
 ## Pitfalls recorded
 
