@@ -129,6 +129,27 @@ function hasActionableBlockedBy(blockedBy: Task["blockedBy"] | string[] | null):
   return typeof blockedBy === "string" && blockedBy.trim().length > 0;
 }
 
+/*
+FNXC:EngineControlsTrigger 2026-12-16-05:45 (RUFU-1498):
+ONE numerator for every surface that quotes the running-agent load against maxConcurrent:
+the footer's Running chip AND both EngineControlMenu triggers (left sidebar nav, desktop
+action bar). RUFU-1441 taught the footer chip that the gate's enforced capacity is
+persisted holders PLUS live planning sessions, but the two triggers carried their own
+hand-written `runningTaskCount / maxConcurrent` copies and kept showing only the persisted
+half — operator-measured "4 / 27" while the engine log read `claimed=11, planning=15/10`.
+FN-419 already mandated the triggers mirror the footer contract; a duplicated arithmetic
+copy is how that mirror drifted, so the arithmetic now lives HERE and all three surfaces
+consume it — a future change to the numerator moves all three or none. `null` (the first
+poll has not landed, or the planning read is unavailable) falls back to the persisted half
+rather than guessing, byte-identical to RUFU-1441's footer behavior.
+*/
+export function resolveRunningAgentLoad(stats: {
+  runningTaskCount: number;
+  planningSessionsRunning?: number | null;
+}): number {
+  return stats.runningTaskCount + (stats.planningSessionsRunning ?? 0);
+}
+
 /**
  * Hook for aggregating executor statistics for the status bar.
  *

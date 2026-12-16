@@ -10,7 +10,7 @@ import {
 } from "@fusion/core";
 import { AlertTriangle, Clock, Folder, GitCommit, Pause, Play, Square, Zap } from "lucide-react";
 import { computeBlockerFanoutMap } from "../hooks/useBlockerFanout";
-import { useExecutorStats, type ExecutorColumnFlags } from "../hooks/useExecutorStats";
+import { useExecutorStats, resolveRunningAgentLoad, type ExecutorColumnFlags } from "../hooks/useExecutorStats";
 import { useBuildInfo } from "../hooks/useBuildInfo";
 import { isLikelyTabSuspensionError } from "../hooks/visibilitySuspension";
 import { LoadingSpinner } from "./LoadingSpinner";
@@ -424,7 +424,7 @@ export function ExecutorStatusBar({ tasks, projectId, columnFlagsByTaskId: suppl
         see why the board stood still. When the planning count cannot be read (null), fall back to the
         persisted half rather than guessing.
         */}
-        <span className="executor-status-bar__count">{stats.runningTaskCount + (stats.planningSessionsRunning ?? 0)}</span>
+        <span className="executor-status-bar__count">{resolveRunningAgentLoad(stats)}</span>
         <span className="executor-status-bar__separator" aria-hidden="true">/</span>
         <span className="executor-status-bar__max">{stats.maxConcurrent}</span>
       </MobileStatSegment>

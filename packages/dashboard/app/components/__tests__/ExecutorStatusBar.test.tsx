@@ -24,7 +24,14 @@ vi.mock("../../api", () => ({
 }));
 
 // Mock the useExecutorStats hook
-vi.mock("../../hooks/useExecutorStats", () => ({
+/*
+FNXC:EngineControlsTrigger 2026-12-16-05:45 (RUFU-1498):
+importOriginal so the module's OTHER exports (resolveRunningAgentLoad, the shared capacity
+numerator) survive the useExecutorStats override — a full-module mock that names only the hook
+crashes every surface that now imports the helper beside it.
+*/
+vi.mock("../../hooks/useExecutorStats", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useExecutorStats: vi.fn(),
 }));
 

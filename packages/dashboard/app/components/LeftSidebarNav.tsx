@@ -35,7 +35,7 @@ import {
 import type { Task } from "@fusion/core";
 import type { ProjectInfo, PluginDashboardViewEntry } from "../api";
 import type { ExecutorColumnFlags } from "../hooks/useExecutorStats";
-import { useExecutorStats } from "../hooks/useExecutorStats";
+import { useExecutorStats, resolveRunningAgentLoad } from "../hooks/useExecutorStats";
 import { EngineControlMenu } from "./EngineControlMenu";
 import type { TaskView } from "../hooks/useViewState";
 import { buildPluginTaskViewId } from "../plugins/pluginViewRegistry";
@@ -235,6 +235,12 @@ export function LeftSidebarNav({
   FN-419: the engine control trigger mirrors the footer's contract exactly — same `executor.engineControls` label and
   the same `running / maxConcurrent` trigger content — so moving the menu between placements does not change what an
   operator reads. The hook runs unconditionally (Rules of Hooks); the host renders only when a project is present.
+
+  FNXC:EngineControlsTrigger 2026-12-16-05:45 (RUFU-1498):
+  "Mirrors the footer" is now enforced by SHARING the numerator, not by two hand-copied formulas:
+  `resolveRunningAgentLoad` is the footer chip's own capacity arithmetic (persisted holders PLUS
+  live planning sessions). This trigger used to render `runningTaskCount` alone, so the operator
+  read "4 / 27" while the engine log read `claimed=11, planning=15/10` — the RUFU-1441 drift.
   */
   const emptyTasks = useMemo<Task[]>(() => [], []);
   const { stats: executorStats, loading: executorStatsLoading, error: executorStatsError } = useExecutorStats(tasks ?? emptyTasks, projectId, columnFlagsByTaskId);
@@ -242,7 +248,7 @@ export function LeftSidebarNav({
     ? t("commandCenter.controls.status.loading", "Loading…")
     : executorStatsError
       ? t("commandCenter.controls.concurrency.error", "Unable to load concurrency settings")
-      : `${executorStats.runningTaskCount} / ${executorStats.maxConcurrent}`;
+      : `${resolveRunningAgentLoad(executorStats)} / ${executorStats.maxConcurrent}`;
   const capacityLabel = `${t("executor.engineControls", "Engine controls")}: ${capacityText}`;
 
   const handleResizeStart = useCallback((event: React.PointerEvent<HTMLDivElement>) => {

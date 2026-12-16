@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ChevronUp, Terminal } from "lucide-react";
 import type { Task } from "@fusion/core";
 import type { ExecutorColumnFlags } from "../hooks/useExecutorStats";
-import { useExecutorStats } from "../hooks/useExecutorStats";
+import { useExecutorStats, resolveRunningAgentLoad } from "../hooks/useExecutorStats";
 import { EngineControlMenu } from "./EngineControlMenu";
 import type { DashboardNavigationEntry } from "./dashboardNavigationEntries";
 import "./DesktopActionBar.css";
@@ -91,7 +91,14 @@ export function DesktopActionBar({ entries, activeId, tasks, projectId, columnFl
   const overflow = entries.filter((entry) => entry.placement === "overflow");
   const settings = entries.find((entry) => entry.id === "settings");
   const overflowEntries = settings ? [...overflow, settings] : overflow;
-  const capacityText = loading ? t("commandCenter.controls.status.loading", "Loading…") : error ? t("commandCenter.controls.concurrency.error", "Unable to load concurrency settings") : `${stats.runningTaskCount} / ${stats.maxConcurrent}`;
+  /*
+  FNXC:EngineControlsTrigger 2026-12-16-05:45 (RUFU-1498):
+  Same drift as LeftSidebarNav, same repair: the trigger quotes the footer's capacity arithmetic
+  through the shared `resolveRunningAgentLoad` (persisted holders PLUS live planning sessions)
+  instead of a hand-copied `runningTaskCount`-only formula. FN-419's mirror contract now holds
+  by construction — one numerator, three surfaces.
+  */
+  const capacityText = loading ? t("commandCenter.controls.status.loading", "Loading…") : error ? t("commandCenter.controls.concurrency.error", "Unable to load concurrency settings") : `${resolveRunningAgentLoad(stats)} / ${stats.maxConcurrent}`;
   const capacityLabel = `${t("executor.engineControls", "Engine controls")}: ${capacityText}`;
   /*
   FNXC:DesktopNavigation 2026-09-17-16:53:

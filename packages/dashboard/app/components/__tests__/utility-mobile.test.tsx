@@ -4,7 +4,9 @@ import { render, screen } from "@testing-library/react";
 import type { Agent } from "../../api";
 import type { Toast } from "../../hooks/useToast";
 
-vi.mock("../../hooks/useExecutorStats", () => ({
+/* FNXC:EngineControlsTrigger 2026-12-16-05:45 (RUFU-1498): importOriginal keeps the module's shared resolveRunningAgentLoad export alive beside the overridden hook. */
+vi.mock("../../hooks/useExecutorStats", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useExecutorStats: vi.fn(),
 }));
 
