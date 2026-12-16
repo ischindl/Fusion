@@ -21,6 +21,7 @@ import {
   applyOriginalDescription,
   buildOriginalDescriptionSection,
   decodeOriginalDescriptionBody,
+  demoteOriginalDescriptionHeadingLevels,
   encodeOriginalDescriptionBody,
   extractOriginalDescriptionBody,
   findPreferredSectionTerminatorOffsetIn,
@@ -31,6 +32,8 @@ import {
   resolveOriginalDescriptionEnd,
   type PromptSectionVocabularyEntry,
 } from "../tasks/original-description-policy.js";
+import { inspectPromptDocument } from "../tasks/prompt-document-integrity.js";
+import { parseStepHeadings } from "../tasks/step-parsers.js";
 
 const SAMPLE_DESC = "Fix the board blank state when autoMerge is off on mobile Android.";
 
@@ -139,6 +142,13 @@ describe("original description policy", () => {
   FNXC:OriginalDescriptionInPrompt 2026-07-15-00:40:
   Greptile P1: embedded H2 in the operator description must not end the section.
   A description update must replace the full body without leaving a duplicated suffix.
+
+  FNXC:SpecShapeRepair 2026-12-16-16:40 (RUFU-752):
+  This test used to assert the RAW description verbatim inside the region and TWO structural
+  `## Mission` headings (one copied into the region, one authored). RUFU-752 removed that contract:
+  the transfer now demotes every copied level-2 heading one level, so the region carries `### `
+  copies and exactly one structural `## Mission` remains. Every operator-prose assertion below is
+  kept — demotion changes heading levels, never words.
   */
   it("does not corrupt PROMPT.md when the description contains embedded ## headings", () => {
     const withEmbeddedH2 = [
@@ -161,13 +171,26 @@ describe("original description policy", () => {
       marked: false,
     });
 
-    // First apply pins markers and full body (including embedded ## Mission prose).
+    // First apply pins markers and the DEMOTED body (embedded H2s become H3 inside the region).
     const once = applyOriginalDescription(plannerWritten, withEmbeddedH2);
-    expect(extractOriginalDescriptionBody(once)).toBe(withEmbeddedH2);
+    const demotedBody = [
+      "Please keep this request intact.",
+      "",
+      "### Required behavior",
+      "",
+      "- blank board stays fixed",
+      "- mobile Android included",
+      "",
+      "### Mission",
+      "",
+      "Note: this H2 is operator prose, not the PROMPT Mission section.",
+    ].join("\n");
+    expect(extractOriginalDescriptionBody(once)).toBe(demotedBody);
     expect(once).toContain(ORIGINAL_DESCRIPTION_START_MARKER);
     expect(once.match(/## Original Description/g)).toHaveLength(1);
-    // One ## Mission inside the marked body + one structural PROMPT Mission section.
-    expect(once.match(/^## Mission\s*$/gm)?.length).toBe(2);
+    // The copied Mission is demoted inside the region; only the structural one remains at H2.
+    expect(once.match(/^## Mission\s*$/gm)?.length).toBe(1);
+    expect(once).toContain("### Mission");
     expect(once).toContain("## Before → After Transformation");
     // Structural Mission is outside the markers.
     const endMarkerIdx = once.indexOf(ORIGINAL_DESCRIPTION_END_MARKER);
@@ -183,13 +206,13 @@ describe("original description policy", () => {
       "more text",
     ].join("\n");
     const twice = applyOriginalDescription(once, updated);
-    expect(extractOriginalDescriptionBody(twice)).toBe(updated);
+    expect(extractOriginalDescriptionBody(twice)).toBe(demoteOriginalDescriptionHeadingLevels(updated));
     expect(twice.match(/## Original Description/g)).toHaveLength(1);
-    expect(twice.match(/^## Mission\s*$/gm)?.length).toBe(2);
-    // No duplicated leftover suffix from the previous body.
-    expect(twice.split("## Required behavior").length - 1).toBe(1);
+    expect(twice.match(/^## Mission\s*$/gm)?.length).toBe(1);
+    // No duplicated leftover suffix from the previous body; the operator prose survives at H3.
+    expect(twice.split("### Required behavior").length - 1).toBe(1);
     expect(twice.split("Note: this H2 is operator prose").length - 1).toBe(1);
-    expect(twice.split("## Extra section from operator").length - 1).toBe(1);
+    expect(twice.split("### Extra section from operator").length - 1).toBe(1);
   });
 
   it("uses the first H2 for an unmarked section when operator text is unavailable", () => {
@@ -219,7 +242,13 @@ describe("original description policy", () => {
     const prompt = `# Task: FN-8659\n\n## Original Description\n\n${description}\n\n## Product Overview\n\nCustom planner context.\n\n## Mission\n\nShip it.\n`;
     const once = applyOriginalDescription(prompt, description);
 
-    expect(once).toContain(`${ORIGINAL_DESCRIPTION_START_MARKER}\n${description}\n${ORIGINAL_DESCRIPTION_END_MARKER}`);
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-17:00 (RUFU-752): the stored body is the DEMOTED one — the
+    copied `## Product Overview` becomes `### Product Overview` inside the region, which is exactly
+    what keeps it from colliding with the structural section below. Alignment and preservation are
+    unchanged.
+    */
+    expect(once).toContain(`${ORIGINAL_DESCRIPTION_START_MARKER}\n${demoteOriginalDescriptionHeadingLevels(description)}\n${ORIGINAL_DESCRIPTION_END_MARKER}`);
     expect(once).toContain("## Product Overview\n\nCustom planner context.");
     expect(applyOriginalDescription(once, description)).toBe(once);
   });
@@ -310,7 +339,12 @@ describe("original description policy", () => {
     const prompt = `# Task: FN-8659\n\n## Original Description\n\n${description}\n\n## Product Overview\n\nCustom planner context.\n\n## Before → After Transformation\n\nStructural boundary.\n`;
     const once = applyOriginalDescription(prompt, description);
 
-    expect(extractOriginalDescriptionBody(once, description)).toBe(description);
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-17:00 (RUFU-752): the stored body is now the DEMOTED one —
+    the copied `## Mission` becomes `### Mission` inside the region. The alignment contract this
+    test owns (the embedded H2 stays inside the section, the custom section survives) is unchanged.
+    */
+    expect(extractOriginalDescriptionBody(once, description)).toBe(demoteOriginalDescriptionHeadingLevels(description));
     expect(once).toContain("## Product Overview\n\nCustom planner context.");
     expect(applyOriginalDescription(once, description)).toBe(once);
   });
@@ -345,7 +379,13 @@ describe("original description policy", () => {
     expect(resolution.resolved).toBe(true);
     expect(once.slice(start + ORIGINAL_DESCRIPTION_START_MARKER.length, resolution.end))
       .not.toContain(ORIGINAL_DESCRIPTION_END_MARKER);
-    expect(extractOriginalDescriptionBody(once)).toBe(description);
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-17:00 (RUFU-752): the stored body is the DEMOTED one — the
+    copied `## Do NOT` becomes `### Do NOT`. The encoding/quote-repair contract this test owns is
+    unchanged; `operator-owned sentinel` below still counts the raw sentinel line, which demotion
+    never touches.
+    */
+    expect(extractOriginalDescriptionBody(once)).toBe(demoteOriginalDescriptionHeadingLevels(description));
     expect(once.split("operator-owned sentinel")).toHaveLength(2);
     expect(applyOriginalDescription(once, description)).toBe(once);
   });
@@ -400,7 +440,12 @@ describe("original description policy", () => {
     const updatedDescription = "A replacement operator description.";
     const updated = applyOriginalDescription(repaired, updatedDescription);
 
-    expect(extractOriginalDescriptionBody(repaired, trueDescription)).toBe(trueDescription);
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-17:00 (RUFU-752): the repaired region stores the DEMOTED
+    body; the known-body repair itself (level-insensitive comparison) still resolves the corrupted
+    region at the SAME end marker, and every other contract below is unchanged.
+    */
+    expect(extractOriginalDescriptionBody(repaired, trueDescription)).toBe(demoteOriginalDescriptionHeadingLevels(trueDescription));
     expect(repaired.split(oldSuffix)).toHaveLength(2);
     expect(extractOriginalDescriptionBody(updated, updatedDescription)).toBe(updatedDescription);
     expect(updated).toContain("Planner prose quoting a marker:");
@@ -639,5 +684,105 @@ describe("prompt section vocabulary: two roles, one ordered source (RUFU-948)", 
     expect(extractOriginalDescriptionBody(doc, "Body one\nBody two")).toBe(
       "Paraphrased text\n\n## Custom Unlisted Section\n\nDetails.",
     );
+  });
+});
+
+/*
+FNXC:SpecShapeRepair 2026-12-16-16:45 (RUFU-752):
+Symptom Verification (A) at the core seam. The operator's instruction: a heading brought in with
+the description is demoted one level at the transfer, so the duplicate-section class is never
+produced again. These assertions pin the demotion, its idempotency, the lock/approval neutrality,
+the fence and CRLF preservation, and the Step-shape exception that keeps `parseStepHeadings` from
+manufacturing a phantom step.
+*/
+describe("RUFU-752 demotion of copied headings (Symptom Verification A)", () => {
+  it("demotes a copied ## File Scope inside the region and keeps every operator word", () => {
+    const description = [
+      "Operator context.",
+      "",
+      "## File Scope",
+      "",
+      "- packages/core/src/tasks/original-description-policy.ts",
+      "- packages/engine/src/triage.ts",
+    ].join("\n");
+    const applied = applyOriginalDescription(sampleSpec(), description);
+
+    const regionStart = applied.indexOf(ORIGINAL_DESCRIPTION_START_MARKER);
+    const regionEnd = applied.indexOf(ORIGINAL_DESCRIPTION_END_MARKER);
+    expect(regionStart).toBeGreaterThan(-1);
+    const region = applied.slice(regionStart, regionEnd);
+    // The copied heading is structure-free inside the region...
+    expect(region).toContain("### File Scope");
+    expect(region).not.toMatch(/^## File Scope\s*$/m);
+    // ...and the operator's words survive verbatim.
+    expect(region).toContain("Operator context.");
+    expect(region).toContain("- packages/core/src/tasks/original-description-policy.ts");
+    expect(region).toContain("- packages/engine/src/triage.ts");
+
+    // Applying twice is byte-identical (the idempotency early return sees the demoted body).
+    expect(applyOriginalDescription(applied, description)).toBe(applied);
+
+    // The demoted region is publishable and the lock reads the same verdict as the control.
+    expect(inspectPromptDocument(applied).ok).toBe(true);
+    expect(canonicalizePlan(applied).contentHash).toBe(canonicalizePlan(sampleSpec()).contentHash);
+  });
+
+  it("leaves the approval fingerprint unchanged for a demoted region", () => {
+    const description = "Context.\n\n## Mission\n\nOperator note.\n\n## Steps\n\n- one\n";
+    const applied = applyOriginalDescription(sampleSpec(), description);
+    expect(computePlanApprovalFingerprint(applied)).toBe(computePlanApprovalFingerprint(sampleSpec()));
+  });
+
+  it("keeps a quoted ## Original Description from reading as a second authored heading", () => {
+    const description = "Wrapper text.\n\n## Original Description\n\ninner quote.\n";
+    const applied = applyOriginalDescription(sampleSpec(), description);
+    const report = inspectPromptDocument(applied, { originalDescription: description });
+    expect(report.ok).toBe(true);
+    expect(report.issues.some((issue) => issue.kind === "original-description-heading-duplicated")).toBe(false);
+  });
+
+  it("never demotes a Step-shaped level-2 heading, and no step is parsed in either region shape", () => {
+    // The hazard: `parseStepHeadings` reads `### Step N` through a source that masks only a
+    // RESOLVABLE region, so demoting a copied `## Step 1: ...` could manufacture a phantom step.
+    const description = "Context.\n\n## Step 1: do it\n\nmore.\n";
+
+    const marked = applyOriginalDescription(sampleSpec(), description);
+    const regionStart = marked.indexOf(ORIGINAL_DESCRIPTION_START_MARKER);
+    const regionEnd = marked.indexOf(ORIGINAL_DESCRIPTION_END_MARKER);
+    expect(marked.slice(regionStart, regionEnd)).toContain("## Step 1: do it");
+    expect(parseStepHeadings(marked)).toEqual([]);
+
+    // Unmarked shape: the region cannot be masked, so the H2 stays visible — and an H2 `## Step 1`
+    // is neither a step heading (that reads `### Step N`) nor a lock alias, so nothing is parsed.
+    const unmarked =
+      "# Task: FN-1\n\n## Original Description\n\n## Step 1: do it\n\nmore.\n\n## Mission\n\nShip.\n";
+    expect(unmarked).toContain("## Step 1: do it");
+    expect(parseStepHeadings(unmarked)).toEqual([]);
+    // And the demotion helper itself leaves the Step shape alone.
+    expect(demoteOriginalDescriptionHeadingLevels("## Step 1: do it")).toBe("## Step 1: do it");
+    expect(demoteOriginalDescriptionHeadingLevels("## Step 12: do it")).toBe("## Step 12: do it");
+  });
+
+  it("preserves fenced code blocks byte-for-byte and a CRLF body loses no bytes", () => {
+    const description = [
+      "Context.",
+      "",
+      "```md",
+      "## Not a heading inside the fence",
+      "```",
+    ].join("\n");
+    const applied = applyOriginalDescription(sampleSpec(), description);
+    expect(applied).toContain("## Not a heading inside the fence");
+
+    const crlf = "a\r\n\r\n## Mission\r\n\r\nbody\r\n";
+    const crlfApplied = applyOriginalDescription(sampleSpec(), crlf);
+    expect(crlfApplied).toContain("### Mission\r\n");
+    expect(crlfApplied).toContain("a\r\n");
+  });
+
+  it("never touches H1, H3+, or non-heading text", () => {
+    const body = "# Title\n\n### Already three\n\n#### Four\n\n##Two no space\n\nplain ## inline\n";
+    expect(demoteOriginalDescriptionHeadingLevels(body)).toBe(body);
+    expect(demoteOriginalDescriptionHeadingLevels("## Two\n")).toBe("### Two\n");
   });
 });

@@ -63,3 +63,17 @@ export const MERGE_BOUNDARY_UNPROVEN_ERROR_PREFIX = "MERGE_BOUNDARY_UNPROVEN";
 
 /** FN-7863: the execute node re-queued the same no-progress signature until the loop budget ran out. */
 export const EXECUTION_DISPATCH_LOOP_EXHAUSTED_PREFIX = "EXECUTION_DISPATCH_LOOP_EXHAUSTED";
+
+/*
+FNXC:SpecShapeRepair 2026-12-16-18:00 (RUFU-752):
+The spec-shape repair lane's own terminal. A planning-lane duplicate-section refusal that the content-
+preserving repair has already been granted three times over the SAME spec fingerprint parks here
+instead of parking ownerless: the card keeps a named remedy (fix the duplicate at its source - the
+on-disk PROMPT.md, the planner template, or the card description - which changes the spec fingerprint
+and earns a fresh episode) rather than RUFU-489's silent `failed`. Lane-separated from
+`DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED` (a refusal the checker cannot change) and from
+`PLANNING_RESEED_CYCLE_EXHAUSTED` (a drifting failure): this is a repair that stopped converging, and
+blurring the three is what makes an un-actionable remedy get named. Carries the colon so `startsWith`
+— not the bare token — is the one discriminator every consumer uses.
+*/
+export const SPEC_SHAPE_REPAIR_EXHAUSTED = "SPEC_SHAPE_REPAIR_EXHAUSTED:";

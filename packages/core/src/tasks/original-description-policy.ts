@@ -20,6 +20,12 @@ corrupting PROMPT.md. Section bounds use HTML markers when present, else only kn
 structural PROMPT headings (Mission, File Scope, Steps, …), so embedded H2s stay inside
 the Original Description body.
 
+FNXC:SpecShapeRepair 2026-12-16-16:20 (RUFU-752): "stay inside" now means "stay inside, one
+level shallower": the transfer demotes every copied H2 to H3 (see the
+`demoteOriginalDescriptionHeadingLevels` note), and the region comparisons are
+heading-level-insensitive on both sides, so a legacy raw body still aligns and resolves while
+the stored form converges to the demoted bytes.
+
 FNXC:OriginalDescriptionInPrompt 2026-08-27-10:22:
 The product summary now sits between Original Description and Before → After Transformation.
 On an unmarked, unaligned fallback it must be the highest-priority terminator, otherwise
@@ -111,6 +117,22 @@ export function decodeOriginalDescriptionBody(body: string): string {
 
 function stripMarkedBodyEnvelope(body: string): string {
   return body.replace(/^\n/, "").replace(/\n$/, "");
+}
+
+/*
+FNXC:SpecShapeRepair 2026-12-16-16:55 (RUFU-752):
+Level-insensitive operator-body comparison. RUFU-752 demotes copied headings at the write side,
+so a NEW region stores `### Mission` where the known body may still arrive as `## Mission` (a
+legacy caller, a re-application with the raw description) — and a LEGACY region stores `## Mission`
+where the demoted wanted body arrives as `### Mission`. Comparing one demoted side against one
+undemoted side would defeat both the FN-9272 known-body repair and the unmarked alignment, so
+both sides pass through the same demotion before the equality check. Symmetric by construction:
+the relation never depends on which side the producer wrote.
+*/
+function sameOperatorBodyIgnoringHeadingLevels(stored: string, expected: string): boolean {
+  if (stored === expected) return true;
+  return demoteOriginalDescriptionHeadingLevels(stored)
+    === demoteOriginalDescriptionHeadingLevels(expected);
 }
 
 function decodeDeclaredOriginalDescriptionBody(body: string): string {
@@ -271,12 +293,63 @@ export function isKnownPromptSectionHeading(headingLine: string): boolean {
   return isKnownPromptSectionHeadingIn(headingLine, PROMPT_SECTION_VOCABULARY);
 }
 
+/*
+FNXC:SpecShapeRepair 2026-12-16-16:20 (RUFU-752):
+The operator's mandatory instruction: a heading brought in WITH the description is written one
+level shallower at the single transfer point, so it can never be mistaken for a section the
+planner template also writes. The defect this prevents was measured on RUFU-489: the specification
+transfer copied an operator `## File Scope` into the document at its own level; when the region did
+not resolve, every copied heading read as authored structure and the spec lock refused the plan
+forever with `PLANNING_FAILED_SPEC_LOCK_UNAVAILABLE: section-duplicate (file-scope)` — a refusal
+with no recovery owner. Demotion closes the producer side: the duplicate is never created, so no
+card written tomorrow can get this defect.
+
+Three edges are deliberate:
+- A level-2 heading whose text matches `/^Step\s+\d+\b/i` is NOT demoted. `parseStepHeadings`
+  (`step-parsers.ts`) reads `### Step N` through a source that masks only a RESOLVABLE region, so
+  demoting a copied `## Step 1: ...` inside an unresolved region would manufacture a phantom step
+  or throw `StepDependencyValidationError` — a defect this card does not own. At H2 such a heading
+  is neither a lock alias nor a step heading, so leaving it is the safe side of both hazards.
+- Fenced code blocks are preserved byte-for-byte (the same fence-flip test
+  `countAuthoredOriginalDescriptionHeadings` uses in `prompt-document-integrity.ts`): an operator's
+  code sample must not be edited.
+- A trailing CR is preserved per line so a CRLF body loses no bytes.
+
+No marker token is added, so `shouldEncodeOriginalDescriptionBody` keeps its verdict. Restoring H2
+at the transfer reopens the duplicate-section class; the demotion applies ONLY to text spliced into
+`## Original Description` — `task.description` is never modified.
+*/
+export function demoteOriginalDescriptionHeadingLevels(body: string): string {
+  const lines = (body ?? "").split("\n");
+  let insideCodeFence = false;
+  return lines
+    .map((line) => {
+      const carriageReturn = line.endsWith("\r") ? "\r" : "";
+      const bare = carriageReturn ? line.slice(0, -1) : line;
+      if (/^\s*(?:```|~~~)/.test(bare)) {
+        insideCodeFence = !insideCodeFence;
+        return line;
+      }
+      if (insideCodeFence) return line;
+      // Exactly level 2 (`## ` + text), never `###`+; same heading shape `canonicalizePlan` scans.
+      const heading = /^##(?!#)\s+(.+?)\s*$/.exec(bare);
+      if (!heading) return line;
+      if (/^Step\s+\d+\b/i.test(heading[1])) return line;
+      return `###${bare.slice(2)}${carriageReturn}`;
+    })
+    .join("\n");
+}
+
 /**
  * Build the `## Original Description` section body (heading + marked verbatim text).
  * Ends with exactly one trailing newline so insertion is predictable.
+ *
+ * FNXC:SpecShapeRepair 2026-12-16-16:20 (RUFU-752): the body is demoted one heading level here,
+ * at the single transfer point, before the encoding decision. See the module-level note above
+ * `demoteOriginalDescriptionHeadingLevels` for the why and the three deliberate edges.
  */
 export function buildOriginalDescriptionSection(originalDescription: string): string {
-  const body = normalizeOriginalDescriptionBody(originalDescription);
+  const body = demoteOriginalDescriptionHeadingLevels(normalizeOriginalDescriptionBody(originalDescription));
   const storedBody = shouldEncodeOriginalDescriptionBody(body)
     ? `${ORIGINAL_DESCRIPTION_ENCODING_MARKER}\n${encodeOriginalDescriptionBody(body)}`
     : body;
@@ -338,8 +411,20 @@ export function applyOriginalDescription(
     return promptMarkdown;
   }
 
-  const wantedBody = normalizeOriginalDescriptionBody(originalDescription);
-  const existingBody = extractOriginalDescriptionBody(promptMarkdown, originalDescription);
+  /*
+  FNXC:SpecShapeRepair 2026-12-16-16:30 (RUFU-752):
+  The demoted body is derived ONCE here and forwarded to every comparison and every write below —
+  `extractOriginalDescriptionBody` (which resolves the region against the known body), the
+  idempotency check, `buildOriginalDescriptionSection`, and `replaceOriginalDescriptionSection`.
+  Demoting at only the write side would leave the idempotency early return comparing an undemoted
+  stored body against a demoted wanted body, so every hygiene pass would rewrite and re-validate a
+  region that already carries the demoted bytes. A stored region holding the undemoted body is
+  replaced by that producer's next write — convergence by production, not a sweep, and that write
+  is the producer's own durable record.
+  */
+  const demotedDescription = demoteOriginalDescriptionHeadingLevels(originalDescription);
+  const wantedBody = normalizeOriginalDescriptionBody(demotedDescription);
+  const existingBody = extractOriginalDescriptionBody(promptMarkdown, demotedDescription);
 
   // Invariant 2, read-side: a recorded region is refused to a non-authoritative writer. This is the
   // same `existingBody !== null || hasOriginalDescriptionHeading(...)` disjunction the replace/insert
@@ -360,9 +445,9 @@ export function applyOriginalDescription(
     }
   }
 
-  const section = buildOriginalDescriptionSection(originalDescription);
+  const section = buildOriginalDescriptionSection(demotedDescription);
   if (existingBody !== null || hasOriginalDescriptionHeading(promptMarkdown)) {
-    return replaceOriginalDescriptionSection(promptMarkdown, section, originalDescription);
+    return replaceOriginalDescriptionSection(promptMarkdown, section, demotedDescription);
   }
   return insertOriginalDescriptionNearTop(promptMarkdown, section);
 }
@@ -401,6 +486,11 @@ function hasOriginalDescriptionMarkers(content: string): boolean {
  * region, so file-wide uniqueness and fence tracking are both invalid. The known-heading guard
  * remains for best-effort legacy reads; only the read path turns skipped/unresolved results into
  * one warning, while matching hygiene is deliberately silent.
+ *
+ * FNXC:SpecShapeRepair 2026-12-16-16:55 (RUFU-752): the known-body comparison is now
+ * heading-level-insensitive on BOTH sides (`sameOperatorBodyIgnoringHeadingLevels`), because the
+ * write side demotes copied headings while legacy callers and stored bodies may carry either form.
+ * The resolution geometry itself is unchanged.
  */
 export function resolveOriginalDescriptionEnd(
   promptText: string,
@@ -417,7 +507,10 @@ export function resolveOriginalDescriptionEnd(
     if (end === -1) break;
     const rawBody = promptText.slice(startAfterMarker, end);
     if (expected !== undefined) {
-      if (normalizeOriginalDescriptionBody(decodeDeclaredOriginalDescriptionBody(rawBody)) === expected) {
+      if (sameOperatorBodyIgnoringHeadingLevels(
+        normalizeOriginalDescriptionBody(decodeDeclaredOriginalDescriptionBody(rawBody)),
+        expected,
+      )) {
         return { resolved: true, end, skippedCandidateCount };
       }
     } else {
@@ -609,7 +702,16 @@ function findUnmarkedSectionTerminatorOffset(
   while (
     matched < descriptionLines.length &&
     matched < documentLines.length &&
-    descriptionLines[matched].value === documentLines[matched].value
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-16:55 (RUFU-752):
+    Symmetric heading-level comparison: a legacy document stores the copied heading at H2 while
+    the known body arrives demoted (or vice versa), so both sides pass through the same demotion
+    before the positional equality check. Without it, alignment stops at the first copied heading
+    and the replace path strands the rest of the operator body as document structure — the exact
+    duplicate-section shape RUFU-752 removes.
+    */
+    demoteOriginalDescriptionHeadingLevels(descriptionLines[matched].value)
+      === demoteOriginalDescriptionHeadingLevels(documentLines[matched].value)
   ) {
     matched += 1;
   }

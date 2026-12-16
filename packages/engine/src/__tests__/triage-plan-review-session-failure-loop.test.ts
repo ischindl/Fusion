@@ -44,6 +44,15 @@ position instead: this `(depends: 2)` token names a step the document does not h
 shared fixture in `triage-planning-retry-hold.test.ts`.
 */
 const INVALID_SPEC = "# Plan\n\n### Step 24 (depends: 2): Uses an absent prerequisite\n\nShip the bound.\n";
+/*
+FNXC:SpecShapeRepair 2026-12-16-18:52 (RUFU-752):
+An unchanged spec carrying a duplicated LOCK KEY: `inspectPromptDocument` reads the lock's own
+verdict, so two `## File Scope` copies are a BLOCKING `section-duplicate` finding and the release
+predicate `specReleasableUnchanged` refuses the spec through its existing
+`!(await validateGeneratedPromptOnce())` conjunction. This is the pin's fixture; no widening of
+`inspectPromptDocument`'s blocking policy is needed or allowed (RUFU-752 Step 5).
+*/
+const DUPLICATE_SPEC = "# Plan\n\n## Mission\n\nOne mission.\n\n## File Scope\n\n- first copy\n\n## File Scope\n\n- second copy\n";
 
 const planReviewReviseRow = (overrides: Record<string, unknown> = {}) => ({
   workflowStepId: "plan-review",
@@ -175,9 +184,22 @@ Drives the real loop shape — one `specifyTask` call per planner session, over 
 row, with the spec left unchanged-and-invalid (RUFU-224's shape: the planner session dies instead
 of revising). Nothing here accelerates the clock or pre-seeds the answer: each session reads the
 ledger the previous session wrote, which is exactly what RUFU-224's 61 dispatches never did.
+
+FNXC:PlanAdmissionLiveRow 2026-12-16-15:40 (RUFU-752 Step 0 fixture repair):
+The live-row admission chokepoint (the RUFU-743/RUFU-505 fix, commit 1859223771) refuses a
+planning dispatch while `nextRecoveryAt` is in the future, and every failed session's retry hold
+writes exactly that. The production sequence is therefore "backoff elapses, the next poll
+re-admits"; a back-to-back drive that never lets the backoff elapse is a sequence the lane cannot
+produce. Moving the persisted `nextRecoveryAt` into the past before each subsequent session is
+that elapse — the same shape the "parks in place" neighbour already used at its own re-dispatch.
 */
 async function drivePlannerSessions(triage: TriageProcessor, fixture: ReturnType<typeof createPersistedStore>, sessions: number): Promise<void> {
   for (let session = 0; session < sessions; session += 1) {
+    if (session > 0) {
+      await fixture.store.updateTask(fixture.task().id, {
+        nextRecoveryAt: new Date(Date.now() - 1_000).toISOString(),
+      });
+    }
     await triage.specifyTask(fixture.task());
   }
 }
@@ -273,6 +295,32 @@ describe("triage planner-session failures inside a Plan Review REVISE episode (R
     expect(fixture.logs.join("\n")).not.toContain("found nothing to change");
   });
 
+  /*
+  FNXC:SpecShapeRepair 2026-12-16-18:52 (RUFU-752):
+  The release-gate pin Step 5 measured: an unchanged spec carrying a duplicated lock key in a live
+  REVISE episode must NEVER be released with `spec-complete-recycled`. Measured GREEN on the
+  existing guard - `specReleasableUnchanged` already conjuncts `!(await validateGeneratedPromptOnce())`,
+  and a lock-key duplicate IS a blocking deterministic finding - so the pin ships WITHOUT touching
+  the guard, exactly as the step's "ship the pin if green" branch requires.
+  */
+  it("never releases an unchanged spec carrying a duplicated lock key in a live REVISE episode", async () => {
+    await writeFile(promptPath, DUPLICATE_SPEC, "utf8");
+    const fixture = createPersistedStore(
+      createTask({ workflowStepResults: [planReviewReviseRow({ planReviewAttemptCount: 1 })] }),
+    );
+
+    await new TriageProcessor(fixture.store, root).specifyTask(fixture.task());
+
+    // The release door stays shut: no recycle event, no "found nothing to change" sentence.
+    expect(budgetEvents(fixture.audits).map((event) => event.metadata.outcome)).not.toContain("spec-complete-recycled");
+    expect(fixture.logs.join("\n")).not.toContain("found nothing to change");
+    // The refusal is owned by the deterministic session-failure surface, exactly like the dangling
+    // reference neighbour: the REVISE episode is charged instead of the spec being recycled.
+    expect(chargedMarkers(fixture.entries)).toHaveLength(1);
+    expect(budgetEvents(fixture.audits).map((event) => event.metadata.outcome)).toEqual(["consumed"]);
+    expect(fixture.task().status).not.toBe("failed");
+  });
+
   it("releases an unchanged but valid spec back to the gate instead of treating it as a session failure", async () => {
     await writeFile(promptPath, VALID_SPEC, "utf8");
     const fixture = createPersistedStore(
@@ -337,6 +385,12 @@ describe("triage planner-session failures inside a Plan Review REVISE episode (R
     expect(fixture.task().column).toBe("triage");
 
     // Session three would be turn 9: the card parks instead of rebounding into planning again.
+    // The session-two retry hold left `nextRecoveryAt` in the future; the live-row chokepoint
+    // refuses a dispatch inside that backoff, so the drive lets it elapse first (same shape as
+    // `drivePlannerSessions`).
+    await fixture.store.updateTask(fixture.task().id, {
+      nextRecoveryAt: new Date(Date.now() - 1_000).toISOString(),
+    });
     await triage.specifyTask(fixture.task());
 
     expect(fixture.task().status).toBe("awaiting-approval");

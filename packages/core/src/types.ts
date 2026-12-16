@@ -912,6 +912,7 @@ import {
   MAX_WORKFLOW_DRIFT_PARK_CLEARS,
   WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS,
   WEDGE_RENOTIFY_COOLDOWN_MS,
+  SPEC_SHAPE_REPAIR_METADATA_KEY,
 } from "./types/task/task-core.js";
 export {
   assertNotWorkspaceTaskMerge,
@@ -952,6 +953,7 @@ export {
   MAX_WORKFLOW_DRIFT_PARK_CLEARS,
   WORKFLOW_DRIFT_PARK_CLEAR_WINDOW_MS,
   WEDGE_RENOTIFY_COOLDOWN_MS,
+  SPEC_SHAPE_REPAIR_METADATA_KEY,
 };
 export type { PlanPremiseRejectionEpisode } from "./types/task/task-core.js";
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types/task/task-core.js";
@@ -960,6 +962,8 @@ export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "
  * operator-reset patch clears it, so both lanes must resolve the same declared type. */
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types/task/task-core.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types/task/task-core.js";
+/* FNXC:SpecShapeRepair 2026-12-16-17:55 (RUFU-752): the spec-shape repair episode the planning lane writes and names from every barrel that enumerates its sibling episodes. */
+export type { TaskSpecShapeRepairEpisode } from "./types/task/task-core.js";
 /* FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067): the episode the planning lane writes and core's operator-reset patch clears, declared once and named from every barrel that names its sibling. */
 export type { TaskPromptWriteOutputBudgetEpisode } from "./types/task/task-core.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate } from "./types/task/task-core.js";

@@ -95,6 +95,25 @@ const sections: Array<{ key: SpecLockSection; headings: string[]; required: bool
 ];
 
 /*
+FNXC:SpecShapeRepair 2026-12-16-17:10 (RUFU-752):
+The alias table and the H2 heading pattern are exported so the spec-shape repair helper consumes
+THE parser's own facts instead of copying them. A repair that guessed its own heading regex or its
+own alias list is how the duplicate detector and the lock drift apart again (the RUFU-536 lesson).
+`canonicalizePlan` and `diffSpecLocks` read the same exported array below, so the two views cannot
+disagree by construction.
+*/
+export const SPEC_LOCK_H2_HEADING_PATTERN_SOURCE = "^##\\s+(.+?)\\s*$";
+
+/** One lock section's parsing aliases: the heading names (lowercased) that resolve to `key`. */
+export interface SpecLockSectionAlias {
+  key: SpecLockSection;
+  headings: readonly string[];
+  required: boolean;
+}
+
+export const SPEC_LOCK_SECTION_ALIASES: readonly SpecLockSectionAlias[] = sections;
+
+/*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535):
 A lock refusal is only actionable when it names the heading the author must actually write. The
 parser's own vocabulary is a lowercased alias list (`"mission"`, `"completion criteria"`), which is
@@ -154,7 +173,7 @@ export function canonicalizePlan(prompt: string, bindings?: PlanEvidenceBindings
   matching approval fingerprints; their deterministic failures are handled by lifecycle recovery.
   */
   const normalized = stripGeneratedOriginalDescription(prompt.replace(/\r\n?/g, "\n"));
-  const headings = [...normalized.matchAll(/^##\s+(.+?)\s*$/gmi)].map((match) => ({ name: match[1].trim().toLowerCase(), start: match.index!, end: match.index! + match[0].length }));
+  const headings = [...normalized.matchAll(new RegExp(SPEC_LOCK_H2_HEADING_PATTERN_SOURCE, "gmi"))].map((match) => ({ name: match[1].trim().toLowerCase(), start: match.index!, end: match.index! + match[0].length }));
   const result = {} as Record<SpecLockSection, CanonicalPlanSection>;
   for (const definition of sections) {
     const matches = headings.filter((heading) => definition.headings.includes(heading.name));

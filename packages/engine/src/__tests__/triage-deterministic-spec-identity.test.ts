@@ -206,6 +206,19 @@ type Fixture = ReturnType<typeof createPersistedStore>;
 
 /** One planner session = one `specifyTask`, over the same persisted row, exactly as the lane runs it. */
 async function driveSession(triage: TriageProcessor, fixture: Fixture, spec: string): Promise<void> {
+  /*
+  FNXC:PlanAdmissionLiveRow 2026-12-16-15:45 (RUFU-752 Step 0 fixture repair):
+  The live-row admission chokepoint (the RUFU-743/RUFU-505 fix) refuses a planning dispatch while
+  `nextRecoveryAt` is in the future, and the retry hold a failed session wrote is exactly that.
+  The production sequence is "backoff elapses, the next poll re-admits"; expiring the stamp here is
+  that elapse. Without it a second session never runs and the episode this file pins never advances.
+  */
+  const live = fixture.task();
+  if (live.nextRecoveryAt && new Date(live.nextRecoveryAt).getTime() > Date.now()) {
+    await fixture.store.updateTask(live.id, {
+      nextRecoveryAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+  }
   mockPromptWithFallback.mockImplementation(async () => {
     await writeFile(promptPathOf(fixture), spec, "utf8");
   });

@@ -1696,13 +1696,24 @@ describe("TriageProcessor", () => {
 
   it("uses a synchronous reservation to keep planning and advanced recovery mutually exclusive", async () => {
     const task = createTriageTask({ id: "FN-RECOVERY-RESERVED" });
+    /*
+    FNXC:PlanAdmissionLiveRow 2026-12-16-15:50 (RUFU-752 Step 0 fixture repair):
+    The live-row admission chokepoint (the RUFU-743/RUFU-505 fix) reads the row before the
+    in-process reservation check, so `store.getTask` is now legitimately called. This test's subject
+    is the RESERVATION, so the row must be readable for the chokepoint to pass and the reservation
+    to be the refusing factor. Mutual exclusion is proved behaviorally, not by the old "no store
+    read" proxy: a reserved task is never planned — no planner session is created.
+    */
+    (store.getTask as ReturnType<typeof vi.fn>).mockResolvedValue({ ...task, attachments: [], comments: [] });
     const release = processor.tryReserveAdvancedRecovery(task.id);
     expect(release).toBeTypeOf("function");
     expect(processor.getProcessingTaskIds()).toContain(task.id);
     expect(processor.getPlanningTaskIds()).not.toContain(task.id);
 
+    mockCreateFnAgent.mockClear();
     await processor.specifyTask(task);
-    expect(store.getTask).not.toHaveBeenCalled();
+    expect(mockCreateFnAgent).not.toHaveBeenCalled();
+    expect(processor.getPlanningTaskIds()).not.toContain(task.id);
 
     release?.();
     expect(processor.getProcessingTaskIds()).not.toContain(task.id);
@@ -4608,6 +4619,15 @@ describe("taskCreate tool model inheritance", () => {
           sourceHash: initialSourceHash, reason: "section-duplicate", sections: ["mission"], attempt: 1,
         });
 
+        /*
+        FNXC:PlanAdmissionLiveRow 2026-12-16-16:00 (RUFU-752 Step 0 fixture repair):
+        Session one's retry hold left `nextRecoveryAt` in the future, and the live-row admission
+        chokepoint refuses a dispatch inside that backoff. The lane's cadence lets the backoff elapse
+        before the next poll re-admits, so expire the stamp here (the same shape this test already
+        applied before sessions three and four). Without it session two never runs and never reaches
+        the repeat guard under test.
+        */
+        Object.assign(liveTask, { nextRecoveryAt: null });
         await processor.specifyTask({ ...liveTask });
         expect(sourceHashFor(readFileSync(promptPath, "utf8"))).toBe(initialSourceHash);
         expect(liveTask).toMatchObject({
@@ -6804,10 +6824,19 @@ describe("taskCreate tool model inheritance", () => {
       const completeRuntimeTask = createTriageTask({ id: "FN-AGENT-MODEL-1", assignedAgentId: "agent-model-complete" });
       const incompleteRuntimeTask = createTriageTask({ id: "FN-AGENT-MODEL-2", assignedAgentId: "agent-model-incomplete" });
 
+      /*
+      FNXC:PlanAdmissionLiveRow 2026-12-16-16:05 (RUFU-752 Step 0 fixture repair):
+      The live-row admission chokepoint reads the row on every dispatch, so a `mockResolvedValueOnce`
+      queue sized to the old single-read flow desynchronises once the chokepoint is counted. Routing
+      `getTask` by id is robust to any number of reads per dispatch and keeps the test's subject —
+      planning-settings model precedence over the assigned-agent runtime model — intact.
+      */
       const store = createMockStore({
-        getTask: vi.fn()
-          .mockResolvedValueOnce({ ...completeRuntimeTask, attachments: [] })
-          .mockResolvedValueOnce({ ...incompleteRuntimeTask, attachments: [] }),
+        getTask: vi.fn(async (id: string) => (
+          id === "FN-AGENT-MODEL-1"
+            ? { ...completeRuntimeTask, attachments: [] }
+            : { ...incompleteRuntimeTask, attachments: [] }
+        )),
         getSettings: vi.fn().mockResolvedValue({
           maxConcurrent: 2,
           maxWorktrees: 4,
@@ -7441,7 +7470,17 @@ describe("tool callback behavior (FN-1500)", () => {
     const recordActivity = vi.fn();
     const mockDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity, recordLiveness: vi.fn() } as any;
 
-    const store = createMockStore();
+    /*
+    FNXC:PlanAdmissionLiveRow 2026-12-16-15:55 (RUFU-752 Step 0 fixture repair):
+    The live-row admission chokepoint reads the row before planning starts, so the fixture must
+    model a live row (production stores always answer). The default `getTask` returned undefined,
+    which the chokepoint reads as "row-gone" and refuses, so the planner session — and therefore
+    the tool callback under test — never started. Returning the task lets admission pass.
+    */
+    const task: Task = { id: "FN-TOOL-001", description: "test tool callbacks", column: "triage", dependencies: [], steps: [], currentStep: 0, log: [], createdAt: "", updatedAt: "" };
+    const store = createMockStore({
+      getTask: vi.fn().mockResolvedValue({ ...task, attachments: [], comments: [] }),
+    });
     const processor = new TriageProcessor(store, "/tmp/root", { stuckTaskDetector: mockDetector });
 
     // Access the agentLogger via internal agentWork closure
@@ -7464,7 +7503,6 @@ describe("tool callback behavior (FN-1500)", () => {
       };
     });
 
-    const task: Task = { id: "FN-TOOL-001", description: "test tool callbacks", column: "triage", dependencies: [], steps: [], currentStep: 0, log: [], createdAt: "", updatedAt: "" };
     await processor.specifyTask(task);
 
     // Simulate tool callbacks
@@ -7481,7 +7519,15 @@ describe("tool callback behavior (FN-1500)", () => {
   });
 
   it("agent logger persists tool events via appendAgentLog", async () => {
-    const store = createMockStore();
+    /*
+    FNXC:PlanAdmissionLiveRow 2026-12-16-15:55 (RUFU-752 Step 0 fixture repair):
+    Same live-row admission requirement as the stuckTaskDetector neighbour: the fixture must model a
+    live row so the chokepoint admits the planning session that produces the tool callback under test.
+    */
+    const task: Task = { id: "FN-TOOL-002", description: "test tool logging", column: "triage", dependencies: [], steps: [], currentStep: 0, log: [], createdAt: "", updatedAt: "" };
+    const store = createMockStore({
+      getTask: vi.fn().mockResolvedValue({ ...task, attachments: [], comments: [] }),
+    });
     const processor = new TriageProcessor(store, "/tmp/root");
 
     let capturedOnToolStart: ((name: string, args?: Record<string, unknown>) => void) | undefined;
@@ -7500,7 +7546,6 @@ describe("tool callback behavior (FN-1500)", () => {
       };
     });
 
-    const task: Task = { id: "FN-TOOL-002", description: "test tool logging", column: "triage", dependencies: [], steps: [], currentStep: 0, log: [], createdAt: "", updatedAt: "" };
     await processor.specifyTask(task);
 
     // Simulate tool call
@@ -7509,10 +7554,21 @@ describe("tool callback behavior (FN-1500)", () => {
     }
 
     // Agent logger should have persisted via appendAgentLog
+    /*
+    FNXC:AgentLogLaneAttribution 2026-12-16-16:10 (RUFU-752 Step 0 fixture repair):
+    RUFU-215 ("attribute agent-log rows to their session lane") widened the positional
+    `appendAgentLog` call to `(taskId, text, type, detail, agent, timing, lane)` and this test's
+    5-argument expectation was never updated with it; the mismatch stayed hidden only while the
+    admission chokepoint refused the dispatch and the tool callback never fired. The AgentLogger is
+    constructed with `agent: "triage"` and no timing on a synchronous tool callback, so the current
+    contract is the seven-argument call below.
+    */
     expect(store.appendAgentLog).toHaveBeenCalledWith(
       "FN-TOOL-002",
       "read",
       "tool",
+      undefined,
+      "triage",
       undefined,
       "triage",
     );

@@ -217,6 +217,15 @@ describe("the spec-lock named cause is authored once and inherited by every appr
     await triage.specifyTask(fixture.task());
     expect(fixture.task().error).toBeNull();
 
+    // The first pass recorded a retry hold whose `nextRecoveryAt` is in the future, and the live-row
+    // admission chokepoint (RUFU-743/RUFU-505) refuses a dispatch inside that backoff. The lane's own
+    // cadence lets the backoff elapse before the next poll re-admits, so the drive models that elapse
+    // here (same precedent as RUFU-752's control-expiry commit); without it the second dispatch never
+    // reaches the repeat guard under test.
+    await fixture.store.updateTask(TASK_ID, {
+      nextRecoveryAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+
     await triage.specifyTask(fixture.task());
 
     const history = fixture.logged().join("\n");

@@ -86,6 +86,10 @@ import {
   applyFrontendUxCriteria,
   applyOriginalDescription,
   applySpecCreatedHeader,
+  /* FNXC:SpecShapeRepair 2026-12-16-17:44 (RUFU-752): the content-preserving duplicate-section repair shared by both repair seams. */
+  collapseDuplicateSpecSections,
+  /* FNXC:SpecShapeRepair 2026-12-16-19:30 (RUFU-752): the call-site re-proof of a granted repair consumes the parser's own verdict. */
+  canonicalizePlan,
   utcDateOfStoreStamp,
   extractEffectiveWriteScopeFromPrompt,
   ApprovalRequestStore,
@@ -107,6 +111,13 @@ import {
   inspectPromptDocument,
   loadWorkspaceConfig,
   isUnavailablePlanLockError,
+  /*
+  FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752): Site B records the repaired arm's refusal marker
+  with the hash of the REPAIRED bytes, computed the same way the funnel computes it (only prompt and
+  bindings enter `sourceHash`), so the repeat guard below compares against the current bytes.
+  */
+  createCurrentPlanEvidence,
+  specLockBindings,
   // FNXC:AgentTextCharset 2026-11-04-12:08 (RUFU-307): the planner's own create refuses typed charset
   // findings; `storeErrorResult` would frame the planner's own text as a store outage.
   AgentTextCharsetError,
@@ -373,6 +384,21 @@ import {
   PROMPT_WRITE_OUTPUT_BUDGET_LIMIT,
   promptWriteOutputBudgetPatch,
 } from "./healing/prompt-write-output-budget.js";
+/*
+FNXC:SpecShapeRepair 2026-12-16-17:44 (RUFU-752):
+the repair-episode ladder shared by Site A (finalization, this file) and Site B (the lock catch):
+one fingerprint-keyed count, one cap, one park vocabulary. The episode is keyed on the PRE-repair
+(defective) spec text so both seams count the same defect and a changed spec earns a fresh budget.
+*/
+import {
+  advanceSpecShapeRepairEpisode,
+  buildSpecShapeRepairExhaustedError,
+  emitSpecShapeRepairAudit,
+  isRepairEpisodeExhausted,
+  readSpecShapeRepairEpisode,
+  SPEC_SHAPE_REPAIR_CAP,
+  specShapeRepairEpisodePatch,
+} from "./healing/spec-shape-repair-episode.js";
 import type { StuckTaskDetector } from "./healing/stuck-task-detector.js";
 /*
 */
@@ -6122,12 +6148,34 @@ export class TriageProcessor {
             if (!persisted) return;
             return;
           }
-          const headingExculpation = shrink.kind === "unmeasurable"
+          /*
+          FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+          Site B - repair before refusal, at the spec lock's own refusal seam. RUFU-489's shape: the
+          duplicate verdict was correct but nothing converged it, so the card parked `failed` on the
+          shared budget with no owner for the defect itself. This seam runs the SAME core helper as
+          Site A on the durable draft; a granted repair is written here and the card returns to the
+          planning lane instead of parking. A spent episode is its own honest terminal BEFORE the
+          shared-budget terminal. Whatever falls through keeps today's arms, but the heading
+          exculpation is only honest where nothing was repaired: an engaged repair attempt replaces
+          it with text naming the repair outcome and the operator's remedy.
+          */
+          const specShapeRepair = await this.attemptSpecShapeRepairAtSpecLock(task, err);
+          if (specShapeRepair.disposition === "handled") return;
+          const headingExculpation = specShapeRepair.exculpation ?? (shrink.kind === "unmeasurable"
             ? "Operator description headings are not the cause, and prompt size could not be measured against a durable copy"
-            : `Operator description headings are not the cause, and prompt size was checked at ${shrink.liveBytes} B against a ${shrink.mirrorBytes} B durable copy with no material shrink`;
+            : `Operator description headings are not the cause, and prompt size was checked at ${shrink.liveBytes} B against a ${shrink.mirrorBytes} B durable copy with no material shrink`);
           const prior = getPlanningSpecLockUnavailableFailure(task);
           const sections = err.unavailableSections.join(", ") || "unknown section";
           const failureMessage = `PLANNING_FAILED_SPEC_LOCK_UNAVAILABLE: ${err.reason} (${sections})`;
+          /*
+          FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+          Every arm below that still parks names the operator's concrete remedy in History. The
+          remedy is reachable by a human and is the same across arms: fix the duplicate at its
+          source (the on-disk PROMPT.md or the card description that quotes a section heading),
+          then Retry - a changed spec earns a fresh repair budget through the episode's
+          `input-changed` door.
+          */
+          const operatorRemedy = "Operator remedy: edit the on-disk PROMPT.md so the required section appears exactly once, or fix the card description that quotes a section heading, then Retry - a changed spec earns a fresh repair budget";
           /*
           FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535):
           The parked `task.error` above stays byte-exact — two fixtures pin it and the shrink suite
@@ -6140,7 +6188,7 @@ export class TriageProcessor {
           */
           const namedCause = err.probe ? ` ${err.probe.summary}` : "";
           if (prior?.sourceHash === err.sourceHash) {
-            await this.store.logEntry(task.id, `${failureMessage}; identical prompt parse verdict repeated. ${headingExculpation}.${namedCause}`).catch(() => undefined);
+            await this.store.logEntry(task.id, `${failureMessage}; identical prompt parse verdict repeated. ${headingExculpation}.${namedCause} ${operatorRemedy}.`).catch(() => undefined);
             const persisted = await this.updatePlanningStateIfStillCurrent(task, () => ({
               status: "failed", error: failureMessage, recoveryRetryCount: null, nextRecoveryAt: null, planningFailure: null,
             })).catch(async (writeError: unknown) => {
@@ -6151,9 +6199,16 @@ export class TriageProcessor {
             return;
           }
           const decision = computeRecoveryDecision({ recoveryRetryCount: task.recoveryRetryCount, nextRecoveryAt: task.nextRecoveryAt });
-          const retryMessage = `${failureMessage}; recording deterministic parser evidence and retrying once for changed prompt text. ${headingExculpation}.${namedCause}`;
-          await this.store.logEntry(task.id, retryMessage).catch(() => undefined);
+          /*
+          FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+          Trace honesty: the "retrying once" line is written ONLY where a retry actually follows.
+          It used to be logged before the `decision.shouldRetry` check, so the budget-spent arm
+          below promised a retry while writing `status: "failed"` - the dishonest trace this card
+          removes. The retry line's bytes are unchanged for the retry arm itself.
+          */
           if (decision.shouldRetry) {
+            const retryMessage = `${failureMessage}; recording deterministic parser evidence and retrying once for changed prompt text. ${headingExculpation}.${namedCause}`;
+            await this.store.logEntry(task.id, retryMessage).catch(() => undefined);
             const retryHoldStatus = await this.resolvePlanningRetryHoldStatus(task);
             await this.updatePlanningStateIfStillCurrent(task, (live) => ({
               planningFailure: {
@@ -6175,6 +6230,8 @@ export class TriageProcessor {
             });
             return;
           }
+          const parkMessage = `${failureMessage}; recovery budget spent without a converging spec. ${headingExculpation}.${namedCause} ${operatorRemedy}.`;
+          await this.store.logEntry(task.id, parkMessage).catch(() => undefined);
           const persisted = await this.updatePlanningStateIfStillCurrent(task, () => ({
             status: "failed", error: failureMessage, recoveryRetryCount: null, nextRecoveryAt: null, planningFailure: null,
           })).catch(async (writeError: unknown) => {
@@ -7023,6 +7080,216 @@ export class TriageProcessor {
     }).catch((secondaryError: unknown) => {
       planLog.warn(`${task.id}: failed to park planning recovery write failure: ${secondaryError instanceof Error ? secondaryError.message : String(secondaryError)}`);
     });
+  }
+
+  /*
+  FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+  Site B - repair before refusal, at the spec lock's own refusal seam (the `isUnavailablePlanLockError`
+  catch in `specifyTask`). RUFU-489's shape: the lock verdict `section-duplicate` was correct, but
+  nothing converged it, so the card parked `failed` on the shared recovery budget with no owner for
+  the defect itself. This seam runs the SAME core helper as Site A on the durable draft, so a
+  converging repair is written here and the card returns to the planning lane instead of parking.
+
+  Contract with the caller:
+  - `handled` means the seam wrote a terminal disposition (a granted repair's retry hold, or the
+    spent-episode park) and the caller must RETURN - no refusal arm may run over it.
+  - `fell-through` means today's arms run unchanged; `exculpation` replaces the heading innocence
+    sentence ONLY where a repair was actually engaged (attempted and not converged), because
+    "Operator description headings are not the cause" is provably false for an unresolved
+    duplicate. Where nothing was repaired (a healthy draft, a non-duplicate unavailability, no
+    draft at all) `exculpation` is null and the original sentence stands.
+
+  Hard rules (the same ones Site A encodes):
+  - The operator body comes from the ONE authoritative ladder (`resolveOriginalDescriptionBody`);
+    an empty result refuses the re-bind inside the helper. No second ladder.
+  - `task.description` is never modified; the repair writes PROMPT.md only.
+  - A granted repair never spends the shared `recoveryRetryCount` budget: the bound lives on
+    `sourceMetadata.specShapeRepair` (cap `SPEC_SHAPE_REPAIR_CAP`), and the state patch below
+    deliberately omits `recoveryRetryCount` and `nextRecoveryAt` so both stay untouched.
+  - The refusal marker is never cleared on a repaired arm: it is re-recorded with the hash of the
+    REPAIRED bytes (computed the way the funnel computes it - only prompt and bindings enter
+    `sourceHash`), so the caller's repeat guard compares against the current bytes.
+  - A spent episode parks BEFORE the shared-budget terminal with the operator-named remedy, and
+    charges the shared budget nothing (it writes `recoveryRetryCount: null` like every terminal
+    park - that is the park's own clearing, not a consumption).
+  - Audit emission stays bounded to engaged outcomes, exactly as Site A's: healthy, off-defect,
+    redirect and empty documents emit nothing; declined or unprovable repairs emit.
+  */
+  private async attemptSpecShapeRepairAtSpecLock(
+    task: Task,
+    lockError: { reason: string; unavailableSections: string[] },
+  ): Promise<{ disposition: "handled" } | { disposition: "fell-through"; exculpation: string | null }> {
+    const draft = await this.readNonEmptyPromptDraft(task, "spec-shape repair");
+    if (draft === undefined) return { disposition: "fell-through", exculpation: null };
+
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+    The spent episode is its own honest terminal, checked BEFORE any repair attempt and before the
+    caller's shared-budget terminal. The error sentence is the single writer's (`buildSpecShapeRepairExhaustedError`),
+    and it names remedies every one of which is reachable by a human. A changed spec fingerprint is
+    the episode's door: a genuinely fixed spec never reaches this park on a stale count.
+    */
+    if (isRepairEpisodeExhausted(task, draft)) {
+      const episode = readSpecShapeRepairEpisode(task);
+      const exhaustedMessage = buildSpecShapeRepairExhaustedError({
+        attempts: episode?.repairCount ?? SPEC_SHAPE_REPAIR_CAP,
+      });
+      await this.store.logEntry(task.id, `${exhaustedMessage} The shared recovery budget was not consumed by this park.`).catch(() => undefined);
+      await this.updatePlanningStateIfStillCurrent(task, () => ({
+        status: "failed",
+        error: exhaustedMessage,
+        recoveryRetryCount: null,
+        nextRecoveryAt: null,
+        planningFailure: null,
+      })).catch(async (writeError: unknown) => {
+        await this.parkPlanningRecoveryWriteFailure(task, exhaustedMessage, writeError);
+      });
+      return { disposition: "handled" };
+    }
+
+    const ladderBody = await this.resolveOriginalDescriptionBody(task);
+    const currentEpisode = readSpecShapeRepairEpisode(task);
+    const repair = collapseDuplicateSpecSections(draft, ladderBody);
+
+    if (repair.changed) {
+      /*
+      FNXC:SpecShapeRepair 2026-12-16-19:30 (RUFU-752):
+      The plan mandates a call-site re-proof of a granted repair with BOTH consumers before the
+      write. The helper's contract already requires `canonicalizePlan(repaired).available` AND
+      `inspectPromptDocument(repaired).ok` to report `changed: true`, so under the current contract
+      this arm is unreachable - it is a belt, not a second opinion: if a future helper change ever
+      breaks that guarantee, an unverified text is never written, the episode is not charged, and
+      the pass falls through to today's arms with the draft untouched.
+      */
+      const reproofOk = canonicalizePlan(repair.text).status === "available"
+        && inspectPromptDocument(repair.text).ok;
+      if (!reproofOk) {
+        planLog.warn(`${task.id}: spec-shape repair declined at the lock-catch call-site re-proof; the unverified text was not written`);
+        await emitSpecShapeRepairAudit(this.store, {
+          taskId: task.id,
+          site: "lock-catch",
+          outcome: "no-op",
+          mergedSectionCount: 0,
+          mergedSectionNames: [],
+          regionRebound: false,
+          episodeCount: currentEpisode?.repairCount ?? 0,
+        });
+        return {
+          disposition: "fell-through",
+          exculpation: "The duplicate-section repair produced text that could not be re-proved and was NOT written, so the heading verdict stands unresolved; the operator owns the next step",
+        };
+      }
+      const promptPath = join(this.rootDir, relativePromptPath(task.id));
+      let writeError: string | null = null;
+      try {
+        if (!await this.runIfStillPlanningUnderTaskLock(task, async () => {
+          await writeFile(promptPath, repair.text, "utf-8");
+        })) {
+          // The card left the planning stage mid-repair; the refusal is moot and nothing is claimed.
+          return { disposition: "handled" };
+        }
+      } catch (error: unknown) {
+        writeError = error instanceof Error ? error.message : String(error);
+      }
+      if (writeError !== null) {
+        planLog.warn(`${task.id}: failed to write the repaired PROMPT.md at the spec lock (${writeError})`);
+        await emitSpecShapeRepairAudit(this.store, {
+          taskId: task.id,
+          site: "lock-catch",
+          outcome: "write-failed",
+          mergedSectionCount: repair.mergedSectionNames.length,
+          mergedSectionNames: repair.mergedSectionNames,
+          regionRebound: repair.regionRebound,
+          episodeCount: currentEpisode?.repairCount ?? 0,
+        });
+        return {
+          disposition: "fell-through",
+          exculpation: "The duplicate-section repair was granted but its write was lost and was NOT applied, so the heading verdict stands unresolved; the operator owns the next step",
+        };
+      }
+      const repairStep = advanceSpecShapeRepairEpisode(task, { specContent: draft });
+      await emitSpecShapeRepairAudit(this.store, {
+        taskId: task.id,
+        site: "lock-catch",
+        outcome: "repaired",
+        mergedSectionCount: repair.mergedSectionNames.length,
+        mergedSectionNames: repair.mergedSectionNames,
+        regionRebound: repair.regionRebound,
+        episodeCount: repairStep.episode.repairCount,
+      });
+      const mergedNames = repair.mergedSectionNames.join(", ");
+      const repairedWhat = repair.regionRebound
+        ? (mergedNames
+          ? `re-bound the operator region and merged the duplicated sections (${mergedNames})`
+          : "re-bound the operator region so its copied headings stop being document structure")
+        : `merged the duplicated spec sections (${mergedNames})`;
+      await this.store.logEntry(task.id, `Repaired PROMPT.md before the spec lock could refuse again: ${repairedWhat}. The planning lane owns the next step; the shared recovery budget was not charged.`).catch(() => undefined);
+      await mirrorPlanToProjectDb(this.store, task.id, repair.text, {
+        author: "triage",
+        logger: { warn: (m: string) => planLog.warn(m) },
+      }).catch(() => undefined);
+      /*
+      FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+      The repaired arm re-records the refusal marker with the hash of the REPAIRED bytes and never
+      clears it, so the caller's repeat guard compares against the current bytes. `recoveryRetryCount`
+      and `nextRecoveryAt` are deliberately ABSENT from the patch: a granted repair spends no shared
+      budget, and the omission (not an overwrite) is what keeps that true under a concurrent writer.
+      */
+      const retryHoldStatus = await this.resolvePlanningRetryHoldStatus(task, repair.text);
+      const repairedSourceHash = createCurrentPlanEvidence({
+        version: 1,
+        sourceRevision: Date.now(),
+        capturedAt: new Date().toISOString(),
+        prompt: repair.text,
+        bindings: specLockBindings(task),
+      }).sourceHash;
+      await this.updatePlanningStateIfStillCurrent(task, (live) => ({
+        planningFailure: {
+          ...(live.planningFailure ?? {}),
+          specLockUnavailable: {
+            sourceHash: repairedSourceHash,
+            reason: lockError.reason,
+            sections: lockError.unavailableSections,
+            at: new Date().toISOString(),
+            attempt: live.planningFailure?.specLockUnavailable?.attempt ?? null,
+          },
+        },
+        status: retryHoldStatus,
+        error: null,
+        ...specShapeRepairEpisodePatch(repairStep.episode),
+      })).catch(async (stateWriteError: unknown) => {
+        await this.parkPlanningRecoveryWriteFailure(task, "spec-shape repair", stateWriteError);
+      });
+      return { disposition: "handled" };
+    }
+
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-18:45 (RUFU-752):
+    Bounded emission, identical to Site A's: only a declined repair (`refused`) or a defect the lane
+    could not merge/prove (`no-mergeable-duplicate`, `repair-not-provable`) is countable. A healthy
+    draft, a non-duplicate unavailability, a duplicate redirect and an empty document are not this
+    lane's defect and emit no row. An engaged failure replaces the heading innocence sentence: the
+    duplicate IS a heading shape, and saying otherwise would be the dishonest trace this card removes.
+    */
+    const engaged = repair.outcome === "refused"
+      || repair.reason === "no-mergeable-duplicate"
+      || repair.reason === "repair-not-provable";
+    if (engaged) {
+      await emitSpecShapeRepairAudit(this.store, {
+        taskId: task.id,
+        site: "lock-catch",
+        outcome: repair.outcome === "refused" ? "refused" : "no-op",
+        mergedSectionCount: 0,
+        mergedSectionNames: [],
+        regionRebound: false,
+        episodeCount: currentEpisode?.repairCount ?? 0,
+      });
+      return {
+        disposition: "fell-through",
+        exculpation: `The duplicate-section repair was attempted and could not converge (${repair.reason}), so the heading verdict stands unresolved; the operator owns the next step`,
+      };
+    }
+    return { disposition: "fell-through", exculpation: null };
   }
 
   /**
@@ -8016,6 +8283,123 @@ export class TriageProcessor {
     }
 
     /*
+    FNXC:SpecShapeRepair 2026-12-16-17:44 (RUFU-752):
+    Site A - repair before refusal, inside finalization, before the DB mirror and the evidence capture.
+    The spec lock's duplicate verdict (`section-duplicate` / `mission-duplicate`) is correct, but a card
+    whose only defect is a duplicated layout used to be refused at every release and parked `failed`
+    with no recovery owner (RUFU-489). The SAME core helper Site B uses runs here first, so the
+    repaired document lets the same pass complete: the mirror below, the evidence capture, and the
+    approval lock all receive the repaired bytes.
+
+    Hard rules this block encodes:
+    - The operator body comes from the ONE authoritative ladder (`resolveOriginalDescriptionBody`); an
+      empty (`""`) result proves nothing and the helper refuses the re-bind on it. No second ladder.
+    - A spent episode (three granted repairs over this exact pre-repair fingerprint) stands Site A
+      down: the document stays as-is, the lock below refuses, and Site B's cap park names the operator
+      remedy. Site A never parks and never charges `recoveryRetryCount` - a repair costs no budget.
+    - Audit emission stays bounded to engaged outcomes: a healthy document (`not-duplicated`), a
+      non-duplicate unavailability, a duplicate redirect, and an empty document are not this lane's
+      defect and emit no row; `refused` and the engaged no-op reasons (`no-mergeable-duplicate`,
+      `repair-not-provable`) do emit, so a declined or unprovable repair stays countable.
+    - The write runs under the planning task lock like every other finalization write; a write failure
+      emits `write-failed` (never `repaired`) and falls through to today's paths with `written`
+      untouched, so a lost write can never launder into a repair claim.
+    */
+    let specShapeRepairSourceMetadataPatch: Record<string, unknown> | null = null;
+    if (!options.preservePromptContent) {
+      const preRepairSpec = written;
+      if (!isRepairEpisodeExhausted(task, preRepairSpec)) {
+        const ladderBody = await this.resolveOriginalDescriptionBody(task);
+        const currentEpisode = readSpecShapeRepairEpisode(task);
+        const repair = collapseDuplicateSpecSections(preRepairSpec, ladderBody);
+        if (repair.changed) {
+          /*
+          FNXC:SpecShapeRepair 2026-12-16-19:30 (RUFU-752):
+          The plan mandates a call-site re-proof of a granted repair with BOTH consumers before the
+          write. The helper's contract already requires `canonicalizePlan(repaired).available` AND
+          `inspectPromptDocument(repaired).ok` to report `changed: true`, so under the current
+          contract this arm is unreachable - it is a belt, not a second opinion: if a future helper
+          change ever breaks that guarantee, an unverified text is never written, the episode is not
+          charged, and the pass falls through to today's paths with `written` untouched.
+          */
+          const reproofOk = canonicalizePlan(repair.text).status === "available"
+            && inspectPromptDocument(repair.text).ok;
+          if (!reproofOk) {
+            planLog.warn(`${task.id}: spec-shape repair declined at the call-site re-proof; the unverified text was not written`);
+            await emitSpecShapeRepairAudit(this.store, {
+              taskId: task.id,
+              site: "finalization",
+              outcome: "no-op",
+              mergedSectionCount: 0,
+              mergedSectionNames: [],
+              regionRebound: false,
+              episodeCount: currentEpisode?.repairCount ?? 0,
+            });
+          } else {
+            const promptPath = join(this.rootDir, ".fusion", "tasks", task.id, "PROMPT.md");
+            let writeError: string | null = null;
+            try {
+              if (!await this.runIfStillPlanningUnderTaskLock(task, async () => {
+                await writeFile(promptPath, repair.text, "utf-8");
+              })) return;
+            } catch (error: unknown) {
+              writeError = error instanceof Error ? error.message : String(error);
+            }
+            if (writeError !== null) {
+              planLog.warn(`${task.id}: failed to write the repaired PROMPT.md (${writeError})`);
+              await emitSpecShapeRepairAudit(this.store, {
+                taskId: task.id,
+                site: "finalization",
+                outcome: "write-failed",
+                mergedSectionCount: repair.mergedSectionNames.length,
+                mergedSectionNames: repair.mergedSectionNames,
+                regionRebound: repair.regionRebound,
+                episodeCount: currentEpisode?.repairCount ?? 0,
+              });
+            } else {
+              const repairStep = advanceSpecShapeRepairEpisode(task, { specContent: preRepairSpec });
+              written = repair.text;
+              specShapeRepairSourceMetadataPatch = specShapeRepairEpisodePatch(repairStep.episode).sourceMetadataPatch;
+              await emitSpecShapeRepairAudit(this.store, {
+                taskId: task.id,
+                site: "finalization",
+                outcome: "repaired",
+                mergedSectionCount: repair.mergedSectionNames.length,
+                mergedSectionNames: repair.mergedSectionNames,
+                regionRebound: repair.regionRebound,
+                episodeCount: repairStep.episode.repairCount,
+              });
+              const mergedNames = repair.mergedSectionNames.join(", ");
+              const repairedWhat = repair.regionRebound
+                ? (mergedNames
+                  ? `re-bound the operator region and merged the duplicated sections (${mergedNames})`
+                  : "re-bound the operator region so its copied headings stop being document structure")
+                : `merged the duplicated spec sections (${mergedNames})`;
+              await this.store.logEntry(task.id, `Repaired PROMPT.md before the spec lock: ${repairedWhat}. The planning lane owns the next step; the shared recovery budget was not charged.`).catch(() => undefined);
+            }
+          }
+        } else {
+          // Bounded emission: only a declined repair or a defect the lane could not merge/prove is
+          // countable. Healthy and off-defect documents stay silent (see the block comment above).
+          const engaged = repair.outcome === "refused"
+            || repair.reason === "no-mergeable-duplicate"
+            || repair.reason === "repair-not-provable";
+          if (engaged) {
+            await emitSpecShapeRepairAudit(this.store, {
+              taskId: task.id,
+              site: "finalization",
+              outcome: repair.outcome === "refused" ? "refused" : "no-op",
+              mergedSectionCount: 0,
+              mergedSectionNames: [],
+              regionRebound: false,
+              episodeCount: currentEpisode?.repairCount ?? 0,
+            });
+          }
+        }
+      }
+    }
+
+    /*
     FNXC:PlanArtifactPersistence 2026-07-26-03:55:
     Finalization is where the ACCEPTED spec content is known (post hygiene rewrite), and it is the last
     writer that touches the root PROMPT.md on a planning pass. Mirror it into the project database here so
@@ -8061,6 +8445,18 @@ export class TriageProcessor {
         ...(taskUpdates.sourceMetadataPatch ?? {}),
         intentSignature: taskIntentSignature,
         ...(parsedFileScope.length > 0 ? { fileScope: parsedFileScope } : {}),
+      };
+    }
+
+    /*
+    FNXC:SpecShapeRepair 2026-12-16-17:44 (RUFU-752): the Site A episode rides the SAME finalization
+    write as the intent signature - one key-level merge, so a repair never needs a second task-row
+    write and never touches `recoveryRetryCount`.
+    */
+    if (specShapeRepairSourceMetadataPatch) {
+      taskUpdates.sourceMetadataPatch = {
+        ...(taskUpdates.sourceMetadataPatch ?? {}),
+        ...specShapeRepairSourceMetadataPatch,
       };
     }
 

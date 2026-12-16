@@ -1172,6 +1172,20 @@ export type DatabaseMutationType =
   */
   | "task:deterministic-spec-rejection-parked"
   /*
+  FNXC:SpecShapeRepair 2026-12-16-18:05 (RUFU-752):
+  One row per spec-shape repair attempt at either seam, so a planning-lane duplicate-section repair
+  is queryable and the card that keeps needing it is not an ordinary `failed` row. Deliberately
+  OUTSIDE the curated delivery-pipeline catalogue — the same precedent as
+  `task:deterministic-spec-rejection-parked` — so `docs/run-audit.md` documents it in prose and keeps
+  it out of the tables locked to `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`.
+  Metadata is ids/counts/fixed enums only: `{ taskId, site: "finalization" | "lock-catch",
+  outcome: "repaired" | "no-op" | "refused" | "write-failed", mergedSectionCount, mergedSectionNames
+  (fixed section keys, capped), regionRebound, episodeCount }`. No spec text, no paths, no error
+  strings — the merged section names are the lock's own fixed keys, and the operator's prose and the
+  repaired document stay on the card.
+  */
+  | "task:planning-spec-shape-repaired"
+  /*
   FNXC:DeterministicSpecRejection 2026-11-08-04:05 (RUFU-485):
   The owner half of the same park. `task:reconcile-deterministic-spec-rejection-parks` records the ONE
   re-admission a changed spec earns; `-no-action` records why a candidate was left parked, so "why is

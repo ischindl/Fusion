@@ -915,6 +915,51 @@ export interface TaskDeterministicSpecRejectionEpisode {
 }
 
 /*
+FNXC:SpecShapeRepair 2026-12-16-17:55 (RUFU-752):
+A planning-lane duplicate-section refusal (`PLANNING_FAILED_SPEC_LOCK_UNAVAILABLE: section-duplicate` /
+`mission-duplicate`) had NO recovery owner: the repeat guard parked `status: "failed"` with
+`planningFailure: null`, planning discovery excludes `failed`, and the revision seam then called the
+spec "nothing to change" - so the card (RUFU-489, five days untouched) kept a spec it could never
+release. This card ships a content-preserving repair at two seams; this episode is the bound on that
+repair so a regenerating planner cannot loop it forever.
+
+It is a REPAIR episode, deliberately NOT the shared `recoveryRetryCount` budget: a granted repair
+leaves the shared three-strike budget untouched (a repair must not eat the retries a real transient
+failure needed), so the repair carries its own count and its own terminal. Keyed the same way as its
+RUFU-485 sibling - a `sourceMetadata` episode written at KEY level through `updateTaskAtomic`'s
+`sourceMetadataPatch`, no new `tasks` column - with the same discipline: nothing here keys on
+`task.status` (the repair/park writes status), and every number the park reads has a door.
+
+The door is the spec fingerprint, not Retry. `repairCount` counts granted repairs over ONE spec
+fingerprint; a genuinely different spec (the operator fixed the duplicate at its source) is a fresh
+episode with a full budget, exactly RUFU-485's `input-changed` rule. The cap (3) is therefore
+reachable over the measured stuck shape - the same spec (same `sourceHash`) returning to the same
+gate - and never penalises legitimate iteration over new bytes.
+*/
+export const SPEC_SHAPE_REPAIR_METADATA_KEY = "specShapeRepairEpisode" as const;
+
+/**
+ * Durable episode for repeated spec-shape repairs (RUFU-752). Absent or `null` means "this card has
+ * never been repaired by the spec-shape repair lane", the state a freshly created or Retry-ed card
+ * returns to. Counts, ISO instants and fixed outcome codes only - never spec text, never paths, never
+ * error prose, which stay on the card's History line and its PROMPT.md.
+ */
+export interface TaskSpecShapeRepairEpisode {
+  /** sha256 of the spec content the last granted repair was applied to, normalized by the shared `computeSpecFingerprint`. This is the episode's identity: a different fingerprint is a different spec and earns a fresh budget (the operator's fix is the door). */
+  specFingerprint: string;
+  /** Granted repairs over THIS fingerprint (1-based). It counts repairs the lane actually applied, never log rows, and a refused or no-op attempt never charges it. */
+  repairCount: number;
+  /** Where this episode stands: a further repair is still allowed (`hold`) or the cap park happened (`park`). */
+  escalation: "hold" | "park";
+  /** ISO timestamp of the FIRST granted repair in this episode; preserved across refreshes so the operator sees how long the episode has run. */
+  firstAt: string;
+  /** ISO timestamp of the most recent granted repair. */
+  lastAt: string;
+  /** ISO timestamp of the terminal cap park. Present only with `escalation: "park"`. */
+  parkedAt?: string;
+}
+
+/*
 FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067):
 An oversized specification has a failure mode no lane could see. `fn_task_prompt_write` receives the whole
 document as one tool-call argument, so when the document is larger than one assistant message's output

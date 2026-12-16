@@ -143,6 +143,14 @@ describe("triage planning failure state (FN-9273)", () => {
       return await originalAtomic(id, patcher);
     });
 
+    // The session-one retry hold left `nextRecoveryAt` in the future, and the live-row admission
+    // chokepoint (the RUFU-743/RUFU-505 fix) refuses a dispatch inside that backoff. The lane's own
+    // cadence lets the backoff elapse before the next poll re-admits, so the drive models that elapse
+    // here; without it the second dispatch never reaches the repeat guard under test.
+    await fixture.store.updateTask("FN-9273", {
+      nextRecoveryAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+
     await expect(processor.specifyTask(fixture.task())).resolves.toBeUndefined();
     expect(fixture.task()).toMatchObject({
       status: "failed",

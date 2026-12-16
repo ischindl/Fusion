@@ -240,9 +240,18 @@ the gate slice and nothing ordinary catches it). The engine's dangling checker
 marker definition, and under the engine-core gate bundle `@fusion/core` resolves here.
 */
 export { ARTIFACT_MARKER_TOKEN, ARTIFACT_MARKER_COMPACT, ARTIFACT_MARKER_GRAMMAR, declaresNewArtifactMarker } from "./planner/artifact-marker-grammar.js";
-export { canonicalizePlan, createCurrentPlanEvidence, diffSpecLocks, isSpecLockActive, isUnavailablePlanLockError, PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, SPEC_LOCK_PARSER_VERSION, UnavailablePlanLockError } from "./planner/spec-lock.js";
+export { canonicalizePlan, createCurrentPlanEvidence, diffSpecLocks, isSpecLockActive, isUnavailablePlanLockError, PLAN_LOCK_UNAVAILABLE_DIAGNOSTIC, SPEC_LOCK_H2_HEADING_PATTERN_SOURCE, SPEC_LOCK_PARSER_VERSION, SPEC_LOCK_SECTION_ALIASES, UnavailablePlanLockError } from "./planner/spec-lock.js";
 export { evaluateSpecDrift, hasPriorLockDivergence, isCurrentSpecDriftReport } from "./planner/drift-report.js";
-export type { CanonicalPlan, CanonicalPlanSection, CurrentPlanEvidence, PlanEvidenceBindings, SpecLock, SpecLockDiff, SpecLockSection, SpecParseReason } from "./planner/spec-lock.js";
+export type { CanonicalPlan, CanonicalPlanSection, CurrentPlanEvidence, PlanEvidenceBindings, SpecLock, SpecLockDiff, SpecLockSection, SpecLockSectionAlias, SpecParseReason } from "./planner/spec-lock.js";
+/*
+FNXC:SpecShapeRepair 2026-12-16-17:30 (RUFU-752):
+Named exports in BOTH barrels (index.ts and index.gate.ts): the engine's repair seams and the
+symptom harness consume `collapseDuplicateSpecSections` through the package surface, and the
+barrel-parity guard refuses a one-sided export.
+*/
+export { collapseDuplicateSpecSections } from "./planner/spec-shape-repair.js";
+
+export type { SpecShapeRepairChanged, SpecShapeRepairNoChange, SpecShapeRepairReason, SpecShapeRepairResult } from "./planner/spec-shape-repair.js";
 /*
 FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535):
 Mirrored from index.ts: the named-cause probe is core-owned so every lock-attempt surface and the
@@ -2476,11 +2485,13 @@ extra sharp edge: the engine writes the key and the CORE operator-reset patch cl
 only from the full barrel would have the gate lane persist `undefined` as a literal property name while
 `buildManualRetryResetPatch` nulls the real one — an operator Retry that silently never lifts the bound.
 */
-export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, MERGE_WINDOW_PHASE_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_MERGE_GATE_REROUTES_PER_WINDOW, MERGE_GATE_REROUTE_WINDOW_MS } from "./types.js";
+export { PLAN_ADMISSION_STALL_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, SPEC_SHAPE_REPAIR_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, WIP_ADMISSION_STALL_METADATA_KEY, MERGE_WINDOW_PHASE_METADATA_KEY, BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, /* FNXC:HoldReleaseArmedPriority 2026-11-21-05:32 (RUFU-807 Step 3): in BOTH barrels for the reason RUFU-547 states above - the engine writes this key and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */ HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, MAX_MERGE_GATE_REROUTES_PER_WINDOW, MERGE_GATE_REROUTE_WINDOW_MS } from "./types.js";
 export type { StrandedContinuationReclaimAnnouncement, StrandedContinuationReclaimEpisode } from "./types.js";
 export type { TaskPlanAdmissionStallCode, TaskPlanAdmissionStallEpisode } from "./types.js";
 export type { TaskHoldReleaseStarvationCode, TaskHoldReleaseStarvationEpisode } from "./types.js";
 export type { TaskDeterministicSpecRejectionEpisode } from "./types.js";
+/* FNXC:SpecShapeRepair 2026-12-16-17:55 (RUFU-752): named in BOTH barrels so a gate lane that resolves @fusion/core through the gate barrel still names the episode type. */
+export type { TaskSpecShapeRepairEpisode } from "./types.js";
 /* FNXC:PromptWriteOutputBudget 2026-11-30-07:40 (RUFU-1067): BOTH barrels, for the reason RUFU-547 states above - the engine writes this episode and core's operator-reset patch clears it, so a gate lane that could not name it would persist `undefined` as a literal property while buildManualRetryResetPatch nulled the real one. */
 export type { TaskPromptWriteOutputBudgetEpisode } from "./types.js";
 export type { TaskWipAdmissionStallCode, TaskWipAdmissionStallEpisode, TaskWipRefusalGate, TaskWipAdmissionReadinessReason, MergeWindowPhaseCode, MergeWindowPhaseProvenance, TaskMergeWindowPhaseEpisode } from "./types.js";
