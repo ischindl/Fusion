@@ -24,6 +24,16 @@ class-based recognition is exercised across the real module boundary rather than
 look-alike.
 */
 import { IntegrationLandClaimBusyError } from "../merge/integration-land-claim.js";
+/*
+FNXC:MergeJournalProof 2026-12-08-08:14 (RUFU-1219):
+The refusal reasons below are imported from the guard module itself, not retyped: the journal gate
+must name the SAME closed vocabulary the empty-land guards write, so a test that copies the literal
+would keep passing after the guard renamed it.
+*/
+import {
+  EMPTY_LAND_CONTRADICTION_REASON,
+  EMPTY_MERGE_NO_LANDED_PROOF_REASON,
+} from "../merge/empty-land-evidence.js";
 import { runtimeLog } from "../logger.js";
 import { TunnelProcessManager } from "../remote-access/tunnel-process-manager.js";
 import { __resetRemoteTunnelServicesForTests } from "../remote-access/remote-tunnel-service.js";
@@ -4890,5 +4900,230 @@ describe("ProjectEngine chat merge-retry reset fence", () => {
     expect(appliedPatch).toEqual(expect.objectContaining({ status: null, mergeRetries: 0 }));
     expect(privateEngine.mergeQueue).toEqual([currentTask.id]);
     expect(privateEngine.mergeActive.has(currentTask.id)).toBe(true);
+  });
+});
+
+/*
+FNXC:MergeJournalProof 2026-12-08-08:14 (RUFU-1219):
+Symptom-based acceptance for the merge journal gate. Measured 2026-11-25 (RUFU-981): the runtime
+journal printed "Manual-merge merged" for a pass that landed zero commits while the card row read
+status=failed and the empty-land guard had recorded an EMPTY_LAND_CONTRADICTION_REASON refusal.
+The journal was the single surface that disagreed with the card.
+
+Driver choice: every test here drives the MANUAL lane (`engine.onMerge`). Two measured facts make
+it the faithful repro and the only deterministic one:
+1. The auto lane (`enqueueMerge`) applies `canMergeTask`, which refuses any row with
+   `status === "failed"` BEFORE dispatch — a failed row can never reach the emit site through it,
+   so the auto lane cannot reproduce the symptom at all.
+2. `onMerge` returns a promise resolved by `resolveMergeResolvers` AFTER the journal line is
+   written, so `await engine.onMerge(...)` is a deterministic sync point — no waitFor polling.
+All three trigger surfaces (enqueueMerge auto-drain, onMerge manual, graph node) funnel into the
+same single-flight pump and the same emit site, so gating the pump gates every surface.
+*/
+describe("ProjectEngine merge journal landing-proof gate (RUFU-1219)", () => {
+  const journalTask = (overrides: Record<string, unknown> = {}) => ({
+    id: "FN-1219",
+    column: "in-review",
+    paused: false,
+    mergeRetries: 0,
+    status: "failed",
+    branch: "fusion/fn-1219",
+    steps: [],
+    enabledWorkflowSteps: [],
+    ...overrides,
+  });
+
+  const baseResult = {
+    task: { id: "FN-1219" },
+    branch: "fusion/fn-1219",
+    ok: true,
+    worktreeRemoved: false,
+    branchDeleted: false,
+  };
+
+  async function runJournalMerge(result: Record<string, unknown>, taskOverrides: Record<string, unknown> = {}) {
+    const mockStore = createMockStore({ ...baseSettings, autoMerge: true });
+    const task = journalTask(taskOverrides);
+    mockStore.store.getTask.mockResolvedValue(task as never);
+    mocks.currentStore = mockStore.store;
+    mocks.runAiMerge.mockResolvedValue({ ...baseResult, task, ...result } as never);
+    const journalSpy = vi.spyOn(runtimeLog, "log").mockImplementation(() => undefined);
+    const engine = createEngine();
+    await engine.start();
+    let mergeResult: Record<string, unknown> | undefined;
+    let mergeError: unknown;
+    try {
+      mergeResult = await engine.onMerge("FN-1219") as unknown as Record<string, unknown>;
+    } catch (err) {
+      mergeError = err;
+    }
+    const journal = journalSpy.mock.calls.flat().join("\n");
+    journalSpy.mockRestore();
+    await engine.stop();
+    return { mockStore, journal, mergeResult, mergeError };
+  }
+
+  it("RUFU-1219 symptom: an empty-land contradiction refusal never prints a merged line", async () => {
+    const { mockStore, journal, mergeResult, mergeError } = await runJournalMerge({
+      merged: false,
+      noOp: false,
+      reason: EMPTY_LAND_CONTRADICTION_REASON,
+      error: EMPTY_LAND_CONTRADICTION_REASON,
+    });
+
+    // The manual waiter RESOLVES with the refusal result (a guard verdict is ok:true, never a reject).
+    expect(mergeError).toBeUndefined();
+    expect(mergeResult?.merged).toBe(false);
+
+    // The success word is unreachable without a landing proof.
+    expect(journal).not.toContain("-merge merged:");
+    // The refusal line names the guard and its closed reason vocabulary.
+    expect(journal).toContain("-merge refused for FN-1219");
+    expect(journal).toContain(EMPTY_LAND_CONTRADICTION_REASON);
+
+    // The refusal episode takes NO success side effects: no mergeRetries reset ...
+    expect(mockStore.store.updateTask.mock.calls.some(([, patch]) =>
+      typeof (patch as { mergeRetries?: unknown }).mergeRetries === "number")).toBe(false);
+    // ... and no branch-group promotion.
+    expect(mockStore.store.getBranchGroup).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:MergeJournalProof 2026-12-08-08:14 (RUFU-1219):
+  The success emitter is unreachable without a landing proof across every refusal/anomaly shape.
+  Each shape is driven through the same manual lane; the assertion that matters is the absence of
+  the success word plus the shape's own expected line.
+  */
+  it.each([
+    {
+      name: "empty-merge no-landed-proof refusal",
+      result: { merged: false, noOp: false, reason: EMPTY_MERGE_NO_LANDED_PROOF_REASON },
+      expectLine: "-merge refused for FN-1219",
+    },
+    {
+      name: "RUFU-702 default-branch landing-proof refusal",
+      result: {
+        merged: false,
+        noOp: false,
+        reason: "default-branch landing unproven",
+        landingUnproven: {
+          refusalCode: "landing-unproven",
+          integrationBranch: "main",
+          integrationRefReadable: true,
+          worktreePathPreserved: true,
+          refusalRecorded: true,
+        },
+      },
+      expectLine: "-merge refused for FN-1219",
+    },
+    {
+      name: "merged:true without any recorded commitSha (anomalous)",
+      result: { merged: true },
+      // Side effects stay unchanged for merged:true; only the word is withheld.
+      expectLine: "completed without recorded landing proof for FN-1219",
+    },
+    {
+      name: "deliveryUnproven refusal carrying a truthy noOp",
+      result: {
+        merged: false,
+        noOp: true,
+        reason: "delivery unproven",
+        deliveryUnproven: {
+          contentState: "deliverable",
+          modifiedCount: 1,
+          untrackedCount: 0,
+          worktreePathPreserved: true,
+          refusalRecorded: true,
+        },
+      },
+      // noOp describes the LAND, not the DELIVERY: this shape routes to the held arm.
+      expectLine: "-merge held for FN-1219",
+    },
+  ])("success emitter is unreachable without a landing proof: $name", async ({ result, expectLine }) => {
+    const { mockStore, journal } = await runJournalMerge(result, { mergeRetries: 2 });
+
+    expect(journal).not.toContain("-merge merged:");
+    expect(journal).toContain(expectLine);
+
+    if (result.merged === true) {
+      // Anomalous merged:true keeps its downstream side effects unchanged (retry reset runs).
+      expect(mockStore.store.updateTask).toHaveBeenCalledWith("FN-1219", { mergeRetries: 0 });
+    } else {
+      // Refusal/held episodes take no success side effects.
+      expect(mockStore.store.updateTask.mock.calls.some(([, patch]) =>
+        typeof (patch as { mergeRetries?: unknown }).mergeRetries === "number")).toBe(false);
+      expect(mockStore.store.getBranchGroup).not.toHaveBeenCalled();
+    }
+  });
+
+  it("a genuine landing still prints the byte-identical success line and resets retries", async () => {
+    const { mockStore, journal } = await runJournalMerge(
+      { merged: true, commitSha: "deadbeef1234", mergeConfirmed: true },
+      { mergeRetries: 2 },
+    );
+
+    expect(journal).toContain("Manual-merge merged: FN-1219");
+    expect(mockStore.store.updateTask).toHaveBeenCalledWith("FN-1219", { mergeRetries: 0 });
+  });
+
+  it("a proven zero-land prints a neutral no-op line with no success word but keeps finalize side effects", async () => {
+    const { mockStore, journal } = await runJournalMerge(
+      { merged: false, noOp: true, reason: "no-net-changes", mergeConfirmed: true },
+      { mergeRetries: 2 },
+    );
+
+    expect(journal).not.toContain("-merge merged:");
+    expect(journal).toContain("-merge no-op for FN-1219");
+    expect(journal).toContain("no-net-changes");
+    // A verified no-op is delivery evidence (RUFU-274): finalize side effects still run.
+    expect(mockStore.store.updateTask).toHaveBeenCalledWith("FN-1219", { mergeRetries: 0 });
+  });
+
+  it("a workspace zero-land (all repos empty) takes the neutral arm with no success word", async () => {
+    const mockStore = createMockStore({ ...baseSettings, autoMerge: true });
+    const task = {
+      id: "FN-WSH",
+      column: "in-review",
+      paused: false,
+      mergeRetries: 0,
+      status: "queued",
+      branch: "fusion/fn-wsh",
+      workspaceWorktrees: {
+        "repo-a": { worktreePath: "/tmp/a", branch: "fusion/fn-wsh-a" },
+      },
+      steps: [],
+      enabledWorkflowSteps: [],
+    };
+    mockStore.store.getTask.mockResolvedValue(task as never);
+    const handle = {
+      leaseKey: "merge-dispatch:FN-WSH",
+      owner: { taskId: "FN-WSH", nodeId: "node-a", incarnationId: "run-a" },
+      fenceToken: 1n,
+      expiresAt: "2026-12-08T09:01:00.000Z",
+    };
+    Object.assign(mockStore.store, {
+      acquireWorkspaceLease: vi.fn(async () => ({ outcome: "acquired" as const, handle })),
+      releaseWorkspaceLease: vi.fn(async () => true),
+    });
+    mocks.currentStore = mockStore.store;
+    // Every sub-repo landed nothing: allLanded+finalized with zero "landed" repos. The wrapper
+    // returns merged:false / noOp:true / commitSha:undefined — the neutral arm's input.
+    mocks.landWorkspaceTask.mockResolvedValue({
+      allLanded: true,
+      finalized: true,
+      repos: [{ repo: "repo-a", status: "empty", integrationBranch: "main" }],
+    });
+    const journalSpy = vi.spyOn(runtimeLog, "log").mockImplementation(() => undefined);
+
+    const engine = createEngine();
+    await engine.start();
+    const result = await engine.onMerge("FN-WSH") as unknown as Record<string, unknown>;
+    const journal = journalSpy.mock.calls.flat().join("\n");
+    journalSpy.mockRestore();
+    await engine.stop();
+
+    expect(result.merged).toBe(false);
+    expect(journal).not.toContain("-merge merged:");
+    expect(journal).toContain("-merge no-op for FN-WSH");
   });
 });

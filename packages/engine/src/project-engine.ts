@@ -6383,6 +6383,25 @@ export class ProjectEngine {
             this.activeMergeSession = null;
 
             /*
+            FNXC:MergeJournalProof 2026-12-08-07:53 (RUFU-1219):
+            The runtime success word ("-merge merged") is a delivery claim, so it is emitted ONLY when a
+            landing proof exists: a non-empty `result.commitSha` or a recorded `mergeDetails.commitSha` on
+            the re-read row. Measured 2026-11-25 (RUFU-981): the journal printed "Manual-merge merged" for
+            a pass that landed nothing while the card row read status=failed and the empty-land guard had
+            recorded an EMPTY_LAND_CONTRADICTION_REASON refusal — the journal was the single surface that
+            disagreed with the card. Every refusal episode now prints a refusal line naming the guard's
+            reason and takes NO success side effect (no mergeRetries reset, no branch-group promotion).
+            A proven zero-land (noOp) prints a neutral line with no success word but keeps the finalize
+            side effects, because a verified no-op is delivery evidence (RUFU-274). A merged:true result
+            without any landing proof is anomalous: it gets a conservative line with no success word while
+            its downstream side effects stay unchanged — this card owns the journal lie, not a re-audit of
+            finalized real landings.
+            The PR-merge emit site ("-merge PR merged") is deliberately EXCLUDED: its verdict comes from the
+            injected processPullRequestMerge processor, not from these MergeResult fields.
+            */
+            const latestTask = await store.getTask(taskId).catch(() => null);
+
+            /*
             FNXC:ZeroCommitDeliveryProof 2026-09-26-08:20 (RUFU-274):
             A delivery-unproven refusal is a WAIT, not a merge and not a merge failure. The merge body came
             back without landing anything because the work exists only as uncommitted files in a tree, and it
@@ -6394,8 +6413,15 @@ export class ProjectEngine {
             card invites Retry/Bypass while the actual remedy is a human looking at the worktree. The next
             drain pass never reaches here at all: `resolveMergeGateBlocker` now refuses any row carrying the
             hold, which is the durable de-admission.
+
+            FNXC:MergeJournalProof 2026-12-08-07:53 (RUFU-1219):
+            The deliveryUnproven disjunct is widened: it routes to the held arm even when `noOp` is truthy.
+            `noOp` describes the LAND, not the DELIVERY (graph primitives, create-authoritative-workflow-
+            primitives.ts RUFU-274 comment) — a refusal shape carrying a truthy `noOp` must never fall
+            through to a success-side path. The isUncommittedWorkHold disjunct keeps its existing `!noOp`
+            predicate unchanged.
             */
-            if (!result.merged && !result.noOp && (result.deliveryUnproven || isUncommittedWorkHold((await store.getTask(taskId).catch(() => null))?.mergeDetails))) {
+            if (!result.merged && (result.deliveryUnproven || (!result.noOp && isUncommittedWorkHold(latestTask?.mergeDetails)))) {
               runtimeLog.log(
                 `${hasManualResolver ? "Manual" : "Auto"}-merge held for ${taskId}: ${result.reason ?? "delivery unproven"} — durable manual hold in place, merge retries untouched`,
               );
@@ -6403,14 +6429,56 @@ export class ProjectEngine {
               continue;
             }
 
-            runtimeLog.log(`${hasManualResolver ? "Manual" : "Auto"}-merge merged: ${taskId}`);
+            /*
+            FNXC:MergeJournalProof 2026-12-08-07:53 (RUFU-1219):
+            Landing proof: the result's own commitSha, else the recorded mergeDetails.commitSha on the
+            re-read row. Empty means no proof anywhere — the success word is unreachable without it.
+            */
+            const landingProofSha = typeof result.commitSha === "string" && result.commitSha
+              ? result.commitSha
+              : (latestTask?.mergeDetails?.commitSha ?? "");
+
+            /*
+            FNXC:MergeJournalProof 2026-12-08-07:53 (RUFU-1219):
+            Refusal episode (every guard refusal shape: EMPTY_LAND_CONTRADICTION_REASON,
+            EMPTY_MERGE_NO_LANDED_PROOF_REASON, the RUFU-702 landingUnproven refusal, the FN-6461
+            step-evidence guard): name the refusing guard, resolve manual waiters with the refusal result
+            (these are ok:true guard verdicts — resolve, never reject), and skip the mergeRetries reset and
+            branch-group promotion so the pump agrees with each guard's own "retries untouched" contract.
+            */
+            if (result.merged !== true && result.noOp !== true) {
+              runtimeLog.log(
+                `${hasManualResolver ? "Manual" : "Auto"}-merge refused for ${taskId}: ${result.reason ?? "no landing proof recorded"} — refusal recorded on card history; merge retries untouched`,
+              );
+              if (hasManualResolver) this.resolveMergeResolvers(taskId, result);
+              this.workspaceBusyReenqueues.delete(taskId);
+              continue;
+            }
+
+            if (result.merged === true) {
+              if (landingProofSha) {
+                // Genuine landing: byte-identical to the pre-RUFU-1219 success line so operator journal greps keep working.
+                runtimeLog.log(`${hasManualResolver ? "Manual" : "Auto"}-merge merged: ${taskId}`);
+              } else {
+                // Anomalous shape: merged without any recorded proof. No success word; side effects unchanged.
+                runtimeLog.log(
+                  `${hasManualResolver ? "Manual" : "Auto"}-merge completed without recorded landing proof for ${taskId} - mergeDetails.commitSha absent; do not treat as delivered until the integration branch is verified`,
+                );
+              }
+            } else {
+              // FNXC:MergeJournalProof 2026-12-08-07:53 (RUFU-1219):
+              // Proven zero-land (merged:false, noOp:true, not delivery-unproven): neutral line, no success
+              // word, finalize side effects unchanged — a verified no-op is delivery evidence (RUFU-274).
+              runtimeLog.log(
+                `${hasManualResolver ? "Manual" : "Auto"}-merge no-op for ${taskId}: ${result.reason ?? "no-net-changes"} — branch proven already integrated, nothing to land`,
+              );
+            }
 
             if (hasManualResolver) {
               this.resolveMergeResolvers(taskId, result);
             }
 
             // Reset retries on success
-            const latestTask = await store.getTask(taskId).catch(() => null);
             if (latestTask && (latestTask.mergeRetries ?? 0) > 0) {
               await store.updateTask(taskId, { mergeRetries: 0 });
             }

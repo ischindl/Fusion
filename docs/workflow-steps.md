@@ -88,6 +88,35 @@ into the Merge progress panel and the lane indicator. The two never substitute f
 See *Merge progress on a card that is merging* in the dashboard guide for the phase vocabulary and the
 exact definition of "the tip moved".
 
+### The merge journal's success line is a delivery claim (RUFU-1219)
+
+<!--
+FNXC:MergeJournalProof 2026-12-08-08:14 (RUFU-1219):
+Measured 2026-11-25 (RUFU-981): the runtime journal printed "Manual-merge merged" for a pass that
+landed zero commits while the card row read status=failed and the empty-land guard had recorded its
+refusal. The single shared emit site in ProjectEngine.drainMergeQueue now gates the success word on
+a landing proof; this note states the contract so the journal, the card history, and the audit row
+cannot disagree again.
+-->
+
+The runtime journal lines ``Manual-merge merged: <taskId>`` / ``Auto-merge merged: <taskId>`` are a
+delivery claim: the word "merged" is emitted only when a landing proof exists — a recorded
+`mergeDetails.commitSha` on the task row, or the merge result's own non-empty `commitSha`. Every
+other result shape writes an honest line and takes no success side effects:
+
+| Result shape | Journal line | Success side effects |
+|---|---|---|
+| `merged: true` + landing proof | `-merge merged: <taskId>` (unchanged wording) | retry reset + branch-group promotion |
+| `merged: true`, no proof anywhere | `-merge completed without recorded landing proof for <taskId>` | unchanged (the journal lie is the defect, not a re-audit of finalized landings) |
+| `merged: false`, `noOp: false` (guard refusal) | `-merge refused for <taskId>: <reason>` naming the refusing guard | none — retries untouched, no promotion |
+| `deliveryUnproven` set (even with `noOp: true`) | `-merge held for <taskId>` | none |
+| `merged: false`, `noOp: true` (proven zero-land) | `-merge no-op for <taskId>: <reason>` | unchanged — a verified no-op is delivery evidence (RUFU-274) |
+
+All three trigger surfaces (auto-merge sweep via `enqueueMerge`, operator manual merge via `onMerge`,
+and the graph-lane merge requester) funnel into the same pump and the same emit site, so the gate
+covers every surface. The PR-merge line (`-merge PR merged`) is deliberately outside this contract:
+its verdict comes from the injected PR processor, not from the `MergeResult` fields gated here.
+
 ### Selecting workflows
 
 <!--

@@ -124,16 +124,24 @@ describe("zero-commit delivery refusal — durable hold, queue drain, and cleanu
     expect(held.error).toContain(DELIVERY_UNPROVEN_ERROR_PREFIX);
 
     /*
-    The drain's own refusal predicate, verbatim from project-engine: no `merged`/`noOp` result plus either
-    signal must park the card as `manual-required` rather than continue the queue. Asserted as the shipped
-    expression so a future refactor cannot silently drop the row-hold half of the disjunction.
+    The drain's own refusal predicate, verbatim from project-engine: a non-`merged` result is held when
+    EITHER the delivery-unproven marker is present OR (the land was not a no-op AND the row carries the
+    durable uncommitted-work hold). Asserted as the shipped expression so a future refactor cannot
+    silently drop the row-hold half of the disjunction.
+
+    FNXC:MergeJournalProof 2026-12-08-08:14 (RUFU-1219):
+    The expression was widened: the `!noOp` gate now binds ONLY the row-hold disjunct. `noOp` describes
+    the LAND, not the DELIVERY, so a refusal shape carrying a truthy `deliveryUnproven` marker routes to
+    the held arm even when `noOp` is truthy — the fifth assertion below pins that shape.
     */
     const refused = (result: { merged?: boolean; noOp?: boolean; deliveryUnproven?: unknown }) =>
-      !result.merged && !result.noOp && (Boolean(result.deliveryUnproven) || isUncommittedWorkHold(held.mergeDetails));
+      !result.merged && (Boolean(result.deliveryUnproven) || (!result.noOp && isUncommittedWorkHold(held.mergeDetails)));
     expect(refused({})).toBe(true);
     expect(refused({ deliveryUnproven: {} })).toBe(true);
     expect(refused({ merged: true })).toBe(false);
     expect(refused({ noOp: true })).toBe(false);
+    // RUFU-1219: a truthy deliveryUnproven marker outranks a truthy noOp — never a success-side path.
+    expect(refused({ noOp: true, deliveryUnproven: {} })).toBe(true);
 
     // The refusal is a wait, never a verdict about the code: no status write, no retry burn, no move.
     expect(held.status).toBe("review-pending");
