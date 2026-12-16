@@ -61,6 +61,13 @@ export function TaskComments({ task, onTaskUpdated, addToast, currentAuthor = "u
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The composer's explicit opt-in: one labelled checkbox beside the submit button that declares the
+  comment asks for the spec/plan to change. It submits a machine-readable `replan` flag — never
+  inferred from the text — and resets after a successful post so the next comment is a plain note.
+  */
+  const [replanRequested, setReplanRequested] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   // Sort comments by createdAt descending (newest first)
   const comments = useMemo(() => {
@@ -76,8 +83,19 @@ export function TaskComments({ task, onTaskUpdated, addToast, currentAuthor = "u
     if (!text) return;
     setSubmitting(true);
     try {
-      const updated = await addSteeringComment(task.id, text, projectId);
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-13:15 (RUFU-816):
+      The options object is passed ONLY when the operator opted in, so the plain-note request stays
+      byte-identical to the pre-RUFU-816 call shape (every existing assertion on the note path holds).
+      */
+      const updated = await addSteeringComment(
+        task.id,
+        text,
+        projectId,
+        ...(replanRequested ? [{ replan: true } as const] : []),
+      );
       setDraft("");
+      setReplanRequested(false);
       onTaskUpdated?.(updated);
       addToast(t("comments.addedSuccess", "Comment added"), "success");
     } catch (error) {
@@ -200,10 +218,24 @@ export function TaskComments({ task, onTaskUpdated, addToast, currentAuthor = "u
           placeholder={placeholder}
           className="comments-textarea"
         />
-        <div className="comments-footer-row"><MicButton {...dictation.micProps} disabled={submitting} />
-          <span className={`comments-char-count${isOverLimit ? " comments-char-count--over" : ""}`}>
-            {draft.length} / {MAX_TASK_MESSAGE_LENGTH}
-          </span>
+        <div className="comments-footer-row">
+          <div className="comments-footer-left">
+            <MicButton {...dictation.micProps} disabled={submitting} />
+            <span className={`comments-char-count${isOverLimit ? " comments-char-count--over" : ""}`}>
+              {draft.length} / {MAX_TASK_MESSAGE_LENGTH}
+            </span>
+          </div>
+          <label className="comments-replan-label" title={t("comments.replanHint", "Send this comment as a spec-change request: the card is re-queued for replanning.")}>
+            <input
+              type="checkbox"
+              className="comments-replan-checkbox"
+              checked={replanRequested}
+              onChange={(event) => setReplanRequested(event.target.checked)}
+              disabled={submitting}
+              data-testid="comments-replan-checkbox"
+            />
+            {t("comments.replanLabel", "Request spec change (replan)")}
+          </label>
           <button
             className="btn btn-primary btn-sm"
             onClick={() => void handleAddComment()}

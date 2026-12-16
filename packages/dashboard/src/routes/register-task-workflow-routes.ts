@@ -56,6 +56,7 @@ import type {
   PrInfo,
   WorkflowIr,
   TaskCommentSource,
+  TaskCommentIntent,
   TaskCommentDeliveryResult,
 } from "@fusion/core";
 import {
@@ -116,7 +117,16 @@ import {
   resolveResetDescription,
   writePromptFileAtomic,
   PLAN_REVIEW_GROUP_ID,
-  buildPreservedPlanRespecifyPatch,
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The two operator-initiated revision channels (`/spec/revise` and the plan-reject arm) converge on
+  the Step 3 helper's shared durable shape, so BOTH channels write the same `specChangeReplanRequest`
+  episode key and publish the same History sentence as the inline delivery write. The route's own
+  move/dispatch behavior, its named-refusal History line, and every RUFU-1274 guard stay untouched:
+  the helper returns the SAME patch shape `buildPreservedPlanRespecifyPatch` produced, plus the episode.
+  */
+  buildSpecChangeReentryPatch,
+  writeSpecChangeReentryHistoryLine,
   /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 per-card decision admission and message sanitation. */
   isHumanPlanApprovalEnabled,
   resolvePlanReviewEpisodeId,
@@ -1385,6 +1395,15 @@ export type CommentWakeInput = {
   triggerDetail: string;
   comment: { id: string; text: string; author?: string; createdAt?: string; kind?: "comment" | "steering" };
   source: TaskCommentSource;
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The operator's explicit spec-change declaration, carried from the write surface into the delivery
+  seam. ABSENT on every work-side surface by contract: review-address and pr-address are work-side
+  steering (they answer a reviewer/PR thread), and planner-chat is already read by the planner — both
+  keep the default "note" and this field stays undefined for them. Only the dashboard comment and
+  steer routes set it, from an explicit `replan: true` request field — never from comment prose.
+  */
+  intent?: TaskCommentIntent;
   /**
    * False when another arm of the route already owns the RUN for this comment (a review-lane re-engagement
    * moves the card and re-dispatches it itself). Defaults to eligible.
@@ -7340,12 +7359,25 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
             await scopedStore.logEntry(task.id, "AI spec revision requested", feedback);
           }
           const supersededAt = new Date().toISOString();
+          /*
+          FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+          The plan-reject arm converges on the shared episode shape (decision recorded in the task
+          log): the rejected-plan channel now writes the same `specChangeReplanRequest` episode the
+          bounded sweep reads, so a rejected plan whose status write did not stick is recoverable.
+          The `humanPlanApproval` admission overlay and every guard are unchanged.
+          */
           await scopedStore.updateTask(task.id, {
-            ...buildPreservedPlanRespecifyPatch(task, supersededAt),
+            ...buildSpecChangeReentryPatch({
+              task,
+              commentId: "plan-reject-route",
+              source: "plan-reject-route",
+              requestedAt: supersededAt,
+            }),
             ...(admitted === "already-applied"
               ? {}
               : { humanPlanApproval: { enabled: true, decision: admitted } }),
           });
+          await writeSpecChangeReentryHistoryLine(scopedStore, task.id, "plan-reject-route");
           return await scopedStore.getTask(task.id);
         }
 
@@ -7580,7 +7612,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
   router.post("/tasks/:id/comments", async (req, res) => {
     try {
       const { store: scopedStore } = await getProjectContext(req);
-      const { text, author } = req.body;
+      const { text, author, replan } = req.body;
       if (!text || typeof text !== "string") {
         throw badRequest("text is required and must be a string");
       }
@@ -7589,6 +7621,15 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       }
       if (author !== undefined && typeof author !== "string") {
         throw badRequest("author must be a string");
+      }
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      `replan` is the Comments-tab composer's explicit opt-in: a labelled control that declares the
+      comment asks for the PLAN to change. Type-checked like every other request field; anything else
+      is a 400, and absent/false keeps the pre-existing note behavior byte-identical.
+      */
+      if (replan !== undefined && typeof replan !== "boolean") {
+        throw badRequest("replan must be a boolean");
       }
       const normalizedAuthor = author?.trim() || "user";
       /*
@@ -7620,6 +7661,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         source: "dashboard-comment",
         // The re-engagement arm moves the card and re-dispatches it itself; it owns the run.
         wakeEligible: !reviewLaneReengage,
+        // FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816): the operator's explicit intent, or absent.
+        intent: replan === true ? "spec-change" : undefined,
       };
 
       /*
@@ -8249,12 +8292,19 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
   router.post("/tasks/:id/steer", async (req, res) => {
     try {
       const { store: scopedStore } = await getProjectContext(req);
-      const { text } = req.body;
+      const { text, replan } = req.body;
       if (!text || typeof text !== "string") {
         throw badRequest("text is required and must be a string");
       }
       if (!isTaskMessageWithinBounds(text)) {
         throw badRequest(`text must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters`);
+      }
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      The steer route's opt-in intent, type-checked and defaulted exactly like the comment route's.
+      */
+      if (replan !== undefined && typeof replan !== "boolean") {
+        throw badRequest("replan must be a boolean");
       }
       // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): authored steering refusal — clean 400, no wake.
       const task = await scopedStore.addSteeringComment(req.params.id, text, "user").catch((err: unknown) => {
@@ -8279,6 +8329,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         source: "dashboard-steer",
         // The re-engagement arm re-dispatches the card itself; it owns the run.
         wakeEligible: !steerReviewLaneReengage,
+        // FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816): the operator's explicit intent, or absent.
+        intent: replan === true ? "spec-change" : undefined,
       };
 
       /*
@@ -8407,7 +8459,21 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       why every looping card measured a truthy fingerprint without a regenerated plan.
       */
       const supersededAt = new Date().toISOString();
-      await scopedStore.updateTask(task.id, buildPreservedPlanRespecifyPatch(task, supersededAt));
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      The spec-revision route converges on the shared episode shape: same `specChangeReplanRequest`
+      key as the inline delivery write, same History sentence via the Step 3 helper, same underlying
+      supersession patch the RUFU-1274 helper produced. The route's measured move, its named-refusal
+      History line, and the RUFU-1274 claimability guards are deliberately unchanged — this edit only
+      replaces WHICH builder produces the patch, never what the route does with it.
+      */
+      await scopedStore.updateTask(task.id, buildSpecChangeReentryPatch({
+        task,
+        commentId: "spec-revise-route",
+        source: "spec-revise-route",
+        requestedAt: supersededAt,
+      }));
+      await writeSpecChangeReentryHistoryLine(scopedStore, task.id, "spec-revise-route");
 
       /*
       FNXC:WorkflowReplan 2026-12-15-18:45 (RUFU-1274):

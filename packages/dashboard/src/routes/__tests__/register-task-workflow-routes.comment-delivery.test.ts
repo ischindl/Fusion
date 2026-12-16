@@ -42,9 +42,19 @@ function buildStore(options: {
   workflowStepResults?: unknown[];
   branchGroupId?: string;
   activePrEntity?: Record<string, unknown> | null;
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The fixtures the re-entry guards read: an executor assignee (the AC1 shape) and current plan evidence
+  (the premise a re-entry requires). `updateTaskCalls` records every patch the route layer writes, so a
+  test can prove the intent crossed the boundary WITHOUT asserting an inbox row (this store has no
+  message transport; the delivery seam's honest outcome is reported on the audit row).
+  */
+  assignedAgentId?: string;
+  approvedPlanFingerprint?: string;
 } = {}) {
   const auditEvents: Array<Record<string, unknown>> = [];
   const written: string[] = [];
+  const updateTaskCalls: Array<{ id: string; patch: Record<string, unknown> }> = [];
   let task: Record<string, unknown> = {
     id: "FN-001",
     column: options.column ?? "todo",
@@ -53,6 +63,8 @@ function buildStore(options: {
     currentStep: 0,
     comments: [],
     steeringComments: [],
+    assignedAgentId: options.assignedAgentId,
+    approvedPlanFingerprint: options.approvedPlanFingerprint,
     prInfo: options.prInfo ?? undefined,
     workflowStepResults: options.workflowStepResults ?? undefined,
     branchContext: options.branchGroupId ? { groupId: options.branchGroupId, assignmentMode: "shared" } : undefined,
@@ -87,7 +99,10 @@ function buildStore(options: {
       appendComment("comments", text, author)),
     addSteeringComment: vi.fn(async (_id: string, text: string, author: string) =>
       appendComment("steeringComments", text, author)),
-    updateTask: vi.fn(async () => task),
+    updateTask: vi.fn(async (id: string, patch: Record<string, unknown>) => {
+      updateTaskCalls.push({ id, patch });
+      return task;
+    }),
     updateStep: vi.fn(async () => task),
     moveTask: vi.fn(async () => task),
     logEntry: vi.fn(async (_id: string, message: string, detail?: unknown) => {
@@ -98,7 +113,7 @@ function buildStore(options: {
     }),
   } as unknown as TaskStore;
 
-  return { store, auditEvents, written, taskRef: () => task, logCalls: () => (store as unknown as { logEntryCalls: Array<{ message: string }> }).logEntryCalls };
+  return { store, auditEvents, written, updateTaskCalls, taskRef: () => task, logCalls: () => (store as unknown as { logEntryCalls: Array<{ message: string }> }).logEntryCalls };
 }
 
 let fusionDir: string;
@@ -135,6 +150,15 @@ function deliveryAudit(store: ReturnType<typeof buildStore>) {
 
 function deliveryMetadata(store: ReturnType<typeof buildStore>) {
   return deliveryAudit(store)?.metadata as Record<string, unknown> | undefined;
+}
+
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+The spec-change re-entry rows the delivery seam emitted for a route's hand-off, or `undefined` when the
+route handed the seam a plain note (or handed it nothing).
+*/
+function reentryAudit(store: ReturnType<typeof buildStore>, mutationType = "task:spec-change-reentry") {
+  return store.auditEvents.find((entry) => entry.mutationType === mutationType);
 }
 
 describe("every comment write surface hands over the comment row it just wrote", () => {
@@ -234,6 +258,74 @@ describe("every comment write surface hands over the comment row it just wrote",
   });
 });
 
+/*
+FNXC:SpecChangeReentry 2026-12-16-13:15 (RUFU-816):
+The route layer proves the intent crosses the write-surface boundary: an explicit `replan: true`
+request field reaches the delivery seam's audit row as the closed enum `intent: "spec-change"`, and
+omitting it keeps the pre-existing `intent: "note"` shape byte-identical. The planning-side RECIPIENT
+and the durable re-entry write are pinned in the core seam tests; here only the route's payload
+contract is under test.
+*/
+describe("the operator's explicit replan opt-in reaches the delivery seam (RUFU-816)", () => {
+  it("the comment route stamps intent spec-change when replan is true", async () => {
+    const ctx = buildStore();
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT, replan: true });
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({
+      source: "dashboard-comment",
+      kind: "comment",
+      commentId: NEW_COMMENT_ID,
+      intent: "spec-change",
+    });
+  });
+
+  it("the steer route stamps intent spec-change when replan is true", async () => {
+    const ctx = buildStore();
+
+    const res = await post(ctx.store, "/steer", { text: COMMENT_TEXT, replan: true });
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({
+      source: "dashboard-steer",
+      kind: "steering",
+      commentId: NEW_COMMENT_ID,
+      intent: "spec-change",
+    });
+  });
+
+  it("omitting replan keeps the pre-existing note shape", async () => {
+    const ctx = buildStore();
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT });
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({ source: "dashboard-comment", intent: "note" });
+  });
+
+  it("a non-boolean replan is a clean 400 and writes no delivery", async () => {
+    const ctx = buildStore();
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT, replan: "yes" });
+
+    expect(res.status).toBe(400);
+    expect(deliveryMetadata(ctx)).toBeUndefined();
+  });
+
+  it("the work-side surfaces never carry a spec-change intent", async () => {
+    // review-address and pr-address are work-side steering by contract: even an operator asking for a
+    // spec change through those threads keeps the note shape - the explicit opt-in exists only on the
+    // comment and steer routes.
+    const ctx = buildStore({ column: "in-progress", prInfo: { number: 7, url: "https://example.invalid/pr/7", state: "open" } });
+
+    const res = await post(ctx.store, "/pr/address-feedback", {});
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({ source: "pr-address", intent: "note" });
+  });
+});
+
 describe("the run decision is separate from the hand-off", () => {
   it("a comment on a card in the review lane is still handed over when re-engagement is suppressed", async () => {
     // Pre-fix: the review-lane arm answered (or returned after an open-PR suppression) with NO hand-off at
@@ -253,5 +345,86 @@ describe("the run decision is separate from the hand-off", () => {
     expect(ctx.logCalls().some((call) => call.message.includes("re-engagement suppressed")),
       "fixture must reach the suppressed re-engagement arm").toBe(true);
     expect(deliveryMetadata(ctx)).toMatchObject({ source: "dashboard-comment", commentId: NEW_COMMENT_ID });
+  });
+});
+
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+WHAT THIS BLOCK PROVES AT THE ROUTE LAYER: the `replan` request field crosses the route boundary into
+the delivery seam as a machine-readable intent. The delivery row carries the fixed enum alongside the
+`via` / `skippedRungs` the resolver computed under it, so the routing proof is observable here without
+a message transport (this store has none; the resolver's ladder proof lives in the core seam tests).
+The route itself never sniffs prose: absent or false keeps `intent: "note"` byte-identical to before.
+*/
+describe("the comment and steer routes carry the explicit spec-change intent (RUFU-816)", () => {
+  it("a comment posted with replan:true declares spec-change on the delivery row", async () => {
+    const ctx = buildStore({ assignedAgentId: "agent-exec-1", approvedPlanFingerprint: "fp-1" });
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT, replan: true });
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({
+      source: "dashboard-comment",
+      commentId: NEW_COMMENT_ID,
+      intent: "spec-change",
+    });
+  });
+
+  it("the same comment without the flag stays a plain note", async () => {
+    const ctx = buildStore({ assignedAgentId: "agent-exec-1", approvedPlanFingerprint: "fp-1" });
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT });
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({
+      source: "dashboard-comment",
+      commentId: NEW_COMMENT_ID,
+      intent: "note",
+    });
+  });
+
+  it("the steer route carries the same opt-in", async () => {
+    const ctx = buildStore({ assignedAgentId: "agent-exec-1", approvedPlanFingerprint: "fp-1" });
+
+    const res = await post(ctx.store, "/steer", { text: COMMENT_TEXT, replan: true });
+
+    expect(res.status).toBe(200);
+    expect(deliveryMetadata(ctx)).toMatchObject({
+      source: "dashboard-steer",
+      commentId: NEW_COMMENT_ID,
+      intent: "spec-change",
+    });
+  });
+
+  it("a non-boolean replan is refused before anything is written", async () => {
+    const ctx = buildStore();
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT, replan: "yes" });
+
+    expect(res.status).toBe(400);
+    expect(ctx.written).toHaveLength(0);
+  });
+
+  it("AC4: the re-entry rows a route hand-off may emit stay inside the closed id/enum set", async () => {
+    // This store has no message transport, so the delivery outcome is reported rather than delivered and
+    // the inline re-entry is not applied — but whatever re-entry rows DO appear must never carry the
+    // comment body. The full applied-path proof lives in the core host tests.
+    const ctx = buildStore({ assignedAgentId: "agent-exec-1", approvedPlanFingerprint: "fp-1" });
+
+    const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT, replan: true });
+
+    expect(res.status).toBe(200);
+    for (const row of ctx.auditEvents) {
+      expect(JSON.stringify(row)).not.toContain("re-run the failing migration test");
+    }
+    const noAction = reentryAudit(ctx, "task:spec-change-reentry-no-action");
+    if (noAction) {
+      // With no message transport the seam reports unrouted/no-message-store BEFORE the re-entry half,
+      // so no re-entry row may exist at all on this fixture; if one ever does, its reason must be a
+      // fixed refusal token, never prose.
+      const FIXED = new Set(["user-paused", "live-session", "terminal-lane", "already-queued",
+        "plan-never-approved", "store-capability-missing", "write-failed"]);
+      expect(FIXED.has(String((noAction.metadata as Record<string, unknown>).reason))).toBe(true);
+    }
   });
 });

@@ -185,7 +185,14 @@ function commandSpec(
  * meant the text" is the guess that must not be made.
  */
 export const TASK_TEXT_COMMANDS: Record<TaskTextCommand, TaskTextCommandSpec> = {
-  comment: commandSpec("task comment", { valueFlags: ["--author"], idPositionals: 1 }),
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  `--replan` joins comment and steer as the one opt-in switch that declares the operator's comment is a
+  SPEC-CHANGE request: the delivery seam routes it to the planning side and re-queues the card for
+  replanning. It is a bare switch, never sniffed from the comment text — the intent is an explicit
+  machine-readable input, and this table is the single authority that knows the switch exists.
+  */
+  comment: commandSpec("task comment", { valueFlags: ["--author"], booleanFlags: ["--replan"], idPositionals: 1 }),
   /*
   FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
   `--author` joins steer's value flags: the author resolver needs the RAW explicit author to decide whether
@@ -194,7 +201,7 @@ export const TASK_TEXT_COMMANDS: Record<TaskTextCommand, TaskTextCommandSpec> = 
   widened beyond this one entry: unknown-flag and misplaced-flag refusals, the `Nothing was written.` tail,
   and the single-value rule all still hold for steer.
   */
-  steer: commandSpec("task steer", { valueFlags: ["--author"], idPositionals: 1 }),
+  steer: commandSpec("task steer", { valueFlags: ["--author"], booleanFlags: ["--replan"], idPositionals: 1 }),
   log: commandSpec("task log", { idPositionals: 1 }),
   // A title is one line by contract, so a file or stdin body has no meaning here; `describeTaskTitleRejection`
   // stays the authority on title SHAPE, this table is the authority on FLAGS.
@@ -261,6 +268,13 @@ export interface TaskTextIntake {
   textPositionals: string[];
   /** `--author <name>`, for the one command that offers it. */
   author?: string;
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The bare switches this command's table allowed and the operator actually passed (e.g. `--replan`).
+  Body-source switches (`--body-stdin`) are NOT collected here: they are resolved through
+  `bodySource`, and a second collector of the same fact is how two authorities disagree.
+  */
+  switches: string[];
   /* Every other known value flag this command consumed, keyed by flag name, last occurrence wins.
   /* `refine` reads its pre-existing `--feedback` from here: a command that pre-dates this parser keeps
   /* its own flag name, so the table stays the only place that knows what argv is legal. */
@@ -307,6 +321,7 @@ export function parseTaskTextIntake(
   const restArgs: string[] = [];
   const seenValueFlags = new Set<string>();
   const flagValues: Record<string, string> = {};
+  const switches: string[] = [];
   let author: string | undefined;
   let bodySource: TaskTextBodySource | undefined;
 
@@ -342,6 +357,7 @@ export function parseTaskTextIntake(
         if (refusal) return { error: refusal };
         continue;
       }
+      if (!switches.includes(flag)) switches.push(flag);
       restArgs.push(arg);
       continue;
     }
@@ -394,6 +410,7 @@ export function parseTaskTextIntake(
     positionals,
     textPositionals,
     flagValues,
+    switches,
     ...(author !== undefined ? { author } : {}),
     ...(bodySource ? { bodySource } : {}),
     argsWithoutBodySource: restArgs,

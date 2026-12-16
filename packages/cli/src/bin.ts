@@ -869,6 +869,12 @@ async function takeTaskTextArgs(sub: TaskTextCommand, argv: string[]): Promise<{
   author?: string;
   bodySource?: string;
   feedback?: string;
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The bare switches the table allowed and the operator passed (e.g. `--replan`), projected through so
+  the dispatch cases can read the explicit intent without re-parsing argv.
+  */
+  switches: string[];
 }> {
   const intake = parseTaskTextIntake(sub, argv);
   if ("error" in intake) refuseTaskTextArgv(intake.error);
@@ -883,6 +889,7 @@ async function takeTaskTextArgs(sub: TaskTextCommand, argv: string[]): Promise<{
     bodySource: intake.bodySource ? describeBodySource(intake.bodySource) : undefined,
     // `--feedback` is refine's own pre-existing flag, named separately so it never overloads `text`.
     feedback: intake.flagValues["--feedback"],
+    switches: intake.switches,
   };
 }
 
@@ -2257,7 +2264,7 @@ export async function main() {
             */
             const intake = await takeTaskTextArgs("comment", args.slice(2));
             if (!intake.id) {
-              console.error("Usage: fn task comment <id> [message] [--author <name>] [--body-file <path> | --body-stdin]");
+              console.error("Usage: fn task comment <id> [message] [--author <name>] [--replan] [--body-file <path> | --body-stdin]");
               process.exit(1);
             }
             /*
@@ -2272,6 +2279,13 @@ export async function main() {
               intake.author,
               projectName,
               intake.bodySource,
+              /*
+              FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+              The `--replan` switch is the operator's explicit declaration that this comment asks for the
+              spec to change; it sets the delivery seam's intent. Without it the command is byte-identical
+              to before.
+              */
+              intake.switches.includes("--replan"),
             );
             break;
           }
@@ -2290,7 +2304,7 @@ export async function main() {
             running executor.
             */
             const intake = await takeTaskTextArgs("steer", args.slice(2));
-            if (!intake.id) { console.error("Usage: fn task steer <id> [message] [--author <name>] [--body-file <path> | --body-stdin]"); process.exit(1); }
+            if (!intake.id) { console.error("Usage: fn task steer <id> [message] [--author <name>] [--replan] [--body-file <path> | --body-stdin]"); process.exit(1); }
             /*
             FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
             The RAW intake author is forwarded as the new TRAILING argument; runTaskSteer's 4th parameter is
@@ -2298,7 +2312,7 @@ export async function main() {
             an existing argument. The resolver (comment-author.ts) owns every default: an operator terminal
             keeps storing "user", an agent session must name its own agent author or the write is refused.
             */
-            await runTaskSteer(intake.id, intake.text, projectName, intake.bodySource, intake.author);
+            await runTaskSteer(intake.id, intake.text, projectName, intake.bodySource, intake.author, intake.switches.includes("--replan"));
             break;
           }
           case "set-node": {

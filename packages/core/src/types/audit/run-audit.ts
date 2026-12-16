@@ -309,9 +309,33 @@ export type RunAuditMutationType =
   evaporated". Metadata is ids/counts/fixed enums only (`source`, `kind`, `commentId`, `via`, `outcome`,
   `unroutedReason`, `skippedRungs`, `poolSize`, `messageStoreAvailable`, optional
   `messageId`/`noticeDelivered`); the comment body is operator prose and is never recorded.
+  RUFU-816 adds ONE additive key to this closed set: `intent`, the fixed enum ("note" | "spec-change")
+  the write surface carried - machine-readable proof the intent crossed the surface boundary, never
+  prose. The pre-existing keys and their meanings are unchanged.
   */
   | "task:comment-delivery"
   | "task:comment-delivery-unowned"
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  `task:spec-change-reentry` records one durable re-entry write of a spec-change request (the inline
+  delivery write and the bounded self-healing sweep repair, discriminated by a fixed `source`
+  enum), and `task:spec-change-reentry-no-action` records a delivery/sweep pass that examined the
+  request and wrote NOTHING, with a fixed `reason` enum (`user-paused`, `live-session`,
+  `terminal-lane`, `lane-unknown`, `already-queued`, `plan-never-approved`,
+  `store-capability-missing`, `write-failed`, `attempt-budget-exhausted`, `signature-drift`).
+  `lane-unknown` is the conservative refusal when the terminal-lane premise could not be measured
+  (an unreadable workflow IR): an unmeasured lane is never read as "not terminal" (RUFU-816 code
+  review P2). These two are deliberately OUTSIDE
+  the curated delivery-pipeline catalogue (a card-state repair is not a delivery-pipeline step),
+  documented as prose in `docs/run-audit.md` in the RUFU-300 shape, because
+  `run-audit-catalogue.test.ts` locks that table table-for-table and an unlisted family must say so
+  here or the exclusion reads as an oversight. Metadata is ids/counts/fixed enums only (`taskId`,
+  `column`, `commentId`, `source`, `attempts`, `stalenessMs` where measured, and the fixed
+  `outcome`/`reason`); the comment body, the episode's stored prose, and error strings never enter
+  these rows.
+  */
+  | "task:spec-change-reentry"
+  | "task:spec-change-reentry-no-action"
   /*
   FNXC:ReviewRemediationDeclineNarration 2026-09-27-06:25 (RUFU-351):
   One row per declined review remediation that a card was narrated for. RUFU-274 sat blocked in review

@@ -102,6 +102,29 @@ describe("parseTaskTextIntake refuses an unknown flag instead of publishing it",
     expect(refused.error).toContain("is a switch");
   });
 
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-13:15 (RUFU-816):
+  `--replan` is a bare switch on comment and steer only. These tests pin the table as the single
+  authority: it parses where the table allows it, is refused everywhere else, and never accepts an
+  inline value (a switch with a value would mean the intent was sniffed from prose).
+  */
+  it("refuses --replan on commands whose table does not offer it", () => {
+    for (const sub of ["log", "rename", "plan", "refine", "create"] as const) {
+      const refused = parseTaskTextIntake(sub, ["FN-1", "--replan"]);
+      expect(refused).toHaveProperty("error");
+      expect((refused as { error: string }).error).toContain("--replan");
+    }
+  });
+
+  it("refuses --replan given an inline value on comment and steer", () => {
+    const onComment = parseTaskTextIntake("comment", ["FN-1", "--replan=yes"]);
+    expectRefusal(onComment, "--replan");
+    expect((onComment as { error: string }).error).toContain("is a switch");
+    const onSteer = parseTaskTextIntake("steer", ["FN-1", "--replan=true"]);
+    expectRefusal(onSteer, "--replan");
+    expect((onSteer as { error: string }).error).toContain("is a switch");
+  });
+
   it("refuses a value flag with nothing after it", () => {
     expectRefusal(parseTaskTextIntake("comment", ["FN-1", "hi", "--author"]), "--author");
   });
@@ -156,6 +179,32 @@ describe("parseTaskTextIntake accepts the shapes that were already supported", (
     expect(intake.textPositionals).toEqual(["the fix is wrong"]);
     expect(intake.author).toBe("oper");
     expect(intake).not.toHaveProperty("bodySource");
+  });
+
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-13:15 (RUFU-816):
+  The accepted shape: `--replan` projects into `switches` (the dispatch cases read it from there) and
+  never leaks into the joined message text — the intent is a machine-readable declaration, not prose.
+  */
+  it("collects --replan into switches on comment and steer without touching the message", () => {
+    const onComment = parseTaskTextIntake("comment", ["FN-1", "rewrite step 3", "--replan"]);
+    expect(onComment).not.toHaveProperty("error");
+    const commentIntake = onComment as TaskTextIntake;
+    expect(commentIntake.switches).toContain("--replan");
+    expect(commentIntake.textPositionals).toEqual(["rewrite step 3"]);
+    expect(commentIntake.textPositionals.join(" ")).not.toContain("--replan");
+
+    const onSteer = parseTaskTextIntake("steer", ["FN-1", "the plan is wrong", "--replan"]);
+    expect(onSteer).not.toHaveProperty("error");
+    const steerIntake = onSteer as TaskTextIntake;
+    expect(steerIntake.switches).toContain("--replan");
+    expect(steerIntake.textPositionals).toEqual(["the plan is wrong"]);
+  });
+
+  it("leaves switches empty when no switch was passed", () => {
+    const parsed = parseTaskTextIntake("comment", ["FN-1", "plain note"]);
+    expect(parsed).not.toHaveProperty("error");
+    expect((parsed as TaskTextIntake).switches).toEqual([]);
   });
 
   it("honours a bare -- so a message that genuinely begins with a dash stays reachable", () => {
@@ -342,5 +391,53 @@ describe("resolveTaskTextBody hands over the operator's bytes unmodified", () =>
     const resolved = await bodyOf("log", ["FN-1", "--body-file", "/somewhere/body.md"], fakeIo({ readFileText: () => "   \n  " }));
     expect((resolved as { error: string }).error).toContain("fn task log");
     expect((resolved as { error: string }).error).not.toContain("fn task comment");
+  });
+});
+
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+`--replan` is the operator's explicit spec-change declaration on comment and steer. These tests pin
+the table authority (the switch exists on exactly those two commands), the collected-switch projection
+the dispatch cases read, and that the parser's strictness contract is unchanged: `--replan` on any
+other command is still an unknown-flag refusal, and `--replan=yes` is still a boolean-value refusal.
+The intent is never sniffed from the message text - these are pure argv verdicts.
+*/
+describe("task comment/steer accept the explicit --replan switch (RUFU-816)", () => {
+  it("the flag table declares --replan on comment and steer only", () => {
+    expect(TASK_TEXT_COMMANDS.comment.booleanFlags).toContain("--replan");
+    expect(TASK_TEXT_COMMANDS.steer.booleanFlags).toContain("--replan");
+    for (const sub of ["log", "rename", "refine", "create", "plan"] as const) {
+      expect(TASK_TEXT_COMMANDS[sub].booleanFlags ?? []).not.toContain("--replan");
+    }
+  });
+
+  it("comment collects --replan as a switch and keeps the message untouched", () => {
+    const intake = parseTaskTextIntake("comment", ["FN-1", "rewrite the plan", "--replan"]);
+    expect(intake).not.toHaveProperty("error");
+    const parsed = intake as TaskTextIntake;
+    expect(parsed.switches).toContain("--replan");
+    expect(parsed.textPositionals.join(" ")).toBe("rewrite the plan");
+  });
+
+  it("steer collects --replan as a switch", () => {
+    const intake = parseTaskTextIntake("steer", ["FN-1", "--replan", "please re-spec step 2"]);
+    expect(intake).not.toHaveProperty("error");
+    const parsed = intake as TaskTextIntake;
+    expect(parsed.switches).toContain("--replan");
+    expect(parsed.textPositionals.join(" ")).toBe("please re-spec step 2");
+  });
+
+  it("a comment without the flag carries no switches", () => {
+    const intake = parseTaskTextIntake("comment", ["FN-1", "just a note"]);
+    expect(intake).not.toHaveProperty("error");
+    expect((intake as TaskTextIntake).switches).toEqual([]);
+  });
+
+  it("--replan on a command whose table lacks it is still an unknown-flag refusal", () => {
+    expectRefusal(parseTaskTextIntake("log", ["FN-1", "--replan"]), "--replan");
+  });
+
+  it("--replan=yes is still a boolean-value refusal", () => {
+    expectRefusal(parseTaskTextIntake("comment", ["FN-1", "--replan=yes"]), "--replan");
   });
 });

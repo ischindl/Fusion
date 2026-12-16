@@ -47,6 +47,41 @@ describe("TaskComments", () => {
     expect(onTaskUpdated).toHaveBeenCalled();
   });
 
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-13:15 (RUFU-816):
+  The composer's explicit spec-change opt-in: the labelled checkbox exists, is unchecked by default,
+  submits `replan: true` only when ticked, and resets after a successful post so the next comment is
+  a plain note. The control is asserted present (never an empty shell) alongside its submit button.
+  */
+  it("posts the replan opt-in when the spec-change checkbox is ticked, and resets it after posting", async () => {
+    vi.mocked(addSteeringComment).mockResolvedValue(makeTask({ comments: [{ id: "c1", text: "rewrite step 3", author: "user", createdAt: "2026-01-01T00:00:00.000Z" }] }));
+
+    render(<TaskComments task={makeTask()} addToast={vi.fn()} />);
+    const checkbox = screen.getByTestId("comments-replan-checkbox");
+    expect(checkbox).toBeTruthy();
+    expect((checkbox as HTMLInputElement).checked).toBe(false);
+
+    const textarea = screen.getByPlaceholderText(/Add a comment/);
+    fireEvent.change(textarea, { target: { value: "rewrite step 3" } });
+    fireEvent.click(checkbox);
+    expect((checkbox as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByText("Add Comment"));
+
+    await waitFor(() => expect(addSteeringComment).toHaveBeenCalledWith("FN-001", "rewrite step 3", undefined, { replan: true }));
+    // After the post, the next comment is a plain note: the toggle resets.
+    await waitFor(() => expect((screen.getByTestId("comments-replan-checkbox") as HTMLInputElement).checked).toBe(false));
+  });
+
+  it("keeps the plain-note call shape byte-identical when the checkbox is untouched", async () => {
+    vi.mocked(addSteeringComment).mockResolvedValue(makeTask());
+
+    render(<TaskComments task={makeTask()} addToast={vi.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText(/Add a comment/), { target: { value: "plain note" } });
+    fireEvent.click(screen.getByText("Add Comment"));
+
+    await waitFor(() => expect(addSteeringComment).toHaveBeenCalledWith("FN-001", "plain note", undefined));
+  });
+
   it("edits own comment", async () => {
     const onTaskUpdated = vi.fn();
     vi.mocked(updateTaskComment).mockResolvedValue(makeTask({ comments: [{ id: "c1", text: "Updated", author: "user", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:01:00.000Z" }] }));

@@ -4812,7 +4812,7 @@ export async function runTaskImportFromGitLab(
   }
 }
 
-export async function runTaskComment(id: string, message?: string, author?: string, projectName?: string, bodySource?: string) {
+export async function runTaskComment(id: string, message?: string, author?: string, projectName?: string, bodySource?: string, replan?: boolean) {
   // Interactive prompt runs BEFORE store resolution (not a board call).
   let text = message;
   if (text === undefined) {
@@ -4910,6 +4910,13 @@ export async function runTaskComment(id: string, message?: string, author?: stri
         kind: "comment",
       },
       source: "cli-comment",
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      `--replan` sets the seam's spec-change intent: the comment routes to the planning side and the
+      host applies the durable re-entry (status needs-replan + episode). Omitted, the intent defaults
+      to "note" and the command is byte-identical to before.
+      */
+      intent: replan ? "spec-change" : undefined,
     }).catch(() => null);
 
     console.log();
@@ -4946,7 +4953,7 @@ export async function runTaskComments(id: string, projectName?: string) {
   });
 }
 
-export async function runTaskSteer(id: string, message?: string, projectName?: string, bodySource?: string, explicitAuthor?: string) {
+export async function runTaskSteer(id: string, message?: string, projectName?: string, bodySource?: string, explicitAuthor?: string, replan?: boolean) {
   // Get message interactively if not provided as argument — BEFORE store
   // resolution (not a board call).
   let text = message;
@@ -5042,6 +5049,11 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
         kind: "steering",
       },
       source: "cli-steer",
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      Same opt-in as `fn task comment`: `--replan` declares the steering text is a spec-change request.
+      */
+      intent: replan ? "spec-change" : undefined,
     }).catch(() => null);
 
     console.log();

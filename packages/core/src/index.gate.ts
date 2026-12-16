@@ -348,6 +348,35 @@ export {
 } from "./tasks/task-comment-delivery.js";
 export { deliverTaskCommentFromStore } from "./tasks/task-comment-delivery-host.js";
 export type { TaskCommentTaskFacts, TaskCommentStoreHost, DeliverTaskCommentFromStoreInput } from "./tasks/task-comment-delivery-host.js";
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+Mirror of the `index.ts` export block — the engine-core merge-gate vitest project resolves
+`@fusion/core` through THIS reduced barrel, so a one-barrel-only export binds `undefined` there. Keep
+the two blocks in sync with the delivery-seam family.
+*/
+export { isPlanningRoleAgent } from "./tasks/task-comment-delivery.js";
+export type { TaskCommentIntent } from "./tasks/task-comment-delivery.js";
+export {
+  SPEC_CHANGE_REPLAN_EPISODE_KEY,
+  SPEC_CHANGE_REPLAN_ATTEMPT_BOUND,
+  hasCurrentPlanEvidence,
+  isSpecChangeRequestFulfilled,
+  specChangeReplanDisposition,
+  specChangeReentryRefusalFor,
+  buildSpecChangeReentryPatch,
+  applySpecChangeReentry,
+  writeSpecChangeReentryHistoryLine,
+  readSpecChangeReplanEpisode,
+} from "./tasks/task-spec-change-reentry.js";
+export type {
+  SpecChangeReplanOutcome,
+  SpecChangeReentryRefusal,
+  SpecChangeReentryTaskFacts,
+  SpecChangeReentryStoreHost,
+  SpecChangeReentryLogSink,
+  SpecChangeReentryResult,
+  SpecChangeReplanEpisode,
+} from "./tasks/task-spec-change-reentry.js";
 export type {
   TaskCommentLane,
   TaskCommentRecipientVia,

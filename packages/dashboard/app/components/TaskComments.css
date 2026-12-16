@@ -103,8 +103,57 @@
   letter-spacing: 0.02em;
 }
 
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+The Comments-tab composer's explicit spec-change opt-in. Design tokens only (no hardcoded pixels
+except the token-free 0, no hex/rgba); the label wraps the checkbox so the hit target is the whole
+label, and the footer row keeps the mic/counter on the left, the toggle in the middle, submit right.
+*/
+.comments-footer-left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.comments-replan-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+/*
+FNXC:SpecChangeReentry 2026-12-16-15:37 (RUFU-816):
+Code review P2: no hardcoded pixel dimensions — the native checkbox size renders, and only
+accent color, radius, and the focus ring come from design tokens.
+*/
+.comments-replan-checkbox {
+  margin: 0;
+  accent-color: var(--todo);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+
+.comments-replan-checkbox:focus-visible {
+  box-shadow: var(--focus-ring-strong);
+  outline: none;
+}
+
 @media (max-width: 768px) {
   .comments-textarea {
     font-size: 1rem;
+  }
+
+  /* The toggle must stay legible and reachable at the mobile breakpoint, never an empty shell. */
+  .comments-footer-row {
+    flex-wrap: wrap;
+    gap: var(--space-xs);
+  }
+
+  .comments-replan-label {
+    font-size: 0.8125rem;
   }
 }

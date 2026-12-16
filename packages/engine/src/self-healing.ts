@@ -338,6 +338,19 @@ import { prefetchWorkflowSelections, type WorkflowSelectionCache,
   type ReviewerRunCloseReason,
   type ReviewerRunRow,
 } from "@fusion/core";
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+The bounded recovery owner for the inline re-entry half. The episode key, the attempt bound, the shared
+patch builder, and the ONE episode reader all come from the core module the inline write and the
+`/spec/revise` channels use, so the sweep can never drift from the shape it repairs.
+*/
+import {
+  SPEC_CHANGE_REPLAN_ATTEMPT_BOUND,
+  buildSpecChangeReentryPatch,
+  writeSpecChangeReentryHistoryLine,
+  readSpecChangeReplanEpisode,
+  isSpecChangeRequestFulfilled,
+} from "@fusion/core";
 import { AUTO_MERGE_RETRY_REJECTED_PREFIX, classifyStaleContentPark, type StaleContentParkShape } from "./merge/stale-content-park.js";
 import type { MeshLeaseManager } from "./project/mesh-lease-manager.js";
 import { createLogger, schedulerLog } from "./logger.js";
@@ -3381,6 +3394,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   private orphanedPendingAdmissionRefusalAudited = new Set<string>();
   private principalHeldPlanningNoActionAudited = new Set<string>();
   /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  Bounds the `reconcile-spec-change-replan-requests` no-action findings per (taskId, reason), the same
+  shape the sibling sweeps use: a sustained refusal stays one row per card per reason for the process
+  lifetime, and a successful repair clears the card's entries so a later drift announces again.
+  */
+  private specChangeReplanNoActionAudited = new Set<string>();
+  /*
   FNXC:AbandonedPlanningClaim 2026-11-06-04:05 (RUFU-470):
   Bounds the `reconcile-abandoned-planning-session` no-action findings per (taskId, reason). Every
   abandoned-shape candidate stays a candidate on every maintenance pass until it is reclaimed, so an
@@ -4797,6 +4817,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       // FNXC:PrincipalHeldPlanning 2026-08-10-08:20: a planning hold from principal routing has no other
       // retry owner, so it must be re-queued before the steps below classify the card as simply idle.
       { name: "reconcile-principal-held-planning", fn: () => this.reconcilePrincipalHeldPlanningContinuations().then(() => undefined) },
+      /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      The bounded recovery owner for the spec-change re-entry. Registered beside the planning-recovery
+      sweeps: a card whose episode survived but whose status write did not stick has no other claimant,
+      and a restart is exactly when a clobbering writer is least likely to still be live.
+      */
+      { name: "reconcile-spec-change-replan-requests", fn: () => this.reconcileSpecChangeReplanRequests().then(() => undefined) },
       // FNXC:ResumePlacement 2026-11-01-23:55 (RUFU-300): F-03 — a pin/column disagreement on a card nobody
       // dispatches had no reader at all. Report-only, bounded per episode, and the same seam the graph uses.
       { name: "reconcile-pin-column-coherence", fn: () => this.reconcilePinColumnCoherence().then(() => undefined) },
@@ -7205,6 +7232,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           // no benefit.
           { name: "reconcile-stranded-hold-continuations", fn: () => this.reconcileStrandedHoldContinuations() },
           { name: "reconcile-principal-held-planning", fn: () => this.reconcilePrincipalHeldPlanningContinuations() },
+          /*
+          FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+          Steady-state half of the startup sweep: a status write can be cleared without a restart (a
+          recovery lane, a user move, a clobbering writer), and the episode is the durable proof the
+          request was made. The attempt bound keeps a card that cannot be re-queued to bounded rows.
+          */
+          { name: "reconcile-spec-change-replan-requests", fn: () => this.reconcileSpecChangeReplanRequests() },
           // FNXC:ResumePlacement 2026-11-01-23:55 (RUFU-300): steady-state half of the coherence report —
           // a backward move or a wiped gate ledger can strand a pin without any dispatch to witness it.
           { name: "reconcile-pin-column-coherence", fn: () => this.reconcilePinColumnCoherence() },
@@ -18830,6 +18864,176 @@ durable record of "the automatic revival was spent here" stays distinguishable f
       return repaired;
     } catch (error) {
       log.warn(`reconcilePrincipalHeldPlanningContinuations failed: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
+  }
+
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The bounded recovery owner for the spec-change re-entry. The inline write (delivery host) and the two
+  sanctioned revision channels write the episode together with `status: "needs-replan"` in ONE
+  updateTask, so a healthy card never reaches this sweep as a candidate: a card carrying the
+  planning-claimable status, a fresh approval carrier, or a non-superseded plan-review row is the
+  request SATISFIED and is skipped silently (RUFU-816 code review P0 — the patch retired both
+  carriers and superseded every plan-review row in the same atomic write, so any of them present on
+  a fresh read postdates the request; re-applying would destroy a fresh approval). A card whose
+  episode survived but whose status write did not stick (a clobbering writer, a recovery lane that
+  cleared the status, a route whose patch landed without its status) is re-applied here, at most
+  SPEC_CHANGE_REPLAN_ATTEMPT_BOUND times per episode, under the shared planning lifecycle lock.
+
+  Emission contract (AC4): both rows are ids/counts/fixed enums only — the reason vocabulary is the
+  closed refusal set from the core module plus the sweep's own `attempt-budget-exhausted` and
+  `signature-drift`. Comment bodies, episode prose, and error strings never enter a row. Emission is the
+  FN-9175 bounded seam, so a hostile sink can never alter the repair.
+  */
+  async reconcileSpecChangeReplanRequests(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause === true || settings.enginePaused === true) return 0;
+      const live = (taskId: string) => isTaskPlanningOrExecutionLive(taskId, {
+        isTaskActive: this.options.isTaskActive,
+        getPlanningTaskIds: this.options.getPlanningTaskIds,
+      });
+      let offset = 0;
+      let repaired = 0;
+      for (;;) {
+        const tasks = await this.store.listTasks({ slim: false, includeArchived: false, includeDeleted: false, limit: 500, offset, excludeLog: true });
+        // One IR cache per page: the terminal-lane question is asked once per distinct workflow.
+        const irCache = new Map<string, WorkflowIr>();
+        const selectionCache = await this.newSelectionCache(tasks.map((entry) => entry.id));
+        for (const snapshot of tasks) {
+          try {
+            const episode = readSpecChangeReplanEpisode(snapshot);
+            if (!episode) continue;
+            const audit = async (
+              type: "task:spec-change-reentry" | "task:spec-change-reentry-no-action",
+              reason?: string,
+              attempts?: number,
+            ) => {
+              const key = `${snapshot.id}:${reason ?? "repaired"}`;
+              if (type.endsWith("no-action") && this.specChangeReplanNoActionAudited.has(key)) return;
+              await emitBoundedRunAudit(this.store, {
+                taskId: snapshot.id,
+                agentId: "self-healing",
+                runId: generateSyntheticRunId("reconcile-spec-change-replan-requests", snapshot.id),
+                domain: "database",
+                mutationType: type,
+                target: snapshot.id,
+                metadata: {
+                  taskId: snapshot.id,
+                  column: snapshot.column,
+                  commentId: episode.commentId,
+                  source: "sweep",
+                  ...(attempts !== undefined ? { attempts } : {}),
+                  ...(reason ? { reason } : {}),
+                  ...(type === "task:spec-change-reentry" ? { outcome: "requeued" } : {}),
+                },
+              }, { log });
+              if (type.endsWith("no-action")) this.specChangeReplanNoActionAudited.add(key);
+            };
+            if (snapshot.userPaused === true || snapshot.paused === true) {
+              await audit("task:spec-change-reentry-no-action", "user-paused");
+              continue;
+            }
+            if (isTaskParkedAgainstRediscovery(snapshot)) {
+              await audit("task:spec-change-reentry-no-action", "user-paused");
+              continue;
+            }
+            // The request is FULFILLED (RUFU-816 code review P0): the card carries the
+            // planning-claimable status, OR any approval carrier / non-superseded plan-review
+            // evidence postdates the atomic write (the patch nulled both carriers and superseded
+            // every plan-review row, so a fresh carrier necessarily came AFTER the request).
+            // Re-applying to a fulfilled card would destroy its fresh approval and burn two extra
+            // replan cycles per request, so a fulfilled request is skipped silently.
+            if (isSpecChangeRequestFulfilled(snapshot)) continue;
+            if (episode.attempts >= SPEC_CHANGE_REPLAN_ATTEMPT_BOUND) {
+              await audit("task:spec-change-reentry-no-action", "attempt-budget-exhausted", episode.attempts);
+              continue;
+            }
+            /*
+             * The terminal-lane question: a card in a complete/archived-role column must never be
+             * re-admitted to planning by a sweep. The lifecycle roles come from the card's own selected
+             * workflow IR; this outer read is a HINT — the authoritative re-assertion runs inside the
+             * lock against the fresh row (RUFU-816 code review P2), so a misread or unreadable lane
+             * can never write through.
+             */
+            const laneIr = await resolveWorkflowIrForTask(this.store, snapshot.id, irCache, selectionCache).catch(() => undefined);
+            if (laneIr && "columns" in laneIr) {
+              const roles = resolveLifecycleColumns(laneIr);
+              if (roles && (snapshot.column === roles.complete || snapshot.column === roles.archived)) {
+                await audit("task:spec-change-reentry-no-action", "terminal-lane");
+                continue;
+              }
+            }
+            if (live(snapshot.id)) {
+              await audit("task:spec-change-reentry-no-action", "live-session");
+              continue;
+            }
+            const repairUnderLifecycleLock = async (): Promise<boolean> => {
+              const fresh = await this.store.getTask(snapshot.id);
+              const freshEpisode = fresh ? readSpecChangeReplanEpisode(fresh) : undefined;
+              if (!fresh || !freshEpisode) {
+                await audit("task:spec-change-reentry-no-action", "signature-drift");
+                return false;
+              }
+              if (fresh.userPaused === true || fresh.paused === true) {
+                await audit("task:spec-change-reentry-no-action", "user-paused");
+                return false;
+              }
+              if (isSpecChangeRequestFulfilled(fresh)) return false;
+              /*
+               * FNXC:SpecChangeReentry 2026-12-16-15:37 (RUFU-816):
+               * Code review P2: the write point re-asserts the terminal-lane premise from the FRESH
+               * row instead of trusting the hint resolved outside the lock. An IR that cannot be
+               * resolved refuses the repair with the fixed lane-unknown token: the re-entry guards
+               * are conservative, and an unmeasured lane is never read as "not terminal".
+               */
+              const laneIrFresh = await resolveWorkflowIrForTask(this.store, snapshot.id, irCache, selectionCache).catch(() => undefined);
+              if (!laneIrFresh || !("columns" in laneIrFresh)) {
+                await audit("task:spec-change-reentry-no-action", "lane-unknown");
+                return false;
+              }
+              const rolesFresh = resolveLifecycleColumns(laneIrFresh);
+              if (rolesFresh && (fresh.column === rolesFresh.complete || fresh.column === rolesFresh.archived)) {
+                await audit("task:spec-change-reentry-no-action", "terminal-lane");
+                return false;
+              }
+              const attempts = freshEpisode.attempts + 1;
+              await this.store.updateTask(snapshot.id, buildSpecChangeReentryPatch({
+                task: fresh,
+                commentId: freshEpisode.commentId,
+                source: freshEpisode.source,
+                requestedAt: freshEpisode.requestedAt,
+                attempts,
+              }));
+              await writeSpecChangeReentryHistoryLine(
+                typeof (this.store as Partial<TaskStore>).logEntryOnce === "function"
+                  ? { logEntryOnce: (this.store as TaskStore).logEntryOnce!.bind(this.store) }
+                  : null,
+                snapshot.id,
+                freshEpisode.commentId,
+              );
+              await audit("task:spec-change-reentry", undefined, attempts);
+              this.specChangeReplanNoActionAudited.delete(`${snapshot.id}:user-paused`);
+              this.specChangeReplanNoActionAudited.delete(`${snapshot.id}:live-session`);
+              return true;
+            };
+            const lifecycleLock = (this.store as Partial<TaskStore>).withPlanningLifecycleLock;
+            const didRepair = lifecycleLock
+              ? await lifecycleLock.call(this.store, snapshot.id, repairUnderLifecycleLock, { holderLabel: "sweep" })
+              : await repairUnderLifecycleLock();
+            if (didRepair) repaired += 1;
+          } catch (error) {
+            log.warn(`reconcileSpecChangeReplanRequests: failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        if (tasks.length < 500) break;
+        offset += tasks.length;
+      }
+      if (repaired > 0) log.log(`Re-applied spec-change re-entry for ${repaired} task(s) whose status write did not stick`);
+      return repaired;
+    } catch (error) {
+      log.warn(`reconcileSpecChangeReplanRequests failed: ${error instanceof Error ? error.message : String(error)}`);
       return 0;
     }
   }

@@ -55,11 +55,20 @@ export type TaskCommentUnroutedReason = "pool-empty" | "pool-ambiguous";
  * Why an earlier rung was walked past. Recorded even when a later rung succeeds, so the audit row can
  * tell "no binding existed" apart from "a binding existed but declined" or "the executor pool was
  * ambiguous so the triage pool got the comment instead".
+ *
+ * FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816):
+ * `assignee-not-planning-owner` and `column-binding-not-planning-owner` are the spec-change route's two
+ * skips: an operator comment that explicitly asks for the plan to change must not be delivered to an
+ * executor-shaped recipient, because the executor is role- and rule-bound to never rewrite an approved
+ * plan. The tokens are pushed ONLY under `intent: "spec-change"` — a plain note walks the identical
+ * ladder it always walked, and these two values can never appear in its audit row.
  */
 export type TaskCommentRungSkip =
   | "dangling-assignee"
+  | "assignee-not-planning-owner"
   | "binding-deferred"
   | "binding-not-found"
+  | "column-binding-not-planning-owner"
   | "pool-empty"
   | "pool-ambiguous";
 
@@ -87,6 +96,33 @@ const MAX_DELIVERED_COMMENT_CHARS = 8_000;
 /** The role that owns each lane's work. Planning is triage; every other lane is executor work. */
 export function taskCommentLaneRole(lane: TaskCommentLane): "triage" | "executor" {
   return lane === "planning" ? "triage" : "executor";
+}
+
+/*
+FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816):
+`TaskCommentIntent` makes "this comment asks for the spec to change" an explicit, machine-readable
+input of the delivery seam instead of a guess. The intake narrative measured the failure: an operator
+comment carrying a PLANNING correction on a card that had already left the planning dwell resolved to
+`via: "assignee"` and landed in the EXECUTOR's inbox — an agent that is role- and rule-bound to never
+edit an approved plan, so the correction was received by the one recipient with no leverage on it
+(historical instances RUFU-698, RUFU-545; both are evidence only, not gates).
+
+The intent is NEVER sniffed from comment prose: it is declared by the write surface (an operator-selected
+control or an explicit CLI flag) and defaults to `"note"`, so every existing caller keeps its exact
+behavior. Under `"spec-change"` the ladder walks PAST the work-side rungs (assignee, the card's own
+column binding) when the named agent is not planning-role, and continues to the planning-lane binding
+and the triage-preferred pool — one recipient, never a fan-out, and the choice stays readable from
+`via` + `skippedRungs`, not from prose.
+*/
+export type TaskCommentIntent = "note" | "spec-change";
+
+/**
+ * Planning-role membership, using the SAME test the lane pools already use (`roles` list first, the
+ * legacy singular `role` as fallback), so the assignee/column-binding skips and the pool rungs can
+ * never disagree about who counts as a planner.
+ */
+export function isPlanningRoleAgent(agent: Agent): boolean {
+  return Boolean(agent.roles?.includes("triage") || agent.role === "triage");
 }
 
 /*
@@ -149,6 +185,11 @@ export interface TaskCommentRecipientInput {
   taskOwnAgentSetting?: boolean;
   /** Defaults to the work lane; only a card still in planning is different. */
   lane?: TaskCommentLane;
+  /**
+   * FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816): defaults to `"note"`. `"spec-change"` walks the
+   * work-side rungs past a non-planning assignee / column binding so the planning side is resolved.
+   */
+  intent?: TaskCommentIntent;
   /** Candidate agents. Ephemeral task-workers are filtered here, so a caller may pass a raw list. */
   pool: readonly Agent[];
 }
@@ -176,13 +217,25 @@ function bindingRung(
   taskOwnAgentSetting: boolean | undefined,
   pool: readonly Agent[],
   skipped: TaskCommentRungSkip[],
+  /*
+  FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816): the spec-change route passes `requirePlanningRole`
+  plus the token its own refusal names, so the audit row distinguishes "the binding existed but its
+  agent is not a planner" from the pre-existing decline reasons. Only the column-binding rung uses it;
+  the workflow-binding rung names the planning lane by construction and is never role-gated here.
+  */
+  options?: { requirePlanningRole?: boolean; notPlanningToken?: TaskCommentRungSkip },
 ): string | undefined {
   if (!binding?.agentId) return undefined;
   if (binding.mode === "defer" && taskOwnAgentSetting) {
     skipped.push("binding-deferred");
     return undefined;
   }
-  if (findPoolAgent(pool, binding.agentId)) return binding.agentId;
+  const bound = findPoolAgent(pool, binding.agentId);
+  if (bound && options?.requirePlanningRole && !isPlanningRoleAgent(bound)) {
+    skipped.push(options.notPlanningToken ?? "binding-not-found");
+    return undefined;
+  }
+  if (bound) return binding.agentId;
   // A binding that names a deleted, or purely ephemeral, agent must not swallow the ladder.
   skipped.push("binding-not-found");
   return undefined;
@@ -205,20 +258,37 @@ export function resolveTaskCommentRecipient(input: TaskCommentRecipientInput): T
   const pool = (input.pool ?? []).filter((agent) => agent && !isEphemeralAgent(agent));
   const lane = input.lane ?? "work";
   const skippedRungs: TaskCommentRungSkip[] = [];
+  /*
+  FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816):
+  `specChange` restricts the two work-side rungs to planning-role agents and forces the pool ladder to
+  prefer the planning role. Forcing the pool preference here (rather than relying on the host to have
+  computed `lane: "planning"`) is deliberate: the intent itself names the planning side, so a host that
+  could not read the workflow IR (its fail-soft contract returns `lane: "work"`) still cannot route a
+  spec-change request to the executor. The executor pool remains the SECOND rung, preserving the
+  existing never-lose-a-comment fallback when no planner exists at all.
+  */
+  const specChange = input.intent === "spec-change";
 
   const assigned = input.assignedAgentId?.trim();
   if (assigned) {
-    if (findPoolAgent(pool, assigned)) return { agentId: assigned, via: "assignee", skippedRungs, poolSize: 0 };
-    skippedRungs.push("dangling-assignee");
+    const assignedAgent = findPoolAgent(pool, assigned);
+    if (assignedAgent && (!specChange || isPlanningRoleAgent(assignedAgent))) {
+      return { agentId: assigned, via: "assignee", skippedRungs, poolSize: 0 };
+    }
+    // A dangling assignee is recorded as such; a resolvable non-planner under spec-change gets its own token.
+    skippedRungs.push(assignedAgent ? "assignee-not-planning-owner" : "dangling-assignee");
   }
 
-  const columnBound = bindingRung(input.columnBinding, input.taskOwnAgentSetting, pool, skippedRungs);
+  const columnBound = bindingRung(input.columnBinding, input.taskOwnAgentSetting, pool, skippedRungs, {
+    requirePlanningRole: specChange,
+    notPlanningToken: "column-binding-not-planning-owner",
+  });
   if (columnBound) return { agentId: columnBound, via: "column-binding", skippedRungs, poolSize: 0 };
 
   const workflowBound = bindingRung(input.workflowBinding, input.taskOwnAgentSetting, pool, skippedRungs);
   if (workflowBound) return { agentId: workflowBound, via: "workflow-binding", skippedRungs, poolSize: 0 };
 
-  const preferred = taskCommentLaneRole(lane);
+  const preferred = specChange ? "triage" : taskCommentLaneRole(lane);
   /*
   FNXC:CommentDelivery 2026-11-06-14:05 (RUFU-546 — census disposition: DELIBERATE-LITERAL, and the
   census counted this line in error)
@@ -295,6 +365,14 @@ export interface TaskCommentDeliveryInput {
   recipient: TaskCommentRecipient;
   /** Which write surface invoked the seam; recorded in audit, never as prose. */
   source: TaskCommentSource;
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  The resolved intent, recorded on the delivery row as a closed enum ("note" | "spec-change"). It is
+  the audit-visible proof that the intent crossed the write-surface boundary, alongside the `via` and
+  `skippedRungs` the resolver computed under it. Defaults to "note" so every existing caller's row
+  shape is unchanged except for this one additive key.
+  */
+  intent?: TaskCommentIntent;
   /** Absent when the host has no messaging transport (e.g. a store without an `AsyncDataLayer`). */
   messageSink?: TaskCommentMessageSink | null;
   /** Bounded run-audit sink; a `TaskStore` satisfies it. */
@@ -316,6 +394,17 @@ export interface TaskCommentDeliveryResult {
   messageId?: string;
   /** Operator-facing notice row written for a comment that could not be delivered. */
   noticeMessageId?: string;
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  Present only when a `spec-change` delivery ran the inline re-entry half. Fixed outcome/refusal enums
+  only — never prose — so a caller can report "the card was put back into planning" or the named guard
+  that withheld it without reading any free text.
+  */
+  reentry?: {
+    applied: boolean;
+    outcome: import("./task-spec-change-reentry.js").SpecChangeReplanOutcome;
+    refusal?: import("./task-spec-change-reentry.js").SpecChangeReentryRefusal;
+  };
 }
 
 /**
@@ -329,19 +418,36 @@ export interface TaskCommentDeliveryResult {
  */
 export function describeTaskCommentDelivery(result: TaskCommentDeliveryResult | null | undefined): string {
   const recipient = result?.recipientLabel ?? result?.recipientAgentId;
+  let sentence: string;
   switch (result?.outcome) {
     case "delivered":
     case "already-delivered":
-      return `Delivered to ${recipient ?? "the responsible agent"} (${result.via}).`;
+      sentence = `Delivered to ${recipient ?? "the responsible agent"} (${result.via}).`;
+      break;
     case "unrouted":
-      return `Not delivered: ${UNROUTED_DELIVERY_SENTENCE[result.unroutedReason ?? "pool-empty"]} The operator has been notified.`;
+      sentence = `Not delivered: ${UNROUTED_DELIVERY_SENTENCE[result.unroutedReason ?? "pool-empty"]} The operator has been notified.`;
+      break;
     case "no-message-store":
-      return "Not delivered: this project has no message store, so the comment is saved but cannot be handed to anyone. The operator has been notified.";
+      sentence = "Not delivered: this project has no message store, so the comment is saved but cannot be handed to anyone. The operator has been notified.";
+      break;
     case "send-failed":
-      return "Not delivered: the inbox write failed. The operator has been notified.";
+      sentence = "Not delivered: the inbox write failed. The operator has been notified.";
+      break;
     default:
-      return "Not delivered: the hand-off could not be attempted. The comment is saved but nobody has been told.";
+      sentence = "Not delivered: the hand-off could not be attempted. The comment is saved but nobody has been told.";
   }
+  /*
+  FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+  When a spec-change delivery ran the inline re-entry half, the operator-facing sentence states the
+  durable fact (the card was put back into planning) or the fixed refusal token that withheld it —
+  never prose from the comment body.
+  */
+  if (result?.reentry) {
+    sentence += result.reentry.applied
+      ? " Card re-queued for replanning (status needs-replan)."
+      : ` Card not re-queued: ${result.reentry.refusal ?? result.reentry.outcome}.`;
+  }
+  return sentence;
 }
 
 /*
@@ -425,6 +531,8 @@ export async function deliverTaskComment(
         skippedRungs: recipient.skippedRungs,
         poolSize: recipient.poolSize,
         messageStoreAvailable: Boolean(messageSink),
+        // Closed enum, never prose: which declaration the write surface carried (RUFU-816).
+        intent: input.intent ?? "note",
         ...extra,
       },
     });

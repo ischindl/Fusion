@@ -7,10 +7,22 @@ import type { Task } from "@fusion/core";
 import { api } from "../client/client.js";
 import { withProjectId } from "../client/health.js";
 
-export function addSteeringComment(id: string, text: string, projectId?: string): Promise<Task> {
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+`addSteeringComment` carries the Comments-tab composer's explicit opt-in. The `replan` flag is a
+machine-readable declaration that the text asks for the PLAN to change; the route turns it into the
+delivery seam's spec-change intent and the durable re-entry. Absent, the request is byte-identical
+to before.
+*/
+export function addSteeringComment(
+  id: string,
+  text: string,
+  projectId?: string,
+  options?: { replan?: boolean },
+): Promise<Task> {
   return api<Task>(withProjectId(`/tasks/${id}/steer`, projectId), {
     method: "POST",
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, ...(options?.replan === true ? { replan: true } : {}) }),
   });
 }
 

@@ -1624,6 +1624,16 @@ task-detail comment box and Activity composer, review-address, PR address-feedba
   `immediate` agent is also woken now, in-process, when a heartbeat monitor is reachable.
 - **A comment that reaches nobody is a reported fact**, never a silent one: it is recorded in run-audit
   (`task:comment-delivery-unowned`), mailed to the operator's inbox, and logged on the card.
+- **A spec-change comment routes to the planning side and re-queues the card (RUFU-816).** `--replan` on
+  `fn task comment` / `fn task steer`, the dashboard comment/steer routes' `replan` field, and the Comments-tab
+  composer's labelled checkbox declare the intent explicitly — it is never sniffed from the body. Under the
+  intent the work-side rungs walk past non-planning agents (recording the fixed skip tokens), the planning
+  lane set widens with the columns the card's own workflow plans in, and when the delivery lands the card is
+  durably re-queued for replanning (`status: needs-replan` in place, no column move) with the request episode
+  under `sourceMetadata.specChangeReplanRequest`. The bounded self-healing sweep
+  `reconcile-spec-change-replan-requests` is the recovery owner when that write does not stick; a plain note
+  keeps the pre-RUFU-816 path byte for byte. Audit rows are ids/counts/fixed enums only
+  (`task:spec-change-reentry`, `task:spec-change-reentry-no-action`); see `docs/run-audit.md`.
 - **Text answers state the outcome.** `fn task comment`, `fn task steer`, and Planner Chat steering print the
   agent the body reached, or plainly say nobody was told. "Comment added" is not a delivery claim.
 

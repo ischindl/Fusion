@@ -1294,6 +1294,13 @@ export function createApiRoutes(store: TaskStore, options?: ServerOptions): Rout
       comment: wake.comment,
       source: wake.source,
       /*
+      FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+      The wake payload's intent rides straight into the seam. Undefined on every work-side surface,
+      so their behavior is byte-identical; only the comment/steer routes set it from an explicit
+      `replan: true` request field.
+      */
+      intent: wake.intent,
+      /*
       FNXC:CommentDelivery 2026-09-27-21:40 (RUFU-259 Step 4):
       The two halves have different gates on purpose. Delivery is unconditional (an unrouted comment is
       reported, never dropped); the immediate run is skipped when the calling route already owns it — a

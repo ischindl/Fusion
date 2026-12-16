@@ -1299,9 +1299,11 @@ Notes:
 fn task comment FN-001 "Needs stricter validation"
 fn task comment FN-001 "Reviewed with QA" --author "alex"
 fn task comment FN-001 --body-file notes/repro.md
+fn task comment FN-001 "Step 3 is wrong, please re-plan it" --replan
 fn task comments FN-001
 fn task steer FN-001 "Reuse existing auth middleware"
 fn task steer FN-001 "Reuse existing auth middleware" --author agent-bfca6568
+fn task steer FN-001 "The acceptance criteria changed" --replan
 ```
 
 Both `comment` and `steer` report what happened to the body, not just that a row was written: the output names
@@ -1309,6 +1311,13 @@ the agent the note was delivered to, or says plainly that no agent was available
 still saved, and the miss is recorded on the card and in run-audit). The CLI process has no heartbeat monitor, so
 it never wakes anyone — the delivered inbox record is read on the recipient's next heartbeat tick. An agent that
 needs the text can read it back with `fn_task_show` `commentIds`.
+
+**Spec-change intent (`--replan`, RUFU-816).** `--replan` is the operator's explicit declaration that the
+text asks for the SPEC to change — it is never inferred from the words. Under it, the body routes to the
+planning side of the card's workflow even when an executor owns the card, and when the delivery lands the card
+is durably re-queued for replanning (`status: needs-replan` in place, no column move); the output then states
+the re-queue or the fixed refusal token that withheld it. Absent the flag, `comment` and `steer` are byte for
+byte the pre-RUFU-816 behavior.
 
 **Author identity (RUFU-920).** A note written from an agent session is never stored under the operator's
 identity. The CLI classifies its shell from environment markers (`PI_SESSION_ID`, `PI_SESSION_FILE`,
@@ -2268,6 +2277,7 @@ row itself is operator-owned data and is not rewritten by this release.
 | `--feedback` | `fn task refine` |
 | `--body-file` | `fn task comment`, `steer`, `log`, `create`, `plan`, `refine` — the one way a multi-line body reaches a card without passing through a shell (RUFU-780) |
 | `--body-stdin` | same commands as `--body-file`; refused on an interactive terminal, and `--body-file -` is not an alias for it |
+| `--replan` | `fn task comment`, `fn task steer` — the explicit spec-change intent (RUFU-816): routes the body to the planning side and re-queues the card for replanning when the delivery lands |
 | `--yes` | confirmation-skipping flows (`task plan`, `settings import`, git pull/push, etc.); card project routing has no prompt to skip since RUFU-572 |
 | `--limit`, `-l` | `fn task import`, `fn task import-gitlab` (default: 30, max: 100), `fn skills search` (default: 10, max: 50) |
 | `--labels`, `-L` | `fn task import`, `fn task import-gitlab` |

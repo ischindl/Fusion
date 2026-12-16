@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { Agent, MessageCreateInput } from "../../types.js";
 import {
   deliverTaskComment,
+  isPlanningRoleAgent,
   renderTaskCommentMessage,
   resolveTaskCommentRecipient,
 } from "../task-comment-delivery.js";
+import { commentPlanningColumnIds } from "../task-comment-delivery-host.js";
+import type { WorkflowIr, WorkflowIrColumn } from "../../workflows/workflow-ir-types.js";
 
 /*
 FNXC:CommentDelivery 2026-09-27-17:48 (RUFU-259):
@@ -148,6 +153,405 @@ describe("resolveTaskCommentRecipient", () => {
     const worker = { ...agent("agent-worker", ["executor"], "executor-transient"), reportsTo: null } as Agent;
     const r = resolveTaskCommentRecipient({ pool: [worker] });
     expect(r).toMatchObject({ via: "none", unroutedReason: "pool-empty", poolSize: 0 });
+  });
+});
+
+describe("resolveTaskCommentRecipient — spec-change route (RUFU-816)", () => {
+  /*
+  FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816):
+  These are the AC1/AC3 acceptance shapes for the spec-change route. The motivating failure: an operator
+  comment asking for the PLAN to change on a card in the ready lane with an executor assignee resolved to
+  `via: "assignee"` and reached the one recipient forbidden from editing an approved plan. The route must
+  be readable from `via` + `skippedRungs` — never from comment prose — and a plain note must keep the
+  byte-identical ladder it always had.
+  */
+  it("routes a spec-change request past an executor assignee and executor column binding to the planning column binding", () => {
+    const r = resolveTaskCommentRecipient({
+      assignedAgentId: executor.id,
+      columnBinding: { agentId: executor.id, mode: "override" },
+      workflowBinding: { agentId: planner.id, mode: "override" },
+      intent: "spec-change",
+      lane: "planning",
+      pool: [planner, executor, secondExecutor],
+    });
+    expect(r).toMatchObject({
+      agentId: planner.id,
+      via: "workflow-binding",
+      skippedRungs: ["assignee-not-planning-owner", "column-binding-not-planning-owner"],
+    });
+    expect(r.via).not.toBe("assignee");
+  });
+
+  it("falls to the triage pool when no planning-lane binding exists", () => {
+    const r = resolveTaskCommentRecipient({
+      assignedAgentId: executor.id,
+      columnBinding: { agentId: executor.id, mode: "override" },
+      intent: "spec-change",
+      lane: "planning",
+      pool: [planner, executor, secondExecutor],
+    });
+    expect(r).toMatchObject({
+      agentId: planner.id,
+      via: "triage-pool",
+      skippedRungs: ["assignee-not-planning-owner", "column-binding-not-planning-owner"],
+    });
+    expect(r.via).not.toBe("assignee");
+  });
+
+  it("AC3 guard: a plain note (and an omitted intent) still delivers the identical shape to the executor assignee", () => {
+    // The discriminating predicate: SAME card, SAME bindings — only the intent differs. This is the
+    // host-design-intent regression: a note about in-flight work must NOT be rerouted to a planner.
+    const shape = {
+      assignedAgentId: executor.id,
+      columnBinding: { agentId: executor.id, mode: "override" },
+      workflowBinding: { agentId: planner.id, mode: "override" },
+      lane: "planning" as const,
+      pool: [planner, executor, secondExecutor],
+    };
+    expect(resolveTaskCommentRecipient({ ...shape, intent: "note" })).toMatchObject({
+      agentId: executor.id,
+      via: "assignee",
+      skippedRungs: [],
+    });
+    expect(resolveTaskCommentRecipient({ ...shape })).toMatchObject({
+      agentId: executor.id,
+      via: "assignee",
+      skippedRungs: [],
+    });
+  });
+
+  it("keeps a planner assignee on the assignee rung even under spec-change", () => {
+    const r = resolveTaskCommentRecipient({
+      assignedAgentId: planner.id,
+      columnBinding: { agentId: executor.id, mode: "override" },
+      intent: "spec-change",
+      pool: [planner, executor],
+    });
+    expect(r).toMatchObject({ agentId: planner.id, via: "assignee", skippedRungs: [] });
+  });
+
+  it("records a dangling assignee distinctly from a non-planning assignee under spec-change", () => {
+    const dangling = resolveTaskCommentRecipient({
+      assignedAgentId: "agent-deleted",
+      intent: "spec-change",
+      workflowBinding: { agentId: planner.id, mode: "override" },
+      pool: [planner, executor],
+    });
+    expect(dangling).toMatchObject({
+      agentId: planner.id,
+      via: "workflow-binding",
+      skippedRungs: ["dangling-assignee"],
+    });
+    expect(dangling.skippedRungs).not.toContain("assignee-not-planning-owner");
+  });
+
+  it("still skips a non-planning column binding when no assignee exists", () => {
+    const r = resolveTaskCommentRecipient({
+      columnBinding: { agentId: executor.id, mode: "override" },
+      intent: "spec-change",
+      lane: "planning",
+      pool: [planner, executor, secondExecutor],
+    });
+    expect(r).toMatchObject({
+      agentId: planner.id,
+      via: "triage-pool",
+      skippedRungs: ["column-binding-not-planning-owner"],
+    });
+  });
+
+  it("never routes a spec-change request to an executor when a planner exists, even with a work lane", () => {
+    // Host fail-soft shape: an unreadable IR yields lane "work". The intent itself must still force the
+    // planning-side pool preference, because the intent — not the lane — names the planning side.
+    const r = resolveTaskCommentRecipient({
+      assignedAgentId: executor.id,
+      intent: "spec-change",
+      lane: "work",
+      pool: [planner, executor, secondExecutor],
+    });
+    expect(r).toMatchObject({ agentId: planner.id, via: "triage-pool" });
+  });
+
+  it("falls back to the executor pool only when no planner is resolvable at all", () => {
+    // The never-lose-a-comment fallback: no planner in any rung, one durable executor.
+    const r = resolveTaskCommentRecipient({
+      assignedAgentId: executor.id,
+      intent: "spec-change",
+      lane: "planning",
+      pool: [executor, reviewer],
+    });
+    expect(r).toMatchObject({ agentId: executor.id, via: "executor-pool" });
+    expect(r.skippedRungs).toContain("assignee-not-planning-owner");
+  });
+
+  it("shares one planning-role membership test between the rungs and the pools", () => {
+    expect(isPlanningRoleAgent(planner)).toBe(true);
+    expect(isPlanningRoleAgent(executor)).toBe(false);
+    // Singular legacy `role` counts, matching the pool rungs' own test.
+    expect(isPlanningRoleAgent({ ...executor, roles: [], role: "triage" } as Agent)).toBe(true);
+  });
+});
+
+describe("task:comment-delivery metadata closure under spec-change (RUFU-816 AC4)", () => {
+  it("keeps the emitted metadata inside the closed key set and never carries the comment body", async () => {
+    const { sink } = fakeSink();
+    const audit = fakeAudit();
+    const recipient = resolveTaskCommentRecipient({
+      assignedAgentId: executor.id,
+      columnBinding: { agentId: executor.id, mode: "override" },
+      workflowBinding: { agentId: planner.id, mode: "override" },
+      intent: "spec-change",
+      lane: "planning",
+      pool: [planner, executor],
+    });
+    const result = await deliverTaskComment({
+      taskId: "RUFU-816",
+      comment: {
+        id: "c-1",
+        text: "The acceptance criteria are wrong — rewrite step 3 before anyone executes.",
+        author: "user",
+        kind: "comment",
+      },
+      recipient,
+      source: "dashboard-comment",
+      intent: "spec-change",
+      messageSink: sink,
+      auditHost: audit.host,
+    });
+    expect(result.via).toBe("workflow-binding");
+    expect(audit.events).toHaveLength(1);
+    const metadata = audit.events[0].metadata as Record<string, unknown>;
+    // The closed set from run-audit.ts (FNXC:CommentDelivery 2026-09-27-17:36), plus the optional keys.
+    // `intent` joined the set with RUFU-816: a fixed enum ("note" | "spec-change"), never prose.
+    const closedKeys = new Set([
+      "source", "kind", "commentId", "via", "outcome", "unroutedReason", "skippedRungs",
+      "poolSize", "messageStoreAvailable", "messageId", "noticeDelivered", "intent",
+    ]);
+    for (const key of Object.keys(metadata)) expect(closedKeys.has(key)).toBe(true);
+    expect(metadata.via).toBe("workflow-binding");
+    expect(metadata.intent).toBe("spec-change");
+    expect(metadata.skippedRungs).toEqual(["assignee-not-planning-owner", "column-binding-not-planning-owner"]);
+    // AC4: the comment body is operator prose and never reaches the row.
+    expect(JSON.stringify(audit.events[0])).not.toContain("acceptance criteria are wrong");
+  });
+});
+
+describe("host planning-side lane resolution (RUFU-816)", () => {
+  /*
+  FNXC:CommentDelivery 2026-12-16-12:43 (RUFU-816):
+  The three lane inputs the host must answer for: a plan-in-place workflow whose pre-WIP hold lane IS
+  the card's current column (positional planning, unchanged for notes), a workflow whose intake is the
+  planning lane while the card sits in a plan-in-place column (the widened spec-change set is what makes
+  that column the planning side), and — covered by the fail-soft contract — an unreadable workflow that
+  must never throw out of the delivery funnel (pinned by the host's catch returning lane "work").
+  */
+  const column = (id: string, ...traits: string[]): WorkflowIrColumn =>
+    ({ id, name: id, traits: traits.map((trait) => ({ trait })) }) as WorkflowIrColumn;
+
+  it("keeps the positional planning set for a note, including a pre-WIP hold lane", () => {
+    const columns = [
+      column("triage", "intake"),
+      column("hold1", "hold"),
+      column("wip1", "wip"),
+      column("done", "complete"),
+    ];
+    const ir = { version: "v2", columns, nodes: [{ id: "plan", column: "triage" }] } as unknown as WorkflowIr;
+    // Positional placement: intake + the hold that sits BEFORE wip. The planning node's column is
+    // irrelevant for a note — the design intent (hold after wip is a review-side dwell) stands.
+    expect(commentPlanningColumnIds(ir, columns, "note")).toEqual(["triage", "hold1"]);
+  });
+
+  it("widens the set with plan-in-place columns for a spec-change request", () => {
+    // The symptom shape: intake is the planning lane, the card sits in `todo`, and the workflow draws
+    // its planning node in `todo`. Position alone calls `todo` "work"; the widened set does not.
+    const columns = [
+      column("triage", "intake"),
+      column("todo", "wip"),
+      column("done", "complete"),
+    ];
+    const ir = { version: "v2", columns, nodes: [{ id: "plan", column: "todo" }] } as unknown as WorkflowIr;
+    expect(commentPlanningColumnIds(ir, columns, "note")).toEqual(["triage"]);
+    expect(commentPlanningColumnIds(ir, columns, "spec-change")).toEqual(["triage", "todo"]);
+    // Lane derivation is set membership of the card's current column:
+    const noteLane = commentPlanningColumnIds(ir, columns, "note").includes("todo") ? "planning" : "work";
+    const specLane = commentPlanningColumnIds(ir, columns, "spec-change").includes("todo") ? "planning" : "work";
+    expect(noteLane).toBe("work");
+    expect(specLane).toBe("planning");
+  });
+
+  it("never widens for a note even when the workflow plans in the card's column", () => {
+    // AC3 at the host layer: an in-flight note's lane never moves because of where planning nodes are drawn.
+    const columns = [column("triage", "intake"), column("in-progress", "wip"), column("done", "complete")];
+    const ir = { version: "v2", columns, nodes: [{ id: "plan", column: "in-progress" }] } as unknown as WorkflowIr;
+    expect(commentPlanningColumnIds(ir, columns, "note")).toEqual(["triage"]);
+  });
+
+  it("completes delivery with today's shape when the workflow read misbehaves (fail-soft)", async () => {
+    // The third lane input: an unreadable/misbehaving workflow must never throw out of the delivery
+    // funnel — the host's contract is that the comment is delivered (or honestly reported), never lost.
+    const { deliverTaskCommentFromStore } = await import("../task-comment-delivery-host.js");
+    const fusionDir = mkdtempSync(join(process.cwd(), ".tmp-fn-rufu816-host-"));
+    try {
+      const store = {
+        getFusionDir: () => fusionDir,
+        getAsyncLayer: () => undefined,
+        // A selection read that throws is exactly the "unreadable workflow" shape; the resolver's
+        // degrade path plus the host's catch must still produce a completed delivery result.
+        getTaskWorkflowSelection: () => { throw new Error("selection store down"); },
+        getWorkflowDefinition: async () => null,
+      };
+      const result = await deliverTaskCommentFromStore({
+        store: store as never,
+        task: { id: "RUFU-816", column: "todo", assignedAgentId: null },
+        comment: { id: "c-failsoft", text: "rewrite the plan please", author: "user", kind: "comment" },
+        source: "dashboard-comment",
+        intent: "spec-change",
+      });
+      // Delivery completed without throwing; with no message transport the honest outcome is reported.
+      expect(result).toBeTruthy();
+      expect(["delivered", "already-delivered", "unrouted", "no-message-store", "send-failed"]).toContain(result.outcome);
+    } finally {
+      rmSync(fusionDir, { recursive: true, force: true });
+    }
+  });
+});
+
+/*
+FNXC:SpecChangeReentry 2026-12-16-12:43 (RUFU-816):
+The host's inline re-entry wiring, end to end: a spec-change delivery on a card that HAS current plan
+evidence must write the durable replan signal (status needs-replan + the episode) in the same funnel,
+while a plain note on the SAME card must not — the discriminating pair is the AC3 guard at the host
+layer. The roster is injected through the documented test seam (`agentPool`) because the store-derived
+query is SQL-backed and unavailable here; production callers never pass it.
+*/
+describe("host inline re-entry wiring (RUFU-816)", () => {
+  const SPEC_CHANGE_TEXT = "please rewrite step 3 of the plan";
+
+  function buildHostFixture() {
+    const audit = fakeAudit();
+    const log = fakeLog();
+    const sink = fakeSink();
+    const updates: Array<{ id: string; patch: Record<string, unknown> }> = [];
+    const store = {
+      getFusionDir: () => process.cwd(),
+      getAsyncLayer: () => undefined,
+      getTaskWorkflowSelection: () => undefined,
+      getWorkflowDefinition: async () => null,
+      recordRunAuditEvent: audit.host.recordRunAuditEvent,
+      logEntryOnce: log.sink.logEntryOnce,
+      updateTask: async (id: string, patch: Record<string, unknown>) => {
+        updates.push({ id, patch });
+        return { id };
+      },
+    };
+    return { audit, log, sink, updates, store };
+  }
+
+  it("re-queues the card inline when a spec-change comment is delivered", async () => {
+    const { deliverTaskCommentFromStore } = await import("../task-comment-delivery-host.js");
+    const { audit, log, sink, updates, store } = buildHostFixture();
+
+    const result = await deliverTaskCommentFromStore({
+      store: store as never,
+      task: {
+        id: "FN-001",
+        column: "todo",
+        assignedAgentId: executor.id,
+        approvedPlanFingerprint: "fp-1",
+      },
+      comment: { id: "cmt-1", text: SPEC_CHANGE_TEXT, author: "user", kind: "comment" },
+      source: "dashboard-comment",
+      intent: "spec-change",
+      agentPool: [planner, executor],
+      messageSink: sink.sink,
+    });
+
+    // The planning side receives the body: the executor assignee was walked past, not used.
+    expect(result.outcome).toBe("delivered");
+    expect(result.via).toBe("triage-pool");
+    expect(result.skippedRungs).toContain("assignee-not-planning-owner");
+
+    // The durable re-entry landed in the same funnel: ONE updateTask with status + episode together.
+    expect(result.reentry).toMatchObject({ applied: true, outcome: "requeue" });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.patch.status).toBe("needs-replan");
+    expect(updates[0]!.patch.sourceMetadataPatch).toMatchObject({
+      specChangeReplanRequest: {
+        commentId: "cmt-1",
+        source: "dashboard-comment",
+        attempts: 1,
+      },
+    });
+
+    // The History line is the card-visible fact, deduped per (card, comment).
+    expect(log.entries.some((entry) => entry.dedupeKey === "spec-change-reentry:FN-001:cmt-1")).toBe(true);
+
+    // The audit row is the closed id/enum set (AC4): no comment body, no prose.
+    const reentryRow = audit.events.find((entry) => entry.mutationType === "task:spec-change-reentry");
+    expect(reentryRow, "the re-entry row must be emitted for an applied re-entry").toBeTruthy();
+    expect(reentryRow!.metadata).toMatchObject({
+      taskId: "FN-001",
+      column: "todo",
+      commentId: "cmt-1",
+      source: "inline",
+      attempts: 1,
+      outcome: "requeued",
+    });
+    expect(JSON.stringify(audit.events)).not.toContain("rewrite step 3");
+  });
+
+  it("never re-queues for a plain note on the same card (AC3 at the host layer)", async () => {
+    const { deliverTaskCommentFromStore } = await import("../task-comment-delivery-host.js");
+    const { audit, updates, store } = buildHostFixture();
+
+    const result = await deliverTaskCommentFromStore({
+      store: store as never,
+      task: {
+        id: "FN-001",
+        column: "todo",
+        assignedAgentId: executor.id,
+        approvedPlanFingerprint: "fp-1",
+      },
+      comment: { id: "cmt-2", text: "the migration test is flaky, keep an eye on it", author: "user", kind: "comment" },
+      source: "dashboard-comment",
+      agentPool: [planner, executor],
+      messageSink: fakeSink().sink,
+    });
+
+    // The in-flight note stays with the executor assignee, exactly as before this card existed.
+    expect(result.outcome).toBe("delivered");
+    expect(result.via).toBe("assignee");
+    expect(result.reentry).toBeUndefined();
+    expect(updates).toHaveLength(0);
+    expect(audit.events.some((entry) => String(entry.mutationType).startsWith("task:spec-change-reentry"))).toBe(false);
+  });
+
+  it("holds the re-entry for a user-paused card and reports the fixed refusal", async () => {
+    const { deliverTaskCommentFromStore } = await import("../task-comment-delivery-host.js");
+    const { audit, updates, store } = buildHostFixture();
+
+    const result = await deliverTaskCommentFromStore({
+      store: store as never,
+      task: {
+        id: "FN-001",
+        column: "todo",
+        assignedAgentId: executor.id,
+        approvedPlanFingerprint: "fp-1",
+        userPaused: true,
+      },
+      comment: { id: "cmt-3", text: SPEC_CHANGE_TEXT, author: "user", kind: "comment" },
+      source: "dashboard-steer",
+      intent: "spec-change",
+      agentPool: [planner, executor],
+      messageSink: fakeSink().sink,
+    });
+
+    // The body still reaches the planning side; only the durable write is held.
+    expect(result.outcome).toBe("delivered");
+    expect(result.reentry).toMatchObject({ applied: false, outcome: "held", refusal: "user-paused" });
+    expect(updates).toHaveLength(0);
+    const noAction = audit.events.find((entry) => entry.mutationType === "task:spec-change-reentry-no-action");
+    expect(noAction, "a withheld re-entry must be countable").toBeTruthy();
+    expect(noAction!.metadata).toMatchObject({ taskId: "FN-001", reason: "user-paused", source: "inline" });
   });
 });
 

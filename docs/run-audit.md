@@ -2486,7 +2486,10 @@ Metadata is ids/counts/fixed enums only: `source` (which surface accepted the co
 `executor-pool` | `none`), `outcome` (`delivered` | `already-delivered` | `unrouted` | `no-message-store` |
 `send-failed`), `unroutedReason` (`pool-empty` | `pool-ambiguous`, or `none`), the `skippedRungs` walk record,
 `poolSize`, and `messageStoreAvailable`; a successful write adds `messageId` and a failed hand-off adds
-`noticeDelivered`. The comment text, the rendered inbox body, and any error message are never recorded. `agentId`
+`noticeDelivered`. Since RUFU-816 the row additionally carries `intent` — the fixed enum (`note` |
+`spec-change`) the write surface declared, the machine-readable proof that an explicit spec-change
+declaration crossed the surface boundary alongside the `via`/`skippedRungs` the resolver computed under
+it. The comment text, the rendered inbox body, and any error message are never recorded. `agentId`
 and `runId` are the fixed synthetic `task-comment-delivery` identity, with `runId` =
 `task-comment-delivery:<taskId>:<commentId>` so all rows for one comment group by that comment.
 
@@ -2495,6 +2498,49 @@ cannot fail a comment, delay the operator's response, or change the delivery out
 `sendMessageOnce` inbox write is the only guarantee the seam makes. The undelivered cases additionally notify the
 operator on the mailbox (deduped per comment) and log a non-delivery entry on the card, because a stored comment
 that nobody was given is an outcome the operator has to be able to see without querying the audit store.
+
+### Spec-change comment routing and durable re-entry (RUFU-816)
+
+An operator comment that asks for the SPEC to change is an explicit, machine-readable intent — never
+keyword-sniffed from the body. The declaring surfaces are `fn task comment --replan`,
+`fn task steer --replan`, the dashboard comment and steer routes' `replan: true` field, and the Comments-tab
+composer's labelled checkbox. Under `intent: "spec-change"` the recipient resolver walks the work-side rungs
+(assignee, column binding) past any non-planning-role agent — recording the fixed skip tokens
+`assignee-not-planning-owner` / `column-binding-not-planning-owner` — and prefers the planning role in the
+pool ladder; the executor pool stays the second rung, so the never-lose-a-comment fallback survives even when
+no planner exists. The host's planning-lane column set widens with every column the card's own workflow
+actually plans in, so a card sitting in a ready lane its workflow draws planning nodes in resolves as
+planning-side for a spec-change and stays work-side for a note.
+
+When such a delivery resolves, the host applies the durable re-entry half in the same funnel: ONE
+`updateTask` writes `status: "needs-replan"` (triage's todo rediscovery already consumes it, so NO column
+move is performed) together with the request episode under `sourceMetadata.specChangeReplanRequest`
+(`requestedAt`, `commentId`, `source`, `attempts` — ids and a timestamp, never the comment body), reusing
+the same preserved-plan supersession patch the `/spec/revise` route uses. The two sanctioned revision
+channels (`POST /tasks/:id/spec/revise` and the human plan-reject arm) converge on the same episode key and
+the same deduped History sentence through the shared helper; their move/dispatch behavior is unchanged.
+Guards (user pause, live session, terminal-role column, never-approved plan, already-queued) write nothing
+and report a fixed refusal token; the whole application is fail-soft, because the comment body is already
+durable in the recipient's inbox when it runs.
+
+`task:spec-change-reentry` records one durable re-entry write — the inline delivery write or the bounded
+sweep repair, discriminated by the fixed `source` enum (`inline` | `sweep`) — with `outcome: "requeued"`,
+`taskId`, `column`, `commentId`, and `attempts`. `task:spec-change-reentry-no-action` records a pass that
+examined the request and wrote NOTHING, with the fixed `reason` enum (`user-paused`, `live-session`,
+`terminal-lane`, `lane-unknown`, `already-queued`, `plan-never-approved`, `store-capability-missing`,
+`write-failed`, `attempt-budget-exhausted`, `signature-drift`). A FULFILLED request emits no row: the
+episode is present and the card carries the planning-claimable status, a fresh `approvedPlanFingerprint`,
+a re-armed `awaitingApprovalReason`, or a non-superseded plan-review row — the re-entry patch retired both
+approval carriers and superseded every plan-review row in the SAME atomic write as the episode (RUFU-816
+code review P0), so any of them on a later read postdates the request and re-applying would destroy a
+fresh approval. `lane-unknown` is the conservative refusal for a re-entry whose terminal-lane premise
+could not be measured (an unreadable workflow IR): an unmeasured lane is never read as "not terminal".
+The recovery owner is the self-healing sweep
+`reconcile-spec-change-replan-requests` (startup + maintenance batch 1): it re-applies the idempotent patch
+under the shared planning lifecycle lock at most three times per episode, dedupes no-action findings per
+(card, reason), and emits through the FN-9175 bounded seam. Both events are deliberately OUTSIDE the
+curated delivery-pipeline catalogue (a card-state repair is not a delivery-pipeline step), documented here
+as prose in the RUFU-300 shape. Comment bodies, episode prose, and error strings never enter these rows.
 
 ### Merge-boundary evidence recovery (FN-9345)
 
