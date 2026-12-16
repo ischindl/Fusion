@@ -64,6 +64,20 @@ describe("planning-lifecycle-lock message drift invariant (RUFU-014)", () => {
     expect(isPlanningLifecycleLockTransportFailure(null, "Planning lifecycle lock cleanup failed")).toBe(true);
   });
 
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  A contention refusal that survives the grace quotes the EXTENDED stated total (base + granted
+  grace), e.g. 35000 ms instead of 5000. The RUFU-014 drift contract must survive the budget change:
+  the anchored classifier matches ANY total, so the extended message stays classified.
+  */
+  it("classifies the extended-total acquisition refusal RUFU-1444's contention grace produces", () => {
+    const extended = planningLifecycleLockTimeoutMessage("acquisition", 35_000);
+    expect(extended).toBe("Planning lifecycle lock acquisition timed out after 35000ms");
+    expect(isPlanningLifecycleLockTransportFailure(null, extended)).toBe(true);
+    const fence = classifyWorkflowPrincipalFenceFailure(null, `workflow-principal-fence-unavailable:triage (${extended})`);
+    expect(fence?.requirement).toBe("lock-transport");
+  });
+
   it("does not classify a message the producer never writes", () => {
     expect(isPlanningLifecycleLockTransportFailure(null, "Planning lifecycle lock something the producer never writes")).toBe(false);
     expect(isPlanningLifecycleLockTransportFailure(null, "acquisition timed out")).toBe(false);
