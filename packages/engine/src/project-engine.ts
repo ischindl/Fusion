@@ -4879,9 +4879,24 @@ export class ProjectEngine {
       `listTasksInLaneRoles` now excludes the column unless a caller asks for it. This sweep remains the
       consumer that most needed the narrowing; it is no longer the only one holding it.
       */
+      /*
+      FNXC:HeapRetention 2026-12-15-23:10:
+      RUFU-1438: the poll consumer declares its AUDITED read set, not the shared lane-role default.
+      The full function body plus every file under engine/src/overseer were read for wide-field access:
+      the poll path reads `workflowStepResults` (planner-overseer.ts reviewGateStallReason +
+      latestExecutionEvidenceMs, FN-7743/RUFU-308) and `source` (planner-steering-ledger.ts readEpisode,
+      the RUFU-586 durable budget), plus only always-selected narrow columns (id, column, status, prInfo,
+      reviewState, paused, pausedReason, workflowTransitionNotification, updatedAt, columnMovedAt,
+      plannerOversightLevel, stepReports, error, worktree, mergeDetails, branch). It never reads
+      description, summary, steps, or attachments - those were pure supply on the hottest whole-board
+      read in the process. The measured heap multiplicities (139k steering strings, 132k/134k node-id
+      strings) ride the workflowStepResults/comments families; this narrowing drops the never-read text
+      payloads while keeping the two families the consumer reads. Pinned by the retention bound test.
+      */
+      const pollFields: readonly TaskListReadField[] = ["workflowStepResults", "source"];
       const [inProgress, inReview] = await Promise.all([
-        this.listTasksInLaneRoles(store, ["countsTowardWip"]).catch(() => [] as Task[]),
-        this.listTasksInLaneRoles(store, REVIEW_ROLES).catch(() => [] as Task[]),
+        this.listTasksInLaneRoles(store, ["countsTowardWip"], { fields: pollFields }).catch(() => [] as Task[]),
+        this.listTasksInLaneRoles(store, REVIEW_ROLES, { fields: pollFields }).catch(() => [] as Task[]),
       ]);
       const inFlight = [...inProgress, ...inReview];
       const inFlightIds = new Set(inFlight.map((t) => t.id));
@@ -5950,7 +5965,20 @@ export class ProjectEngine {
               predicate chain in `@fusion/core/agents/live-agent-count.ts` contains no `task.log` read, so the
               claim count cannot depend on the column; see the matching block in `triage.ts`.
               */
-              const tasks = await store.listTasks({ slim: false, includeArchived: false, excludeLog: true });
+              /*
+              FNXC:HeapRetention 2026-12-15-23:10:
+              RUFU-1438: this periodic whole-board read now declares its AUDITED consumer set. The chain
+              (openCapacityAdmissionPass -> persistedTopLevelAgentTaskHoldsFromStore ->
+              enrichedTopLevelAgentTasksFromStore -> runningAgentTaskHoldReasons in core's
+              live-agent-count.ts) reads id, column, status, userPaused, paused, error and
+              workflowStepResults only - the comment pair, description, summary, steps, attachments and
+              source were supply, not consumption. The undeclared shape re-hydrated the unbounded
+              `comments` family (every steering write appends there with no cap) for every card every
+              admission pass; that is the steering-string supply the measured heap multiplicities
+              represent. `workflowStepResults` stays named: the pending optional workflow-step lease is
+              the live-agent signal this consumer exists to read. Pinned by the retention bound test.
+              */
+              const tasks = await store.listTasks({ slim: false, includeArchived: false, excludeLog: true, fields: ["workflowStepResults"] });
               /*
               FNXC:CapacityAdmissionSnapshot 2026-10-25-20:41 (RUFU-627 Step 3):
               Same engine-side reuse as the triage lane: this memoized claim snapshot fans out over the whole
@@ -8051,7 +8079,15 @@ export class ProjectEngine {
   private async listTasksInLaneRoles(
     store: TaskStore,
     roles: Parameters<typeof resolveProjectColumnsForRoles>[1],
-    opts: { includeLog?: boolean; includeComments?: boolean } = {},
+    /*
+    FNXC:HeapRetention 2026-12-15-23:10:
+    RUFU-1438: a per-consumer `fields` override. The shared default declaration below is what the
+    MERGE-ENQUEUE consumers need (they read steps, source and step results); a consumer whose audited
+    read set is narrower must not pay for the others' payloads on the process's hottest whole-board
+    read (71 % of listTasks samples per the RUFU-588 attribution). A declared read is a strict subset
+    of the row (RUFU-627), so an override can only ever drop payload the caller provably does not read.
+    */
+    opts: { includeLog?: boolean; includeComments?: boolean; fields?: readonly TaskListReadField[] } = {},
   ): Promise<Task[]> {
     /*
     FNXC:LaneVocabularyMemo 2026-12-15-14:19 (RUFU-1359):
@@ -8066,10 +8102,13 @@ export class ProjectEngine {
     const excludeLog = opts.includeLog !== true;
     // A declared read-set is a strict subset of today's row: naming every wide member except `comments`
     // removes exactly the comment columns and changes nothing else. `undefined` keeps today's shape
-    // byte-for-byte, which is what the comment opt-in means.
-    const fields: readonly TaskListReadField[] | undefined = opts.includeComments === true
-      ? undefined
-      : ["description", "summary", "steps", "attachments", "workflowStepResults", "source"];
+    // byte-for-byte, which is what the comment opt-in means. A per-consumer override (RUFU-1438) wins
+    // when the caller proves a narrower audited read set than the shared default.
+    const fields: readonly TaskListReadField[] | undefined = opts.fields !== undefined
+      ? opts.fields
+      : opts.includeComments === true
+        ? undefined
+        : ["description", "summary", "steps", "attachments", "workflowStepResults", "source"];
     for (const column of columns) {
       for (const task of await store.listTasks({ column, derive: false, excludeLog, fields })) byId.set(task.id, task as Task);
     }

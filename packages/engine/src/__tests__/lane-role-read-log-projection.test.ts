@@ -86,7 +86,10 @@ describe("lane-role read log projection (RUFU-756)", () => {
 
   it("defaults to the cheap shape: the log column is only fetched when a caller names it", () => {
     // RUFU-871 added `includeComments` beside it; `includeLog` must stay opt-IN for the log column.
-    expect(helperBody).toContain("opts: { includeLog?: boolean; includeComments?: boolean } = {}");
+    // RUFU-1438 added `fields` beside both: a per-consumer declared read-set override, which can only
+    // ever drop payload (a declared read is a strict subset of the row, RUFU-627) - it cannot restore
+    // the log column, so the opt-IN contract below is untouched by the widening.
+    expect(helperBody).toContain("opts: { includeLog?: boolean; includeComments?: boolean; fields?: readonly TaskListReadField[] } = {}");
     expect(helperBody).toContain("const excludeLog = opts.includeLog !== true;");
     // The old default was the expensive one. Restoring it would be a silent performance regression that
     // no behavioural test can see, so it must fail HERE.

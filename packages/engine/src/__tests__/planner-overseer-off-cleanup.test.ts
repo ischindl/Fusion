@@ -74,6 +74,17 @@ function makeEngine(): PollEngine {
   (engine as any).sessionAdvisorLogCursor = new Map();
   (engine as any).plannerObservationEmitDedup = new Map();
   (engine as any).plannerEscalationEmitDedup = new Set();
+  /*
+  FNXC:HeapRetention 2026-12-15-23:22:
+  RUFU-1438 Step 3 fixture repair: Object.create skips the constructor, so every inline-initialized
+  field the poll path touches must be stubbed here. `runtime` and `plannerLiveRetrySkipLogDedup` were
+  added to the poll path AFTER this fixture was written (the FN-8471 executor-liveness wiring and its
+  live-retry skip bookkeeping), and a missing `runtime` made `this.runtime.getExecutor?.()` throw inside
+  the poll's try/catch, silently aborting the sweep - every snapshot assertion then read null. The stubs
+  restore the wiring the product expects; the FN-8221 intent (oversight-off cleanup) is unchanged.
+  */
+  (engine as any).runtime = { getExecutor: () => undefined };
+  (engine as any).plannerLiveRetrySkipLogDedup = new Set<string>();
   return engine;
 }
 

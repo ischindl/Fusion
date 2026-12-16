@@ -3256,7 +3256,9 @@ describe("ProjectEngine paused in-review auto-merge behavior", () => {
     await vi.waitFor(() => {
       // The merge claim snapshot reads full rows (pending optional-step leases) but NOT the `log` column:
       // its consumer is `persistedTopLevelAgentTaskIdsFromStore`, which reads id/status/workflowStepResults.
-      expect(mockStore.store.listTasks).toHaveBeenCalledWith({ slim: false, includeArchived: false, excludeLog: true });
+      // RUFU-1438: the read now DECLARES that audited consumer set - the undeclared shape re-hydrated the
+      // unbounded comments family for every card every admission pass (the measured steering-string supply).
+      expect(mockStore.store.listTasks).toHaveBeenCalledWith({ slim: false, includeArchived: false, excludeLog: true, fields: ["workflowStepResults"] });
     });
     expect(mocks.runAiMerge).not.toHaveBeenCalled();
     expect(mockStore.store.listTasks.mock.calls.filter(([options]) => options?.slim === false)).toHaveLength(1);
