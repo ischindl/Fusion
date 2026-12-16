@@ -302,6 +302,7 @@ policy is applied at the coordinator seam and never inside FN-509's `compareTask
 import { resolvePlanningRecencyPolicy } from "./concurrency/planning-recency-partition.js";
 import { openCapacityAdmissionPass } from "./concurrency/capacity-admission-snapshot.js";
 import { createSingleFlightGuard, GuardSupersededError, type GuardHandle } from "./util/single-flight-guard.js";
+import { listTasksAcrossColumns } from "./util/merged-column-read.js";
 import { runGuardedPass } from "./util/pump-deadline.js";
 /* FNXC:TaskFollowUp 2026-09-17-16:10: FN-513 — the bounded source-task context a follow-up's planning session receives. */
 import {
@@ -1799,16 +1800,11 @@ export class TriageProcessor {
     */
     /* FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): two persisted fields decide this sweep, so
        the log column is 100% of its read cost and 0% of its input. */
-    const swept = await Promise.all(
-      sweepColumns.map((column) => this.store.listTasks({ column, slim: true, derive: false, excludeLog: true })),
-    );
-    const seen = new Set<string>();
-    const stale = swept.flat().filter((t) => {
-      if (t.status !== "planning" || this.processing.has(t.id)) return false;
-      if (seen.has(t.id)) return false;
-      seen.add(t.id);
-      return true;
-    });
+    // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read for the whole sweep
+    // group replaces the per-column Promise.all fan-out; the helper's id-dedup subsumes the `seen` guard
+    // the old flat().filter() carried.
+    const swept = await listTasksAcrossColumns(this.store, sweepColumns, { slim: true, derive: false, excludeLog: true });
+    const stale = swept.filter((t) => t.status === "planning" && !this.processing.has(t.id));
     for (const t of stale) {
       planLog.log(`Startup sweep: clearing stale 'planning' status on ${t.id}`);
       await this.store.updateTask(t.id, { status: null });

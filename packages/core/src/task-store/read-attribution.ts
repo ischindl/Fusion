@@ -129,6 +129,18 @@ const callerCounts = new Map<string, number>();
 const seamTally = new Map<ReadAttributionSeam, SeamTally>();
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
+/*
+FNXC:ReadAttributionWindowTruth 2026-12-16-20:57 (RUFU-1396):
+The window row used to report counts with no denominator: `calls` divided by nothing, because the row
+carried no statement of how long the window actually ran. The flush timer is armed by the FIRST read of
+a window and cleared on flush, so the interval between arm and flush is the window's real elapsed time —
+a starved event loop stretches it far past `READ_ATTRIBUTION_WINDOW_MS`, and that stretch is exactly the
+signal the row was missing (2112 calls read as "a lot" until the wall time says they arrived over 11
+minutes instead of 5). The stamp is per-flush, reset when the window clears, and never enters metadata
+as prose — a millisecond count is an id/counts-only key like every other in this family.
+*/
+let windowOpenedAt: number | undefined;
+
 /**
  * Frames that must never be reported as the caller.
  *
@@ -227,6 +239,7 @@ export function recordReadCall(store: TaskStore, seam: ReadAttributionSeam): voi
 
 function armFlushTimer(store: TaskStore): void {
   if (flushTimer) return;
+  windowOpenedAt = Date.now();
   flushTimer = setTimeout(() => {
     flushTimer = undefined;
     void flushReadAttribution(store);
@@ -292,8 +305,10 @@ function hashSignature(signature: string): string {
  */
 export async function flushReadAttribution(store: TaskStore): Promise<void> {
   const snapshot = snapshotReadAttribution();
+  const windowMs = windowOpenedAt === undefined ? 0 : Date.now() - windowOpenedAt;
   callerCounts.clear();
   seamTally.clear();
+  windowOpenedAt = undefined;
   for (const seam of ["listTasks", "workflowSelection"] as const) {
     const window = snapshot[seam];
     if (window.calls === 0) continue;
@@ -304,6 +319,7 @@ export async function flushReadAttribution(store: TaskStore): Promise<void> {
     attributionLog.log("read attribution window", {
       seam,
       calls: window.calls,
+      windowMs,
       stackSamples: window.stackSamples,
       distinctCallers: window.distinctCallers,
       overflowCalls: window.overflowCalls,
@@ -319,12 +335,25 @@ export async function flushReadAttribution(store: TaskStore): Promise<void> {
         metadata: {
           seam,
           windowCalls: window.calls,
+          windowMs,
           stackSamples: window.stackSamples,
           distinctCallers: window.distinctCallers,
           overflowCalls: window.overflowCalls,
           topCallerHash: top ? hashSignature(top.signature) : "none",
           topCallerCount: top?.count ?? 0,
           topSharePct,
+          /*
+          FNXC:ReadAttributionWindowTruth 2026-12-16-20:57 (RUFU-1396):
+          The row used to name ONE caller hash, so "which callers make up the majority" was unanswerable
+          from the audit store and needed a log grep. The full top-5 distribution rides beside it: each
+          member is the same FNV-1a hash (an identifier, never prose) plus its sample count and its share
+          of the window's stack samples. Bounded by construction — `window.top` is already capped at 5.
+          */
+          topCallers: window.top.map((row) => ({
+            hash: hashSignature(row.signature),
+            count: row.count,
+            sharePct: window.stackSamples > 0 ? Math.round((row.count / window.stackSamples) * 100) : 0,
+          })),
         },
       });
     } catch {
@@ -338,6 +367,7 @@ export function resetReadAttributionForTests(): void {
   maxKeys = READ_ATTRIBUTION_MAX_KEYS;
   callerCounts.clear();
   seamTally.clear();
+  windowOpenedAt = undefined;
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = undefined;

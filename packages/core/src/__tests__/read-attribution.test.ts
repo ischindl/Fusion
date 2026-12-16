@@ -90,9 +90,25 @@ describe("read attribution", () => {
     expect(events[0].target).toBe("listTasks");
     expect(Object.keys(events[0].metadata).sort()).toEqual([
       "distinctCallers", "overflowCalls", "seam", "stackSamples",
-      "topCallerCount", "topCallerHash", "topSharePct", "windowCalls",
+      "topCallerCount", "topCallerHash", "topCallers", "topSharePct", "windowCalls", "windowMs",
     ]);
     expect(events[0].metadata.topCallerHash).toMatch(/^[0-9a-f]{8}$/);
+    /*
+    FNXC:ReadAttributionWindowTruth 2026-12-16-20:57 (RUFU-1396):
+    The majority-caller question is answerable from the row itself: `topCallers` is the bounded top-5
+    distribution (hash + count + share, never the signature string) and `windowMs` is the window's real
+    elapsed time, so a stretched window is visible instead of inferred.
+    */
+    const topCallers = events[0].metadata.topCallers as Array<{ hash: string; count: number; sharePct: number }>;
+    expect(Array.isArray(topCallers)).toBe(true);
+    expect(topCallers.length).toBeGreaterThan(0);
+    expect(topCallers.length).toBeLessThanOrEqual(5);
+    for (const row of topCallers) {
+      expect(row.hash).toMatch(/^[0-9a-f]{8}$/);
+      expect(row.count).toBeGreaterThan(0);
+      expect(typeof row.sharePct).toBe("number");
+    }
+    expect(typeof events[0].metadata.windowMs).toBe("number");
     const serialized = JSON.stringify(events[0].metadata);
     expect(serialized).not.toContain("read-attribution.test.ts");
     expect(serialized).not.toContain("hotSweepCallSite");

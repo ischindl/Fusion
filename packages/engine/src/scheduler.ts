@@ -53,6 +53,7 @@ import { schedulerLog } from "./logger.js";
 import { ExecuteHandoffLedger } from "./scheduler/execute-handoffs.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { createRepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
+import { listTasksAcrossColumns } from "./util/merged-column-read.js";
 import { type PrMonitor, type PrComment } from "./merge/pr-monitor.js";
 import { reconcileMissionState, type MissionReconcileSource } from "./missions/mission-state-reconcile.js";
 import { resolveDedicatedPlannerColumnsForTask } from "./planner-lane-resolution.js";
@@ -2287,11 +2288,8 @@ export class Scheduler {
           */
           const deletedWipColumns = await resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]);
           const todoTasks = await this.store.listTasks({ column: deletedParked.hold, slim: true, excludeLog: true });
-          const inProgressById = new Map<string, Task>();
-          for (const column of deletedWipColumns) {
-            for (const task of await this.store.listTasks({ column, slim: true, excludeLog: true })) inProgressById.set(task.id, task);
-          }
-          const inProgressTasks = [...inProgressById.values()];
+          // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read for the lane group.
+          const inProgressTasks = await listTasksAcrossColumns(this.store, deletedWipColumns, { slim: true, excludeLog: true });
           const dependents = [...todoTasks, ...inProgressTasks];
           /* One IR cache for the whole reconciliation, per the caller-owned-cache contract. */
           const deletedDependencyIrCache = new Map<string, WorkflowIr>();

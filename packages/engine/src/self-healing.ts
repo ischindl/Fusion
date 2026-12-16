@@ -491,6 +491,7 @@ import { finalizeProvenAutoMergeTask, validateWorkflowDoneMergeProof, notifyUnre
 import { noteFinalizationPass } from "./merge/finalization-refusal-notice.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
 import { createRepeatSuppressedLog } from "./util/repeat-suppressed-log.js";
+import { listTasksAcrossColumns } from "./util/merged-column-read.js";
 import { probeRepoRootIsGitRepository, type RepoRootProbeResult } from "./self-healing/repo-root-probe.js";
 import { captureMergeContentDescriptor } from "./merge/merge-content-capture.js";
 import { rerouteSingularStaleContentToReview } from "./merge/stale-content-review-reroute.js";
@@ -7522,14 +7523,10 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       resolved read it becomes the per-card verdict, so it converts rather than being deleted.
       */
       const stuckWipColumns = await resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]);
-      const stuckById = new Map<string, Task>();
-      for (const column of stuckWipColumns) {
-  // FNXC:ListTasksExcludeLog 2026-10-12-16:20 (RUFU-615 tranche 4): every log-consuming sweep in this
-  // file re-hydrates through getTask first (`loadRevisionAttemptSource`, `hydratedRevisionTaskById`, the
-  // `durable?.log` preference), so a list row may be log-free; see the 8095-8522 consumer-range audit.
-        for (const task of await this.store.listTasks({ column, slim: true, excludeLog: true })) stuckById.set(task.id, task);
-      }
-      const tasks = [...stuckById.values()];
+      // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read for the whole lane
+      // group replaces the per-column fan-out; log-free read shape unchanged (RUFU-615 tranche 4 — every
+      // log-consuming sweep in this file re-hydrates through getTask first).
+      const tasks = await listTasksAcrossColumns(this.store, stuckWipColumns, { slim: true, excludeLog: true });
       /*
       NARROW WHEN THE CARD CAN ANSWER, BROAD WHEN IT CANNOT — the shape #2891 settled on.
       `resolveWorkflowIrForTask` SUBSTITUTES the built-in IR rather than failing, so a card with an
@@ -8367,11 +8364,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       resolved read it becomes the per-card verdict, so it converts rather than being deleted.
       */
       const staleMergeReviewColumns = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
-      const staleMergeById = new Map<string, Task>();
-      for (const column of staleMergeReviewColumns) {
-        for (const entry of await this.store.listTasks({ column, slim: true, excludeLog: true })) staleMergeById.set(entry.id, entry);
-      }
-      const tasks = [...staleMergeById.values()];
+      // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read for the lane group.
+      const tasks = await listTasksAcrossColumns(this.store, staleMergeReviewColumns, { slim: true, excludeLog: true });
       /* NARROW WHEN THE CARD CAN ANSWER, BROAD WHEN IT CANNOT (#2891). */
       const staleMergeLanes = new Map<string, Set<string>>();
       /*
@@ -8772,11 +8766,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       derived ratchet from #2879 also confirms.
       */
       const prConflictWipColumns = await resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]);
-      const prConflictById = new Map<string, Task>();
-      for (const column of prConflictWipColumns) {
-        for (const entry of await this.store.listTasks({ column, slim: true, excludeLog: true })) prConflictById.set(entry.id, entry);
-      }
-      const inProgressCandidates = [...prConflictById.values()];
+      // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read for the lane group.
+      const inProgressCandidates = await listTasksAcrossColumns(this.store, prConflictWipColumns, { slim: true, excludeLog: true });
       const inProgressByWorktree = new Map<string, string>();
       for (const inProgressTask of inProgressCandidates) {
         if (inProgressTask.worktree) inProgressByWorktree.set(inProgressTask.worktree, inProgressTask.id);
@@ -9185,13 +9176,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       A row returned by `listTasks({ column: X })` is by definition in X, so re-deriving adds nothing and
       would silently drop any row whose column field is absent.
       */
-      const readBucket = async (columns: ReadonlySet<string>): Promise<Task[]> => {
-        const byId = new Map<string, Task>();
-        for (const column of columns) {
-          for (const task of await this.store.listTasks({ column, slim: true, excludeLog: true })) byId.set(task.id, task);
-        }
-        return [...byId.values()];
-      };
+      const readBucket = (columns: ReadonlySet<string>): Promise<Task[]> =>
+        // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read per lane group.
+        listTasksAcrossColumns(this.store, columns, { slim: true, excludeLog: true });
       const todoCandidates = await readBucket(reclaimHoldColumns);
       const inProgressCandidates = await readBucket(reclaimWipColumns);
       const inReviewPausedCandidates = (await readBucket(reclaimReviewColumns))
@@ -11100,13 +11087,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       const completedHoldColumns = await resolveProjectColumnsForRoles(this.store, ["hold"]);
       const completedWipColumns = await resolveProjectColumnsForRoles(this.store, ["countsTowardWip"]);
       const completedReviewColumns = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
-      const readDependentBucket = async (columns: ReadonlySet<string>): Promise<Task[]> => {
-        const byId = new Map<string, Task>();
-        for (const column of columns) {
-          for (const entry of await this.store.listTasks({ column, slim: true, excludeLog: true })) byId.set(entry.id, entry);
-        }
-        return [...byId.values()];
-      };
+      const readDependentBucket = (columns: ReadonlySet<string>): Promise<Task[]> =>
+        // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read per lane group.
+        listTasksAcrossColumns(this.store, columns, { slim: true, excludeLog: true });
       const todoTasks = await readDependentBucket(completedHoldColumns);
       const inProgressTasks = await readDependentBucket(completedWipColumns);
       const inReviewTasks = (await readDependentBucket(completedReviewColumns)).filter((t) => !t.paused);
@@ -12981,10 +12964,12 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       and `overlapBlockedBy`; none of them is a log marker. Widen only with a marker consumer in hand:
       `excludeLog` makes `task.log` `[]`, which silently un-marks every `entry.action` match.
       */
-      const blockedCandidates = new Map<string, Task>();
-      for (const column of new Set([...blockedHoldColumns, ...blockedWipColumns, ...blockedReviewColumns])) {
-        for (const task of await this.store.listTasks({ column, excludeLog: true })) blockedCandidates.set(task.id, task);
-      }
+      // FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396): one scoped read for the lane union.
+      const blockedCandidateRows = await listTasksAcrossColumns(
+        this.store,
+        new Set([...blockedHoldColumns, ...blockedWipColumns, ...blockedReviewColumns]),
+        { excludeLog: true },
+      );
       /* Per-card classification: a card the union pulled in must land in the bucket ITS workflow says. */
       const todoTasks: Task[] = [];
       const inProgressTasks: Task[] = [];
@@ -12996,8 +12981,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       set and share one IR cache for the pass — see the sibling note in the phantom-binding sweep.
       */
       const blockedIrCache = new Map<string, WorkflowIr>();
-      const blockedSelectionCache = await this.newSelectionCache([...blockedCandidates.keys()]);
-      for (const task of blockedCandidates.values()) {
+      const blockedSelectionCache = await this.newSelectionCache(blockedCandidateRows.map((task) => task.id));
+      for (const task of blockedCandidateRows) {
         const { ir, source } = await resolveWorkflowIrForTaskWithProvenance(
           this.store,
           task.id,

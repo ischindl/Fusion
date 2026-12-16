@@ -8250,8 +8250,9 @@ export class ProjectEngine {
     per card downstream - so the answer takes the epoch-bound memo. Write guards that decide a row move
     stay live and are pinned by `lane-vocabulary-consumer-split.test.ts`.
     */
-    const columns = await resolveProjectColumnsForRoles(store, roles, { memo: "epoch-bound" });
-    const byId = new Map<string, Task>();
+    const columnSet = await resolveProjectColumnsForRoles(store, roles, { memo: "epoch-bound" });
+    // The resolver answers a Set; the collapsed read below needs the lane group as ONE array argument.
+    const columns = [...columnSet];
     const excludeLog = opts.includeLog !== true;
     // A declared read-set is a strict subset of today's row: naming every wide member except `comments`
     // removes exactly the comment columns and changes nothing else. `undefined` keeps today's shape
@@ -8262,10 +8263,49 @@ export class ProjectEngine {
       : opts.includeComments === true
         ? undefined
         : ["description", "summary", "steps", "attachments", "workflowStepResults", "source"];
-    for (const column of columns) {
-      for (const task of await store.listTasks({ column, derive: false, excludeLog, fields })) byId.set(task.id, task as Task);
+    /*
+    FNXC:LaneRoleReadColumnCollapse 2026-12-16-20:57 (RUFU-1396):
+    This method was the process's dominant `listTasks` fan-out: one read PER resolved column, awaited
+    serially, from the 45 s planner-overseer poll, the WIP/review poll pair and the review-dispatch
+    candidates — measured 2112 `listTasks` calls per 5-minute attribution window with this helper as the
+    top caller (14/66 stack samples, `store:read-attribution-window`). Every wall-bound gate downstream
+    (planning lifecycle lock 5 s, admission drains 30 s, triage poll watchdog) expired on the event loop
+    those reads saturated, which is why the board's todo→WIP admission admitted nothing for hours.
+
+    The store's list read already accepts a plural `columns` scope (one `column IN (...)` predicate), so
+    the whole lane group is ONE read. Parity is preserved exactly, not approximately: the single query
+    carries the same default ORDER BY (created-asc, id) as every per-column read had, and the rows are
+    re-grouped column-major in the resolved column order below, so the returned array is byte-identical
+    to the concatenation of the old per-column reads. A card lives in exactly one column, so the old
+    `byId` dedup could never fire across columns; the `seen` guard keeps that property defensive-only.
+    An empty resolved column list returns [] without a read — the store refuses an empty `columns`
+    scope anyway, and the old loop produced [] the same way.
+    */
+    if (columns.length === 0) return [];
+    const rows = await store.listTasks({ columns, derive: false, excludeLog, fields });
+    const byColumn = new Map<string, Task[]>();
+    for (const row of rows) {
+      const bucket = byColumn.get(row.column);
+      if (bucket) bucket.push(row as Task);
+      else byColumn.set(row.column, [row as Task]);
     }
-    return [...byId.values()];
+    const collapsed: Task[] = [];
+    const seen = new Set<string>();
+    for (const column of columns) {
+      for (const task of byColumn.get(column) ?? []) {
+        if (seen.has(task.id)) continue;
+        seen.add(task.id);
+        collapsed.push(task);
+      }
+    }
+    // A row whose column is absent from the resolved list cannot come from the IN(...) scope; the guard
+    // keeps the old "every returned row is emitted exactly once" contract if the vocabulary ever drifts.
+    for (const row of rows) {
+      if (seen.has((row as Task).id)) continue;
+      seen.add((row as Task).id);
+      collapsed.push(row as Task);
+    }
+    return collapsed;
   }
 
   /*
