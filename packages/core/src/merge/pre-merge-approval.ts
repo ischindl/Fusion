@@ -8,7 +8,7 @@ import { evaluateZeroCommitEmptyInputContentProof } from "./zero-commit-landing-
 import { isTerminalPlanReviewCloseRow } from "./no-op-completion-marker.js";
 import { PLAN_REVIEW_GROUP_ID } from "../workflows/builtin-plan-review-group.js";
 import { FAST_MODE_BYPASS_ACTOR } from "../workflows/workflow-fast-lane.js";
-import { deriveStaleReviewCallbackAttemptId, isRequiredGateOwedVerdictReason, isWorkflowStepNotRun } from "../workflows/workflow-step-results.js";
+import { deriveStaleReviewCallbackAttemptId, hasReviewInputCaptureFailure, isRequiredGateOwedVerdictReason, isWorkflowStepNotRun } from "../workflows/workflow-step-results.js";
 /*
 FNXC:GateEvidenceWitness 2026-12-11-03:16 (RUFU-908):
 The classifier reads the destruction witness through the module's VALIDATED reader only - a malformed
@@ -101,6 +101,14 @@ FNXC:StaleReviewCallbackWaiver 2026-10-01-04:05:
 Merge authority is the exact receipt supplied by a TaskStore-scoped reader, never task JSON alone.
 The comparison also derives receipt identity from the immediately preserved prior attempt, so an
 otherwise complete carrier copied onto a newer same-step attempt remains a blocking failed review.
+
+FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+One more necessary condition, read through the ONE shared core predicate: a carrier whose attempt
+(its own row or any preserved prior) never read the review input is never waived, even while holding
+a DB-valid receipt. The clause stays in the GATE even though issuance now refuses, because the two
+authorities are not one: a carrier written by a build that issued it before this narrowing landed must
+not keep satisfying the door once its cause is recorded, and an issuance narrowing cannot repair a row
+that is already written. Every existing term is unchanged and in the same order.
 */
 export function hasValidStaleReviewCallbackWaiver(
   result: WorkflowStepResult,
@@ -121,6 +129,7 @@ export function hasValidStaleReviewCallbackWaiver(
     || (result.phase ?? "pre-merge") !== "pre-merge" || result.reviewKind !== "code"
     || !priorAttempt || priorAttempt.workflowStepId !== result.workflowStepId
     || priorAttempt.status !== carrier.priorStatus || priorAttemptId !== carrier.attemptId
+    || hasReviewInputCaptureFailure(result)
     || !context.singularScope || !context.effectiveAutoMerge || context.hasOpenFindings
     || !context.requiredPreMergeStepIds?.has(result.workflowStepId)
     || !context.projectId || !context.taskId || !Array.isArray(context.receipts)) return false;

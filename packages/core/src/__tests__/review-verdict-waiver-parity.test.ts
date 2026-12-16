@@ -44,6 +44,7 @@ import {
   latestCodeReviewStepResult as latestCodeReviewStepResultGate,
   hasValidStaleReviewCallbackWaiver as hasValidStaleReviewCallbackWaiverGate,
 } from "../index.gate.js";
+import { hasReviewInputCaptureFailure } from "../workflows/workflow-step-results.js";
 import * as coreBarrel from "../index.js";
 import * as gateBarrel from "../index.gate.js";
 
@@ -190,6 +191,26 @@ describe("both core barrels expose the parity symbols (index.gate.ts is the engi
     expect(typeof gateBarrel.hasValidStaleReviewCallbackWaiver).toBe("function");
     expect(gateBarrel.hasValidStaleReviewCallbackWaiver).toBe(hasValidStaleReviewCallbackWaiverGate);
     expect(coreBarrel.hasValidStaleReviewCallbackWaiver).toBe(hasValidStaleReviewCallbackWaiverGate);
+  });
+
+  /*
+  FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+  The narrowing's ONE shared predicate is consumed as a VALUE by the engine sweep and the store choke
+  point, and the gate bundle resolves @fusion/core to index.gate.ts - so an export present only in the
+  main barrel compiles, passes every package-scoped run, and resolves to `undefined` ONLY under
+  engine-core. Same both-barrels shape as the predicate above.
+  */
+  it("exposes the capture-failure refusal predicate from both barrels identically", () => {
+    expect(typeof gateBarrel.hasReviewInputCaptureFailure).toBe("function");
+    expect(typeof coreBarrel.hasReviewInputCaptureFailure).toBe("function");
+    expect(gateBarrel.hasReviewInputCaptureFailure).toBe(hasReviewInputCaptureFailure);
+    expect(coreBarrel.hasReviewInputCaptureFailure).toBe(hasReviewInputCaptureFailure);
+    // Behaviour over the persisted shape the sweep reads: a cause on the row or a preserved prior selects.
+    expect(gateBarrel.hasReviewInputCaptureFailure({ reviewInputProofReason: "git-diff-too-large" } as never)).toBe(true);
+    expect(gateBarrel.hasReviewInputCaptureFailure({
+      priorAttempts: [{ reviewInputProofReason: "no-diff-base" } as never],
+    } as never)).toBe(true);
+    expect(gateBarrel.hasReviewInputCaptureFailure({} as never)).toBe(false);
   });
 
   it("behaves identically through the gate barrel on the symptom row and on its negative control", () => {

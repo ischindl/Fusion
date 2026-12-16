@@ -449,10 +449,15 @@ export interface WorkflowStepResult {
    * cause recoverable from NO durable surface: the task row's error/pausedReason/status were empty and
    * the reason sentence went to a retention-capped log line only. This field is the durable answer:
    * a closed-enum name of WHY reviewer dispatch was refused, written ONLY at refusal time (never on a
-   * dispatched, verdict-bearing, or non-refused result). It is write-only evidence — it is NEVER read
-   * by `getTaskMergeBlocker`, verdict parsing, recovery selection, or the complete-column gate, so it
-   * changes no lifecycle or merge decision. Unregistered reason strings cannot reach it (the parse
-   * helper in workflows/workflow-step-results.ts collapses them to the catch-all member or drops them).
+   * dispatched, verdict-bearing, or non-refused result). It is write-only evidence for lifecycle and
+   * merge decisions EXCEPT two named readers (RUFU-475 refines, never violates, this contract): (a) the
+   * stale-callback waiver eligibility predicate `hasReviewInputCaptureFailure` — the issuance sweep, the
+   * store choke point, and the merge-authority validator are its only permitted decision readers; and
+   * (b) operator-facing display copy (`WorkflowResultsTab.tsx`). It is NEVER read by
+   * `getTaskMergeBlocker`, verdict parsing, recovery selection, or the complete-column gate, so it
+   * changes no lifecycle or merge decision beyond those readers. Unregistered reason strings cannot reach
+   * it (the parse helper in workflows/workflow-step-results.ts collapses them to the catch-all member or
+   * drops them).
    */
   reviewInputProofReason?: ReviewInputProofReason;
   /** Durable input identity used to detect a repeated review over unchanged code or plan text. */

@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { isWorkflowStepNotRun as isWorkflowStepNotRunFromGateBarrel } from "../index.gate.js";
 import { isWorkflowStepNotRun as isWorkflowStepNotRunFromMainBarrel } from "../index.js";
-import { applySupersededFindingIds, archiveArbitratedWorkflowStepFailure, archiveTerminalWorkflowStepFailures, classifyRemediationAttemptClaim, closeUnrebuttedDisputedFindings, isArchivedRemediationCarrier, isSupersededStepResult, isWorkflowStepNotRun, MAX_WORKFLOW_REVIEW_FINDINGS, MAX_WORKFLOW_STEP_PRIOR_ATTEMPTS, normalizeSupersededFindingIds, normalizeWorkflowReviewFindings, upsertWorkflowStepResult, WORKFLOW_STEP_NOT_RUN_REASONS } from "../workflows/workflow-step-results.js";
+import { applySupersededFindingIds, archiveArbitratedWorkflowStepFailure, archiveTerminalWorkflowStepFailures, classifyRemediationAttemptClaim, closeUnrebuttedDisputedFindings, hasReviewInputCaptureFailure, isArchivedRemediationCarrier, isSupersededStepResult, isWorkflowStepNotRun, MAX_WORKFLOW_REVIEW_FINDINGS, MAX_WORKFLOW_STEP_PRIOR_ATTEMPTS, normalizeSupersededFindingIds, normalizeWorkflowReviewFindings, REVIEW_INPUT_PROOF_REASONS, upsertWorkflowStepResult, WORKFLOW_STEP_NOT_RUN_REASONS } from "../workflows/workflow-step-results.js";
 import type { WorkflowStepResult } from "../types.js";
 
 function makeResult(overrides: Partial<WorkflowStepResult> = {}): WorkflowStepResult {
@@ -274,6 +274,42 @@ describe("upsertWorkflowStepResult", () => {
     const next = upsertWorkflowStepResult(undefined, plain);
     expect(next).toHaveLength(1);
     expect(Object.prototype.hasOwnProperty.call(next[0], "reviewInputProofReason")).toBe(false);
+  });
+
+  /*
+  FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+  The waiver's ONE shared reader. Presence-based and vocabulary-agnostic: RUFU-857 writes the field ONLY
+  at pre-dispatch refusal time, so ANY value selects the capture class and a future vocabulary member can
+  never silently re-open the waiver. The cause must NOT enter `deriveStaleReviewCallbackAttemptId`:
+  attempt identity stays status + startedAt + completedAt, or every receipt already issued in the fleet
+  would strand against its own attempt.
+  */
+  describe("hasReviewInputCaptureFailure", () => {
+    it("selects when the row itself carries the cause", () => {
+      expect(hasReviewInputCaptureFailure(makeResult({ reviewInputProofReason: "git-diff-too-large" }))).toBe(true);
+    });
+
+    it("selects when the cause rides ONLY a preserved priorAttempts entry", () => {
+      expect(hasReviewInputCaptureFailure(makeResult({
+        priorAttempts: [
+          makeResult({ reviewInputProofReason: "no-diff-base" }),
+          makeResult({ startedAt: "T2" }),
+        ],
+      }))).toBe(true);
+    });
+
+    it("does not select an absent cause on row and priors", () => {
+      expect(hasReviewInputCaptureFailure(makeResult())).toBe(false);
+      expect(hasReviewInputCaptureFailure(makeResult({
+        priorAttempts: [makeResult({ status: "pending", startedAt: "T1" }), makeResult({ status: "failed", startedAt: "T2" })],
+      }))).toBe(false);
+    });
+
+    it("selects every member of the closed vocabulary (presence-based, vocabulary-agnostic)", () => {
+      for (const reason of REVIEW_INPUT_PROOF_REASONS) {
+        expect(hasReviewInputCaptureFailure(makeResult({ reviewInputProofReason: reason }))).toBe(true);
+      }
+    });
   });
 
   it("snapshots a replaced advisory_failure entry", () => {

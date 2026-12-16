@@ -13,7 +13,7 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../../__test-utils__/pg-test-harness.js";
 import { TaskStore } from "../../store.js";
-import { deriveStaleReviewCallbackAttemptId } from "../../workflows/workflow-step-results.js";
+import { deriveStaleReviewCallbackAttemptId, hasReviewInputCaptureFailure } from "../../workflows/workflow-step-results.js";
 import { hasValidStaleReviewCallbackWaiver } from "../../merge/pre-merge-approval.js";
 
 pgDescribe("stale review callback waiver receipts (PostgreSQL)", () => {
@@ -100,6 +100,81 @@ pgDescribe("stale review callback waiver receipts (PostgreSQL)", () => {
       effectiveAutoMerge: true,
       hasOpenFindings: false,
       receipts: await storeB.getStaleReviewCallbackWaiverReceipts(task.id),
+    })).toBe(false);
+  });
+
+  /*
+  FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+  The store choke point is the INDEPENDENT second authority: even a caller that skipped the engine
+  sweep's candidacy check cannot issue a receipt for an attempt that never read its review input. The
+  refusal is a named reason on the issue-result union, writes nothing (no receipt, no carrier rewrite,
+  no log line), and leaves the row blocking. The reachability half proves the predicate reads the
+  PERSISTED row: the field survives the store round trip and the waiver refuses end to end. The RUFU-857
+  suite already proves the field is PRODUCED at the real record sites; this file proves the predicate
+  reads it back, and does not re-prove the producer.
+  */
+  it("refuses issuance for a persisted capture-failure row and reads the cause back off the stored row", async () => {
+    const store = h.store();
+    const startedAt = new Date(Date.now() - 16 * 60_000).toISOString();
+    const task = await store.createTask({ description: "capture-failure code review" });
+    await store.updateTask(task.id, {
+      workflowStepResults: [{
+        workflowStepId: "custom-code-review",
+        workflowStepName: "Custom Code Review",
+        phase: "pre-merge",
+        reviewKind: "code",
+        status: "failed",
+        startedAt,
+        reviewInputProofReason: "git-diff-too-large",
+      }],
+    });
+
+    // Reachability: the field survives the store round trip and the shared predicate reads it.
+    const reloaded = await store.getTask(task.id);
+    const persistedRow = reloaded?.workflowStepResults?.[0];
+    expect(persistedRow?.reviewInputProofReason).toBe("git-diff-too-large");
+    expect(hasReviewInputCaptureFailure(persistedRow!)).toBe(true);
+
+    const attemptId = deriveStaleReviewCallbackAttemptId({ status: "failed", startedAt });
+    expect(attemptId).toBeTruthy();
+    const issued = await store.issueStaleReviewCallbackWaiver(task.id, {
+      workflowStepId: "custom-code-review",
+      attemptId: attemptId!,
+      expectedStatus: "failed",
+      expectedStartedAt: startedAt,
+      canIssue: (current) => current.column === "todo",
+    });
+
+    // The named refusal, and NOTHING written: no receipt, row still failed, no waiver log line.
+    expect(issued).toMatchObject({ applied: false, reason: "review-input-capture-failure" });
+    expect(await store.getStaleReviewCallbackWaiverReceipts(task.id)).toEqual([]);
+    const after = await store.getTask(task.id);
+    const row = after?.workflowStepResults?.[0];
+    expect(row?.status).toBe("failed");
+    expect(row?.verdict).toBeUndefined();
+    expect(row?.automatedStaleCallbackWaiver).toBeUndefined();
+    expect(after?.log ?? []).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ action: "System waived a proven stale code-review callback after the safety wait." }),
+    ]));
+
+    // End to end at the merge authority: the persisted cause keeps a would-be waiver carrier false.
+    expect(hasValidStaleReviewCallbackWaiver({
+      ...row!,
+      status: "skipped",
+      automatedStaleCallbackWaiver: {
+        receiptId: "never-inserted", policyVersion: "fn-9429-v1",
+        actor: "system:stale-review-callback-waiver",
+        reason: "proven-stale-code-review-callback",
+        issuedAt: startedAt, priorStatus: "failed", attemptId: attemptId!,
+      },
+    }, {
+      projectId: "project-a",
+      taskId: task.id,
+      requiredPreMergeStepIds: new Set(["custom-code-review"]),
+      singularScope: true,
+      effectiveAutoMerge: true,
+      hasOpenFindings: false,
+      receipts: [{ id: "never-inserted", projectId: "project-a", taskId: task.id, workflowStepId: "custom-code-review", attemptId: attemptId!, policyVersion: "fn-9429-v1", actor: "system:stale-review-callback-waiver", reason: "proven-stale-code-review-callback", issuedAt: startedAt, state: "issued" }],
     })).toBe(false);
   });
 });

@@ -14,7 +14,16 @@ contract end to end:
   persist it on the failed `code-review` row while a refused row still carries no verdict and no
   review-input fingerprint;
 - negatives: an unrelated node, an absent reason, and an unregistered string all write NO key;
-- the field is write-only evidence: `getTaskMergeBlocker` answers identically with and without it.
+- the field is write-only evidence for lifecycle and merge decisions: `getTaskMergeBlocker` answers
+  identically with and without it (the fixture carries no waiver carrier, so the RUFU-475 waiver clause
+  is inert on it and the equality stays true — the clause is NOT a weakening of this assertion).
+
+FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+The write-only contract has exactly two named exceptions, and neither is a gate or merge decision:
+the stale-callback waiver eligibility predicate `hasReviewInputCaptureFailure` (issuance sweep, store
+choke point, merge-authority validator) and operator-facing display copy (`WorkflowResultsTab.tsx`).
+The merge-blocker identity assertion below stays byte-for-byte: its fixture has no
+`automatedStaleCallbackWaiver` carrier, so the waiver clause cannot fire on it.
 
 The refusal is driven through the real resolver with a bogus branch ref (one deterministic `git
 rev-parse` that always fails), so the propagation tests never mock the module under test.
@@ -466,7 +475,14 @@ describe("graph result writers persist the refusal reason", () => {
   });
 });
 
-describe("the reason is write-only evidence", () => {
+describe("the reason is write-only evidence for lifecycle and merge decisions (waiver predicate is a named exception)", () => {
+  /*
+  FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+  The fixture carries no `automatedStaleCallbackWaiver` carrier, so the waiver-eligibility clause that
+  reads this field is inert here and the equality assertion below stays true UNWEAKENED. RUFU-475 refined
+  the contract prose (waiver predicate + display copy are the only permitted readers); it did not touch
+  this assertion.
+  */
   it("answers the merge blocker identically with and without the field", () => {
     const baseResult: WorkflowStepResult = {
       workflowStepId: "code-review",

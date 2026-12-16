@@ -265,7 +265,7 @@ browser-safe types-only leaf. The engine would resolve that subpath only after a
 because Vite's string aliases match by prefix and `@fusion/core` already names a FILE here.
 */
 /* FNXC:StaleReviewCallbackWaiver 2026-10-01-15:20 (upstream FN-9429): the pending-code-review sweep derives the waiver attempt id through core's single resolver, so the audit row and the receipt share one identity. */
-import { deriveStaleReviewCallbackAttemptId, finalizePlanningSegment, isLegacyWorkspaceWorktreeLayout, resolveWorkspaceTaskWorktreeDir, chatInFlightReferenceMs, sweepStaleInFlightChatGenerations } from "@fusion/core";
+import { deriveStaleReviewCallbackAttemptId, finalizePlanningSegment, isLegacyWorkspaceWorktreeLayout, resolveWorkspaceTaskWorktreeDir, chatInFlightReferenceMs, sweepStaleInFlightChatGenerations, hasReviewInputCaptureFailure } from "@fusion/core";
 /*
 FNXC:WorkspaceTeardownPath 2026-11-27-19:28 (RUFU-537):
 The path classifier and the durable teardown register, imported rather than restated. The classifier performs
@@ -21057,9 +21057,37 @@ durable record of "the automatic revival was spent here" stays distinguishable f
             const pendingStartedAt = Date.parse(pendingCodeReview?.startedAt ?? "");
             const staleForWaiver = Number.isFinite(pendingStartedAt)
               && Date.now() - pendingStartedAt >= PLAN_REVIEW_LEASE_STALENESS_MS;
+            /*
+            FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+            The refusal marker rides the SAME staleness floor as the waiver it refuses, so a freshly
+            started review never announces, and a card that stays a stale candidate every tick
+            announces once per window through the shared wedge-cooldown dedupe. The marker names the
+            cause and the only release door; the refusal itself (no receipt, no audit row, no waiver
+            History line, row keeps its blocking record) happens by the candidate simply not being
+            selected below. No new run-audit event accompanies it: the state is provable from the row
+            plus the absent receipt, and the catalogue table stays table-for-table locked.
+            */
+            if (pendingCodeReview && staleForWaiver && hasReviewInputCaptureFailure(pendingCodeReview)) {
+              const cause = pendingCodeReview.reviewInputProofReason
+                ?? pendingCodeReview.priorAttempts?.find((attempt) => attempt.reviewInputProofReason !== undefined)?.reviewInputProofReason;
+              const refusalMarker = "[stale-review-waiver] The code review attempt never read the review input (reviewInputProofReason: "
+                + `${cause ?? "unknown"}), so no automatic waiver is issued and the gate keeps its blocking record. `
+                + "Release requires an operator bypass (fn_task_bypass_review or fn_workflow_step_resume).";
+              if (typeof this.store.logEntryOnce === "function") {
+                await this.store.logEntryOnce(fresh.id, {
+                  action: refusalMarker,
+                  outcome: "review-input-capture-failure",
+                  dedupeKey: `stale-review-waiver-capture-failure:${fresh.id}`,
+                  windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+                }).catch(() => undefined);
+              } else {
+                await this.store.logEntry(fresh.id, refusalMarker).catch(() => undefined);
+              }
+            }
             if (pendingCodeReview && staleForWaiver && !isSessionLive(fresh.id) && !hasLiveReviewLease(pendingCodeReview)
               && allowsAutoMergeProcessing(fresh, settings) && resolveEffectiveAutoMerge(fresh, settings) === true
-              && fresh.workspaceWorktrees === undefined) {
+              && fresh.workspaceWorktrees === undefined
+              && !hasReviewInputCaptureFailure(pendingCodeReview)) {
               const gate = await resolvePreMergeGateForTask(this.store, fresh.id, fresh.enabledWorkflowSteps, fresh).catch(() => undefined);
               const selection = await this.store.getTaskWorkflowSelectionAsync(fresh.id).catch(() => undefined);
               const content = await captureMergeContentDescriptor(fresh, { workspaceRootDir: this.options.rootDir, settings }).catch(() => undefined);
@@ -21093,6 +21121,14 @@ durable record of "the automatic revival was spent here" stays distinguishable f
                       && currentCandidate?.status === pendingCodeReview.status
                       && currentCandidate.startedAt === pendingCodeReview.startedAt
                       && currentCandidate.completedAt === pendingCodeReview.completedAt
+                      /*
+                      FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+                      Revalidate the cause class on the LOCKED reread's own row, not on the sweep's stale
+                      sample: a cause that appeared (or vanished) between the two reads refuses (or admits)
+                      issuance on its own facts.
+                      */
+                      && currentCandidate !== undefined
+                      && !hasReviewInputCaptureFailure(currentCandidate)
                       && currentCandidate.reviewKind === "code"
                       && (currentCandidate.phase ?? "pre-merge") === "pre-merge"
                       && !current.workflowStepResults?.some((result) => result.findings?.some(

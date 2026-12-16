@@ -4078,6 +4078,7 @@ export {
   REVIEW_INPUT_PROOF_REASON_UNREGISTERED,
   parseReviewInputProofReason,
   isReviewInputProofReason,
+  hasReviewInputCaptureFailure,
   type ReviewInputProofReason,
   deriveStaleReviewCallbackAttemptId,
   type WorkflowStepNotRunReason,

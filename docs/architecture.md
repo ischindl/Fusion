@@ -699,6 +699,19 @@ leaves the card findable, the RUFU-475 unprovable-input class stays a candidate 
 retry cap, or budget attached to it, and the git-backed capture runs only for a card whose live row claims a waiver
 (one boolean in core otherwise) and is memoized to once per card per pass.
 
+**The RUFU-475 class is refused by one predicate at all three waiver authorities, not by shape alone (RUFU-475).**
+The stale-callback waiver distinguishes a verdict produced and then lost in delivery (waivable) from an attempt that
+never read the review input (never waivable) by reading the landed RUFU-857 `reviewInputProofReason` field through one
+shared presence-based predicate, `hasReviewInputCaptureFailure` in `packages/core/src/workflows/workflow-step-results.ts`.
+The same predicate is read at three independent seams: the engine issuance sweep declines to select the candidate (no
+store call, no receipt, no audit row, one deduplicated History line naming the refusal and the operator release door),
+the store's advisory-locked issuance choke point refuses with the named reason `review-input-capture-failure` even if a
+caller forgets, and the merge authority's receipt validator refuses to honor a receipt attached to such a carrier - so a
+receipt written by a pre-narrowing build cannot keep satisfying the door. The recovery owner is named: the card keeps
+its blocking `failed` record, stays a permanent review candidate through the parity lane above, and only an operator's
+audited bypass (`bypassedBy`, FN-7720) releases it. A carrier persisted before the narrowing carries no structured field
+and is deliberately not retro-decided from prose - deciding that from the `output` sentence is the defect this removes.
+
 ## 1) Overview
 
 Fusion is an AI-orchestrated task board. It takes tasks through a structured lifecycle (`planning → todo → in-progress → in-review → done`) and automates planning, execution, review, merge, and operational recovery.

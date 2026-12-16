@@ -63,9 +63,124 @@ describe("positive pre-merge approval gate", () => {
     })).toBe("task has enabled pre-merge workflow steps without a current approval (gate 'custom-code')");
   });
 
+  it("sweeps the data states of the capture-failure clause one assertion per state", () => {
+    /*
+    FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+    The Surface Enumeration data states that the narrowing must classify. The context-term refusals
+    (open findings, auto-merge off, workspace scope) are the PRE-EXISTING terms and stay byte-identical;
+    the cause states are new. A carrier persisted before this change carries no field and is NOT covered
+    by the clause (deciding that from prose is the defect being removed), so the absent-cause fixture
+    here is the lost-verdict class and still waives.
+    */
+    const receipt = { id: "receipt-sweep", projectId: "project-a", taskId: "FN-1", workflowStepId: "custom-code", attemptId: "failed:a:", policyVersion: "fn-9429-v1" as const, actor: "system:stale-review-callback-waiver" as const, reason: "proven-stale-code-review-callback" as const, issuedAt: "2026-10-01T00:00:00.000Z", state: "issued" as const };
+    const baseContext = { projectId: "project-a", taskId: "FN-1", requiredPreMergeStepIds: new Set(["custom-code"]), singularScope: true, effectiveAutoMerge: true, hasOpenFindings: false, receipts: [receipt] };
+    const failedAttempt = (cause?: string) => [{
+      workflowStepId: "custom-code", workflowStepName: "Custom code", status: "failed" as const,
+      phase: "pre-merge" as const, reviewKind: "code" as const, startedAt: "a",
+      ...(cause ? { reviewInputProofReason: cause } : {}),
+    }];
+    const carrier = (prior: unknown[]) => ({
+      workflowStepId: "custom-code", workflowStepName: "Custom code", status: "skipped" as const,
+      phase: "pre-merge" as const, reviewKind: "code" as const, reviewInputFingerprint: "current-fp",
+      priorAttempts: prior,
+      automatedStaleCallbackWaiver: {
+        receiptId: "receipt-sweep", policyVersion: "fn-9429-v1" as const,
+        actor: "system:stale-review-callback-waiver" as const,
+        reason: "proven-stale-code-review-callback" as const,
+        issuedAt: "2026-10-01T00:00:00.000Z", priorStatus: "failed" as const, attemptId: "failed:a:",
+      },
+    });
+
+    // Cause states: absent waives (lost-verdict class); on row and on any prior refuse.
+    expect(hasValidStaleReviewCallbackWaiver(carrier(failedAttempt()), baseContext)).toBe(true);
+    expect(hasValidStaleReviewCallbackWaiver({ ...carrier(failedAttempt()), reviewInputProofReason: "git-diff-failed" }, baseContext)).toBe(false);
+    expect(hasValidStaleReviewCallbackWaiver(carrier(failedAttempt("branch-ref-unresolvable")), baseContext)).toBe(false);
+    // Every vocabulary member selects the capture class (presence-based).
+    for (const cause of ["no-diff-base", "missing-worktree-or-base", "branch-ref-unresolvable", "git-diff-too-large", "git-diff-failed", "proof-probe-unavailable"]) {
+      expect(hasValidStaleReviewCallbackWaiver(carrier(failedAttempt(cause)), baseContext)).toBe(false);
+    }
+    // Pending-class rows never satisfy the predicate (skipped-carrier-only), cause or not.
+    expect(hasValidStaleReviewCallbackWaiver({ ...carrier(failedAttempt("git-diff-too-large")), status: "pending" }, baseContext)).toBe(false);
+    // Pre-existing context terms stay byte-identical refusals next to a valid lost-verdict carrier.
+    expect(hasValidStaleReviewCallbackWaiver(carrier(failedAttempt()), { ...baseContext, hasOpenFindings: true })).toBe(false);
+    expect(hasValidStaleReviewCallbackWaiver(carrier(failedAttempt()), { ...baseContext, effectiveAutoMerge: false })).toBe(false);
+    expect(hasValidStaleReviewCallbackWaiver(carrier(failedAttempt()), { ...baseContext, singularScope: false })).toBe(false);
+    // Fingerprint states: the clause fires BEFORE content comparison, so empty/unavailable/fingerprint
+    // descriptors only ever see a waivable carrier.
+    const gateTask = (row: unknown) => ({ ...base, id: "FN-1", workflowStepResults: [row] });
+    const gateWith = (diff: unknown) => ({ requiredPreMergeStepIds: new Set(["custom-code"]), mergeContent: { kind: "singular" as const, diff }, staleReviewCallbackWaiver: { projectId: "project-a", effectiveAutoMerge: true, hasOpenFindings: false, receipts: [receipt] } });
+    expect(getTaskMergeBlocker(gateTask(carrier(failedAttempt())), gateWith({ state: "empty" }))).toBeUndefined();
+    expect(getTaskMergeBlocker(gateTask(carrier(failedAttempt("git-diff-too-large"))), gateWith({ state: "empty" })))
+      .toContain("without a current approval");
+    expect(getTaskMergeBlocker(gateTask(carrier(failedAttempt("git-diff-too-large"))), gateWith({ state: "unavailable", reason: "git-diff-too-large" })))
+      .toContain("without a current approval");
+    // Operator release door stays open for the capture-failure class: an audited bypass approves in place.
+    const bypassed = { ...carrier(failedAttempt("git-diff-too-large")), status: "skipped" as const, bypassedBy: "operator-1", bypassedAt: "2026-10-02T00:00:00.000Z", bypassReason: "operator decision after review" };
+    expect(getTaskMergeBlocker(gateTask(bypassed), gateWith({ state: "empty" }))).toBeUndefined();
+  });
+
   it("blocks the FN-175 result-wipe shape", () => {
     expect(getTaskMergeBlocker({ ...base, workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan", status: "passed" }] }, { requiredPreMergeStepIds: required }))
       .toBe("task has enabled pre-merge workflow steps that never ran");
+  });
+
+  /*
+  FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+  THE NON-TAUTOLOGICAL CASE. The carrier holds a DB-valid receipt and EVERY other term is valid,
+  INCLUDING a matching reviewInputFingerprint over a fingerprint-state descriptor — so the ONLY clause
+  that can refuse is the capture-failure rule. A fixture WITHOUT a fingerprint would be worthless here:
+  the gate would answer unprovable-content for an unrelated reason and the case would pass before the
+  fix. The mirror asserts the identical fixture with the cause removed still satisfies the gate, so the
+  refusal is proven to be the clause and not the fixture. Measured to FAIL on the pre-fix tree.
+  */
+  it("refuses a stale code-review waiver whose preserved prior failed at review-input capture", () => {
+    const receipt = { id: "receipt-capture", projectId: "project-a", taskId: "FN-1", workflowStepId: "custom-code", attemptId: "failed:a:", policyVersion: "fn-9429-v1" as const, actor: "system:stale-review-callback-waiver" as const, reason: "proven-stale-code-review-callback" as const, issuedAt: "2026-10-01T00:00:00.000Z", state: "issued" as const };
+    const context = { projectId: "project-a", taskId: "FN-1", requiredPreMergeStepIds: new Set(["custom-code"]), singularScope: true, effectiveAutoMerge: true, hasOpenFindings: false, receipts: [receipt] };
+    const carrierBase = {
+      workflowStepId: "custom-code", workflowStepName: "Custom code", status: "skipped" as const,
+      phase: "pre-merge" as const, reviewKind: "code" as const,
+      reviewInputFingerprint: "current-fp",
+      priorAttempts: [{
+        workflowStepId: "custom-code", workflowStepName: "Custom code", status: "failed" as const,
+        phase: "pre-merge" as const, reviewKind: "code" as const, startedAt: "a",
+        reviewInputProofReason: "git-diff-too-large" as const,
+      }],
+      automatedStaleCallbackWaiver: {
+        receiptId: "receipt-capture", policyVersion: "fn-9429-v1" as const,
+        actor: "system:stale-review-callback-waiver" as const,
+        reason: "proven-stale-code-review-callback" as const,
+        issuedAt: "2026-10-01T00:00:00.000Z", priorStatus: "failed" as const, attemptId: "failed:a:",
+      },
+    };
+    const descriptor = { kind: "singular" as const, diff: { state: "fingerprint" as const, fingerprint: "current-fp" } };
+    const gateOptions = { requiredPreMergeStepIds: new Set(["custom-code"]), mergeContent: descriptor, staleReviewCallbackWaiver: { projectId: context.projectId, effectiveAutoMerge: true, hasOpenFindings: false, receipts: context.receipts } };
+
+    // The cause on the preserved prior alone refuses the predicate and keeps the gate closed.
+    const withCause = { ...carrierBase };
+    expect(hasValidStaleReviewCallbackWaiver(withCause, context)).toBe(false);
+    expect(getTaskMergeBlocker({ ...base, id: "FN-1", workflowStepResults: [withCause] }, gateOptions))
+      .toContain("without a current approval");
+
+    // MIRROR: the identical fixture with the cause removed still satisfies the predicate and the gate.
+    const withoutCause = {
+      ...carrierBase,
+      priorAttempts: carrierBase.priorAttempts.map(({ reviewInputProofReason: _cause, ...rest }) => rest),
+    };
+    expect(hasValidStaleReviewCallbackWaiver(withoutCause, context)).toBe(true);
+    expect(getTaskMergeBlocker({ ...base, id: "FN-1", workflowStepResults: [withoutCause] }, gateOptions)).toBeUndefined();
+
+    // The cause on the CARRIER ROW itself (the issuance spread copies it there) refuses identically.
+    const causeOnRow = { ...carrierBase, reviewInputProofReason: "git-diff-too-large" as const };
+    expect(hasValidStaleReviewCallbackWaiver(causeOnRow, context)).toBe(false);
+    expect(getTaskMergeBlocker({ ...base, id: "FN-1", workflowStepResults: [causeOnRow] }, gateOptions))
+      .toContain("without a current approval");
+
+    // The capture failure refuses the waiver BEFORE any content comparison: even a mismatched
+    // fingerprint answer stays "without a current approval", never "different content" — the cause
+    // clause runs ahead of the diff comparison, which only a satisfying waiver would ever reach.
+    expect(getTaskMergeBlocker({ ...base, id: "FN-1", workflowStepResults: [withCause] }, {
+      ...gateOptions, mergeContent: { kind: "singular" as const, diff: { state: "fingerprint" as const, fingerprint: "other-fp" } },
+    })).toContain("without a current approval");
   });
 
   it("reports the same durable retry carrier that merge admission uses", () => {

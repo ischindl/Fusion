@@ -332,6 +332,102 @@ describe("FN-8492: reconcile orphaned pending step results", () => {
     }));
   });
 
+  /*
+  FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+  The narrowing's sweep-side refusal. A stale candidate whose attempt never read the review input
+  (the landed RUFU-857 `reviewInputProofReason` field on the row or on a preserved prior) is never
+  selected for waiver: no store call, no receipt, no waived audit row, no waiver History line - and
+  the row keeps its blocking record. The two positive controls above (lost-verdict pending/failed)
+  stayed green untouched, which is what makes this refusal a narrowing rather than a removal.
+  */
+  it.each(["failed", "pending"] as const)("refuses a stale %s code-review candidate whose attempt failed at review-input capture", async (status) => {
+    const startedAt = new Date(Date.now() - 16 * 60_000).toISOString();
+    const candidate = task(`FN-CAPTURE-${status}`, {
+      autoMerge: true,
+      enabledWorkflowSteps: ["code-review"],
+      workflowStepResults: [stepResult({
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        reviewKind: "code",
+        status,
+        startedAt,
+        // The captured cause of the refusal - the field RUFU-857 persists at refusal time.
+        reviewInputProofReason: "git-diff-too-large",
+        output: "Code Review failed before producing a verdict: review-input-unprovable",
+      })],
+    });
+    const store = storeFor([candidate]);
+    const issueStaleReviewCallbackWaiver = vi.fn();
+    const logEntryOnce = vi.fn(async () => true);
+    Object.assign(store, {
+      getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, autoMerge: true } as Settings)),
+      getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
+      issueStaleReviewCallbackWaiver,
+      logEntryOnce,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    });
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    await manager.reconcileOrphanedPendingStepResults();
+
+    // No receipt issuance was even attempted.
+    expect(issueStaleReviewCallbackWaiver).not.toHaveBeenCalled();
+    // No waived audit row: the only audit sink traffic is whatever the row itself produced.
+    expect(auditSink(store)).not.toHaveBeenCalledWith(expect.objectContaining({ mutationType: "task:stale-review-callback-waived" }));
+    // One deduplicated History line names the refusal, the cause, and the operator's release door.
+    expect(logEntryOnce).toHaveBeenCalledTimes(1);
+    expect(logEntryOnce).toHaveBeenCalledWith(candidate.id, expect.objectContaining({
+      outcome: "review-input-capture-failure",
+      dedupeKey: `stale-review-waiver-capture-failure:${candidate.id}`,
+    }));
+    const after = await store.getTask(candidate.id);
+    const row = after?.workflowStepResults?.[0];
+    if (status === "failed") {
+      // A verdict-less failed row keeps its blocking record byte-for-byte.
+      expect(row?.status).toBe("failed");
+      expect(row?.verdict).toBeUndefined();
+    } else {
+      // A `pending` candidate is refused for WAIVER but still receives the historic FN-8492 rewrite.
+      expect(row?.status).toBe("failed");
+    }
+    expect(row?.reviewInputProofReason).toBe("git-diff-too-large");
+  });
+
+  it("selects a capture failure riding ONLY a preserved priorAttempts entry", async () => {
+    const startedAt = new Date(Date.now() - 16 * 60_000).toISOString();
+    const candidate = task("FN-CAPTURE-PRIOR", {
+      autoMerge: true,
+      enabledWorkflowSteps: ["code-review"],
+      workflowStepResults: [stepResult({
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        reviewKind: "code",
+        status: "failed",
+        startedAt,
+        priorAttempts: [stepResult({ status: "failed", startedAt, reviewInputProofReason: "no-diff-base" })],
+      })],
+    });
+    const store = storeFor([candidate]);
+    const issueStaleReviewCallbackWaiver = vi.fn();
+    Object.assign(store, {
+      getSettings: vi.fn(async () => ({ globalPause: false, enginePaused: false, autoMerge: true } as Settings)),
+      getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
+      issueStaleReviewCallbackWaiver,
+      // FNXC:MergeFixtureStoreSurface 2026-11-28-13:50 (RUFU-919): batchWorkflowIrCache() reads store.workflowDefinitionEpoch() unguarded, so a fake without it dies inside the sweep's own catch (docs/testing.md).
+      workflowDefinitionEpoch: vi.fn(() => 0),
+    });
+    const manager = new SelfHealingManager(store, { rootDir: "/repo" });
+
+    await manager.reconcileOrphanedPendingStepResults();
+
+    expect(issueStaleReviewCallbackWaiver).not.toHaveBeenCalled();
+    expect(auditSink(store)).not.toHaveBeenCalledWith(expect.objectContaining({ mutationType: "task:stale-review-callback-waived" }));
+    expect((await store.getTask(candidate.id))?.workflowStepResults?.[0]?.status).toBe("failed");
+  });
+
   it("vetoes on every leg of the liveness triple: isTaskActive, registry path, executing lock", async () => {
     const viaCallback = task("FN-CB", { workflowStepResults: [stepResult({ status: "pending" })] });
     const viaRegistry = task("FN-REG", { workflowStepResults: [stepResult({ status: "pending" })] });

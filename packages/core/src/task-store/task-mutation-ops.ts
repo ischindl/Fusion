@@ -75,7 +75,7 @@ import { classifyStepName } from "../tasks/step-parsers.js";
 import { utcDateOfStoreStamp } from "../tasks/spec-header-policy.js";
 import { TaskAtomicPersistGuardRefusedError, type TaskAtomicPersistFence } from "./project-store-ops.js";
 import { STALE_REVIEW_CALLBACK_WAIVER_ACTOR, STALE_REVIEW_CALLBACK_WAIVER_POLICY_VERSION, STALE_REVIEW_CALLBACK_WAIVER_REASON, type StaleReviewCallbackWaiverReceipt } from "../merge/pre-merge-approval.js";
-import { deriveStaleReviewCallbackAttemptId } from "../workflows/workflow-step-results.js";
+import { deriveStaleReviewCallbackAttemptId, hasReviewInputCaptureFailure } from "../workflows/workflow-step-results.js";
 
 export function getTaskSelectClauseWithActivityLogLimitImpl(store: TaskStore, limit: number): string {
     const columns = [
@@ -777,9 +777,22 @@ export type StaleReviewCallbackWaiverIssue = {
   canIssue?: (task: Task) => boolean;
 };
 
+/*
+FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+`review-input-capture-failure` is the seventh refusal reason and the only one that NAMES A CAUSE CLASS
+instead of a transaction state: the selected prior attempt (or one of its preserved attempts) carries
+`reviewInputProofReason`, i.e. reviewer dispatch was refused before anyone read the review input, so no
+verdict was ever born and there is no lost callback for a waiver to speak for. The waiver was invented
+for the OTHER class only (a verdict produced and lost in delivery). A refusal here writes NOTHING: no
+receipt insert, no carrier rewrite, no log line - the row keeps its blocking `failed` record and the
+operator's audited bypass (FN-7720, `bypassedBy`) stays the only release door. No new run-audit event
+accompanies it: the state is provable from the row plus the absence of a receipt, and the card-side
+visibility is the sweep's deduplicated History line, not an audit table row (`run-audit-catalogue.test.ts`
+locks that table table-for-table).
+*/
 export type StaleReviewCallbackWaiverIssueResult =
   | { applied: true; task: Task; receipt: StaleReviewCallbackWaiverReceipt }
-  | { applied: false; reason: "unavailable" | "task-missing" | "task-deleted" | "refused" | "attempt-changed" | "receipt-exists" };
+  | { applied: false; reason: "unavailable" | "task-missing" | "task-deleted" | "refused" | "attempt-changed" | "receipt-exists" | "review-input-capture-failure" };
 
 /*
 FNXC:StaleReviewCallbackWaiver 2026-10-01-04:05:
@@ -826,6 +839,15 @@ export async function issueStaleReviewCallbackWaiverImpl(
         || prior.completedAt !== issue.expectedCompletedAt || prior.automatedStaleCallbackWaiver
         || deriveStaleReviewCallbackAttemptId(prior) !== issue.attemptId) {
         return { applied: false, reason: "attempt-changed" };
+      }
+      /*
+      FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+      Independent second authority: even a caller that forgot the sweep-side candidacy check cannot issue
+      a receipt for an attempt that never read its review input. Judged on the LOCKED reread's prior and
+      its preserved attempts through the ONE shared core predicate.
+      */
+      if (hasReviewInputCaptureFailure(prior)) {
+        return { applied: false, reason: "review-input-capture-failure" };
       }
       const existing = await tx.select({ id: schema.project.staleReviewCallbackWaiverReceipts.id })
         .from(schema.project.staleReviewCallbackWaiverReceipts)

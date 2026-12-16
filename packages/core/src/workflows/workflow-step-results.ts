@@ -82,7 +82,15 @@ one card answers the question. Vocabulary decisions:
 - `proof-probe-unavailable` is the CATCH-ALL: a probe reason string not registered here can never be
   persisted — `parseReviewInputProofReason` returns `undefined` for it and the resolver maps it to
   this member. An unregistered string must not reach a durable row.
-This field is write-only evidence: no gate, verdict, recovery, or merge-blocking decision may read it.
+
+FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+The write-only contract is refined, not violated: this field is write-only evidence for lifecycle and
+merge decisions EXCEPT (a) the stale-callback waiver eligibility predicate `hasReviewInputCaptureFailure`
+below — its three consumers (the engine issuance sweep, the store issuance choke point, and the
+merge-authority receipt validator) are its only permitted decision readers — and (b) operator-facing
+display copy (`WorkflowResultsTab.tsx`). Every other gate, verdict, recovery, or merge-blocking
+decision still may not read it; `getTaskMergeBlocker`'s identity with and without the field is pinned
+by the RUFU-857 suite and stays green because that fixture carries no waiver carrier.
 */
 export const REVIEW_INPUT_PROOF_REASONS = ["no-diff-base", "missing-worktree-or-base", "branch-ref-unresolvable", "git-diff-too-large", "git-diff-failed", "proof-probe-unavailable"] as const;
 export type ReviewInputProofReason = (typeof REVIEW_INPUT_PROOF_REASONS)[number];
@@ -104,6 +112,31 @@ export function parseReviewInputProofReason(value: unknown): ReviewInputProofRea
 /** Type guard keeping call sites total over the closed vocabulary. */
 export function isReviewInputProofReason(value: unknown): value is ReviewInputProofReason {
   return parseReviewInputProofReason(value) !== undefined;
+}
+
+/*
+FNXC:StaleReviewCallbackWaiver 2026-12-16-02:51 (RUFU-475):
+ONE predicate decides whether a step result names a review attempt that never read its input, so the
+waiver's three consumers (issuance sweep, store choke point, merge-authority validator) cannot drift
+apart. The stale-code-review-callback waiver distinguishes two failure classes with opposite meanings:
+(a) a verdict WAS produced and lost in delivery — the only class the waiver was invented for; and
+(b) reviewer dispatch was refused before it read a single line of the diff (`review-input-unprovable`,
+RUFU-281's five-week stuck shape) — no callback was ever lost because no verdict was ever born, so the
+waiver may never speak for it and the row keeps its blocking `failed` record.
+
+Presence-based and vocabulary-agnostic on purpose: RUFU-857 writes `reviewInputProofReason` ONLY at
+pre-dispatch refusal time (never on a dispatched, verdict-bearing, or non-refused result), so ANY value
+in the closed six-member vocabulary means the same fact — the input was never read — and a future
+vocabulary member can never silently re-open the waiver by being unrecognized. Both the row itself and
+every preserved `priorAttempts` entry are consulted: the issuance carrier spreads the prior into the
+`skipped` carrier, so the cause can ride either surface. Unregistered reason strings can never reach a
+persisted row (`parseReviewInputProofReason` drops them), so no unknown-string handling is needed here.
+*/
+export function hasReviewInputCaptureFailure(
+  result: Pick<WorkflowStepResult, "reviewInputProofReason" | "priorAttempts">,
+): boolean {
+  if (result.reviewInputProofReason !== undefined) return true;
+  return (result.priorAttempts ?? []).some((attempt) => attempt.reviewInputProofReason !== undefined);
 }
 
 /**
