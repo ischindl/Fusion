@@ -131,7 +131,27 @@ export type TaskPlanningFenceRequirement = "lock-transport" | "store-unavailable
 /** Engine-owned planning retry evidence. */
 export type TaskPlanningFailureState = {
   specLockUnavailable?: { sourceHash: string; reason: string; sections: string[]; at: string; attempt: number | null };
-  lifecycleLockTransport?: { message: string; at: string; attempt: number | null };
+  lifecycleLockTransport?: {
+    message: string;
+    at: string;
+    attempt: number | null;
+    /*
+    FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+    Replayable refusal context. Before this the marker stored only message/at/attempt, so a contention
+    refusal was indistinguishable downstream from a transport outage and the evidence was not replayable:
+    which class refused, which session held the key, and how long the waiter actually waited lived only
+    in the producer's structured error fields, which triage threw away. All five fields are OPTIONAL —
+    every existing fixture and serialized row stays valid, and a refusal whose structured fields could
+    not be read simply persists less, never a guessed value. `reason` mirrors the producer's
+    PlanningLifecycleLockFailureReason union (spelled here because types must not import the postgres
+    layer); the other fields are the producer's error fields copied defensively, never parsed prose.
+    */
+    reason?: "contention" | "transport-unavailable" | "hold-exceeded" | "teardown-unproven";
+    holderLabel?: string;
+    holderPid?: number;
+    budgetMs?: number;
+    waitedMs?: number;
+  };
   /**
    * FNXC:PlanningFenceRecovery 2026-10-02-01:20 (RUFU-288):
    * Durable evidence that a planning attempt was refused by the workflow-principal fence rather

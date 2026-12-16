@@ -190,6 +190,19 @@ classifier, and the self-healing sweep cannot drift apart on what a fence marker
 
 type PlanningLifecycleLockTransportFailure = NonNullable<NonNullable<Task["planningFailure"]>["lifecycleLockTransport"]>;
 
+/*
+FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+The producer's PlanningLifecycleLockFailureReason closed set, spelled here so a reason the marker type
+and the producer disagree on is never persisted. Membership is checked before the field is copied —
+an unknown string stays absent rather than entering the marker.
+*/
+const PLANNING_LIFECYCLE_LOCK_TRANSPORT_REASONS: readonly PlanningLifecycleLockTransportFailure["reason"][] = [
+  "contention",
+  "transport-unavailable",
+  "hold-exceeded",
+  "teardown-unproven",
+];
+
 function getPlanningLifecycleLockTransportFailure(task: Task): PlanningLifecycleLockTransportFailure | null {
   const candidate = task.planningFailure?.lifecycleLockTransport;
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
@@ -6246,8 +6259,32 @@ export class TriageProcessor {
           A fail-closed lifecycle-lock transport rejection is infrastructure, not planner authoring.
           Issue #3394 showed retries could turn a complete spec into a false unchanged-PROMPT verdict;
           persist its marker because retry ownership can move across processes and restarts.
+
+          FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+          The refusal is now replayable: the producer's structured fields (reason class, holder label
+          and pid, measured budget/waited) are copied DEFENSIVELY off the typed error — never parsed
+          from prose — into the persisted marker and named on the retry/exhaustion log lines, so an
+          operator can see which session blocked this card and for how long. The `error` string on
+          exhaustion keeps its `Planning lifecycle lock transport failure: <message>` prefix shape so
+          existing parks stay classifiable; the extra context rides the log lines, not the error.
           */
           const failureMessage = `Planning lifecycle lock transport failure: ${errorMessage}`;
+          const errDetail = err as { reason?: unknown; holder?: { label?: unknown; pid?: unknown } | null; budgetMs?: unknown; waitedMs?: unknown };
+          const reasonValue = typeof errDetail.reason === "string"
+            && (PLANNING_LIFECYCLE_LOCK_TRANSPORT_REASONS as readonly string[]).includes(errDetail.reason)
+            ? (errDetail.reason as PlanningLifecycleLockTransportFailure["reason"])
+            : undefined;
+          const holderLabel = typeof errDetail.holder?.label === "string" ? errDetail.holder.label : undefined;
+          const holderPid = typeof errDetail.holder?.pid === "number" && Number.isFinite(errDetail.holder.pid) ? errDetail.holder.pid : undefined;
+          const budgetMs = typeof errDetail.budgetMs === "number" && Number.isFinite(errDetail.budgetMs) ? errDetail.budgetMs : undefined;
+          const waitedMs = typeof errDetail.waitedMs === "number" && Number.isFinite(errDetail.waitedMs) ? errDetail.waitedMs : undefined;
+          const evidenceSuffix = [
+            reasonValue ? `reason=${reasonValue}` : null,
+            holderLabel ? `holder=${holderLabel}` : null,
+            holderPid !== undefined ? `pid=${holderPid}` : null,
+            budgetMs !== undefined ? `budget=${budgetMs}ms` : null,
+            waitedMs !== undefined ? `waited=${waitedMs}ms` : null,
+          ].filter((part): part is string => part !== null);
           const decision = computeRecoveryDecision({
             recoveryRetryCount: task.recoveryRetryCount,
             nextRecoveryAt: task.nextRecoveryAt,
@@ -6259,11 +6296,16 @@ export class TriageProcessor {
                 message: errorMessage,
                 at: new Date().toISOString(),
                 attempt: decision.nextState.recoveryRetryCount ?? null,
+                ...(reasonValue !== undefined ? { reason: reasonValue } : {}),
+                ...(holderLabel !== undefined ? { holderLabel } : {}),
+                ...(holderPid !== undefined ? { holderPid } : {}),
+                ...(budgetMs !== undefined ? { budgetMs } : {}),
+                ...(waitedMs !== undefined ? { waitedMs } : {}),
               },
             },
           });
           if (decision.shouldRetry) {
-            const retryMessage = `${failureMessage} — retry ${decision.nextState.recoveryRetryCount}/${MAX_RECOVERY_RETRIES} in ${formatDelay(decision.delayMs)}.`;
+            const retryMessage = `${failureMessage} — retry ${decision.nextState.recoveryRetryCount}/${MAX_RECOVERY_RETRIES} in ${formatDelay(decision.delayMs)}${evidenceSuffix.length > 0 ? ` [${evidenceSuffix.join(", ")}]` : ""}.`;
             planLog.warn(`${task.id} ${retryMessage}`);
             await this.store.logEntry(task.id, retryMessage).catch(() => undefined);
             const retryHoldStatus = await this.resolvePlanningRetryHoldStatus(task);
@@ -6278,7 +6320,7 @@ export class TriageProcessor {
             });
             return;
           }
-          await this.store.logEntry(task.id, failureMessage).catch(() => undefined);
+          await this.store.logEntry(task.id, `${failureMessage}${evidenceSuffix.length > 0 ? ` [${evidenceSuffix.join(", ")}]` : ""}`).catch(() => undefined);
           const persisted = await this.updatePlanningStateIfStillCurrent(task, () => ({
             status: "failed", error: failureMessage, recoveryRetryCount: null, nextRecoveryAt: null, planningFailure: null,
           })).catch(async (writeError: unknown) => {
