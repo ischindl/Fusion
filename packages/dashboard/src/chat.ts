@@ -51,6 +51,9 @@ import {
   describeTaskCommentDelivery,
 } from "@fusion/core";
 import { EventEmitter } from "node:events";
+// Type-only: chat-project-services imports ChatManager from this module, so a value import here would
+// create a runtime cycle. The provider-triple type is erased at compile time.
+import type { MergeRecoveryProviders } from "./chat-project-services.js";
 import { RATE_LIMIT_ENTRY_BYTES } from "./lib/retention-census.js";
 import {
   enforceEntryCeiling,
@@ -2276,6 +2279,21 @@ export class ChatManager {
     this.rerouteFailedNoVerdictPreMergeReview = reroute;
   }
 
+  /*
+  FNXC:ChatMergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+  W1 structural half. The mentioned-agent responder and the room/direct chat toolset builders each
+  hand-picked which of the three merge-recovery providers to forward, and one of them dropped two. This
+  accessor is the single place that reports what THIS manager actually holds, so no internal path can
+  forward a subset of the providers it already owns. Spread it at every createChatFusionToolset call.
+  */
+  private mergeRecoveryProviders(): MergeRecoveryProviders {
+    return {
+      isMergePending: this.isMergePending,
+      resetInReviewMergeRetry: this.resetInReviewMergeRetry,
+      rerouteFailedNoVerdictPreMergeReview: this.rerouteFailedNoVerdictPreMergeReview,
+    };
+  }
+
   private getPluginRunnerForSkillSelection(): Parameters<typeof buildSessionSkillContextSync>[3] {
     return this.pluginRunner?.getPluginSkills
       ? (this.pluginRunner as unknown as Parameters<typeof buildSessionSkillContextSync>[3])
@@ -3188,9 +3206,7 @@ export class ChatManager {
       missionMutationGated: missionGateContexts.missionMutationGated,
       actionGateContext: missionGateContexts.actionGateContext,
       ...(missionGateContexts.resolveRedeemedClosureGrant ? { resolveRedeemedClosureGrant: missionGateContexts.resolveRedeemedClosureGrant } : {}),
-      isMergePending: this.isMergePending,
-      resetInReviewMergeRetry: this.resetInReviewMergeRetry,
-      rerouteFailedNoVerdictPreMergeReview: this.rerouteFailedNoVerdictPreMergeReview,
+      ...this.mergeRecoveryProviders(),
     });
 
     const roomCustomTools = dedupeChatTools([...workflowTools, ...chatFusionTools]);
@@ -3439,7 +3455,7 @@ export class ChatManager {
     const skillSelection = mergeTypedSkillCommands(skillContext.skillSelectionContext, skills.requestedSkillNames, this.rootDir, "heartbeat");
     const workflowTools = createChatWorkflowAuthoringTools(this.taskStore, input.session.projectId ?? null);
     const gates = await createChatMissionGateContexts(this.taskStore, this.agentStore, input.responder);
-    const fusionTools = await createChatFusionToolset({ taskStore: this.taskStore, agentStore: this.agentStore, rootDir: this.rootDir, agentId: input.responder.id, missionMutationGated: gates.missionMutationGated, actionGateContext: gates.actionGateContext, ...(gates.resolveRedeemedClosureGrant ? { resolveRedeemedClosureGrant: gates.resolveRedeemedClosureGrant } : {}), isMergePending: this.isMergePending });
+    const fusionTools = await createChatFusionToolset({ taskStore: this.taskStore, agentStore: this.agentStore, rootDir: this.rootDir, agentId: input.responder.id, missionMutationGated: gates.missionMutationGated, actionGateContext: gates.actionGateContext, ...(gates.resolveRedeemedClosureGrant ? { resolveRedeemedClosureGrant: gates.resolveRedeemedClosureGrant } : {}), ...this.mergeRecoveryProviders() });
     let fallback: { primaryModel: string; fallbackModel: string; triggerPoint: "session-creation" | "prompt-time" } | undefined;
     const resolved = await createResolvedAgentSession({
       sessionPurpose: "heartbeat", pluginRunner: this.pluginRunner, runtimeHint: extractRuntimeHint(input.responder.runtimeConfig), cwd: this.rootDir, systemPrompt, tools: CHAT_CODING_TOOLS,
@@ -4375,9 +4391,7 @@ export class ChatManager {
         chatStore: this.chatStore,
         currentChatSessionId: sessionId,
         currentProjectId: session?.projectId ?? null,
-        isMergePending: this.isMergePending,
-        resetInReviewMergeRetry: this.resetInReviewMergeRetry,
-        rerouteFailedNoVerdictPreMergeReview: this.rerouteFailedNoVerdictPreMergeReview,
+        ...this.mergeRecoveryProviders(),
       });
       const customTools = dedupeChatTools([
         createAskQuestionTool(),

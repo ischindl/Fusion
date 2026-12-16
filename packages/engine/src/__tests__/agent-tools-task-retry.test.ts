@@ -125,7 +125,15 @@ describe("createTaskRetryTool", () => {
     expect((result.content[0] as { text: string }).text).toContain("ownership is unavailable, active, or changed");
     expect(resetInReviewMergeRetry).not.toHaveBeenCalled();
     expect(store.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
-    expect(logEntry).not.toHaveBeenCalled();
+    /*
+    FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102): the refusal now writes its narration
+    line through the shared retry-refusal writer (this fixture has no `logEntryOnce`, so the duck-typed
+    fallback lands on `logEntry`). The old assertion encoded the no-trace behavior; the card-visible
+    trace is the point of RUFU-1102.
+    */
+    expect(logEntry).toHaveBeenCalledTimes(1);
+    expect(logEntry.mock.calls[0][0]).toBe(noVerdictTask.id);
+    expect(String(logEntry.mock.calls[0][1])).toContain("Retry refused (chat-tool):");
   });
 
   /*
@@ -207,7 +215,12 @@ describe("createTaskRetryTool", () => {
     expect(isMergePending).not.toHaveBeenCalled();
     expect(updateTask).not.toHaveBeenCalled();
     expect(updateTaskAtomic).not.toHaveBeenCalled();
-    expect(logEntry).not.toHaveBeenCalled();
+    /*
+    FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102): the merge-protection refusal keeps its
+    sentence but is no longer traceless — one narration line rides with it.
+    */
+    expect(logEntry).toHaveBeenCalledTimes(1);
+    expect(String(logEntry.mock.calls[0][1])).toContain("Retry refused (chat-tool):");
   });
 
   it("refuses a completed status-none review card held for manual merge", async () => {
@@ -250,22 +263,40 @@ describe("createTaskRetryTool", () => {
     expect(moveTask).not.toHaveBeenCalled();
   });
 
-  it("fails closed when chat lacks ProjectEngine merge ownership", async () => {
+  it("answers a missing reset provider with the named wiring class, never a merge-authority verdict", async () => {
+    /*
+    FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102):
+    This case used to pin the sentence `authoritative merge ownership is unavailable` — which measured
+    only that the HOST assembling the tool passed no engine-owned reset callback, while reading as an
+    engine verdict about the card's merge authority. The wiring deficit now answers `reset-provider-
+    unwired`: the class is named, the card judgement is disclaimed, and the actionable alternative (the
+    running dashboard, where ProjectEngine owns the queue) is stated. The false sentence must never
+    return; the engine audit test pins the literal out of every production source.
+    */
     const completedReviewTask = task();
     const updateTaskAtomic = vi.fn();
+    const logEntry = vi.fn();
     const store = {
       getTask: vi.fn().mockResolvedValue(completedReviewTask),
       getTaskWorkflowSelection: vi.fn().mockReturnValue(undefined),
       getSettings: vi.fn().mockResolvedValue({ autoMerge: true }),
       updateTaskAtomic,
-      logEntry: vi.fn(),
+      logEntry,
     } as unknown as TaskStore;
 
     const result = await createTaskRetryTool(store).execute("run", { id: completedReviewTask.id }, undefined as never, undefined as never, undefined as never);
 
     expect((result as { isError?: boolean }).isError).toBe(true);
-    expect((result.content[0] as { text: string }).text).toContain("authoritative merge ownership is unavailable");
+    const text = (result.content[0] as { text: string }).text;
+    expect(text.toLowerCase()).not.toContain("authoritative");
+    expect(text).toContain("wiring gap");
+    expect(text).toContain("not a judgement about the card");
+    expect(text).toContain("dashboard");
+    expect(text).toContain("ProjectEngine");
     expect(updateTaskAtomic).not.toHaveBeenCalled();
+    // The refusal is narrated on the card, not only answered in the terminal.
+    expect(logEntry).toHaveBeenCalledTimes(1);
+    expect(String(logEntry.mock.calls[0][1])).toContain("Retry refused (chat-tool):");
   });
 
   /*
@@ -351,7 +382,12 @@ describe("createTaskRetryTool", () => {
     expect((result as { isError?: boolean }).isError).toBe(true);
     expect((result.content[0] as { text: string }).text).toContain("merge is queued or active");
     expect(resetInReviewMergeRetry).toHaveBeenCalledWith(completedReviewTask);
-    expect(logEntry).not.toHaveBeenCalled();
+    /*
+    FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102): the merge-admission refusal is narrated
+    on the card now; the old assertion encoded the traceless refusal this task removes.
+    */
+    expect(logEntry).toHaveBeenCalledTimes(1);
+    expect(String(logEntry.mock.calls[0][1])).toContain("Retry refused (chat-tool):");
   });
 
   /*

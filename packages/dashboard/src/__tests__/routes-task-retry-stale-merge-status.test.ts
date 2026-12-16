@@ -447,6 +447,48 @@ describe("POST /api/tasks/:id/retry — orphaned merge-active status (FN-8004)",
     expect(logEntry).toHaveBeenCalledWith(task.id, expect.stringContaining("failed no-verdict review re-seeded"));
   });
 
+  /*
+  FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:20 (RUFU-1102 Step 4):
+  The board route used to skip the no-verdict fence SILENTLY when the host exposed no
+  `rerouteFailedNoVerdictPreMergeReview` provider: a verdict-less failed gate fell through to the generic
+  restart with nothing on the card recording that the fence was never consulted on this surface. The
+  unwired skip is now narrated through the shared writer (one deduped History line) and the HTTP answer is
+  unchanged. This is the wiring-deficit class, not a merge verdict.
+  */
+  it("narrates the unwired no-verdict fence on a merge-retry-stall card without changing the HTTP answer", async () => {
+    const task = mkMergeTask({
+      status: null,
+      mergeRetries: 3,
+      workflowStepResults: [{
+        workflowStepId: "code-review",
+        status: "failed",
+        phase: "pre-merge",
+        findings: [{ id: "fn-1102-unfenced-gate", severity: "critical" }],
+      }],
+    });
+    // Engine WITHOUT the no-verdict reroute provider: the fence is unwired on this host.
+    const engine = {
+      isMergePending: vi.fn().mockResolvedValue(false),
+      enqueueMerge: vi.fn().mockReturnValue(true),
+    };
+    const { app, logEntry } = buildApp({ task, engine });
+
+    const res = await performRequest(app, "POST", `/api/tasks/${task.id}/retry`, "{}", { "content-type": "application/json" });
+
+    // The unwired skip is narrated on the card, naming the surface and the missing provider.
+    expect(logEntry).toHaveBeenCalledWith(
+      task.id,
+      expect.stringContaining("no-verdict review fence"),
+    );
+    const narrated = logEntry.mock.calls.map((c) => String(c[1])).join("\n");
+    expect(narrated).toContain("dashboard-restart");
+    expect(narrated).toContain("rerouteFailedNoVerdictPreMergeReview provider");
+    // The fence provider was genuinely absent, so it was never consulted.
+    expect(engine.rerouteFailedNoVerdictPreMergeReview).toBeUndefined();
+    // The HTTP answer is the generic path's, unchanged by the narration.
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  });
+
   it("leaves the pre-existing failed-merge retry path unchanged", async () => {
     const { app, updateTask, moveTask } = buildApp({
       task: mkMergeTask({ status: "failed", updatedAt: FRESH_AT }),

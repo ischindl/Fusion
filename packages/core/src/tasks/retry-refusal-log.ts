@@ -46,30 +46,47 @@ const RETRY_REFUSAL_REFRESH_FLOOR_MS = 15 * 60_000;
 /** Bound on a hostile log sink: the refusal is already decided, the write may only decorate it. */
 const RETRY_REFUSAL_WRITE_BOUND_MS = 2_000;
 
-/** The operator-facing History sentence. One line: the refusal, the gate, and the source that asked. */
-export function formatApprovalDestroyingRetryRefusalLine(
-  refusal: ApprovalDestroyingRetry,
+/*
+FNXC:RetryRefusalNarration 2026-12-16-02:50 (RUFU-1102):
+The two writers below used to carry byte-identical write mechanics (dedupe window, write bound, duck-typed
+fallback, swallow-everything) and differed only in the sentence and dedupe key they assembled. RUFU-1102
+adds a third refusal family (merge-retry admission) that needs the SAME mechanics, so the mechanics move
+into ONE public writer and every family becomes a thin caller. The contract is unchanged for both existing
+families: one deduped line per (card, class identity) inside the refresh window, `logEntryOnce`-or-
+`logEntry`, a 2 s write bound, never rejects.
+*/
+
+/** The narration a refusal family hands the shared writer: its own sentence and a stable dedupe identity. */
+export interface RetryRefusalNotice {
+  /** The refusal sentence, verbatim from the decider. A History line naming a different remedy than the refusal returned is the offer/accept drift this family exists to end. */
+  sentence: string;
+  /** Stable dedupe identity for the refusal class; repeated notices inside the refresh window collapse to one line. */
+  dedupeKey: string;
+}
+
+/** The operator-facing History line shape shared by every refusal family: refusal, source, decider's own sentence. */
+export function formatRetryRefusalNoticeLine(
+  sentence: string,
   source: ApprovalDestroyingRetryRefusalSource,
 ): string {
-  return `Retry refused (${source}): ${refusal.sentence}`;
+  return `Retry refused (${source}): ${sentence}`;
 }
 
 /**
- * Narrate a refused Retry onto the card. Fire-and-forget safe: resolves when the write settled or was
- * refused, and NEVER rejects.
+ * Narrate a refused Retry onto the card through the shared mechanics. Fire-and-forget safe: resolves when
+ * the write settled or was refused, and NEVER rejects. A lost line never changes the refusal.
  */
-export async function recordApprovalDestroyingRetryRefusal(
+export async function recordRetryRefusalNotice(
   store: RetryRefusalLogStore | undefined,
   taskId: string,
-  refusal: ApprovalDestroyingRetry,
+  notice: RetryRefusalNotice,
   source: ApprovalDestroyingRetryRefusalSource,
 ): Promise<void> {
   if (!store) return;
-  const action = formatApprovalDestroyingRetryRefusalLine(refusal, source);
-  const dedupeKey = `approval-destroying-retry:${taskId}:${refusal.waiver.workflowStepId}:${refusal.destroyedApproval.workflowStepId}`;
+  const action = formatRetryRefusalNoticeLine(notice.sentence, source);
   try {
     const attempt = typeof store.logEntryOnce === "function"
-      ? store.logEntryOnce(taskId, { action, dedupeKey, windowMs: RETRY_REFUSAL_REFRESH_FLOOR_MS })
+      ? store.logEntryOnce(taskId, { action, dedupeKey: notice.dedupeKey, windowMs: RETRY_REFUSAL_REFRESH_FLOOR_MS })
       : typeof store.logEntry === "function"
         ? store.logEntry(taskId, action)
         : undefined;
@@ -85,6 +102,30 @@ export async function recordApprovalDestroyingRetryRefusal(
   } catch {
     // A missing or hostile log sink is a lost decoration, never a changed refusal.
   }
+}
+
+/** The operator-facing History sentence. One line: the refusal, the gate, and the source that asked. */
+export function formatApprovalDestroyingRetryRefusalLine(
+  refusal: ApprovalDestroyingRetry,
+  source: ApprovalDestroyingRetryRefusalSource,
+): string {
+  return formatRetryRefusalNoticeLine(refusal.sentence, source);
+}
+
+/**
+ * Narrate a refused Retry onto the card. Thin caller of the shared writer; fire-and-forget safe: resolves
+ * when the write settled or was refused, and NEVER rejects.
+ */
+export async function recordApprovalDestroyingRetryRefusal(
+  store: RetryRefusalLogStore | undefined,
+  taskId: string,
+  refusal: ApprovalDestroyingRetry,
+  source: ApprovalDestroyingRetryRefusalSource,
+): Promise<void> {
+  await recordRetryRefusalNotice(store, taskId, {
+    sentence: refusal.sentence,
+    dedupeKey: `approval-destroying-retry:${taskId}:${refusal.waiver.workflowStepId}:${refusal.destroyedApproval.workflowStepId}`,
+  }, source);
 }
 
 /*
@@ -102,12 +143,12 @@ export function formatReviewEvidenceRetryRefusalLine(
   refusal: ReviewEvidenceRetryHeld,
   source: ApprovalDestroyingRetryRefusalSource,
 ): string {
-  return `Retry refused (${source}): ${refusal.sentence}`;
+  return formatRetryRefusalNoticeLine(refusal.sentence, source);
 }
 
 /**
- * Narrate a review-evidence refusal onto the card. Fire-and-forget safe: resolves when the write settled
- * or was refused, and NEVER rejects. A lost line never changes the refusal.
+ * Narrate a review-evidence refusal onto the card. Thin caller of the shared writer; fire-and-forget safe:
+ * resolves when the write settled or was refused, and NEVER rejects. A lost line never changes the refusal.
  */
 export async function recordReviewEvidenceRetryRefusal(
   store: RetryRefusalLogStore | undefined,
@@ -115,26 +156,9 @@ export async function recordReviewEvidenceRetryRefusal(
   refusal: ReviewEvidenceRetryHeld,
   source: ApprovalDestroyingRetryRefusalSource,
 ): Promise<void> {
-  if (!store) return;
-  const action = formatReviewEvidenceRetryRefusalLine(refusal, source);
   const preservedIds = refusal.preservedApprovals.map((approval) => approval.workflowStepId).join(",");
-  const dedupeKey = `review-evidence-retry:${taskId}:${refusal.code}:${preservedIds}`;
-  try {
-    const attempt = typeof store.logEntryOnce === "function"
-      ? store.logEntryOnce(taskId, { action, dedupeKey, windowMs: RETRY_REFUSAL_REFRESH_FLOOR_MS })
-      : typeof store.logEntry === "function"
-        ? store.logEntry(taskId, action)
-        : undefined;
-    if (attempt && typeof (attempt as PromiseLike<unknown>).then === "function") {
-      await Promise.race([
-        Promise.resolve(attempt as PromiseLike<unknown>),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, RETRY_REFUSAL_WRITE_BOUND_MS);
-          (timer as unknown as { unref?: () => void }).unref?.();
-        }),
-      ]);
-    }
-  } catch {
-    // A missing or hostile log sink is a lost decoration, never a changed refusal.
-  }
+  await recordRetryRefusalNotice(store, taskId, {
+    sentence: refusal.sentence,
+    dedupeKey: `review-evidence-retry:${taskId}:${refusal.code}:${preservedIds}`,
+  }, source);
 }

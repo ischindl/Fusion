@@ -25,7 +25,7 @@ getOrCreateScopedChatStore at this layer). Direct imports of those helpers were 
 the store-alignment fix and failed lint as unused; keep manager construction on the resolved
 store/chatStore pair only.
 */
-import { getOrCreateScopedChatManager, resolveProjectChatContext } from "../chat-project-services.js";
+import { deriveMergeRecoveryProviders, getOrCreateScopedChatManager, resolveProjectChatContext } from "../chat-project-services.js";
 import { CHAT_ALLOWED_MIME_TYPES, CHAT_MAX_VIDEO_ATTACHMENT_SIZE, getChatAttachmentMaxSize } from "./chat-attachment-config.js";
 import { rateLimit, RATE_LIMITS } from "../rate-limit.js";
 import { writeSSEEvent, type SessionBufferedEvent } from "../sse-buffer.js";
@@ -262,9 +262,7 @@ export function registerChatRoutes(ctx: ApiRoutesContext, deps: ChatRouteDeps): 
       pluginRunner,
       Boolean(projectPluginRunner),
       engine?.getMessageStore(),
-      engine?.isMergePending?.bind(engine),
-      engine?.resetInReviewMergeRetry?.bind(engine),
-      engine?.rerouteFailedNoVerdictPreMergeReview?.bind(engine),
+      deriveMergeRecoveryProviders(engine),
     );
   }
   const THINKING_LEVEL_SET = new Set<string>(THINKING_LEVELS);
@@ -1679,8 +1677,14 @@ export function registerChatRoutes(ctx: ApiRoutesContext, deps: ChatRouteDeps): 
           projectPluginRunner ?? options?.pluginRunner,
           Boolean(projectPluginRunner),
           engine?.getMessageStore(),
-          engine?.isMergePending?.bind(engine),
-          engine?.resetInReviewMergeRetry?.bind(engine),
+          /*
+          FNXC:MergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+          W2. The send path used to stop at two providers and never pass
+          `rerouteFailedNoVerdictPreMergeReview`, so the no-verdict fence was `not-applicable` on this
+          path and a no-verdict card was decided later by the wrong arm. One derivation now supplies the
+          whole triple, and a future omission is a typecheck failure instead of a shipped false sentence.
+          */
+          deriveMergeRecoveryProviders(engine),
         );
       }
 

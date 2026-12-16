@@ -1,4 +1,4 @@
-import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, StoredTextCharsetError } from "@fusion/core";
+import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, recordMergeRetryAdmissionRefusal, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, StoredTextCharsetError } from "@fusion/core";
 import type { AgentLogEntry, AgentLogLane } from "@fusion/core";
 import type { Request, Response } from "express";
 
@@ -4681,6 +4681,18 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       Ask ProjectEngine to hold merge admission and arm the exact failed gate before the general stage
       restart or merge-reset paths; this preserves the failed evidence for the replacement review.
       */
+      /*
+      FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:20 (RUFU-1102 Step 4):
+      When this host exposes no `rerouteFailedNoVerdictPreMergeReview` provider, the fence below used to be
+      skipped SILENTLY: a verdict-less failed gate fell through to the generic restart with nothing on the card
+      saying the fence was never consulted on this surface. Narrate that skip through the shared writer (one
+      deduped History line, never rejects) and then continue down today's path unchanged — the status code,
+      the body, every existing write, and the `pending`/`unavailable` conflict() responses below stay
+      byte-identical. This is the wiring-deficit class (`no-verdict-fence-unwired`), not a merge verdict.
+      */
+      if (isInReviewMergeRetryStall && typeof engine?.rerouteFailedNoVerdictPreMergeReview !== "function") {
+        await recordMergeRetryAdmissionRefusal(scopedStore, req.params.id, "no-verdict-fence-unwired", "dashboard-restart");
+      }
       if (isInReviewMergeRetryStall && typeof engine?.rerouteFailedNoVerdictPreMergeReview === "function") {
         const noVerdictOutcome = await engine.rerouteFailedNoVerdictPreMergeReview(task);
         if (noVerdictOutcome === "rerouted") {

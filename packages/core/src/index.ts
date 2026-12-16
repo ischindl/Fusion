@@ -2227,9 +2227,24 @@ export {
   formatApprovalDestroyingRetryRefusalLine,
   recordReviewEvidenceRetryRefusal,
   formatReviewEvidenceRetryRefusalLine,
+  recordRetryRefusalNotice,
+  formatRetryRefusalNoticeLine,
   type ApprovalDestroyingRetryRefusalSource,
   type RetryRefusalLogStore,
+  type RetryRefusalNotice,
 } from "./tasks/retry-refusal-log.js";
+/*
+FNXC:MergeRetryAdmission 2026-12-16-02:50 (RUFU-1102):
+The merge-retry admission refusal vocabulary, exported beside the narration seam it rides on. Every Retry
+surface answers its refusals from this one closed code set and records each refusal through it, so no
+surface can invent its own refusal sentence for the same cause.
+*/
+export {
+  mergeRetryAdmissionRefusalSentence,
+  recordMergeRetryAdmissionRefusal,
+  MERGE_RETRY_ADMISSION_REFUSAL_CODES,
+  type MergeRetryAdmissionRefusalCode,
+} from "./tasks/merge-retry-admission-refusal.js";
 export {
   classifyStrandedGateRetry,
   buildStrandedGateRetryPatch,

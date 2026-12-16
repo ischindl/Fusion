@@ -53,7 +53,7 @@ import {
   listRegisteredProjectStores,
   setOnProjectFirstCreated,
 } from "./project-store-resolver.js";
-import { getOrCreateScopedChatManager, getOrCreateScopedChatStore, listLiveScopedChatStores, onScopedChatStoreCreated } from "./chat-project-services.js";
+import { deriveMergeRecoveryProviders, getOrCreateScopedChatManager, getOrCreateScopedChatStore, listLiveScopedChatStores, onScopedChatStoreCreated } from "./chat-project-services.js";
 import { MAX_FILE_SIZE } from "./file-service.js";
 import { TerminalViewportRegistry } from "./terminal-viewport.js";
 import { getTerminalService, STALE_SESSION_THRESHOLD_MS } from "./terminal-service.js";
@@ -2585,6 +2585,14 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
   project-scoped chat path already uses via engine.getPluginRunner()), falling
   back to the loader only in UI-only mode where no engine exists.
   */
+  /*
+  FNXC:MergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+  W4. The default (UI-only / no-project) ChatManager stopped at two providers and never passed
+  `rerouteFailedNoVerdictPreMergeReview`, so its Retry tool could never reach the no-verdict fence.
+  One derivation supplies the whole triple; with no engine the result is an all-absent triple, which is
+  the honest shape this mode must answer with.
+  */
+  const defaultMergeRecovery = deriveMergeRecoveryProviders(options?.engine);
   const chatManager = options?.chatManager ?? new ChatManager(
     chatStore!,
     store.getRootDir(),
@@ -2593,8 +2601,9 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
     () => store.getSettings(),
     options?.engine?.getMessageStore(),
     store,
-    options?.engine?.isMergePending?.bind(options.engine),
-    options?.engine?.resetInReviewMergeRetry?.bind(options.engine),
+    defaultMergeRecovery.isMergePending,
+    defaultMergeRecovery.resetInReviewMergeRetry,
+    defaultMergeRecovery.rerouteFailedNoVerdictPreMergeReview,
   );
 
   /*
@@ -2608,6 +2617,16 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
       getSelfHealingManager?: () => { setChatGenerationRecoveredFromStaleInFlightHandler?: (h?: (id: string) => void | Promise<void>) => void } | undefined;
       getTaskStore?: () => TaskStore | undefined;
       getChatStore?: () => ChatStore | undefined;
+      /*
+      FNXC:MergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+      The restart-continuation manager used to be built from three positional arguments and could never
+      carry the merge-recovery providers, so a Retry issued from that manager answered the wiring-deficit
+      class for a card the engine could have reset. The cast now names the three providers and the same
+      derivation feeds them into the scoped manager.
+      */
+      isMergePending?: (taskId: string) => boolean | Promise<boolean>;
+      resetInReviewMergeRetry?: (task: import("@fusion/core").Task) => Promise<"reset" | "pending" | "changed" | "unavailable">;
+      rerouteFailedNoVerdictPreMergeReview?: (task: import("@fusion/core").Task) => Promise<"rerouted" | "pending" | "changed" | "unavailable" | "not-applicable">;
     } | undefined;
     const selfHealing = engine?.getSelfHealingManager?.();
     if (!selfHealing?.setChatGenerationRecoveredFromStaleInFlightHandler) return;
@@ -2615,7 +2634,7 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
       const scopedStore = engine?.getTaskStore?.();
       const scopedChatStore = engine?.getChatStore?.();
       if (!scopedStore || !scopedChatStore) return;
-      const manager = getOrCreateScopedChatManager(scopedStore, scopedChatStore, resolveChatManagerPluginRunner(options));
+      const manager = getOrCreateScopedChatManager(scopedStore, scopedChatStore, resolveChatManagerPluginRunner(options), false, undefined, deriveMergeRecoveryProviders(engine));
       const outcome = await maybeContinueRecoveredChatGeneration({
         sessionId,
         chatStore: scopedChatStore,

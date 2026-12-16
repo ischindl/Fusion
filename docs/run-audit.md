@@ -957,6 +957,43 @@ retired, so it is not a "missing" arm waiting to be re-added. Like `task:review-
 `run-audit-catalogue.test.ts` locks table-for-table — that is why it is documented here as prose and not as a
 table row.
 
+## The in-review Retry refusal that blamed merge authority (RUFU-1102)
+
+`task:merge-retry-admission-refused` records each refusal the chat `fn_task_retry` tool issues for a card that
+stalled as an in-review merge retry (`isInReviewMergeRetryStall`: in-review lane, owned `status` null, and every
+step done or skipped). Before this lane existed the refusal branch answered a single false merge-authority
+sentence — the host had failed to pass a merge-recovery callback, yet the card was told merge ownership was
+unavailable — and left no History line and no run-audit row, so `status` stayed null and the card looked
+unretriable for a reason that was really a wiring gap. Every refusal arm now answers from core's closed
+`MergeRetryAdmissionRefusalCode` set, writes one window-deduped History line through `recordRetryRefusalNotice`,
+and fire-and-forgets one bounded audit row through `emitBoundedRunAudit` (FN-9175), so a refusal is never silent
+and a wiring gap is never dressed as merge authority.
+
+The closed code set is `merge-queued-or-active` (a merge is queued or active), `merge-ownership-unavailable`
+(the reset provider genuinely reported unavailable), `review-state-changed` (the card's review state changed
+under the fence), `review-recovery-unavailable` (the no-verdict review reroute reported unavailable),
+`reset-provider-unwired` (the host wired no reset provider — a named host-wiring class, never a merge verdict),
+`reroute-provider-unwired`, `not-an-in-review-merge-retry`, and `auto-merge-disabled`. Metadata is the closed set
+`taskId`, `reasonCode`, `source`, `column`, `resetProviderWired`, `noVerdictProviderWired`; `target` is
+`task:<id>`, `agentId` is the synthetic `agent-tools`, and `runId` is synthetic
+(`merge-retry-refusal:<taskId>`) because no agent run refused anything — the tool did. The two provider-wired
+booleans let an operator tell a genuine `merge-ownership-unavailable` (provider wired and it answered) from a
+`reset-provider-unwired` (provider absent). The refusal sentence, findings, and error text never enter the row;
+the sentence lives on the card's History line, the surface an operator actually reads.
+
+`reset-provider-unwired` and `reroute-provider-unwired` are the classes that close the motivating defect: a host
+that merely failed to forward a provider now names that wiring gap instead of asserting merge ownership is gone.
+The four dashboard chat hosts (direct, room, mentioned-agent responder, and the board restart route) all build the
+toolset with `deriveMergeRecoveryProviders(engine)` and spread the result, so a host that forgets a provider fails
+`pnpm typecheck` rather than shipping the false verdict; the board route's unwired no-verdict fence skip is
+narrated on the card for the same reason. Like `task:review-verdict-recorded`, RUFU-478's review-lane decline
+rows, and RUFU-595's isolation refusal, this event is declared in the engine's `DatabaseMutationType` but
+deliberately **outside** the curated delivery-pipeline catalogue table above, which `run-audit-catalogue.test.ts`
+locks table-for-table — that is why it is documented here as prose and not as a table row. Shape is pinned by
+`packages/engine/src/__tests__/agent-tools-merge-retry-refusal-audit.test.ts` (one row and one History line per
+refusal arm, the provider-wired booleans, the code-construct scan that no production source carries the removed
+sentence) and by `packages/dashboard/src/__tests__/chat-toolset-merge-recovery-wiring.test.ts`.
+
 ## Suspended-run diagnostics
 
 `task:workflow-run-suspended` is emitted by the executor whenever a graph run ends in the `suspended`

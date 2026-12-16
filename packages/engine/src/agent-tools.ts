@@ -5742,6 +5742,43 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         in review: moving it to the execution rebound would re-run approved work.
         */
         if (isInReviewMergeRetryStall) {
+          /*
+          FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102):
+          Every refusal on this seam answers through core's closed `MergeRetryAdmissionRefusalCode` set:
+          one sentence per cause, one deduplicated History line, and one bounded run-audit row, so the
+          card and the audit store both remember a refusal the operator only reached by clicking. The two
+          genuine merge-protection refusals and the review-state race keep their exact pre-RUFU-1102
+          wording; the missing-callback arm answers `reset-provider-unwired` — a named host-wiring class
+          with an actionable alternative — instead of the old false merge-authority verdict that measured
+          only this tool's own wiring. No refusal calls updateTask, updateTaskAtomic, or
+          moveTask: a refusal is narration plus telemetry, never a lifecycle move.
+          */
+          const refuseMergeRetryAdmission = async (
+            code: fusionCore.MergeRetryAdmissionRefusalCode,
+          ) => {
+            await fusionCore.recordMergeRetryAdmissionRefusal(store, params.id, code, "chat-tool");
+            void emitBoundedRunAudit(store, {
+              taskId: params.id,
+              agentId: "agent-tools",
+              runId: generateSyntheticRunId("merge-retry-refusal", params.id),
+              domain: "database",
+              mutationType: "task:merge-retry-admission-refused",
+              target: `task:${params.id}`,
+              metadata: {
+                taskId: params.id,
+                reasonCode: code,
+                source: "chat-tool",
+                column: task.column,
+                resetProviderWired: Boolean(options.resetInReviewMergeRetry),
+                noVerdictProviderWired: Boolean(options.rerouteFailedNoVerdictPreMergeReview),
+              },
+            });
+            return {
+              content: [{ type: "text" as const, text: fusionCore.mergeRetryAdmissionRefusalSentence(code, params.id) }],
+              details: { taskId: params.id, currentStatus: task.status },
+              isError: true,
+            };
+          };
           const noVerdictOutcome = options.rerouteFailedNoVerdictPreMergeReview
             ? await options.rerouteFailedNoVerdictPreMergeReview(task)
             : "not-applicable";
@@ -5752,47 +5789,42 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
               details: { taskId: params.id, newColumn: task.column },
             };
           }
-          if (noVerdictOutcome === "pending" || noVerdictOutcome === "unavailable" || noVerdictOutcome === "changed") {
-            return {
-              content: [{ type: "text" as const, text: `Task ${params.id} cannot be retried because review recovery ownership is unavailable, active, or changed` }],
-              details: { taskId: params.id, currentStatus: task.status },
-              isError: true,
-            };
+          if (noVerdictOutcome === "pending") {
+            return await refuseMergeRetryAdmission("no-verdict-fence-pending");
+          }
+          if (noVerdictOutcome === "unavailable") {
+            return await refuseMergeRetryAdmission("no-verdict-fence-unavailable");
+          }
+          if (noVerdictOutcome === "changed") {
+            return await refuseMergeRetryAdmission("no-verdict-fence-changed");
           }
           /*
           FNXC:MergeRetryAdmission 2026-09-20-02:52:
           A null status is written after queue admission, before the merger persists its transient
           status. Consult ProjectEngine's queue ownership rather than resetting that live handoff.
           An unreadable owner probe refuses recovery because retrying could clobber an active merge.
+
+          FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102):
+          The missing-callback arm is a host-wiring condition, not a measurement of merge state: it says
+          only that the host assembling this tool did not pass the ProjectEngine-owned reset. It answers
+          `reset-provider-unwired` — naming the class and the dashboard surface where ProjectEngine owns
+          the queue — and never borrows the authority of a merge verdict. The removed sentence and the
+          literal that pinned it are recorded in `merge-retry-admission-refusal.test.ts` (core) and in
+          the RUFU-1102 card; this file must not carry the literal back (the engine audit test scans for
+          it).
           */
           if (!options.resetInReviewMergeRetry) {
-            return {
-              content: [{ type: "text" as const, text: `Task ${params.id} cannot be retried because authoritative merge ownership is unavailable` }],
-              details: { taskId: params.id, currentStatus: task.status },
-              isError: true,
-            };
+            return await refuseMergeRetryAdmission("reset-provider-unwired");
           }
           const resetOutcome = await options.resetInReviewMergeRetry(task);
           if (resetOutcome === "pending") {
-            return {
-              content: [{ type: "text" as const, text: `Task ${params.id} cannot be retried while a merge is queued or active` }],
-              details: { taskId: params.id, currentStatus: task.status },
-              isError: true,
-            };
+            return await refuseMergeRetryAdmission("merge-queue-pending");
           }
           if (resetOutcome === "unavailable") {
-            return {
-              content: [{ type: "text" as const, text: `Task ${params.id} cannot be retried because merge ownership is unavailable` }],
-              details: { taskId: params.id, currentStatus: task.status },
-              isError: true,
-            };
+            return await refuseMergeRetryAdmission("owner-probe-unavailable");
           }
           if (resetOutcome !== "reset") {
-            return {
-              content: [{ type: "text" as const, text: `Task ${params.id} cannot be retried because its review state changed` }],
-              details: { taskId: params.id, currentStatus: task.status },
-              isError: true,
-            };
+            return await refuseMergeRetryAdmission("review-state-changed");
           }
           /*
           FNXC:NoVerdictReviewRecovery 2026-09-23-20:36:

@@ -2615,6 +2615,19 @@ export type DatabaseMutationType =
   */
   | "task:review-remediation-declined"
   /*
+  FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102):
+  One bounded row per refused Retry on the merge-retry admission seam of the chat task-retry tool. Before
+  this row existed the refusal wrote NOTHING: no History line, no audit row, `status` stayed null with no
+  error, and no recovery sweep could see a card whose only obstacle was a missing host callback. Metadata
+  is ids/counts/fixed enums only (exactly { taskId; reasonCode; source; column; resetProviderWired;
+  noVerdictProviderWired }): the refusal sentence, the reason prose, findings, and diffs never enter it.
+  `reasonCode` is the closed `MergeRetryAdmissionRefusalCode` set from core; `source` is the refusing
+  surface (`chat-tool` here). Deliberately OUTSIDE the curated delivery-pipeline catalogue (a retry
+  admission refusal is not a delivery-pipeline step), documented as prose in `docs/run-audit.md`, because
+  `run-audit-catalogue.test.ts` locks that table table-for-table and an unlisted family must say so here.
+  */
+  | "task:merge-retry-admission-refused"
+  /*
   FNXC:SweepFailureAudit 2026-11-18-17:29 (RUFU-898):
   A self-healing pass that catches its OWN exception, logs one console line and returns `0` was
   indistinguishable from a healthy pass that found no work — on the board, in every card's History, and

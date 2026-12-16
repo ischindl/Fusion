@@ -1,4 +1,4 @@
-import { AgentStore, ChatStore, type MessageStore, type TaskStore } from "@fusion/core";
+import { AgentStore, ChatStore, type MessageStore, type Task, type TaskStore } from "@fusion/core";
 import type { ProjectEngineManager } from "@fusion/engine";
 import { ChatManager } from "./chat.js";
 import { requireAsyncLayer } from "./require-async-layer.js";
@@ -144,9 +144,7 @@ export async function createProjectScopedChatManager(options: {
   chatStore: ChatStore;
   pluginRunner?: ConstructorParameters<typeof ChatManager>[3];
   messageStore?: MessageStore;
-  isMergePending?: (taskId: string) => boolean | Promise<boolean>;
-  resetInReviewMergeRetry?: (task: import("@fusion/core").Task) => Promise<"reset" | "pending" | "changed" | "unavailable">;
-  rerouteFailedNoVerdictPreMergeReview?: (task: import("@fusion/core").Task) => Promise<"rerouted" | "pending" | "changed" | "unavailable" | "not-applicable">;
+  mergeRecovery?: MergeRecoveryProviders;
 }): Promise<ChatManager> {
   const agentStore = new AgentStore({ rootDir: options.store.getFusionDir(), asyncLayer: options.store.getAsyncLayer() ?? undefined });
   return new ChatManager(
@@ -157,9 +155,9 @@ export async function createProjectScopedChatManager(options: {
     () => options.store.getSettings(),
     options.messageStore,
     options.store,
-    options.isMergePending,
-    options.resetInReviewMergeRetry,
-    options.rerouteFailedNoVerdictPreMergeReview,
+    options.mergeRecovery?.isMergePending,
+    options.mergeRecovery?.resetInReviewMergeRetry,
+    options.mergeRecovery?.rerouteFailedNoVerdictPreMergeReview,
   );
 }
 
@@ -177,15 +175,60 @@ export function __resetScopedChatStoreCache(): void {
 // retention-config-keyed: keyed by the resolved ChatStore of a configured project — the value is that project's live ChatManager
 const scopedChatManagerCache = new Map<string, ChatManager>();
 
+/*
+FNXC:MergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+The three engine-owned merge-recovery providers (merge-queue probe, in-review reset, no-verdict review
+reroute) used to travel as trailing POSITIONAL parameters of `getOrCreateScopedChatManager`, so a host
+call site that stopped at two of them compiled clean and shipped a chat whose Retry tool answered a false
+merge-authority verdict sentence for a missing callback it merely failed to wire. The triple
+now has ONE derivation (`deriveMergeRecoveryProviders`) and ONE options parameter, so a host that forgets
+a provider fails `pnpm typecheck` instead of shipping a false verdict. With no engine the derivation
+returns an all-absent triple: absence stays honest, and the cached-manager upgrade path below remains the
+fallback that fills providers which arrive late (FNXC:ProjectChatRuntime), never the only mechanism.
+*/
+
+/** The engine-owned provider triple the Retry tool consults; every member optional so a partially booted engine fits. */
+export interface MergeRecoveryProviders {
+  isMergePending?: (taskId: string) => boolean | Promise<boolean>;
+  resetInReviewMergeRetry?: (task: Task) => Promise<"reset" | "pending" | "changed" | "unavailable">;
+  rerouteFailedNoVerdictPreMergeReview?: (task: Task) => Promise<"rerouted" | "pending" | "changed" | "unavailable" | "not-applicable">;
+}
+
+/** Structural view of the engine a chat host can reach; each member optional so a partially booted engine fits. */
+export type MergeRecoveryEngineLike = {
+  isMergePending?: (taskId: string) => boolean | Promise<boolean>;
+  resetInReviewMergeRetry?: (task: Task) => Promise<"reset" | "pending" | "changed" | "unavailable">;
+  rerouteFailedNoVerdictPreMergeReview?: (task: Task) => Promise<"rerouted" | "pending" | "changed" | "unavailable" | "not-applicable">;
+};
+
+/**
+ * Derive the provider triple from the engine that owns the store. Each present provider is bound to that
+ * engine exactly once (the closure keeps the receiver, so ProjectEngine's queue ownership survives the
+ * hand-off); with no engine the result is an all-absent triple, which is the honest shape a UI-only host
+ * must answer with.
+ */
+export function deriveMergeRecoveryProviders(engine: MergeRecoveryEngineLike | undefined | null): MergeRecoveryProviders {
+  if (!engine) return {};
+  return {
+    ...(typeof engine.isMergePending === "function"
+      ? { isMergePending: (taskId: string) => engine.isMergePending!(taskId) }
+      : {}),
+    ...(typeof engine.resetInReviewMergeRetry === "function"
+      ? { resetInReviewMergeRetry: (task: Task) => engine.resetInReviewMergeRetry!(task) }
+      : {}),
+    ...(typeof engine.rerouteFailedNoVerdictPreMergeReview === "function"
+      ? { rerouteFailedNoVerdictPreMergeReview: (task: Task) => engine.rerouteFailedNoVerdictPreMergeReview!(task) }
+      : {}),
+  };
+}
+
 export function getOrCreateScopedChatManager(
   store: TaskStore,
   chatStore: ChatStore,
   pluginRunner?: ConstructorParameters<typeof ChatManager>[3],
   refreshPluginRunner = false,
   messageStore?: MessageStore,
-  isMergePending?: (taskId: string) => boolean | Promise<boolean>,
-  resetInReviewMergeRetry?: (task: import("@fusion/core").Task) => Promise<"reset" | "pending" | "changed" | "unavailable">,
-  rerouteFailedNoVerdictPreMergeReview?: (task: import("@fusion/core").Task) => Promise<"rerouted" | "pending" | "changed" | "unavailable" | "not-applicable">,
+  mergeRecovery: MergeRecoveryProviders = {},
 ): ChatManager {
   const key = store.getFusionDir();
   const cached = scopedChatManagerCache.get(key);
@@ -196,14 +239,19 @@ export function getOrCreateScopedChatManager(
     if (messageStore) {
       cached.setMessageStore(messageStore);
     }
-    if (isMergePending) {
-      cached.setMergePendingProvider(isMergePending);
+    /*
+    FNXC:MergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+    The upgrade path stays a FALLBACK, not the only mechanism: a manager cached before the engine booted
+    still learns its providers here, but a fresh host must wire them at construction (FNXC:ProjectChatRuntime).
+    */
+    if (mergeRecovery.isMergePending) {
+      cached.setMergePendingProvider(mergeRecovery.isMergePending);
     }
-    if (resetInReviewMergeRetry) {
-      cached.setMergeRetryResetProvider(resetInReviewMergeRetry);
+    if (mergeRecovery.resetInReviewMergeRetry) {
+      cached.setMergeRetryResetProvider(mergeRecovery.resetInReviewMergeRetry);
     }
-    if (rerouteFailedNoVerdictPreMergeReview) {
-      cached.setFailedNoVerdictReviewRecoveryProvider(rerouteFailedNoVerdictPreMergeReview);
+    if (mergeRecovery.rerouteFailedNoVerdictPreMergeReview) {
+      cached.setFailedNoVerdictReviewRecoveryProvider(mergeRecovery.rerouteFailedNoVerdictPreMergeReview);
     }
     return cached;
   }
@@ -222,9 +270,9 @@ export function getOrCreateScopedChatManager(
     () => store.getSettings(),
     messageStore,
     store,
-    isMergePending,
-    resetInReviewMergeRetry,
-    rerouteFailedNoVerdictPreMergeReview,
+    mergeRecovery.isMergePending,
+    mergeRecovery.resetInReviewMergeRetry,
+    mergeRecovery.rerouteFailedNoVerdictPreMergeReview,
   );
   scopedChatManagerCache.set(key, manager);
   return manager;

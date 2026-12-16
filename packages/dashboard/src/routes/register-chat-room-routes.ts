@@ -5,7 +5,7 @@ import { basename, join, resolve } from "node:path";
 import { THINKING_LEVELS, type ChatAttachment, type ChatRoomCreateInput, type ChatRoomStatus, type ChatRoomUpdateInput } from "@fusion/core";
 import type { Request } from "express";
 import { RoomReplyGenerationError } from "../chat.js";
-import { createProjectScopedChatManager, resolveProjectChatContext } from "../chat-project-services.js";
+import { createProjectScopedChatManager, deriveMergeRecoveryProviders, resolveProjectChatContext } from "../chat-project-services.js";
 import { ApiError, badRequest, internalError, notFound } from "../api-error.js";
 import { rateLimit, RATE_LIMITS } from "../rate-limit.js";
 import { CHAT_ALLOWED_MIME_TYPES, CHAT_MAX_VIDEO_ATTACHMENT_SIZE, getChatAttachmentMaxSize } from "./chat-attachment-config.js";
@@ -77,8 +77,12 @@ export function registerChatRoomRoutes(ctx: ApiRoutesContext, deps: ChatRoomRout
         chatStore,
         pluginRunner: options?.pluginRunner,
         messageStore: options?.engine?.getMessageStore(),
-        isMergePending: options?.engine?.isMergePending?.bind(options.engine),
-        resetInReviewMergeRetry: options?.engine?.resetInReviewMergeRetry?.bind(options.engine),
+        /*
+        FNXC:MergeRecoveryWiring 2026-12-16-03:10 (RUFU-1102):
+        W3. The room branches passed only two of the three providers, so room chat could never reach the
+        no-verdict fence. One derivation supplies the whole triple from the engine that owns the store.
+        */
+        mergeRecovery: deriveMergeRecoveryProviders(options?.engine),
       });
       return { chatStore, chatManager };
     }
@@ -93,8 +97,7 @@ export function registerChatRoomRoutes(ctx: ApiRoutesContext, deps: ChatRoomRout
         chatStore,
         pluginRunner: options?.pluginRunner,
         messageStore: options?.engine?.getMessageStore(),
-        isMergePending: options?.engine?.isMergePending?.bind(options.engine),
-        resetInReviewMergeRetry: options?.engine?.resetInReviewMergeRetry?.bind(options.engine),
+        mergeRecovery: deriveMergeRecoveryProviders(options?.engine),
       });
       return { chatStore, chatManager };
     }
@@ -118,8 +121,7 @@ export function registerChatRoomRoutes(ctx: ApiRoutesContext, deps: ChatRoomRout
       chatStore,
       pluginRunner: options?.pluginRunner,
       messageStore: engine?.getMessageStore(),
-      isMergePending: engine?.isMergePending?.bind(engine),
-      resetInReviewMergeRetry: engine?.resetInReviewMergeRetry?.bind(engine),
+      mergeRecovery: deriveMergeRecoveryProviders(engine),
     });
     return { chatStore, chatManager };
   }
