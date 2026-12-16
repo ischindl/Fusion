@@ -310,7 +310,7 @@ describe("TaskExecutor pause teardown reached through execute()", () => {
       },
     } as any));
     store._setRow("FN-805", { worktree: "/tmp/test/.fusion/worktrees/fn-805", branch: "fusion/fn-805", baseCommitSha: "abc123" });
-    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn() } as any;
+    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn(), recordLiveness: vi.fn() } as any;
 
     const executor = createRoutingExecutor(store, "/tmp/test", { stuckTaskDetector });
     await executor.execute(
@@ -457,7 +457,7 @@ describe("TaskExecutor global pause (settings:updated false -> true)", () => {
     const stepTerminate = vi.fn().mockResolvedValue(undefined);
     const wfDispose = vi.fn();
     const configuredAbort = vi.fn();
-    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn() } as any;
+    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn(), recordLiveness: vi.fn() } as any;
     const executor = createRoutingExecutor(store, "/tmp/test", { stuckTaskDetector });
 
     (executor as any).activeSessions.set("FN-001", { session: { dispose: agentDispose, abort: vi.fn().mockResolvedValue(undefined) } });
@@ -514,7 +514,7 @@ describe("TaskExecutor global pause (settings:updated false -> true)", () => {
       } as any;
     });
 
-    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn() } as any;
+    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn(), recordLiveness: vi.fn() } as any;
     const executor = createRoutingExecutor(store, "/tmp/test", { stuckTaskDetector });
     const runs = ids.map((id, index) => {
       const worktree = `/tmp/test/.fusion/worktrees/wt-${index}`;

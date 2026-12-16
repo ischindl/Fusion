@@ -4098,6 +4098,12 @@ start and at every tool end (the post-`tool_result` generation gap that GEDA-109
 5-10 minutes), and must close it on text AND thinking deltas (a thinking delta used to refresh
 liveness not at all). The detector-side bracket semantics live in
 stuck-inflight-generation.test.ts; this file proves the seams feed it.
+
+FNXC:ThinkingLiveness 2026-12-14-05:20 (RUFU-1242):
+The thinking seam narrowed from recordActivity(producing) to recordLiveness: the liveness refresh
+and bracket close stay byte-identical, but thinking volume no longer enters activitySinceProgress
+(the LOOP_ACTIVITY_THRESHOLD input). The assertions below track that narrowing without weakening
+any other seam's expectations.
 */
 describe("StepSessionExecutor stuck-detector in-flight bracket wiring (RUFU-901)", () => {
   beforeEach(() => {
@@ -4120,7 +4126,8 @@ describe("StepSessionExecutor stuck-detector in-flight bracket wiring (RUFU-901)
     const trackTask = vi.fn();
     const untrackTask = vi.fn();
     const recordActivity = vi.fn();
-    const stuckTaskDetector = { trackTask, untrackTask, recordActivity } as any;
+    const recordLiveness = vi.fn();
+    const stuckTaskDetector = { trackTask, untrackTask, recordActivity, recordLiveness } as any;
 
     let onText: ((delta: string) => void) | undefined;
     let onThinking: ((delta: string) => void) | undefined;
@@ -4160,18 +4167,23 @@ describe("StepSessionExecutor stuck-detector in-flight bracket wiring (RUFU-901)
     );
     const trackingKey = trackTask.mock.calls[0][0] as string;
 
-    // Phase sequence: prompt start opens the bracket, then thinking/tool-start produce, tool end
-    // re-opens it (generation latency), and the text delta closes it again.
+    // Phase sequence: prompt start opens the bracket, then tool-start produces, tool end
+    // re-opens it (generation latency), and the text delta closes it again. Since RUFU-1242 the
+    // thinking beat signals via recordLiveness (liveness only) and contributes no phase call here.
     const calls = recordActivity.mock.calls.map((c) => c) as Array<[string, { phase?: string }]>;
     expect(calls.every(([key]) => key === trackingKey)).toBe(true);
     expect(calls.map(([, activity]) => activity.phase)).toEqual([
       "awaiting-model",
       "producing",
-      "producing",
       "awaiting-model",
       "producing",
     ]);
-    // A thinking delta alone counts as producing (it used to refresh liveness not at all).
+    // The thinking beat is liveness only (RUFU-1242): it refreshes lastActivity and closes the
+    // bracket without touching the volume counters that recordActivity would increment.
+    expect(recordLiveness).toHaveBeenCalledWith(trackingKey);
+    expect(recordLiveness.mock.calls.every(([key]) => key === trackingKey)).toBe(true);
+    // A bare producing signal without a tool name is the TEXT delta (it used to be satisfiable
+    // by the thinking beat too; since RUFU-1242 the text beat is its only producer here).
     expect(recordActivity).toHaveBeenCalledWith(trackingKey, { phase: "producing" });
     // Tool start still fingerprints for loop novelty alongside the phase.
     expect(recordActivity).toHaveBeenCalledWith(trackingKey, expect.objectContaining({

@@ -1910,8 +1910,16 @@ export class StepSessionExecutor {
                 Thinking deltas used not to refresh liveness at all, so a model that reasoned for
                 longer than the stuck timeout looked silent to the detector. A thinking delta is
                 `producing` evidence: it closes an open bracket and refreshes liveness.
+
+                FNXC:ThinkingLiveness 2026-12-14-05:20 (RUFU-1242):
+                The beat narrowed from recordActivity(producing) to recordLiveness: RUFU-901's
+                recordActivity counted EVERY thinking delta toward activitySinceProgress, which feeds
+                LOOP_ACTIVITY_THRESHOLD - thousands of streamed reasoning tokens could silently reshape
+                which sessions classify as loops. recordLiveness keeps the shipped liveness refresh and
+                bracket close byte-for-byte and removes only the volume accounting. The step key, never
+                the bare task id: a reused primary session keeps both entries live.
                 */
-                stuckTaskDetector?.recordActivity(telemetry.trackingKey, { phase: "producing" });
+                stuckTaskDetector?.recordLiveness(telemetry.trackingKey);
               },
               onToolStart: (name, args) => {
                 const telemetry = reusePrimarySession ? this.selectReusableTelemetry(localTelemetry) : localTelemetry;

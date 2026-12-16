@@ -4995,7 +4995,21 @@ export class TriageProcessor {
             sessionTextTail = `${sessionTextTail}${text}`.slice(-TriageProcessor.SESSION_TEXT_TAIL_CHARS);
             agentLogger.onText(text);
           },
-          onThinking: agentLogger.onThinking,
+          /*
+          FNXC:ThinkingLiveness 2026-12-14-05:20 (RUFU-1242):
+          The planning lane is where the death was measured: a reasoning-first model streaming only
+          hidden thinking deltas past taskStuckTimeoutMs was terminated with reason=inactivity while
+          the provider was healthy. The liveness touch lives HERE, not inside AgentLogger.onThinking,
+          because that method's persistAgentThinkingLog early return is off by default on exactly the
+          ephemeral lanes that were killed - a touch behind it would be inert in the production shape.
+          Liveness only: recordLiveness refreshes lastActivity and closes the in-flight bracket; it
+          never counts the delta toward activitySinceProgress (that counter feeds LOOP_ACTIVITY_THRESHOLD).
+          Text/tool beats keep their existing semantics untouched.
+          */
+          onThinking: (delta: string) => {
+            stuckDetector?.recordLiveness(task.id);
+            agentLogger.onThinking(delta);
+          },
           onToolStart: agentLogger.onToolStart,
           onToolEnd: agentLogger.onToolEnd,
           ...planningSessionModelOptions,

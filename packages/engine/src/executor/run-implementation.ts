@@ -2760,7 +2760,18 @@ export async function runImplementation(
             tools: "coding",
             customTools,
             onText: agentLogger.onText,
-            onThinking: agentLogger.onThinking,
+            /*
+            FNXC:ThinkingLiveness 2026-12-14-05:20 (RUFU-1242):
+            Liveness-only thinking beat for the primary executor session, keyed by the same bare
+            task.id the AgentLogger text/tool beats already use. The touch cannot live inside
+            AgentLogger.onThinking: its persistAgentThinkingLog early return is off by default on the
+            ephemeral lanes that were killed with reason=inactivity mid-reasoning. Liveness only -
+            recordLiveness never counts the delta toward activitySinceProgress.
+            */
+            onThinking: (delta: string) => {
+              stuckDetector?.recordLiveness(task.id);
+              agentLogger.onThinking(delta);
+            },
             onToolStart: agentLogger.onToolStart,
             onToolEnd: agentLogger.onToolEnd,
             defaultProvider: executorProvider,
@@ -3321,7 +3332,16 @@ export async function runImplementation(
                   tools: "coding",
                   customTools,
                   onText: agentLogger.onText,
-                  onThinking: agentLogger.onThinking,
+                  /*
+                  FNXC:ThinkingLiveness 2026-12-14-05:20 (RUFU-1242):
+                  Same liveness-only thinking beat as the primary session above, keyed by the same
+                  bare task.id (both executor sessions track under it). See the primary site's note
+                  for why the touch cannot sit behind AgentLogger's persistence gate.
+                  */
+                  onThinking: (delta: string) => {
+                    stuckDetector?.recordLiveness(task.id);
+                    agentLogger.onThinking(delta);
+                  },
                   onToolStart: agentLogger.onToolStart,
                   onToolEnd: agentLogger.onToolEnd,
                   defaultProvider: executorProvider,

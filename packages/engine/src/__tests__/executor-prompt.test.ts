@@ -925,7 +925,7 @@ describe("TaskExecutor pause behavior", () => {
       } as any;
     });
 
-    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn() } as any;
+    const stuckTaskDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity: vi.fn(), recordLiveness: vi.fn() } as any;
 
     const executor = createRoutingExecutor(store, "/tmp/test", { stuckTaskDetector });
     await executor.execute({

@@ -21,9 +21,17 @@ capacity / slot in this file. Live and wired (in-process-runtime.ts).
  *   High activity volume alone is NOT a loop — long single-step work (E2E debug, refactors)
  *   produces many heartbeats without step transitions and must not false-positive.
  *
- * Activity tracking uses two signals:
+ * Activity tracking uses three signals:
  * - `recordActivity(taskId, signal?)` — text/tool heartbeats; increments `activitySinceProgress`.
  *   Tool calls should pass `{ toolName, toolDetail? }` so loop classification can fingerprint novelty.
+ *   This is the ONLY writer of loop-volume counters: session wiring calls it from visible text and
+ *   tool-start sites, never from a thinking/reasoning path.
+ * - `recordLiveness(taskId)` — thinking/reasoning deltas and other liveness-only proofs: refreshes
+ *   `lastActivity` and closes an open in-flight bracket, and nothing else. Lane wiring calls it where
+ *   a tracked session receives thinking; it must never be used for text/tool beats (they carry the
+ *   volume and fingerprint semantics above) and it must never be replaced BY `recordActivity` on a
+ *   thinking path, because token-counted thinking would inflate `activitySinceProgress` and reshape
+ *   which sessions classify as loops (RUFU-1242).
  * - `recordProgress(taskId)` — step transitions (in-progress, done, skipped); resets counters
  *
  * The detector polls at a configurable interval and compares timestamps against
@@ -451,6 +459,42 @@ export class StuckTaskDetector {
         );
       }
     }
+  }
+
+  /*
+  FNXC:ThinkingLiveness 2026-12-14-05:03 (RUFU-1242):
+  Symptom: a reasoning-first model (e.g. dsai1/deepseek-v4, `reasoning: false` lane, thinking effort off)
+  streams thousands of hidden `reasoning_content` tokens before any content token; planning and executor
+  sessions were terminated with `reason=inactivity, no activity ~10 min` while the provider was measurably
+  healthy, because `lastActivity` was refreshed only by text and tool beats. Measured 2026-11-27 on
+  RUFU-1222/RUFU-622/RUFU-516; auto-recovery re-fed the same kill.
+
+  Why a separate signal instead of `recordActivity`: `activitySinceProgress` feeds `LOOP_ACTIVITY_THRESHOLD`
+  (60) and the loop/no-progress-churn classification below. Counting streamed thinking tokens as ACTIVITY
+  would silently reshape which sessions classify as loops - the opposite of what the reporter asked for.
+  A thinking delta is therefore LIVENESS only: it pushes the inactivity clock back and touches no volume,
+  fingerprint, progress, verification, or loop-observed state.
+
+  Why it closes the in-flight bracket: a thinking delta is `producing` evidence, exactly the RUFU-901
+  decision for the step lane's `recordActivity(trackingKey, { phase: "producing" })` beat - minus the
+  volume accounting. While the bracket stays open the inactivity leg would measure against the wider
+  in-flight ceiling; a visible token ends that state, so the bracket closes here identically.
+
+  Why `findTrackedEntry` (not the bare `tracked` map): same canonical-resolution contract as
+  `recordActivity` (RUFU-936) - direct key first, canonical task id second - so a liveness touch naming
+  a bare id reaches the canonical entry only when no live step key matches it.
+
+  Accepted boundary: a session that streams thinking forever while making zero step progress is no
+  longer killed by the INACTIVITY branch. The remaining outer bounds are the lane's own turn ceiling
+  (e.g. `planningTimeoutMs`, default 90 min) and any request-level bound; that is the deliberate trade -
+  a model that is answering is not the failure this classifier exists to catch.
+  */
+  recordLiveness(taskId: string): void {
+    const entry = this.findTrackedEntry(taskId);
+    if (!entry) return;
+    const now = Date.now();
+    entry.lastActivity = now;
+    entry.inFlightSince = null;
   }
 
   private pushToolFingerprint(entry: TrackedTask, fingerprint: string): void {

@@ -7169,7 +7169,7 @@ describe("stuck task detector integration", () => {
     const trackTask = vi.fn();
     const untrackTask = vi.fn();
     const recordActivity = vi.fn();
-    const mockDetector = { trackTask, untrackTask, recordActivity } as any;
+    const mockDetector = { trackTask, untrackTask, recordActivity, recordLiveness: vi.fn() } as any;
 
     const store = {
       on: vi.fn(),
@@ -7439,7 +7439,7 @@ describe("specifyTask — status restore failure diagnostics", () => {
 describe("tool callback behavior (FN-1500)", () => {
   it("records activity via stuckTaskDetector on tool callbacks", async () => {
     const recordActivity = vi.fn();
-    const mockDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity } as any;
+    const mockDetector = { trackTask: vi.fn(), untrackTask: vi.fn(), recordActivity, recordLiveness: vi.fn() } as any;
 
     const store = createMockStore();
     const processor = new TriageProcessor(store, "/tmp/root", { stuckTaskDetector: mockDetector });

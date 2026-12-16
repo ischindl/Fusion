@@ -84,7 +84,9 @@ describe("StuckTaskDetector in-flight generation bracket", () => {
     detector.trackTask(KEY, createMockSession(), "FN-901");
     detector.recordActivity(KEY, { phase: "awaiting-model" });
     vi.advanceTimersByTime(500_000);
-    // One thinking delta counts as producing — the thinking seam emits this phase.
+    // One producing delta closes the bracket. Since RUFU-1242 the thinking seam signals via
+    // recordLiveness (liveness only); this phase still closes the bracket and is emitted by the
+    // text and tool seams - the detector-level contract below is unchanged.
     detector.recordActivity(KEY, { phase: "producing" });
     vi.advanceTimersByTime(TIMEOUT_MS + 60_000);
     expect(detector.classifyStuckReason(KEY, TIMEOUT_MS, CEILING_MS)).toBe("inactivity");

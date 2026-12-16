@@ -1952,3 +1952,100 @@ describe("RUFU-901 detector kill charges the shared stuck-kill budget", () => {
     }
   });
 });
+
+/*
+FNXC:ThinkingLiveness 2026-12-14-05:03 (RUFU-1242):
+recordLiveness is the liveness-only signal: it refreshes lastActivity and closes an open in-flight
+bracket, and must NOT touch activitySinceProgress, lastProgressAt, tool fingerprints, verification
+brackets, or loop-observed state. These tests pin that contract through the public surface so the
+thinking seam can never be re-routed through recordActivity (which would inflate loop volume) and
+the liveness touch can never quietly grow a counter.
+*/
+describe("recordLiveness (RUFU-1242)", () => {
+  let store: TaskStore;
+  let detector: StuckTaskDetector;
+
+  beforeEach(() => {
+    store = createMockStore();
+    detector = new StuckTaskDetector(store);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+
+  afterEach(() => {
+    detector.stop();
+    vi.useRealTimers();
+  });
+
+  it("advances getLastActivity on a liveness touch", () => {
+    detector.trackTask("FN-001", createMockSession());
+    vi.advanceTimersByTime(1_000);
+    const before = detector.getLastActivity("FN-001")!;
+    detector.recordLiveness("FN-001");
+    expect(detector.getLastActivity("FN-001")).toBe(Date.now());
+    expect(detector.getLastActivity("FN-001")!).toBeGreaterThan(before);
+  });
+
+  it("leaves activitySinceProgress and lastProgressAt untouched after 100 liveness touches", () => {
+    detector.trackTask("FN-001", createMockSession());
+    // One real activity beat establishes a non-zero volume baseline, then progress resets it.
+    detector.recordActivity("FN-001");
+    expect(detector.getActivitySinceProgress("FN-001")).toBe(1);
+    detector.recordProgress("FN-001");
+    const progressAt = detector.getLastProgressAt("FN-001")!;
+    for (let i = 0; i < 100; i++) {
+      vi.advanceTimersByTime(10);
+      detector.recordLiveness("FN-001");
+    }
+    expect(detector.getActivitySinceProgress("FN-001")).toBe(0);
+    expect(detector.getLastProgressAt("FN-001")).toBe(progressAt);
+  });
+
+  it("closes an open awaiting-model bracket exactly like the RUFU-901 producing beat", () => {
+    detector.trackTask("FN-001", createMockSession(), "FN-001");
+    detector.recordActivity("FN-001", { phase: "awaiting-model" });
+    vi.advanceTimersByTime(660_000);
+    // Bracket open: the inactivity leg measures against the wider ceiling, so nothing fires yet.
+    expect(detector.classifyStuckReason("FN-001", 600_000, 1_800_000)).toBeNull();
+    // The thinking delta closes the bracket; the plain timeout governs from here.
+    detector.recordLiveness("FN-001");
+    vi.advanceTimersByTime(601_000);
+    expect(detector.classifyStuckReason("FN-001", 600_000, 1_800_000)).toBe("inactivity");
+  });
+
+  it("is a silent no-op for an untracked id and creates no entry", () => {
+    expect(() => detector.recordLiveness("FN-9999")).not.toThrow();
+    expect(detector.trackedCount).toBe(0);
+  });
+
+  it("keeps a beat-driven liveness stream classified as alive past the watchdog", () => {
+    detector.trackTask("FN-001", createMockSession());
+    // A thinking-only stream: one liveness touch per second, no text, no tool, no progress.
+    for (let i = 0; i < 120; i++) {
+      vi.advanceTimersByTime(1_000);
+      detector.recordLiveness("FN-001");
+    }
+    expect(detector.classifyStuckReason("FN-001", 60_000)).toBeNull();
+    expect(detector.isStuck("FN-001", 60_000)).toBe(false);
+    // Volume proof: 120 liveness touches never move the loop-volume counter.
+    expect(detector.getActivitySinceProgress("FN-001")).toBe(0);
+  });
+
+  it("resolves a bare-id liveness touch to the canonical entry without stealing a sibling step's clock", () => {
+    const stepZero = createMockSession();
+    const stepOne = createMockSession();
+    detector.trackTask("FN-100-step-0", stepZero, "FN-100");
+    detector.trackTask("FN-100-step-1", stepOne, "FN-100");
+    vi.advanceTimersByTime(1_000);
+    // Mirrors the RUFU-936 direct-key/canonical test: the bare-id touch resolves through the
+    // canonical fallback to exactly one live entry and never refreshes the sibling.
+    detector.recordLiveness("FN-100");
+    expect(detector.getLastActivity("FN-100-step-0")).toBe(Date.now());
+    expect(detector.getLastActivity("FN-100-step-1")!).toBeLessThan(Date.now());
+    // Direct-key precedence: a touch naming the live step key lands on that step.
+    vi.advanceTimersByTime(1_000);
+    detector.recordLiveness("FN-100-step-1");
+    expect(detector.getLastActivity("FN-100-step-1")).toBe(Date.now());
+    // An id nobody tracks stays a no-op instead of throwing.
+    expect(() => detector.recordLiveness("FN-9999")).not.toThrow();
+  });
+});
