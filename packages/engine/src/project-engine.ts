@@ -6612,6 +6612,25 @@ export class ProjectEngine {
           }
 
           /*
+          FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+          The merge lane's bounded no-progress terminal park was ALREADY written at runAiMerge's entry
+          gate (status failed + the `task:merge-no-progress-terminalized` audit row + History line), so
+          this arm only keeps the drain from spending retries or re-enqueuing a card that a failed status
+          already excludes: `canMergeTask` short-circuits on status==="failed", and Manual Retry is the
+          only door out — which is exactly what the episode reset in the manual-retry patch provides.
+          Detect by err.name (the WorkspaceTaskMergeError convention, robust across the package boundary).
+          */
+          if (err instanceof Error && err.name === "MergeNoProgressExhaustedError") {
+            runtimeLog.error(
+              `${hasManualResolver ? "Manual" : "Auto"}-merge terminalized for ${taskId}: no forward progress across consecutive merge attempts (MERGE_NO_PROGRESS_EXHAUSTED); parked as failed without consuming mergeRetries: ${errorMsg}`,
+            );
+            if (hasManualResolver) {
+              this.rejectMergeResolvers(taskId, err);
+            }
+            continue;
+          }
+
+          /*
           FNXC:Workspace 2026-06-22-05:10 (Phase C review B4/B7 — busy contention split from real partial land):
           A `WorkspaceRepoLandBusyError` (a second task holds the same sub-repo's land lease) is
           TRANSIENT contention, not a land failure: re-enqueue it with backoff WITHOUT consuming the

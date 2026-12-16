@@ -7444,7 +7444,8 @@
         "approval:requested": "Approval requested",
         "task:started": "Task started",
         "task:completed": "Task completed",
-        "agent:state-changed": "Agent state changed"
+        "agent:state-changed": "Agent state changed",
+        "merge:step": "Merge step"
       },
       "live": "Live",
       "agentFilter": "Filter by agent",

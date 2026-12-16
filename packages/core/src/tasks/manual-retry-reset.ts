@@ -1,4 +1,4 @@
-import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
+import { BRANCH_CONFLICT_RECOVERY_EPISODE_METADATA_KEY, DETERMINISTIC_SPEC_REJECTION_METADATA_KEY, PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY, MERGE_GATE_REROUTE_EPISODE_METADATA_KEY, EXECUTION_REARM_EPISODE_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY, MERGE_REARM_EPISODE_METADATA_KEY, MERGE_NO_PROGRESS_METADATA_KEY, PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, STALL_PARK_EPISODE_METADATA_KEY, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, UNCLAIMED_GRAPH_WORK_EPISODE_METADATA_KEY, WORKSPACE_TEARDOWN_NOTICE_METADATA_KEY, WORKSPACE_TEARDOWN_STALL_METADATA_KEY, type Task } from "../types.js";
 /*
 FNXC:GateReseedAbsoluteFloor 2026-12-05-23:57 (RUFU-958):
 The re-seed budget's operator door. Unlike every other key this builder nulls, the gate-reseed clear is
@@ -373,6 +373,17 @@ export function buildManualRetryResetPatch(options?: { resetMergeRetries?: boole
       the button the park's own sentence named. Nothing else in this patch changes.
       */
       [PROMPT_WRITE_OUTPUT_BUDGET_METADATA_KEY]: null,
+      /*
+      FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+      And to the merge no-progress register, the next key in this one statement. RUFU-1289's terminal
+      park counts consecutive no-progress merge attempts against `cycleCount`, so a Retry that cleared
+      the `failed` badge and left the register standing would be a no-op on the RUFU-395 shape: the next
+      merge attempt would recompute the same unchanged signature, read the ceiling already spent, and
+      re-park the card the operator just released — while the operator had just pressed the button the
+      park's own sentence named. Retry is the only door out of `MERGE_NO_PROGRESS_EXHAUSTED:`, so it must
+      reset the number that park reads.
+      */
+      [MERGE_NO_PROGRESS_METADATA_KEY]: null,
     },
     nextRecoveryAt: null as unknown as Task["nextRecoveryAt"],
     sessionContentionWaitReason: null as unknown as Task["sessionContentionWaitReason"],

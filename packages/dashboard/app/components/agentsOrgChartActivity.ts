@@ -29,6 +29,14 @@ export const AGENT_ACTIVITY_EVENT_CLASSIFICATION: Readonly<Record<AgentActivityE
   "workflow:gate-passed": "terminal",
   "workflow:gate-failed": "terminal",
   "approval:requested": "in-flight",
+  /*
+  FNXC:AgentOrgChartActivity 2026-12-16-12:41 (RUFU-1289):
+  RUFU-1289 added `merge:step` to the durable event enum; this exhaustive record is the sole
+  classification authority, so the merge lane's stage announcements must classify here too. A merge
+  step row announces a stage entered (outcome may still be `started`), matching the in-progress
+  semantics the Command Center presentation config gives the same type.
+  */
+  "merge:step": "in-flight",
 };
 
 /*

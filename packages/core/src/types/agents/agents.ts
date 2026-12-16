@@ -1628,10 +1628,20 @@ claim: a live roster probe is the sole producer of persisted `agent` attribution
 freeform metadata kind; human-authorable values use closed enums with safe fallback tokens. `seq`
 remains a decimal string because PostgreSQL bigint exceeds JavaScript's exact Number range.
 */
+/*
+FNXC:MergeLaneEvidence 2026-12-16-10:36 (RUFU-1289):
+One merge member, not five: the merge STEP is metadata, so the stream stays countable per step while
+the enum stays small. `AGENT_ACTIVITY_LANE_SENTINELS` already admits `merger`, so a merge row with no
+roster agent id attributes to the lane sentinel instead of throwing.
+*/
 export const AGENT_ACTIVITY_EVENT_TYPES = [
   "task:started", "task:handed-off", "task:completed", "agent:state-changed",
-  "workflow:gate-passed", "workflow:gate-failed", "approval:requested",
+  "workflow:gate-passed", "workflow:gate-failed", "approval:requested", "merge:step",
 ] as const;
+/** Closed merge-stage vocabulary for `merge:step` rows (RUFU-1289). `unlisted` is the sanitizer fallback. */
+export const AGENT_ACTIVITY_MERGE_STEPS = ["clean-room", "dependency-sync", "apply", "conflict-arbitration", "land-proof", "unlisted"] as const;
+/** Closed outcome vocabulary for `merge:step` rows (RUFU-1289). `unlisted` is the sanitizer fallback. */
+export const AGENT_ACTIVITY_MERGE_STEP_OUTCOMES = ["started", "passed", "failed", "blocked", "unavailable", "unlisted"] as const;
 export type AgentActivityEventType = (typeof AGENT_ACTIVITY_EVENT_TYPES)[number];
 export function isAgentActivityEventType(value: string): value is AgentActivityEventType {
   return (AGENT_ACTIVITY_EVENT_TYPES as readonly string[]).includes(value);
@@ -1683,6 +1693,15 @@ export const AGENT_ACTIVITY_METADATA_SCHEMA: Record<AgentActivityEventType, Read
   "workflow:gate-passed": { stepId: activityEnum(AGENT_ACTIVITY_WORKFLOW_STEP_IDS, "custom"), status: activityEnum(["passed", "skipped", "advisory_failure", "unlisted"] as const, "unlisted"), attempt: { kind: "count" }, notRun: { kind: "boolean" } },
   "workflow:gate-failed": { stepId: activityEnum(AGENT_ACTIVITY_WORKFLOW_STEP_IDS, "custom"), status: activityEnum(["failed", "advisory_failure", "unlisted"] as const, "unlisted"), attempt: { kind: "count" } },
   "approval:requested": { requestId: { kind: "generatedId" }, category: activityEnum(categories, "unlisted"), toolName: activityEnum(AGENT_ACTIVITY_TOOL_NAMES, "unlisted") },
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-10:36 (RUFU-1289):
+  Deliberately NO `generatedId` key: `AGENT_ACTIVITY_GENERATED_ID_PATTERNS` is a narrow allow-list and a
+  task id shaped outside it would be silently dropped by `sanitizeAgentActivityMetadata`, erasing the
+  identity the row exists to carry. Identity belongs in the derived event id's `discriminator`, and the
+  metadata is ids/counts/enums/the landing sha only — never command text, stderr, diffs, or paths.
+  `sha` is present only on a `land-proof` row that has a landing commit.
+  */
+  "merge:step": { step: activityEnum(AGENT_ACTIVITY_MERGE_STEPS, "unlisted"), outcome: activityEnum(AGENT_ACTIVITY_MERGE_STEP_OUTCOMES, "unlisted"), attempt: { kind: "count" }, landed: { kind: "boolean" }, sha: { kind: "sha" } },
 };
 export const AGENT_ACTIVITY_METADATA_KEYS: Record<AgentActivityEventType, readonly string[]> = Object.fromEntries(
   AGENT_ACTIVITY_EVENT_TYPES.map((type) => [type, Object.keys(AGENT_ACTIVITY_METADATA_SCHEMA[type])]),

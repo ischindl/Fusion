@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { AgentLogger, agentLogMemoryCeilingExceedances, resetAgentLogMemoryCeilingExceedances, summarizeToolArgs } from "../agents/agent-logger.js";
+import { AgentLogger, agentLogMemoryCeilingExceedances, resetAgentLogMemoryCeilingExceedances, summarizeToolArgs, TOOL_FAILURE_NO_RESULT_MARKER, TOOL_FAILURE_NO_COMMAND_MARKER } from "../agents/agent-logger.js";
 import { createArtifactListTool, createTaskDocumentReadTool } from "../agent-tools.js";
 import { DEFAULT_GLOBAL_SETTINGS, type TaskStore } from "@fusion/core";
 
@@ -357,7 +357,15 @@ describe("AgentLogger", () => {
     expect(calls[3]?.[3]).not.toContain("[tool output truncated");
   });
 
-  it("omits absent error detail and preserves an empty error result without crashing", async () => {
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-10:55 (RUFU-1289):
+  This test used to pin the DEFECT: a `tool_error` row with no detail at all (the bare tool name was
+  the whole payload — the measured RUFU-864 shape). The behavior it encoded is deliberately removed:
+  a failed call now always records what actually failed (exit code + bounded redacted command identity)
+  or names explicitly which of the two the runtime never delivered. The row is no longer empty, and it
+  still never crashes on an empty result.
+  */
+  it("records explicit unavailability markers on empty tool_error rows instead of an empty detail", async () => {
     const store = createMockStore();
     const logger = new AgentLogger({ store, taskId: "FN-7995-EMPTY" });
 
@@ -365,8 +373,8 @@ describe("AgentLogger", () => {
     logger.onToolEnd("unknown_tool", true, "");
     await logger.flush();
 
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-7995-EMPTY", "Write", "tool_error", undefined, undefined, undefined, undefined);
-    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-7995-EMPTY", "unknown_tool", "tool_error", "", undefined, undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(1, "FN-7995-EMPTY", "Write", "tool_error", `${TOOL_FAILURE_NO_RESULT_MARKER} ${TOOL_FAILURE_NO_COMMAND_MARKER}`, undefined, undefined, undefined);
+    expect(store.appendAgentLog).toHaveBeenNthCalledWith(2, "FN-7995-EMPTY", "unknown_tool", "tool_error", `${TOOL_FAILURE_NO_RESULT_MARKER} ${TOOL_FAILURE_NO_COMMAND_MARKER}`, undefined, undefined, undefined);
   });
 
   it("logs tool with undefined detail for unknown args", async () => {

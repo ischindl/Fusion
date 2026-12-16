@@ -9050,7 +9050,8 @@
         "task:completed": "Task completed",
         "agent:state-changed": "Agent state changed",
         "workflow:gate-passed": "Workflow gate passed",
-        "task:handed-off": "Task handed off"
+        "task:handed-off": "Task handed off",
+        "merge:step": "Merge step"
       },
       "agentFilter": "Filter by agent",
       "rangeNote": "Time range filters loaded events; it is not sent to the server.",

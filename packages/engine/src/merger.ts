@@ -161,6 +161,7 @@ import { resolveMergePolicy } from "./merge/merge-trait.js";
 import { describeModel, promptWithFallback } from "./pi.js";
 import { accumulateSessionTokenUsage } from "./execution/session-token-usage.js";
 import { createResolvedAgentSession, extractRuntimeHint, resolveMergerSessionModel, resolveMergerThinkingLevel, resolveMergerFallbackThinkingLevel } from "./agents/agent-session-helpers.js";
+import { recordMergeSessionPointer, buildMergeSessionPointer } from "./merge/merge-transcript.js";
 import { createFallbackModelObserver } from "./auth/fallback-model-observer.js";
 
 /*
@@ -1129,7 +1130,7 @@ async function attemptInMergeVerificationFix(
     const mergerFallbackModel = resolveMergerFallbackModel(settings);
       // FN-5279: verification-fix sessions run in the resolved integration root,
     // which is the reused task worktree in handoff mode.
-    const { session } = await createResolvedAgentSession({
+    const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
     promptTelemetry: { store, lane: "merger", taskId },
       sessionPurpose: "merger",
       runtimeHint: mergerRuntimeHint,
@@ -1184,7 +1185,15 @@ Do not refactor, rename broadly, or make opportunistic improvements.
         taskId,
         taskTitle: taskForSkillContext?.title,
       }),
-    });
+    })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: "verification-fix",
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: rootDir,
+    }));
     // Register so engine.stop() can dispose this session — without this the
     // fix agent keeps streaming past shutdown because it's not the autostash
     // session that the engine tracks.
@@ -2433,7 +2442,7 @@ ${fileList}
 
   mergerLog.log(`${taskId}: starting autostash-conflict resolution agent (${conflictedFiles.length} file(s))`);
 
-  const { session } = await createResolvedAgentSession({
+  const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
   promptTelemetry: { store, lane: "merger", taskId },
     sessionPurpose: "merger",
     runtimeHint: mergerRuntimeHint,
@@ -2473,7 +2482,15 @@ ${fileList}
       taskId,
       taskTitle: taskForSkillContext?.title,
     }),
-  });
+  })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: "conflict-arbitration",
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: rootDir,
+    }));
   emitAgentSessionStart({
     store,
     agentId: mergerTask?.assignedAgentId ?? null,
@@ -2882,7 +2899,7 @@ ${fileList}
 
   mergerLog.log(`${taskId}: starting autostash hard-fail recovery agent (${stashFiles.length} file(s))`);
 
-  const { session } = await createResolvedAgentSession({
+  const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
   promptTelemetry: { store, lane: "merger", taskId },
     sessionPurpose: "merger",
     runtimeHint: mergerRuntimeHint,
@@ -2922,7 +2939,15 @@ ${fileList}
       taskId,
       taskTitle: taskForSkillContext?.title,
     }),
-  });
+  })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: "stash-recovery",
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: rootDir,
+    }));
   emitAgentSessionStart({
     store,
     agentId: mergerTask?.assignedAgentId ?? null,
@@ -6086,7 +6111,7 @@ You are assisting with a paused \`git pull --rebase\`.
   // FNXC:Settings-MergerModel 2026-07-16-00:00: merger retries use the dedicated project fallback lane before the shared global fallback pair.
 
   const mergerFallbackModel = resolveMergerFallbackModel(settings);
-  const { session } = await createResolvedAgentSession({
+  const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
   promptTelemetry: { store, lane: "merger", taskId },
     sessionPurpose: "merger",
     runtimeHint: options?.runtimeHint,
@@ -6121,7 +6146,15 @@ You are assisting with a paused \`git pull --rebase\`.
       store,
       taskId,
     }),
-  });
+  })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: "merge",
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: rootDir,
+    }));
   // Register so engine.stop() can dispose this session — without this, an
   // in-progress rebase conflict resolution keeps streaming past shutdown
   // (the engine only tracks the autostash session by default).
@@ -11381,7 +11414,7 @@ async function runAiAgentForCommit(params: AiAgentParams): Promise<{ success: bo
   // FN-5279: Layer 3 / merge-authoring AI runs in the resolved integration
   // root so arbiter edits land in the reused task worktree when handoff mode
   // is active.
-  const { session } = await createResolvedAgentSession({
+  const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
     promptTelemetry: { store, lane: "merger", taskId },
     sessionPurpose: "merger",
     runtimeHint: mergerRuntimeHint,
@@ -11424,7 +11457,15 @@ async function runAiAgentForCommit(params: AiAgentParams): Promise<{ success: bo
       taskId,
       taskTitle: taskForSkillContext?.title,
     }),
-  });
+  })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: "arbiter",
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: rootDir,
+    }));
 
   emitAgentSessionStart({
     store,

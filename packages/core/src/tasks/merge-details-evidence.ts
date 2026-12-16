@@ -40,6 +40,12 @@ export const MERGE_DETAIL_RECOVERY_BOOKKEEPING_KEYS: readonly string[] = [
   "pushRecovery",
   "mergeBoundaryRecovery",
   "executionRearm",
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+  A transcript pointer proves a merge-lane session ran; it proves nothing about a landing, so it must
+  not read as merge evidence (the RUFU-583 shape) and must survive evidence-clearing writers.
+  */
+  "mergeSessionPointers",
 ];
 
 /** Every other declared key. Kept as data so the census test can prove the two buckets cover the type. */
@@ -120,5 +126,6 @@ export function pickMergeDetailRecoveryOnlyKeys(
   if (mergeDetails.pushRecovery !== undefined) out.pushRecovery = mergeDetails.pushRecovery;
   if (mergeDetails.mergeBoundaryRecovery !== undefined) out.mergeBoundaryRecovery = mergeDetails.mergeBoundaryRecovery;
   if (mergeDetails.executionRearm !== undefined) out.executionRearm = mergeDetails.executionRearm;
+  if (mergeDetails.mergeSessionPointers !== undefined) out.mergeSessionPointers = mergeDetails.mergeSessionPointers;
   return out as MergeDetails;
 }

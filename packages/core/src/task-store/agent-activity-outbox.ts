@@ -31,7 +31,8 @@ export async function verifyAgentActivityAttribution(layer: AsyncDataLayer, clai
 }
 export function formatAgentActivitySummary(event: Pick<AgentActivityEvent, "type" | "agentId" | "taskId">): string {
   const task = event.taskId ? ` ${event.taskId}` : "";
-  const words: Record<AgentActivityEventType, string> = { "task:started": "started", "task:handed-off": "handed off", "task:completed": "completed", "agent:state-changed": "changed state", "workflow:gate-passed": "passed workflow gate", "workflow:gate-failed": "failed workflow gate", "approval:requested": "requested approval" };
+  /* FNXC:MergeLaneEvidence 2026-12-16-10:36 (RUFU-1289): compile-time enrollment — a new enum member is a type error here until this map grows. */
+  const words: Record<AgentActivityEventType, string> = { "task:started": "started", "task:handed-off": "handed off", "task:completed": "completed", "agent:state-changed": "changed state", "workflow:gate-passed": "passed workflow gate", "workflow:gate-failed": "failed workflow gate", "approval:requested": "requested approval", "merge:step": "stepped merge" };
   return `${event.agentId} ${words[event.type]}${task}`;
 }
 export function sanitizeAgentActivityMetadata(type: AgentActivityEventType, metadata?: Record<string, unknown>): Record<string, unknown> | null {

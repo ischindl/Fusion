@@ -2082,6 +2082,14 @@ export type DatabaseMutationType =
   | "task:dispatch-oscillation-terminalized"
   /** Metadata: { taskId, cycleCount, maxCycles, progressSignature, failureValue } */
   | "task:execution-dispatch-loop-terminalized"
+  /*
+  FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+  The merge lane's bounded no-progress verdict — the FN-7863 analogue for merges. Written once per
+  terminal park when consecutive merge attempts produced no forward progress at the ceiling. Metadata
+  is ids/counts/fixed enums only; the work signature is the bounded progress JSON the evaluator
+  computed, and the operator sentence lives on the card's own row and History line, never in the row.
+  */
+  | "task:merge-no-progress-terminalized"
   /** Metadata: { taskId, blocker, source, priorColumn, priorStatus } */
   | "task:completed-blocked-parked"
   /** Metadata: { taskId, priorColumn, priorStatus, source } */

@@ -1885,6 +1885,7 @@ export default interface Resources {
         "eventTypes": {
           "agent:state-changed": "Agent state changed",
           "approval:requested": "Approval requested",
+          "merge:step": "Merge step",
           "task:completed": "Task completed",
           "task:handed-off": "Task handed off",
           "task:started": "Task started",

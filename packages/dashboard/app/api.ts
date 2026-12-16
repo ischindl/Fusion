@@ -19,6 +19,12 @@ export * from "./api/system/report";
 FNXC:AgentActivityStream 2026-08-09-09:38:
 The monitoring clients receive durable event frames and an explicit truncation marker on the same SSE event name. A marker is not an activity row; consumers fetch the omitted range through the typed history route.
 */
+/*
+FNXC:MergeLaneEvidence 2026-12-16-10:36 (RUFU-1289):
+This client-side union MIRRORS core's `AGENT_ACTIVITY_EVENT_TYPES`. The mirror is pinned by
+`__tests__/agentActivityMergeStep.test.tsx`, which assigns core's full list into this union: a member
+core grows without this mirror is a compile error, so the two lists cannot silently diverge.
+*/
 export type AgentActivityEventType =
   | "task:started"
   | "task:handed-off"
@@ -26,7 +32,8 @@ export type AgentActivityEventType =
   | "agent:state-changed"
   | "workflow:gate-passed"
   | "workflow:gate-failed"
-  | "approval:requested";
+  | "approval:requested"
+  | "merge:step";
 
 export interface AgentActivityEvent {
   seq: string;

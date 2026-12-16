@@ -19,6 +19,12 @@ form, and that outcome is the evidence the abandoned-pass episode is authored fr
 contract is re-stated here verbatim (same error class, same fields, same phase rename).
 */
 import { authorMergeWindowPhase } from "./merge-window-phase.js";
+/*
+FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289):
+The merge lane's one activity recorder and its agent wrapper. The lane previously wrote zero rows to
+the canonical activity stream, so a running merge was invisible to the Activity panel.
+*/
+import { recordMergeStep, withMergeStepActivity, mapDependencySyncActivity } from "./merge-activity.js";
 import { commitIdentityArgs, resolveCommitIdentity } from "../git-identity.js";
 /*
 FNXC:SlaveLaneScope 2026-12-13-10:15 (RUFU-1452):
@@ -108,6 +114,7 @@ import {
   resolveReviewColumns,
   annotateEnospcError,
   type TempFsDiagnosticDeps,
+  MERGE_NO_PROGRESS_METADATA_KEY,
   /*
   FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374):
   WEDGE_RENOTIFY_COOLDOWN_MS left this import list: the only consumer was the local
@@ -116,6 +123,18 @@ import {
   */
 } from "@fusion/core";
 import { selectUserCommentsForAgentContext } from "../agents/agent-user-comments.js";
+/*
+FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+The merge lane's bounded no-progress verdict. The gate runs at runAiMerge's entry — the SOLE single-repo
+merge path — before any git work, so a card at the ceiling never reaches a repository.
+*/
+import {
+  evaluateMergeNoProgress,
+  buildMergeNoProgressExhaustedError,
+  MergeNoProgressExhaustedError,
+  MAX_MERGE_NO_PROGRESS_CYCLES,
+  type MergeNoProgressEpisode,
+} from "./merge-progress.js";
 import { resolveTaskWorkingBranch } from "../worktree/worktree-names.js";
 /*
 FNXC:TipAdvanceParkOwner 2026-12-08-00:31 (RUFU-1374): shared token + window bound between this
@@ -158,6 +177,7 @@ import {
   type MergeWriteFence,
 } from "./merge-write-fence.js";
 import { createResolvedAgentSession, resolveMergerSessionModel, resolveMergerThinkingLevel, resolveMergerFallbackThinkingLevel, resolveValidatorThinkingLevel } from "../agents/agent-session-helpers.js";
+import { recordMergeSessionPointer, buildMergeSessionPointer } from "./merge-transcript.js";
 import { promptWithFallback } from "../pi.js";
 import { AgentLogger } from "../agents/agent-logger.js";
 import { attachAgentUsageTelemetry, emitAgentSessionStart } from "../agents/agent-usage-telemetry.js";
@@ -901,7 +921,13 @@ interface AgentDeps {
 }
 
 /** Factory for a mutating AI agent bound to a fixed system prompt. */
-function makeMutatingAgent(store: TaskStore, settings: Settings, taskId: string, options: MergerOptions, audit: RunAuditor, systemPrompt: string) {
+/*
+FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+`agentRole` names which merge-lane role runs the session so the recorded transcript pointer on the
+card distinguishes the apply agent from the conflict resolver. Defaults to a neutral role for any
+caller that does not name one.
+*/
+function makeMutatingAgent(store: TaskStore, settings: Settings, taskId: string, options: MergerOptions, audit: RunAuditor, systemPrompt: string, agentRole: string = "merge-agent") {
   return async (cwd: string, prompt: string): Promise<void> => {
     const task = await store.getTask(taskId).catch(() => undefined);
     const model = resolveMergerSessionModel(settings, undefined, task);
@@ -922,7 +948,7 @@ function makeMutatingAgent(store: TaskStore, settings: Settings, taskId: string,
     });
     { attachAgentUsageTelemetry(logger, { store, agentId: task?.assignedAgentId ?? null, taskId, nodeId: task?.effectiveNodeId ?? task?.nodeId ?? null, model: model.modelId ?? null, provider: model.provider ?? null, lane: "merger" }); }
 
-    const { session } = await createResolvedAgentSession({
+    const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
       promptTelemetry: { store, lane: "merger", taskId, agentId: task?.assignedAgentId ?? null, nodeId: task?.effectiveNodeId ?? task?.nodeId ?? null },
       sessionPurpose: "merger",
       pluginRunner: options.pluginRunner,
@@ -945,7 +971,15 @@ function makeMutatingAgent(store: TaskStore, settings: Settings, taskId: string,
       // FNXC:McpConfig 2026-06-25-22:48: merger-ai is the production merge path, so the mutating agent resolves enabled MCP servers at session creation and relies on the shared runtime guard for unsupported providers.
       mcpServers: (await resolveMcpServersForStore(store)).servers,
       taskId,
-    });
+    })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: agentRole,
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: cwd,
+    }));
     emitAgentSessionStart({ store, agentId: task?.assignedAgentId ?? null, taskId, nodeId: task?.effectiveNodeId ?? task?.nodeId ?? null, model: model.modelId ?? null, provider: model.provider ?? null, lane: "merger" });
     options.onSession?.(session);
     try {
@@ -993,7 +1027,7 @@ function makeReviewAgent(store: TaskStore, settings: Settings, taskId: string, o
     });
     { attachAgentUsageTelemetry(logger, { store, agentId: task?.assignedAgentId ?? null, taskId, nodeId: task?.effectiveNodeId ?? task?.nodeId ?? null, model: model.modelId ?? null, provider: model.provider ?? null, lane: "merger" }); }
 
-    const { session } = await createResolvedAgentSession({
+    const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
       promptTelemetry: { store, lane: "merger", taskId, agentId: task?.assignedAgentId ?? null, nodeId: task?.effectiveNodeId ?? task?.nodeId ?? null },
       sessionPurpose: "merger",
       pluginRunner: options.pluginRunner,
@@ -1019,7 +1053,15 @@ function makeReviewAgent(store: TaskStore, settings: Settings, taskId: string, o
       // FNXC:McpConfig 2026-06-25-22:48: The production merge reviewer receives the same materialized MCP set as the mutating merge agent, preserving all-lane forwarding without logging server contents.
       mcpServers: (await resolveMcpServersForStore(store)).servers,
       taskId,
-    });
+    })
+    // FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    // Record where this merge-lane session's transcript lives (or the explicit absence marker).
+    await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+      role: "review",
+      sessionFile: recordedSessionFile,
+      runtimeId: recordedRuntimeId,
+      cwd: cwd,
+    }));
     emitAgentSessionStart({ store, agentId: task?.assignedAgentId ?? null, taskId, nodeId: task?.effectiveNodeId ?? task?.nodeId ?? null, model: model.modelId ?? null, provider: model.provider ?? null, lane: "merger" });
     options.onSession?.(session);
     try {
@@ -1643,6 +1685,13 @@ export async function landOneRepo(
       registeredMergePaths.add(pathToRegister);
     };
     try {
+      /*
+      FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289):
+      The clean-room stage opens an activity row per iteration; a tip-advance rebuild is the same
+      step at a higher attempt. The repo key keeps workspace repositories distinguishable by the
+      discriminator, never by a path in metadata.
+      */
+      await recordMergeStep({ store, taskId, step: "clean-room", outcome: "started", attempt: advanceRetries, repoKey: repoRelPath });
       if (pendingRetained && existsSync(pendingRetained.mergeRoot)) {
         /*
         FNXC:AIMergeTipAdvance 2026-12-12-21:56 (RUFU-1403):
@@ -1677,7 +1726,14 @@ export async function landOneRepo(
              clean best-effort, then build fresh. */
           await discardRetainedCleanRoom(pendingRetained);
         }
-        mergeRoot = await createAiMergeScratchDir(repoRootDir, settings, `fusion-ai-merge-${taskId.toLowerCase()}-`);
+        try {
+          mergeRoot = await createAiMergeScratchDir(repoRootDir, settings, `fusion-ai-merge-${taskId.toLowerCase()}-`);
+        } catch (roomError: unknown) {
+          // FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289): a clean room that could not be
+          // created closes its own activity row as failed before the error propagates.
+          await recordMergeStep({ store, taskId, step: "clean-room", outcome: "failed", attempt: advanceRetries, repoKey: repoRelPath });
+          throw roomError;
+        }
         /*
          * FNXC:AIMerge 2026-06-14-16:36:
          * The AI-merge clean-room directory must be created and registered inside the cleanup guard. Any terminal path or interrupt after `mkdtemp`, including active-session registration failure before `git worktree add`, must still unregister known paths and remove the `fusion-ai-merge-*` directory.
@@ -1708,6 +1764,8 @@ export async function landOneRepo(
       */
       await baseBurst?.release();
       await audit.git({ type: "merge:ai-clean-room", target: integrationBranch, metadata: { taskId, tipSha, mergeRoot, ...(reuseActive ? { reused: true } : {}) } });
+      /* FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289): the room exists — close the started row with passed. */
+      await recordMergeStep({ store, taskId, step: "clean-room", outcome: "passed", attempt: advanceRetries, repoKey: repoRelPath });
       await log(`AI merge: merging ${branch} into ${integrationBranch} (clean room at ${short(tipSha)})${advanceRetries ? ` — retry ${advanceRetries} after concurrent advance` : ""}`);
 
       /*
@@ -1779,6 +1837,8 @@ export async function landOneRepo(
         The skip is a named decision on the existing `merge:ai-deps-sync` row — never silent.
         */
         dependencySyncDecision = "skipped-reused-cleanroom";
+        /* FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289): a skipped stage is `unavailable`, never `passed` — a stage that did not run must stay distinguishable from one that ran and succeeded. */
+        await recordMergeStep({ store, taskId, step: "dependency-sync", outcome: "unavailable", repoKey: repoRelPath });
         await audit.git({
           type: "merge:ai-deps-sync",
           target: integrationBranch,
@@ -1787,6 +1847,8 @@ export async function landOneRepo(
         await log("AI merge: skipping dependency sync — retained clean room from a cheap tip-advance rebuild; neither the upstream delta nor the re-applied candidate touched a manifest or lockfile");
       } else if (noCommitsDepsSkipAllowed) {
         dependencySyncDecision = "skipped-no-commits";
+        // FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289): skipped stage recorded as `unavailable`.
+        await recordMergeStep({ store, taskId, step: "dependency-sync", outcome: "unavailable", repoKey: repoRelPath });
         await log(`AI merge: skipping dependency sync — no-commits task (no code changes expected)`);
       } else {
       const depsSyncStartedAt = Date.now();
@@ -1817,6 +1879,8 @@ export async function landOneRepo(
         if (depsErr instanceof DependencyBootstrapConfigurationError || !ctx.nonFatalDependencySync) throw depsErr;
         const depsErrMessage = getErrorMessage(depsErr);
         dependencySyncDecision = `failed-nonfatal; deps-unavailable; reason=${depsErrMessage}`;
+        /* FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289): the non-fatal workspace degradation is a failed dependency-sync row; the reason text stays on the task row, never in activity metadata. */
+        await recordMergeStep({ store, taskId, step: "dependency-sync", outcome: "failed", repoKey: repoRelPath });
         await log(`AI merge (workspace): dependency sync FAILED for this sub-repo's clean room — landing without dep-dependent verification (deps unavailable): ${depsErrMessage}`);
         await audit.git({
           type: "merge:ai-deps-sync",
@@ -1826,6 +1890,13 @@ export async function landOneRepo(
       }
       if (depsSyncResult) {
         dependencySyncDecision = describeDependencySyncDecision(depsSyncResult);
+        /*
+        FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289):
+        `ran` and `healed` produce `passed` (healed rides a higher attempt, the same step re-run after
+        lockfile auto-heal); `skipped-marker-match` and `no-command` produce `unavailable`.
+        */
+        const syncActivity = mapDependencySyncActivity(depsSyncResult);
+        await recordMergeStep({ store, taskId, step: "dependency-sync", outcome: syncActivity.outcome, attempt: syncActivity.attempt, repoKey: repoRelPath });
         await audit.git({
           type: "merge:ai-deps-sync",
           target: integrationBranch,
@@ -2000,6 +2071,14 @@ export async function landOneRepo(
           metadata: { taskId, reason: advanceRefused, rebuild: true },
         }).catch(() => undefined);
       }
+      /*
+      FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289):
+      The land-proof stage opens its row before the one ref-moving call and closes it with the
+      verdict: `passed` with the landing sha on `advanced`, `failed` with `landed: false` on a
+      refused or concurrent advance. The sha is the only free-form-looking value allowed here, and
+      the activity schema's `sha` spec bounds it.
+      */
+      await recordMergeStep({ store, taskId, step: "land-proof", outcome: "started", attempt: advanceRetries, repoKey: repoRelPath });
       const landed = advanceRefused
         ? { outcome: "concurrent" as const, localSync: "none-not-landed" as const }
         : await landSquash({
@@ -2013,6 +2092,17 @@ export async function landOneRepo(
         onWorkspaceRepublish: async (observedTargetSha) => {
           await log(`AI merge (workspace): re-observed remote ${workspaceFence?.remote ?? "target"} at ${short(observedTargetSha ?? "absent")} before publishing ${integrationBranch}`);
         },
+      });
+      /* FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289): close the land-proof row with the verdict. */
+      await recordMergeStep({
+        store,
+        taskId,
+        step: "land-proof",
+        outcome: landed.outcome === "advanced" ? "passed" : "failed",
+        attempt: advanceRetries,
+        landed: landed.outcome === "advanced",
+        ...(landed.outcome === "advanced" ? { sha: squashSha } : {}),
+        repoKey: repoRelPath,
       });
       if (landed.outcome === "concurrent") {
         if (advanceRetries < MAX_CONCURRENT_ADVANCE_RETRIES) {
@@ -2294,6 +2384,63 @@ export async function runAiMerge(
   treats it as a wait (no status, no error, no mergeRetries).
   */
   assertMergeAllowedOnThisNode(task);
+  /*
+  FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+  The bounded no-progress gate, at the entry of the SOLE single-repo merge path and before any git
+  work. Each attempt that produced no forward progress (monotonic terminal-step signature unchanged)
+  grows the durable episode; at the ceiling the card is terminalized with `MERGE_NO_PROGRESS_EXHAUSTED:`
+  and a named audit row instead of re-arming forever — the FN-7863 analogue for merges. Exempt cards
+  (auto-merge off, paused, shared-branch group, live session) neither count nor reset. The workspace
+  lane (`landWorkspaceTask`) deliberately carries no gate here: its bounded machinery is separate and
+  widening this bound to it would broaden the blast radius beyond this card's measured defect.
+
+  `liveSession: false` is honest at this seam: the merge drain serializes sessions through
+  `activeMergeSession` + the admission pass before `runAiMerge` is ever called, so a live session for
+  this card cannot coexist with this call; the classifier keeps the input for callers that hold the
+  registry directly.
+  */
+  const noProgress = evaluateMergeNoProgress(task, { liveSession: false });
+  if (noProgress.action === "reset") {
+    // Fail-soft: the episode register is diagnostic bookkeeping; a store failure must never fail a merge.
+    await store.updateTask(taskId, {
+      sourceMetadataPatch: {
+        [MERGE_NO_PROGRESS_METADATA_KEY]: {
+          signature: noProgress.signature,
+          cycleCount: 0,
+          firstAt: new Date().toISOString(),
+          lastAt: new Date().toISOString(),
+        } satisfies MergeNoProgressEpisode,
+      },
+    }).catch(() => undefined);
+  } else if (noProgress.action === "count" && !noProgress.terminalize) {
+    await store.updateTask(taskId, {
+      sourceMetadataPatch: { [MERGE_NO_PROGRESS_METADATA_KEY]: noProgress.episode },
+    }).catch(() => undefined);
+  } else if (noProgress.action === "count" && noProgress.terminalize) {
+    const terminalError = buildMergeNoProgressExhaustedError(noProgress.cycleCount, noProgress.episode.signature);
+    await store.updateTask(taskId, {
+      status: "failed",
+      error: terminalError,
+      sourceMetadataPatch: { [MERGE_NO_PROGRESS_METADATA_KEY]: noProgress.episode },
+    });
+    await emitBoundedRunAudit(store, {
+      taskId,
+      agentId: "merger",
+      runId: generateSyntheticRunId("merge-no-progress", taskId),
+      domain: "database",
+      mutationType: "task:merge-no-progress-terminalized",
+      target: taskId,
+      metadata: {
+        taskId,
+        cycleCount: noProgress.cycleCount,
+        maxCycles: MAX_MERGE_NO_PROGRESS_CYCLES,
+        progressSignature: noProgress.episode.signature,
+      },
+    });
+    await store.logEntry(taskId, terminalError).catch(() => undefined);
+    throw new MergeNoProgressExhaustedError(terminalError);
+  }
+
   const branch = resolveTaskWorkingBranch(task);
 
   /*
@@ -2616,9 +2763,16 @@ export async function runAiMerge(
   }
 
   const maxPasses = Math.max(0, Math.trunc(settings.merger?.maxReviewPasses ?? 3));
-  const mergeAgent = deps.mergeAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildMergeSystemPrompt(settings.agentPrompts));
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289):
+  `apply` and `conflict-arbitration` are recorded per invocation of the injected-or-default agents:
+  a corrective pass is the SAME step with a higher attempt, never a new step. The wrapper is
+  fail-soft (a throwing or never-settling activity sink can never fail or delay the agent), so an
+  activity outage cannot become a lifecycle dependency of the merge.
+  */
+  const mergeAgent = withMergeStepActivity(deps.mergeAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildMergeSystemPrompt(settings.agentPrompts), "apply"), { store, taskId, step: "apply" });
   const reviewAgent = deps.reviewAgent ?? makeReviewAgent(store, settings, taskId, options, audit);
-  const stashResolveAgent = deps.stashResolveAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildStashResolveSystemPrompt());
+  const stashResolveAgent = withMergeStepActivity(deps.stashResolveAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildStashResolveSystemPrompt(), "conflict-arbitration"), { store, taskId, step: "conflict-arbitration" });
   const includeTaskId = settings.includeTaskIdInCommit !== false;
   /*
    * FNXC:Merge 2026-06-26-00:00:
@@ -3787,9 +3941,15 @@ export async function landWorkspaceTask(
     writeTransientMergeStatus(store, taskId, options.signal, status);
 
   const maxPasses = Math.max(0, Math.trunc(settings.merger?.maxReviewPasses ?? 3));
-  const mergeAgent = deps.mergeAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildMergeSystemPrompt(settings.agentPrompts));
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-10:40 (RUFU-1289):
+  Workspace lane: same per-invocation `apply` / `conflict-arbitration` recording as the single-repo
+  orchestrator. Each repository stays distinguishable by the discriminator's repo key (set per-repo
+  inside landOneRepo), never by a path in metadata.
+  */
+  const mergeAgent = withMergeStepActivity(deps.mergeAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildMergeSystemPrompt(settings.agentPrompts), "apply"), { store, taskId, step: "apply" });
   const reviewAgent = deps.reviewAgent ?? makeReviewAgent(store, settings, taskId, options, audit);
-  const stashResolveAgent = deps.stashResolveAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildStashResolveSystemPrompt());
+  const stashResolveAgent = withMergeStepActivity(deps.stashResolveAgent ?? makeMutatingAgent(store, settings, taskId, options, audit, buildStashResolveSystemPrompt(), "conflict-arbitration"), { store, taskId, step: "conflict-arbitration" });
   const includeTaskId = settings.includeTaskIdInCommit !== false;
   const allowDirtyLocalCheckoutSync = options.allowDirtyLocalCheckoutSync ?? (settings.merger?.allowDirtyLocalCheckoutSync === true);
   const trailers = taskTrailers(taskId, task.lineageId, settings, resolveProjectNamespace(store));

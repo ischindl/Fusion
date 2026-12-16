@@ -86,6 +86,13 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENTS_LITERALS = [
   */
   "task:wake-delta-unresolvable-assignment",
   "task:finalize-unproven-blocked",
+  /*
+  FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+  The merge lane's bounded no-progress terminal park — the FN-7863 analogue for merges. RUFU-864 spent
+  50 minutes merging with zero queryable evidence and no ceiling on re-arming; this row is the durable
+  record that a card was terminalized because consecutive merge attempts changed nothing.
+  */
+  "task:merge-no-progress-terminalized",
   "task:merge-boundary-unproven-parked",
   "task:merge-boundary-evidence-recovered",
   "task:merge-admission-deferred-live-execution",
@@ -214,6 +221,8 @@ export const DELIVERY_PIPELINE_RUN_AUDIT_EVENT_NOTES: Readonly<Record<DeliveryPi
     "An empty-land verdict was contradicted by branch evidence (unapplied content remains); the merge lane malfunctioned (RUFU-293).",
   "task:finalize-unproven-blocked":
     "Finalize is blocked because finalization has not been proven against the landing truth.",
+  "task:merge-no-progress-terminalized":
+    "The merge lane terminalized a card after consecutive merge attempts produced no forward progress at the ceiling (RUFU-1289, the FN-7863 analogue for merges). Metadata is ids/counts/fixed enums only: the task id, the cycle count, the ceiling, and the bounded work-signature JSON the evaluator computed; the operator sentence lives on the card's own row and History line.",
   "task:merge-boundary-unproven-parked":
     "A terminal merge-boundary proof failure is parked with bounded best-effort audit telemetry.",
   "task:merge-boundary-evidence-recovered":

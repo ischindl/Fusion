@@ -33,6 +33,8 @@ Each event has these 12 fields, in the shape exported as `AgentActivityEvent`:
 
 `workflow:gate-passed` remains the terminal, non-blocking event channel for a skipped gate. When the persisted workflow result carries a valid `notRunReason`, its metadata additionally carries `notRun: true`; consumers must present that event as not executed rather than passed. Genuinely passed and operator-bypassed rows omit the key.
 
+`merge:step` (added by RUFU-1289) is the merge lane's stage announcement: one row per merge stage entered (clean-room, dependency-sync, apply, conflict-arbitration, land-proof), carrying ids/counts/fixed-enum metadata only (`step`, `outcome` from `started`/`passed`/`failed`/`unavailable`, optional `attempt`, `landed`, and `sha`). The stage and repository live in the event discriminator, never in metadata; command text and paths never ride this wire. A stage the merge deliberately skipped (for example a dependency sync with no command) reports `unavailable`, never `passed`.
+
 ## Bounds and ordering
 
 `before` is an **exclusive** upper bound and `since` is an **exclusive** lower bound. Supplying both selects the **open interval `(since, before)`**. It is not a half-open interval: neither endpoint is returned.

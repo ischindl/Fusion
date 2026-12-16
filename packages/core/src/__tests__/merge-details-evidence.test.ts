@@ -119,7 +119,14 @@ describe("mergeDetailsCarriesMergeEvidence", () => {
     for (const key of MERGE_DETAIL_RECOVERY_BOOKKEEPING_KEYS) {
       expect(classifyMergeDetailKey(key)).toBe("recovery-bookkeeping");
     }
-    expect(MERGE_DETAIL_RECOVERY_BOOKKEEPING_KEYS).toEqual(["pushRecovery", "mergeBoundaryRecovery", "executionRearm"]);
+    expect(MERGE_DETAIL_RECOVERY_BOOKKEEPING_KEYS).toEqual(["pushRecovery", "mergeBoundaryRecovery", "executionRearm", "mergeSessionPointers"]);
+    /*
+    FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    `mergeSessionPointers` is bookkeeping, not evidence: a transcript pointer proves a merge-lane
+    session ran, never that a landing happened, so it must not read as merge evidence (the RUFU-583
+    shape) and must survive evidence-clearing writers.
+    */
+    expect(mergeDetailsCarriesMergeEvidence({ mergeSessionPointers: [{ role: "apply", sessionFile: "/t/a.jsonl", startedAt: "2026-12-16T11:00:00.000Z", runtimeCaptured: true }] })).toBe(false);
   });
 
   it("CENSUS: every declared MergeDetails key has exactly one bucket", () => {

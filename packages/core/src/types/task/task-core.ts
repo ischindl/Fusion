@@ -382,6 +382,41 @@ export interface MergeDetails {
   */
   workspaceCommitFreeBasis?: Record<string, "zero-ahead" | "unproven" | "absent">;
   workspaceCommitFreeBranchTipShas?: Record<string, string>;
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+  Bounded transcript pointers for the merge lane's own agent sessions. RUFU-864 merged for 50 minutes
+  with zero directories under the session root whose name contained "ai-merge" while four executor lanes
+  wrote live transcripts in the same window — the absence of a pointer was the anomaly, not the design,
+  and nothing on the card said which transcript (if any) the merge agent worked in. Each merge-lane
+  session creation records one pointer here (or an explicit runtime-absence marker when the runtime
+  captured none), so an operator can find the transcript the merge agent actually used. The list is
+  bounded by the engine writer (oldest dropped past the cap) and classified as recovery-bookkeeping in
+  `merge-details-evidence.ts`: a pointer proves a session ran, never that a landing happened.
+  */
+  mergeSessionPointers?: MergeSessionPointer[];
+}
+
+/**
+ * FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+ * One merge-lane agent session's transcript pointer. `sessionFile` is either the runtime-reported
+ * transcript path or the engine's explicit absence marker (the engine never synthesizes a path).
+ * `runtimeCaptured` distinguishes the two without a string comparison at the read site.
+ */
+export interface MergeSessionPointer {
+  /** Which merge-lane role ran the session (e.g. "apply", "conflict-arbitration", "land-proof" consumers). */
+  role: string;
+  /** Transcript path, or the engine's explicit runtime-absence marker. */
+  sessionFile: string;
+  /** Runtime that served the session, when the resolver reported one. */
+  runtimeId?: string;
+  /** Working directory the session ran in, when known. */
+  cwd?: string;
+  /** ISO instant the session was created. */
+  startedAt: string;
+  /** ISO instant the session ended, when the lane observed it. */
+  endedAt?: string;
+  /** False when the runtime delivered no transcript pointer; true when `sessionFile` is a real path. */
+  runtimeCaptured: boolean;
 }
 
 /**
@@ -1088,6 +1123,20 @@ through the existing `sourceMetadataPatch` seam, which is the pattern RUFU-246/2
 established for every other park this file releases.
 */
 export const EXECUTION_REARM_EPISODE_METADATA_KEY = "executionRearmEpisode" as const;
+
+/*
+FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+The episode register for the merge lane's bounded no-progress verdict — the FN-7863 analogue for
+merges. A merge that repeats one failing command forever was indistinguishable from one running a long
+verification (RUFU-864: 50 minutes, zero queryable evidence), so consecutive merge attempts whose
+monotonic work signature (terminal-step progress) did not change are counted, and at the ceiling the
+card is terminalized with a named audit event instead of re-arming forever. The register lives on the
+`sourceMetadata` key-level carrier through the `sourceMetadataPatch` channel (the RUFU-246/273/393
+pattern) — never under `mergeDetails`, because `cleanupMergeStateForReverification` writes
+`mergeDetails: null` and a bound whose host can be erased by an unrelated cleanup can never be reached.
+Manual Retry clears it through the existing reset patch, so the operator's Retry re-arms the budget.
+*/
+export const MERGE_NO_PROGRESS_METADATA_KEY = "mergeNoProgress" as const;
 
 /*
 FNXC:UnclaimedGraphWork 2026-11-17-01:05 (RUFU-1050):

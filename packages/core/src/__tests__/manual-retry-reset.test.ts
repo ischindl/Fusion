@@ -324,8 +324,15 @@ describe("buildManualRetryResetPatch", () => {
     merge pass (the RUFU-395 door rule). Its release owner is the operator, not a capacity gate, so it belongs
     in this list rather than beside `wipAdmissionStall`.
     */
-    expect(buildManualRetryResetPatch().sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, mergeGateRerouteEpisode: null, promptWriteOutputBudgetStall: null });
-    expect(buildManualRetryResetPatch({ resetMergeRetries: true }).sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, mergeGateRerouteEpisode: null, promptWriteOutputBudgetStall: null });
+    /*
+    FNXC:MergeNoProgressBound 2026-12-16-11:40 (RUFU-1289):
+    `mergeNoProgress` joins the census because the merge lane's terminal no-progress park reads its
+    `cycleCount`: a Retry that cleared the `failed` badge and left the register standing would re-park
+    the card on the very next merge attempt (the RUFU-395 door rule). Its release owner is the operator,
+    so it belongs in this list.
+    */
+    expect(buildManualRetryResetPatch().sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, mergeGateRerouteEpisode: null, promptWriteOutputBudgetStall: null, mergeNoProgress: null });
+    expect(buildManualRetryResetPatch({ resetMergeRetries: true }).sourceMetadataPatch).toEqual({ planPremiseRejection: null, planAdmissionStall: null, deterministicSpecRejection: null, branchConflictRecoveryEpisode: null, strandedContinuationReclaim: null, executionRearmEpisode: null, unclaimedGraphWork: null, holdReleaseStarvation: null, mergeRearmEpisode: null, stallParkEpisode: null, workspaceWorktreeTeardownStall: null, workspaceTeardownNotice: null, mergeGateRerouteEpisode: null, promptWriteOutputBudgetStall: null, mergeNoProgress: null });
     expect(buildManualRetryResetPatch()).not.toHaveProperty("sourceMetadata");
   });
 

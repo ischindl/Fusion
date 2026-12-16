@@ -23,7 +23,13 @@ import type {
   PlanEntry,
 } from "@agentclientprotocol/sdk";
 import type { AcpCallbacks } from "./types.js";
-import { toolDisplayName, normalizeToolArgs } from "./tool-mapping.js";
+import { toolDisplayName, normalizeToolArgs, buildTerminalToolResult } from "./tool-mapping.js";
+/*
+FNXC:MergeLaneEvidence 2026-12-16-11:05 (RUFU-1289):
+buildTerminalToolResult gives the terminal callback a bounded payload (command identity from the
+call's rawInput + a bounded output excerpt) even when the runtime sent no rawOutput, so a failed
+call's log row can name what actually failed instead of the bare tool name.
+*/
 import { stripControlSequences, boundString, boundIdentifier } from "./sanitize.js";
 
 // --- U6 untrusted-input bounds (Risk S5) -----------------------------------
@@ -61,6 +67,13 @@ interface TrackedToolCall {
   kind?: ToolKind | null;
   /** Whether onToolEnd has already fired (terminal status seen). */
   ended: boolean;
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-11:05 (RUFU-1289):
+  Normalized rawInput carried for the call's lifetime so the terminal callback can build a bounded
+  command identity even when the runtime never sent rawOutput. Bounded by the tool-call map cap
+  (eviction drops both the call and its input).
+  */
+  rawInput?: Record<string, unknown>;
 }
 
 export interface EventBridge {
@@ -203,10 +216,11 @@ export function createEventBridge(callbacks: AcpCallbacks): EventBridge {
   function handleToolCall(update: Extract<SessionUpdate, { sessionUpdate: "tool_call" }>): void {
     if (typeof update.toolCallId !== "string") return;
     const title = safeTitle(update.title);
-    const id = setTracked(update.toolCallId, { title, kind: update.kind, ended: false });
+    const args = normalizeToolArgs(update.rawInput);
+    const id = setTracked(update.toolCallId, { title, kind: update.kind, rawInput: args, ended: false });
     if (id === undefined) return;
     const name = toolDisplayName({ title, kind: update.kind });
-    callbacks.onToolStart?.(name, normalizeToolArgs(update.rawInput));
+    callbacks.onToolStart?.(name, args);
   }
 
   function handleToolCallUpdate(
@@ -220,6 +234,9 @@ export function createEventBridge(callbacks: AcpCallbacks): EventBridge {
     // them (a partial update may only set status/output).
     if (update.title != null) tracked.title = safeTitle(update.title);
     if (update.kind != null) tracked.kind = update.kind;
+    // Carry forward rawInput so the terminal callback can build a bounded command identity
+    // (RUFU-1289) even when the runtime only ever sent a partial update.
+    if (update.rawInput != null) tracked.rawInput = normalizeToolArgs(update.rawInput);
     // `id` is already bounded above; setTracked re-keys with the same value.
     setTracked(id, tracked);
 
@@ -231,7 +248,7 @@ export function createEventBridge(callbacks: AcpCallbacks): EventBridge {
     if (tracked.ended) return; // already fired a terminal callback
     tracked.ended = true;
     const name = toolDisplayName({ title: tracked.title, kind: tracked.kind });
-    callbacks.onToolEnd?.(name, status === "failed", update.rawOutput);
+    callbacks.onToolEnd?.(name, status === "failed", buildTerminalToolResult(update.rawOutput, update.content, tracked.rawInput));
   }
 
   function handlePlan(entries: PlanEntry[] | undefined): void {

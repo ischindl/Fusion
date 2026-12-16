@@ -9,12 +9,20 @@
 
 /**
  * Redact token-like / auth patterns from `text`.
+ *
+ * FNXC:MergeLaneEvidence 2026-12-16-10:55 (RUFU-1289):
+ * The URL-userinfo rule closes a verified hole: a scheme-prefixed `user:token@host` credential
+ * survived every earlier rule (bearer, assignments, token prefixes, long base64/hex), and merges run
+ * arbitrary repository commands whose remotes can carry exactly that shape. This hardens ALL callers
+ * of `redactSecrets`; it requires a scheme prefix, so bare `name:value@` text is never touched.
  */
 export function redactSecrets(text: string): string {
   return (
     text
       // Authorization: Bearer <token>  /  Authorization: <token>
       .replace(/(authorization\s*[:=]\s*)(bearer\s+)?[^\s,;"']+/gi, "$1$2[REDACTED]")
+      // scheme://user:token@host — URL userinfo credentials (RUFU-1289)
+      .replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/gi, "$1[REDACTED]@")
       // Bearer <token>
       .replace(/\b(bearer)\s+[A-Za-z0-9._\-+/=]+/gi, "$1 [REDACTED]")
       // key=... token=... secret=... password=... apikey=... (quoted or bare)

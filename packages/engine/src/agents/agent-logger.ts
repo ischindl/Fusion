@@ -279,6 +279,82 @@ export function summarizeToolArgs(name: string, args?: Record<string, unknown>):
   return `${rendered.slice(0, keep)}${suffix}`;
 }
 
+/*
+FNXC:MergeLaneEvidence 2026-12-16-10:55 (RUFU-1289):
+The tool-failure diagnostic vocabulary. A `tool_error` row whose detail is the bare tool name cannot
+separate "ran git status" from "failed git cherry-pick for the seventh time", so the composed detail
+names the failing command in a shortened, scrubbed form plus the command's exit code — or states
+plainly which of the two the runtime never delivered. An exit code is extracted ONLY when the result
+payload contained one; it is never synthesized.
+*/
+/** One tool-start record: the timestamp paired with the redacted argument identity for failure rows. */
+interface ToolStartRecord { startedAt: number; argsDetail?: string; }
+
+/** Character budget for the command identity inside a tool_error detail, applied AFTER redaction. */
+const TOOL_FAILURE_COMMAND_IDENTITY_MAX = 200;
+
+/** Explicit marker: the runtime delivered no result payload for this failed call. */
+export const TOOL_FAILURE_NO_RESULT_MARKER = "[runtime delivered no result payload]";
+/** Explicit marker: neither the result nor the start args carried a command identity. */
+export const TOOL_FAILURE_NO_COMMAND_MARKER = "[runtime delivered no command identity]";
+
+/** Extract an exit code ONLY when the result payload actually carries one — never synthesized. */
+function deriveExitCodeFromResult(result: unknown): number | undefined {
+  if (result === undefined || result === null) return undefined;
+  if (typeof result === "object" && !Array.isArray(result)) {
+    const code = (result as Record<string, unknown>).exitCode;
+    if (typeof code === "number" && Number.isInteger(code)) return code;
+  }
+  if (typeof result === "string") {
+    const match = /exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]?\s*(-?\d{1,7})\b/i.exec(result);
+    if (match) return Number.parseInt(match[1]!, 10);
+  }
+  return undefined;
+}
+
+/** Redact first, bound second: a credential must not survive a truncation of its own command. */
+function boundedCommandIdentity(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  const redacted = redactSecrets(trimmed);
+  return redacted.length > TOOL_FAILURE_COMMAND_IDENTITY_MAX
+    ? `${redacted.slice(0, TOOL_FAILURE_COMMAND_IDENTITY_MAX)}…`
+    : redacted;
+}
+
+/** Command identity carried by a structured result (e.g. the ACP bridges' bounded fallback payload). */
+function commandIdentityFromResult(result: unknown): string | undefined {
+  if (typeof result === "object" && result !== null && !Array.isArray(result)) {
+    const command = (result as Record<string, unknown>).command;
+    if (typeof command === "string") return boundedCommandIdentity(command);
+  }
+  return undefined;
+}
+
+/**
+ * Compose the detail for a `tool_error` row whose runtime payload was absent, empty, or useless.
+ * Never returns the bare tool name and never returns an empty string: the exit code when derivable,
+ * the bounded redacted command identity when known, and explicit markers naming whatever the runtime
+ * never delivered.
+ */
+export function composeToolFailureDetail(name: string, result: unknown, startedArgsDetail?: string): string {
+  const parts: string[] = [];
+  const exitCode = deriveExitCodeFromResult(result);
+  if (exitCode !== undefined) parts.push(`exit=${exitCode}`);
+  const command = commandIdentityFromResult(result) ?? boundedCommandIdentity(startedArgsDetail);
+  if (command !== undefined) parts.push(`command=${command}`);
+  const resultAbsence = result === undefined || result === null
+    || (typeof result === "string" && result.trim() === "");
+  if (resultAbsence) parts.push(TOOL_FAILURE_NO_RESULT_MARKER);
+  if (command === undefined) parts.push(TOOL_FAILURE_NO_COMMAND_MARKER);
+  const composed = parts.join(" ");
+  if (composed.trim() === "" || composed === name) {
+    return `${TOOL_FAILURE_NO_RESULT_MARKER} ${TOOL_FAILURE_NO_COMMAND_MARKER}`;
+  }
+  return composed;
+}
+
 /**
  * Options for creating an {@link AgentLogger}.
  *
@@ -408,7 +484,13 @@ export class AgentLogger {
    * FNXC:AgentLogging 2026-07-04-09:41:
    * Tool completion rows need non-sensitive processing duration for Bash and every other tool. Store only start timestamps in FIFO order per tool name so overlapping same-name calls do not leak arguments/results or collapse into one duration.
    */
-  private readonly toolStartedAt = new Map<string, number[]>();
+  /*
+  FNXC:MergeLaneEvidence 2026-12-16-10:55 (RUFU-1289):
+  The start stack now carries the redacted argument detail beside the timestamp, so a failed call whose
+  terminal payload is absent can still name the command it was running. `text` stays the tool name so
+  existing log readers and the stuck-task fingerprint keep working.
+  */
+  private readonly toolStartedAt = new Map<string, ToolStartRecord[]>();
 
   constructor(options: AgentLoggerOptions) {
     this.store = options.store;
@@ -565,7 +647,7 @@ export class AgentLogger {
     // agent-log type "tool" maps to usage_events kind "tool_call". meta carries
     // only non-sensitive descriptors (category) — never the tool arguments.
     const starts = this.toolStartedAt.get(name) ?? [];
-    starts.push(Date.now());
+    starts.push({ startedAt: Date.now(), argsDetail: redactedDetail });
     this.toolStartedAt.set(name, starts);
     this.emitToolUsageEvent("tool_call", name);
   }
@@ -581,8 +663,20 @@ export class AgentLogger {
    */
   onToolEnd(name: string, isError: boolean, result?: unknown): void {
     const type = isError ? "tool_error" : "tool_result";
-    const detail = summarizeToolResultDetail(result);
-    const startedAt = this.shiftToolStart(name);
+    let detail = summarizeToolResultDetail(result);
+    const startRecord = this.shiftToolStart(name);
+    const startedAt = startRecord?.startedAt;
+    /*
+    FNXC:MergeLaneEvidence 2026-12-16-10:55 (RUFU-1289):
+    A `tool_error` row whose detail is absent, empty, or equal to the bare tool name is the defect this
+    card removes: measured on RUFU-864, 7 failure rows carried only the word "bash", indistinguishable
+    from 40 calls of the same failing command. When the runtime delivered no usable result payload, the
+    row now carries an exit code (only when the payload contained one — never synthesized), a bounded
+    redacted command identity, and explicit markers naming which of the two the runtime never delivered.
+    */
+    if (isError && (detail === undefined || detail.trim() === "")) {
+      detail = composeToolFailureDetail(name, result, startRecord?.argsDetail);
+    }
     const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
     this.writeEntry(name, type, detail, `Failed to log tool end "${name}" (${type}) for ${this.taskId}`, false, durationMs !== undefined ? { durationMs } : undefined);
     // Record completion as tool_result/tool_error with a duration descriptor.
@@ -623,14 +717,14 @@ export class AgentLogger {
     return Math.max(0, Date.now() - this.requestStartedAtMs);
   }
 
-  private shiftToolStart(name: string): number | undefined {
+  private shiftToolStart(name: string): ToolStartRecord | undefined {
     const starts = this.toolStartedAt.get(name);
     if (!starts || starts.length === 0) return undefined;
-    const startedAt = starts.shift();
+    const record = starts.shift();
     if (starts.length === 0) {
       this.toolStartedAt.delete(name);
     }
-    return startedAt;
+    return record;
   }
 
   private writeEntry(

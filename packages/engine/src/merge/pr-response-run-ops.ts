@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import type { PrEntity, Settings, TaskStore } from "@fusion/core";
 import { resolveAgentPrompt, resolveMergerFallbackModel } from "@fusion/core";
 import { createResolvedAgentSession, resolveMergerSessionModel, resolveMergerThinkingLevel, resolveMergerFallbackThinkingLevel } from "../agents/agent-session-helpers.js";
+import { recordMergeSessionPointer, buildMergeSessionPointer } from "./merge-transcript.js";
 import { resolveMcpServersForStore } from "../mcp/mcp-resolution.js";
 import { promptWithFallback } from "../pi.js";
 import { withRateLimitRetry } from "../errors/rate-limit-retry.js";
@@ -121,7 +122,7 @@ export function makePrResponseAgentRunner(
       "    PR_THREAD: <threadId> fix <one-line summary of the change>",
       "    PR_THREAD: <threadId> disagree <one-line reasoning>",
     ].join("\n");
-    const { session } = await createResolvedAgentSession({
+    const { session, sessionFile: recordedSessionFile, runtimeId: recordedRuntimeId } = await createResolvedAgentSession({
       sessionPurpose: "merger",
       pluginRunner,
       cwd,
@@ -141,6 +142,19 @@ export function makePrResponseAgentRunner(
       taskId,
       mcpServers,
     });
+    /*
+    FNXC:MergeLaneEvidence 2026-12-16-11:25 (RUFU-1289):
+    Record where this PR-response merge-lane session's transcript lives (or the explicit absence
+    marker). The store is optional here, so the pointer is recorded only when one exists.
+    */
+    if (store) {
+      await recordMergeSessionPointer(store, taskId, buildMergeSessionPointer({
+        role: "pr-response",
+        sessionFile: recordedSessionFile,
+        runtimeId: recordedRuntimeId,
+        cwd,
+      }));
+    }
     try {
       await withRateLimitRetry(async () => {
         await promptWithFallback(session, prompt);
