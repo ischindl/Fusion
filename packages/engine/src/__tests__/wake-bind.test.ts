@@ -15,7 +15,7 @@ that then re-offered the same card), and a lane that can execute implementation 
 claim by holding a `todo` card.
 */
 import { describe, expect, it } from "vitest";
-import type { Agent, Task } from "@fusion/core";
+import type { Agent, ReviewerRunRow, Task } from "@fusion/core";
 import {
   REVIEW_CANDIDACY_DECLINE_CODE,
   evaluateWakeTaskBind,
@@ -25,6 +25,11 @@ import {
   wakeLaneIsReviewerOnly,
   type WakeReviewCandidacyContext,
 } from "../agents/wake-bind.js";
+import {
+  classifyReviewCard,
+  DEFAULT_REVIEW_MAX_ATTEMPTS,
+  DEFAULT_REVIEW_START_LATENCY_MS,
+} from "../scheduling/review-dispatch-sweep.js";
 
 const REVIEW_LANES: WakeReviewCandidacyContext = {
   reviewColumns: new Set(["assessing", "shipped-nope"]),
@@ -46,6 +51,13 @@ function card(patch: Record<string, unknown> = {}) {
     workflowStepResults: [],
     executionMode: null,
     humanPlanApproval: null,
+    /*
+    FNXC:ReviewNothingToReview 2026-12-16-04:54 (RUFU-1263): the two fields the delivery legs read. The branch
+    is the canonical ref the census probes; the empty workspace record keeps the shape singular, which is the
+    side the delivery class is allowed to answer for.
+    */
+    branch: "fusion/rufu-369",
+    workspaceWorktrees: {},
     ...patch,
   } as unknown as Parameters<typeof evaluateWakeTaskBind>[1];
 }
@@ -227,8 +239,90 @@ describe("resolveWakeCommentIds: a carried id is never re-advertised as new", ()
 
 describe("review-candidacy decline survives the task fields it reads", () => {
   it("reads every fact from the durable card row", () => {
-    const fields: Array<keyof Task> = ["column", "noCommitsExpected", "reviewLevel", "enabledWorkflowSteps", "workflowStepResults"];
+    const fields: Array<keyof Task> = ["column", "noCommitsExpected", "reviewLevel", "enabledWorkflowSteps", "workflowStepResults", "branch", "workspaceWorktrees"];
     const task = card({ column: "done" }) as unknown as Task;
     for (const field of fields) expect(task).toHaveProperty(field);
+  });
+});
+
+/*
+FNXC:ReviewNothingToReview 2026-12-16-04:56 (RUFU-1263):
+The wake-side half of the delivery class. Measured instance (RUFU-1242, 2026-11-30): the card sat in-review
+with its branch at the main tip, zero commits ever authored and zero recorded step results, and the bound
+reviewer lane kept waking on it. The wake declines on the SAME composed answer the dispatch sweep consumes;
+an unanswerable census pushes no fact and keeps the pre-existing wake behaviour.
+*/
+describe("isReviewWakeCandidate: the nothing-to-review delivery class", () => {
+  const nothingToReview = {
+    code: "nothing-to-review" as const,
+    owner: "execution-reentry" as const,
+    census: "proven-zero" as const,
+    stepCensus: 0,
+    branchPresence: "present" as const,
+  };
+
+  it("declines a zero-delivery card and names the class in facts", () => {
+    const verdict = isReviewWakeCandidate(card(), { ...REVIEW_LANES, reviewDelivery: nothingToReview });
+    expect(verdict.known && !verdict.candidate).toBe(true);
+    expect(verdict.facts.join("; ")).toContain("there is nothing to review");
+  });
+
+  it("still wakes a one-commit-ahead card (POSITIVE CONTROL)", () => {
+    expect(isReviewWakeCandidate(card(), {
+      ...REVIEW_LANES,
+      reviewDelivery: { code: "has-delivery", owner: "nobody", census: "has-delivery", stepCensus: 0, branchPresence: "present" },
+    })).toEqual({ known: true, candidate: true });
+  });
+
+  it("still wakes when the census cannot be answered (POSITIVE CONTROL)", () => {
+    // Absent census, and an explicit unknown, both keep the pre-existing wake behaviour.
+    expect(isReviewWakeCandidate(card(), REVIEW_LANES)).toEqual({ known: true, candidate: true });
+    expect(isReviewWakeCandidate(card(), {
+      ...REVIEW_LANES,
+      reviewDelivery: { code: "unknown", owner: "nobody", census: "unknown", stepCensus: 0 },
+    })).toEqual({ known: true, candidate: true });
+  });
+
+  it("never lets the delivery class swallow an automation or fresh-comment wake", () => {
+    const declined = { known: true as const, candidate: false as const, facts: ["the card delivered zero commits over its integration branch and recorded zero step results, so there is nothing to review"] };
+    const reviewerOnly = lane(["reviewer"]);
+    expect(evaluateWakeTaskBind(reviewerOnly, card(), { reviewCandidacy: declined, automationCorroborated: true }).allowed).toBe(true);
+    expect(evaluateWakeTaskBind(reviewerOnly, card(), { reviewCandidacy: declined, freshCommentWake: true }).allowed).toBe(true);
+    const withheld = evaluateWakeTaskBind(reviewerOnly, card(), { reviewCandidacy: declined });
+    expect(withheld.allowed).toBe(false);
+    if (!withheld.allowed) expect(withheld.reason).toContain("nothing to review");
+  });
+
+  /*
+  THE PARITY CASE: the dispatch authority (`classifyReviewCard`) and the wake seam (`isReviewWakeCandidate`)
+  must answer the SAME injected state the same way. The sweep counts the withheld class; the wake declines.
+  The divergent control shows both sides keeping the card findable.
+  */
+  it("answers identically to the dispatch authority for the same injected state", () => {
+    const task = card() as unknown as Task;
+    const base = {
+      task,
+      rows: [] as ReviewerRunRow[],
+      activeRun: null,
+      reviewerFound: true,
+      now: Date.parse("2026-11-30T12:00:00.000Z"),
+      graceMs: 0,
+      startLatencyMs: DEFAULT_REVIEW_START_LATENCY_MS,
+      maxAttempts: DEFAULT_REVIEW_MAX_ATTEMPTS,
+    };
+
+    const withheld = classifyReviewCard({ ...base, reviewDeliveryCensus: "proven-zero" });
+    const wakeWithheld = isReviewWakeCandidate(card(), { ...REVIEW_LANES, reviewDelivery: nothingToReview });
+    expect(withheld.bucket).toBe("nothing-to-review");
+    expect(withheld.dispatch).toBe(false);
+    expect(wakeWithheld.known && !wakeWithheld.candidate).toBe(true);
+
+    const delivered = classifyReviewCard({ ...base, reviewDeliveryCensus: "has-delivery" });
+    const wakeDelivered = isReviewWakeCandidate(card(), {
+      ...REVIEW_LANES,
+      reviewDelivery: { code: "has-delivery", owner: "nobody", census: "has-delivery", stepCensus: 0, branchPresence: "present" },
+    });
+    expect(delivered.dispatch).toBe(true);
+    expect(wakeDelivered).toEqual({ known: true, candidate: true });
   });
 });

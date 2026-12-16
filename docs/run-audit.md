@@ -891,6 +891,45 @@ the event is declared in the engine's `DatabaseMutationType` but deliberately ou
 catalogue table above, which `run-audit-catalogue.test.ts` locks table-for-table: a wake-side candidacy refusal is a
 tool-availability verdict, not a delivery-pipeline step.
 
+## The review that was never owed (RUFU-1263)
+
+`task:review-nothing-to-review` records the one review-lane dispatch decision RUFU-1263 added: the sweep withheld
+a reviewer session because the card provably delivered nothing and recorded nothing. Measured instance (RUFU-1242,
+2026-11-30): the card sat `in-review` with its branch at the integration tip (zero own commits ever authored - nine
+`reset: moving to <main tip>` reflog entries and nothing else), zero recorded step results, and reviewer sessions
+were still burned on it three times in one day, each finding no payload. Review-lane admission asked structural
+questions only - which gate rows exist, whether a waiver carrier is present, which lane the card sits in - and a
+card that delivered literally nothing answered every one of them satisfactorily.
+
+The withheld class is a conjunction of two independently-provable legs, and both are required. The DELIVERY leg is
+tri-state and git-backed: the card's canonical branch ref exists in the main checkout and is contained in the
+integration branch with a zero outstanding-commit count, read through the canonical `probeBranchPresence` /
+`probeBranchContainment` pair only, never at the card's worktree leg (the lane-leg measurement invariant) and never
+against a merge-detail field. The EXECUTION leg is pure and zero-I/O: the card's row holds no non-superseded
+step-result rows. The delivery leg alone is not sufficient - a squash-landed card's branch is also contained with
+zero outstanding commits, and that population's disposition is finalize, not review - and the execution leg alone is
+not sufficient either. `unknown`, an absent branch, an unaskable repository, a `No commits expected` card, and a
+workspace-shaped card never produce the class; collapsing any of them into it is the over-refusal failure mode the
+positive controls exist to catch.
+
+One row is written per ANNOUNCED episode, not per tick: the audit row follows only when the paired `logEntryOnce`
+History write actually appended (RUFU-382's marker rule), so the row count IS the number of announced episodes.
+Metadata is the closed set `taskId`, `deliveryCensus` (the closed
+`proven-zero`/`has-delivery`/`unknown` enum), `stepCensus` (the count of non-superseded step-result rows),
+optional `gateCount` and `branchPresence`, and `outcome` (`announced`). Ids, counts and fixed enums only: never
+diff text, git stderr, an error message, a branch tip sha, or reviewer prose. Emission is the bounded seam
+(`emitBoundedRunAudit`), so an absent, throwing, rejecting, or hanging sink cannot alter the withhold, delay the
+pass, or wedge the card.
+
+The recovery owner is named on the card, not only here: the History sentence names execution re-entry (the operator
+Retry / `fn_task_retry` surface) as the sanctioned exit for a card whose steps never ran, plus the audited review
+bypass for an operator who decides to close the gate instead. The row itself writes no column, no status, no pause,
+no stall field, and no attempt-budget change - lifecycle containment holds, and this lane adds no automatic mover.
+
+Like its neighbours above, the event is declared in the engine's `DatabaseMutationType` but deliberately outside the
+curated delivery-pipeline catalogue table, which `run-audit-catalogue.test.ts` locks table-for-table: a review-lane
+candidacy diagnostic is not a delivery-pipeline step.
+
 ## Review-lane decline attribution (RUFU-478)
 
 `task:review-dispatch-declined` records the one review-lane state an operator could previously read only in a

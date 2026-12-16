@@ -680,6 +680,23 @@ class in its `code`, plus the reviewer-run refusal witness) and mutates nothing:
 no strike, no durable unbind. The verdict/exclusion predicates live in
 `packages/core/src/workflows/review-verdict-state.ts` so this seam and the review dispatch sweep cannot drift apart.
 
+<!--
+FNXC:ReviewNothingToReview 2026-12-16-04:26:
+RUFU-1263 added the review lane's first admission question about DELIVERY rather than structure: the wake and
+the dispatch sweep both consume one composed census so neither can dispatch a card that provably delivered
+nothing and recorded nothing. Stated here as the invariant the two seams must never diverge on.
+-->
+**A review candidate with provably zero delivery and provably zero recorded results is not reviewable (RUFU-1263).**
+The wake seam and the dispatch sweep consume ONE composed delivery census (`packages/engine/src/review/review-delivery-state.ts`):
+the class fires only on the conjunction of a proven-zero delivery leg (the card's canonical branch ref contained
+in the integration branch with zero outstanding commits, read only through the canonical branch-presence probes at
+the main-checkout root) and an execution leg (no non-superseded step-result rows). Either leg alone refuses
+nothing: a squash-landed card's branch is also contained, so the delivery leg never fires without the execution
+leg, and an unknown, absent-branch, or workspace-shaped card keeps the pre-existing wake and dispatch behaviour.
+The withheld class names its recovery owner - execution re-entry via the operator Retry surface - on the card's own
+History line and in its `task:review-nothing-to-review` audit row, and burns no reviewer session, no ledger row, and
+no attempt budget.
+
 **The parity extends to the merge authority, not just between the two review lanes (RUFU-872).** Sharing one core
 predicate made the wake and the dispatch sweep agree with each other, and that is what RUFU-369 was for; it could
 not make either of them agree with the merge door, because that predicate is deliberately structural — core owns no

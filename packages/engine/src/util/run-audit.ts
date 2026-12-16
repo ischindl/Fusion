@@ -1043,6 +1043,26 @@ export type DatabaseMutationType =
   verdict, not a delivery-pipeline step. Documented as prose in `docs/run-audit.md`.
   */
   | "task:review-verdict-surface-withheld"
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:38 (RUFU-1263):
+  One row per ANNOUNCED `nothing-to-review` withhold on the dispatch sweep's delivery arm: metadata is
+  `taskId`, `deliveryCensus` (the closed `proven-zero`/`has-delivery`/`unknown` enum), `stepCensus` (the
+  count of non-superseded step-result rows), optional `gateCount` and `branchPresence`, and `outcome`
+  (`announced`). Ids/counts/fixed enums only: never diff text, git stderr, an error message, a branch tip
+  sha, or reviewer prose. Written only when the paired `logEntryOnce` History write actually appended, so
+  the row count IS the number of announced episodes (RUFU-382's marker rule), not the number of ticks.
+
+  Purpose: before this, a card that delivered literally nothing (branch at the integration tip, zero own
+  commits, zero recorded step results) answered every structural review question satisfactorily, so the
+  review lane dispatched reviewer wakes for it again and again (measured: RUFU-1242, three reviewer sessions
+  burned on 2026-11-30) and no board surface named the state. The row makes the population countable.
+
+  Declared deliberately OUTSIDE the curated delivery-pipeline catalogue (the placement RUFU-1243's
+  `task:review-verdict-surface-withheld` immediately above also uses); documented as prose in
+  `docs/run-audit.md`, because the catalogue's parity test requires a docs TABLE row per catalogued event
+  and this is a review-lane candidacy diagnostic, not delivery-pipeline telemetry.
+  */
+  | "task:review-nothing-to-review"
   | "task:review-arbitration"
   | "task:review-convergence-human-escalation"
   /*

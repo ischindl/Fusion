@@ -46,6 +46,19 @@ import {
 } from "../executor/optional-step-revision.js";
 import { heartbeatWakeDeclinedBeforeSession } from "../agents/heartbeat-session-decline.js";
 import { codeReviewWaiverSatisfiesGate } from "../workflows/review-gate-parity.js";
+/*
+FNXC:ReviewNothingToReview 2026-12-16-04:22 (RUFU-1263):
+The delivery question the review lane was missing. The classifier module owns the ONE implementation; the
+sweep and the wake seam both consume it so they cannot disagree about the same card. The audit emit and the
+synthetic run id are the shipped bounded seams (FN-9175 / RUFU-430 domain discipline).
+*/
+import {
+  resolveReviewDeliveryState,
+  type ReviewDeliveryCensus,
+  type ReviewDeliveryState,
+} from "../review/review-delivery-state.js";
+import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
+import { generateSyntheticRunId } from "../util/run-audit.js";
 import {
   clearReviewDispatchDeclineSignature,
   recordReviewDispatchDecline,
@@ -151,6 +164,17 @@ export type ReviewDispatchClass =
   | "excluded-paused"
   /** E3 — the reviewer itself recorded that there was nothing to review. */
   | "nothing-reviewable"
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:24 (RUFU-1263):
+  NO reviewer session was ever owed one: the card's branch is provably contained in the integration branch
+  with zero outstanding commits AND its enabled pre-merge gates hold zero recorded results. E3
+  `nothing-reviewable` means a reviewer RECORDED there was nothing to review; this means the payload never
+  existed (measured: RUFU-1242, branch at the main tip, nine `reset: moving to <main tip>` reflog entries,
+  zero commits ever authored, three reviewer sessions burned on 2026-11-30). It is NOT a lifecycle move: the
+  card stays in its lane with its branch, worktree, and step progress, and its named recovery owner is
+  execution re-entry (the operator Retry / `fn_task_retry` surface). Both buckets stay reachable and distinct.
+  */
+  | "nothing-to-review"
   /** E4 — no enabled reviewer exists to route to (zero pool; several is now supported). */
   | "no-reviewer"
   /** The reviewer is mid-session on a different card; a second start would kill it. */
@@ -400,6 +424,14 @@ export function classifyReviewCard(input: {
    * "not asked", and not-asked keeps the card a candidate.
    */
   codeReviewWaiverSatisfied?: boolean;
+  /**
+   * RUFU-1263 — the delivery census for this card, resolved by `runPass` through `resolveReviewDeliveryState`
+   * once per candidate per tick. ABSENT means "not asked", and not-asked keeps the card a candidate - exactly
+   * RUFU-872's `codeReviewWaiverSatisfied` convention. `proven-zero` is emitted only when BOTH legs were
+   * proven (the resolver's zero-I/O gate makes a recorded row answer `has-delivery` before any git read), so
+   * the arm below cannot swallow a card that executed or delivered anything.
+   */
+  reviewDeliveryCensus?: ReviewDeliveryCensus;
   now: number;
   graceMs: number;
   startLatencyMs: number;
@@ -490,6 +522,26 @@ export function classifyReviewCard(input: {
   `verdict-recorded`.
   */
   if (hasRecordedCodeReviewVerdict(input.task, input.codeReviewWaiverSatisfied === true)) return skip("verdict-recorded");
+
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:26 (RUFU-1263):
+  The delivery arm, placed after the recorded-verdict line and BELOW the one condition it must not outrank:
+  a live attempt corroborated by a live session on THIS exact card is still `review-in-flight` even under a
+  `proven-zero` census - a review demonstrably running is not a refusal. Below that check it outranks every
+  ledger arm, so the class cannot spend `unfinishedAttempts` / `DEFAULT_REVIEW_MAX_ATTEMPTS` and cannot land
+  the card in `parked` (a false "attempts spent" charge for a review that was never owed).
+
+  The row check restates the resolver's execution-leg gate at this seam too: `proven-zero` is only ever
+  EMITTED for a card with zero non-superseded rows, but a classifier that re-checks the conjunction locally
+  cannot be fed an inconsistent census by a future caller, and the positive control (a card with one recorded
+  gate row still dispatches) then holds at THIS level, not only at the resolver's. Same `supersededAt != null`
+  convention as the resolver; zero I/O, the rows are already projected.
+  */
+  if (input.reviewDeliveryCensus === "proven-zero"
+    && !(live && input.activeRun && input.activeRun.taskId === input.task.id)
+    && !(input.task.workflowStepResults ?? []).some((row) => row.supersededAt == null)) {
+    return skip("nothing-to-review");
+  }
 
   if (live) {
     // B4 requires corroboration by the live session itself, not merely the ledger row.
@@ -682,6 +734,13 @@ export class ReviewDispatchSweep {
   without that seam gets one line per engine lifetime instead of one per 15 s tick.
   */
   private readonly budgetExhaustionAnnounced = new Set<string>();
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:36 (RUFU-1263): the same process-volatile fallback bound as
+  `budgetExhaustionAnnounced`, for the store-without-`logEntryOnce` shape. The durable bound is
+  `logEntryOnce`'s window; this set only stops a seam-less store from taking the card's advisory lock four
+  times a minute over an unchanged state.
+  */
+  private readonly nothingToReviewAnnounced = new Set<string>();
   /*
   FNXC:ReviewVerdictSurface 2026-11-28-07:19 (RUFU-1243): the park attribution is announced once per
   (card, withheld-class) episode for the same reason `refusalAnnounced` exists — the sweep ticks every 15 s and
@@ -886,6 +945,13 @@ export class ReviewDispatchSweep {
     */
     const waiverVerdicts = new Map<string, boolean>();
     /*
+    FNXC:ReviewNothingToReview 2026-12-16-04:28 (RUFU-1263):
+    One memo per tick, same shape as `waiverVerdicts` beside it: the git-backed delivery census costs one
+    probe pair per card per pass, and the resolver's zero-I/O gate means a card that recorded anything never
+    reaches git at all.
+    */
+    const deliveryStates = new Map<string, ReviewDeliveryState>();
+    /*
     Read ONCE per pass and defensively. `getRootDir` is not part of the surface every `TaskStore` double or legacy
     embedder implements, and an eager call here sits on the path of every candidate: left unguarded, one missing
     accessor threw out of the whole pass and silenced reviewer dispatch for the project — a stricter failure than
@@ -940,6 +1006,22 @@ export class ReviewDispatchSweep {
         */
         codeReviewWaiverSatisfied = false;
       }
+      /*
+      FNXC:ReviewNothingToReview 2026-12-16-04:30 (RUFU-1263):
+      Asked once per candidate per tick, beside the waiver question, through the composed resolver. An
+      exception must never abort the pass: a fault that stops reviewer dispatch for the whole project over
+      one card is the settings-abort cost the waiver catch above already names, so the census degrades to
+      "not asked" and the card keeps its pre-existing candidacy.
+      */
+      let reviewDeliveryState: ReviewDeliveryState | undefined;
+      try {
+        reviewDeliveryState = await resolveReviewDeliveryState(candidate.task, settings, {
+          workspaceRootDir,
+          memo: deliveryStates,
+        });
+      } catch {
+        reviewDeliveryState = undefined;
+      }
       const { free, activeRun, probeUnreadable } = resolveReviewSlot({
         pool,
         busyRunByReviewer,
@@ -969,6 +1051,7 @@ export class ReviewDispatchSweep {
         reviewerFound: pool.length > 0,
         capabilityDeclinedForPool: pool.length > 0 && declined.size >= pool.length,
         codeReviewWaiverSatisfied,
+        reviewDeliveryCensus: reviewDeliveryState?.census,
         now: now.getTime(),
         reviewEnteredAt: candidate.enteredReviewAt === null ? null : Date.parse(candidate.enteredReviewAt),
         graceMs: this.options.graceMs ?? DEFAULT_REVIEW_GRACE_MS,
@@ -1025,6 +1108,16 @@ export class ReviewDispatchSweep {
       */
       if (effective.bucket === "parked") {
         await this.announceParkedVerdictSurface(candidate.task);
+      }
+
+      /*
+      FNXC:ReviewNothingToReview 2026-12-16-04:32 (RUFU-1263):
+      Name the withheld class on the card itself, once per window, with the audit row following only when the
+      History line actually landed (RUFU-382's marker rule). Read-only over the classification: no column,
+      no status, no pause, no stall field, no budget write.
+      */
+      if (effective.bucket === "nothing-to-review") {
+        await this.announceNothingToReview(candidate.task, reviewDeliveryState);
       }
 
       // A dispatch needs a reviewer that is genuinely free — never the one already holding a run.
@@ -1647,6 +1740,73 @@ export class ReviewDispatchSweep {
     }
   }
 
+  /**
+   * FNXC:ReviewNothingToReview 2026-12-16-04:34 (RUFU-1263):
+   * Name the `nothing-to-review` state on the card, once per card per window. Measured instance (RUFU-1242,
+   * 2026-11-30): the card sat `in-review` with its branch at the main tip, zero commits ever authored, zero
+   * recorded step results, and reviewer sessions were still burned on it three times in one day; the only
+   * surviving signal was a branch reflog of `reset: moving to <main tip>` entries that base refresh rewrites
+   * every time main moves. One History line plus one audit row replace that reflog-only signal with something
+   * no `reset --hard` can rewrite.
+   *
+   * Containment discipline (AGENTS lifecycle containment): the sentence names the sanctioned exits in
+   * operator words - the re-entry an operator triggers with Retry (and the agent-side `fn_task_retry`), plus
+   * the audited review bypass for an operator who decides to close the gate instead - and writes NOTHING
+   * else. No column, no status, no pause, no `stallReason`, no `workflowStepResults` row, no attempt-budget
+   * write: only the named recovery owner (execution re-entry) may re-enter execution, this card adds no
+   * automatic mover, and `NotificationService` stays the single notifier.
+   *
+   * The write reuses the shipped narration seam: `logEntryOnce` at the shared refusal window, duck-typed
+   * (RUFU-382) with a `logEntry` fallback and a process-volatile episode set, exactly as
+   * `announceCapabilityDecline` does. The audit row follows only when the History line actually appended.
+   */
+  private async announceNothingToReview(task: Task, state: ReviewDeliveryState | undefined): Promise<void> {
+    const action = `Review dispatch withheld for ${task.id}: nothing-to-review. The card's branch carries zero own commits ` +
+      "(it sits at the integration branch tip) and its enabled pre-merge gates hold zero recorded results, " +
+      "so no reviewer session is owed for this card. Sanctioned exits: an operator Retry (or the agent-side " +
+      "fn_task_retry) re-enters execution for a card whose steps never ran, or the audited review bypass closes " +
+      "the gate instead. This line writes no lane move, status, pause, or attempt-budget change.";
+    let announced = false;
+    try {
+      if (this.options.store.logEntryOnce) {
+        announced = await this.options.store.logEntryOnce(task.id, {
+          action,
+          outcome: "refused",
+          dedupeKey: `review-nothing-to-review:${task.id}`,
+          windowMs: ReviewDispatchSweep.REFUSAL_HISTORY_WINDOW_MS,
+        });
+      } else if (!this.nothingToReviewAnnounced.has(task.id)) {
+        this.nothingToReviewAnnounced.add(task.id);
+        await this.options.store.logEntry(task.id, action, "refused");
+        announced = true;
+      }
+    } catch (error) {
+      // The withhold already stands in the classification, so a failed announcement is a log detail.
+      log.debug(`${this.projectTag}Could not record the nothing-to-review line for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    // The row proves the emission, so a deduplicated (unwritten) line emits no row: RUFU-382's marker rule.
+    if (!announced) return;
+    log.warn(`${this.projectTag}nothing-to-review: ${task.id} - no reviewer work dispatched`);
+    await emitBoundedRunAudit(this.options.store, {
+      taskId: task.id,
+      agentId: "review-dispatch-sweep",
+      runId: generateSyntheticRunId("review-dispatch-sweep", task.id),
+      // RUFU-430: an out-of-enum domain silently destroys every row; `database` is the enum member this family uses.
+      domain: "database",
+      mutationType: "task:review-nothing-to-review",
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        deliveryCensus: state?.census ?? "unknown",
+        stepCensus: state?.stepCensus ?? 0,
+        ...(state?.gateCount !== undefined ? { gateCount: state.gateCount } : {}),
+        ...(state?.branchPresence !== undefined ? { branchPresence: state.branchPresence } : {}),
+        outcome: "announced",
+      },
+    });
+  }
+
   /** Every classification is actionable or surfaced exactly once, never once per 15 s tick. */
   private logBucketChange(taskId: string, bucket: ReviewDispatchClass, rows: ReviewerRunRow[]): void {
     if (bucket === "review-in-flight" || bucket === "awaiting-handoff") {
@@ -1675,6 +1835,7 @@ function emptyClasses(): Record<ReviewDispatchClass, number> {
     "excluded-review-level": 0,
     "excluded-paused": 0,
     "nothing-reviewable": 0,
+    "nothing-to-review": 0,
     "no-reviewer": 0,
     "reviewer-busy": 0,
     "awaiting-handoff": 0,

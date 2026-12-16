@@ -16,6 +16,19 @@ import type {
   TaskStore,
 } from "@fusion/core";
 import { codeReviewWaiverSatisfiesGate } from "../workflows/review-gate-parity.js";
+/*
+FNXC:ReviewNothingToReview 2026-12-16-04:46 (RUFU-1263):
+THE DELIVERY QUESTION, answered by the same composed resolver the dispatch sweep consumes. Both seams are
+needed, and the code says why: the dispatch arm in `review-dispatch-sweep.ts` is what stops the
+SWEEP-DISPATCHED wakes measured on RUFU-1242 (those arrive `automationCorroborated`, so a candidacy decline
+here would not stop them - and must not, because an automation wake IS the sweep's adjudication), while this
+wake-side class is what stops a BOUND reviewer heartbeat from picking the card up on its own patrol. The two
+together are the "one answer about the same card" the intake asks for.
+*/
+import {
+  resolveReviewDeliveryState,
+  type ReviewDeliveryState,
+} from "../review/review-delivery-state.js";
 
 /*
 FNXC:ReviewerWakeCandidacy 2026-10-19-12:40 (RUFU-369):
@@ -80,6 +93,13 @@ export type WakeCandidacyTask = Pick<
   | "workflowStepResults"
   | "executionMode"
   | "humanPlanApproval"
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:48 (RUFU-1263): the two fields the delivery legs read - the
+  canonical branch ref the census probes, and the workspace shape that gates the class off where the
+  workspace lanes already own the answer.
+  */
+  | "branch"
+  | "workspaceWorktrees"
 >;
 
 export interface WakeReviewCandidacyContext {
@@ -93,6 +113,13 @@ export interface WakeReviewCandidacyContext {
    * step-result carrier field is a claim, and a wake that read that field directly would decline on a forgery.
    */
   codeReviewWaiverSatisfied?: boolean;
+  /**
+   * RUFU-1263 - the delivery census for this card, resolved by `resolveWakeReviewCandidacyContext` through the
+   * SAME composed resolver the dispatch sweep consumes (zero-I/O gate, per-pass memo, wall-clock bound). Absent
+   * means "not asked", and not-asked never takes a card out of candidacy: an unanswerable census keeps the
+   * pre-existing wake behaviour rather than declining on an unknown.
+   */
+  reviewDelivery?: ReviewDeliveryState;
 }
 
 /** What the waiver question needs beyond the card: the same two inputs the merge pump hands the content capture. */
@@ -131,10 +158,32 @@ export async function resolveWakeReviewCandidacyContext(
     // read here, for a card that CLAIMS a waiver, so an ordinary wake pays no read it did not pay before.
     ? await codeReviewWaiverSatisfiesGate(store, task as Task, deps.settings ?? await store.getSettings(), { workspaceRootDir: deps.workspaceRootDir })
     : false;
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:50 (RUFU-1263):
+  The delivery census, resolved through the same composed resolver the dispatch sweep consumes, so the wake and
+  the sweep give ONE answer about the same card. It runs behind the resolver's own zero-I/O gate (a card that
+  recorded anything answers from its row alone and never reaches git) and its own wall-clock bound (the wake
+  awaits this call, and an unbounded census would put a git subprocess on its critical path). An unaskable
+  census resolves to `undefined`, which pushes no fact: the wake keeps the pre-existing behaviour rather than
+  being refused on an unknown. The gate ids come from the gate resolution this function already performed, so
+  the wake pays no extra store read for them.
+  */
+  let reviewDelivery: ReviewDeliveryState | undefined;
+  if (deps) {
+    try {
+      reviewDelivery = await resolveReviewDeliveryState(task, deps.settings ?? await store.getSettings(), {
+        workspaceRootDir: deps.workspaceRootDir,
+        enabledGateIds: [...gate.requiredPreMergeStepIds],
+      });
+    } catch {
+      reviewDelivery = undefined;
+    }
+  }
   return {
     reviewColumns: gate.reviewColumns,
     resolvable: gate.resolution === "selection" || gate.resolution === "no-selection",
     codeReviewWaiverSatisfied,
+    reviewDelivery,
   };
 }
 
@@ -186,6 +235,17 @@ export function isReviewWakeCandidate(
       context.codeReviewWaiverSatisfied === true
         ? `the merge authority accepts this card's automatic stale-callback waiver as satisfying its code-review gate`
         : `a code-review verdict is already recorded`,
+    );
+  }
+  /*
+  FNXC:ReviewNothingToReview 2026-12-16-04:52 (RUFU-1263):
+  One fact, the delivery answer. A census that cannot be answered pushes no fact (the resolver's `undefined`
+  and every non-withheld code fall through here), so the wake keeps the pre-existing behaviour rather than
+  being refused on an unknown - the fail-open direction this seam has always held.
+  */
+  if (context.reviewDelivery?.code === "nothing-to-review") {
+    facts.push(
+      `the card delivered zero commits over its integration branch and recorded zero step results, so there is nothing to review`,
     );
   }
 
