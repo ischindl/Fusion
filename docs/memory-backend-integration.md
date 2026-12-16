@@ -141,9 +141,11 @@ Measured 2026-12-04 (RUFU-1313), with the paired hit-set table in
 the flag is on, `semantic-search` is asked on every multi-token recall and answers `200` (18/18 attributed
 queries, zero refusals in 14 days of run-audit), and it returned ≥1 usable project-owned row on half of them
 — while the caller's five-row page carried a `stash://` row in 3 of 18 reads. So the suppression design above
-has never fired here for capability reasons, and the reason semantic recall is not yet visible to the operator
-is not a refusal: it is the scope filter discarding most of each page (19-30 of 19-30 matches) plus the
-five-slot merge into which the durable-file lane scores higher.
+has never fired here for capability reasons, and in that **pre-fix** measurement the reason semantic recall
+was not yet visible to the operator was not a refusal: two causes stacked. The scope filter discards most of
+each page (19-30 of 19-30 matches) — that discard stands, unchanged by any later fix. The five-slot merge,
+in which the durable-file lane outscored the remote lane and cut the vector row, is the second cause — and it
+is fixed and now measured (RUFU-1337, confirmed below).
 
 Fixed 2026-12-04 (RUFU-1337), at the merge and not at the endpoint: `mergeMemoryFileLayerHits` now reserves one
 slot for the remote lane (`packages/core/src/memory/project-memory.ts`), mirroring the reservation the durable-file
@@ -151,6 +153,23 @@ lane already had, so a read where Stash returned a usable project-owned row deli
 mutually exclusive by construction and `limit: 1` reserves nothing in either direction. The scope filter is
 untouched — most matches belong to other projects and stay discarded by design — so this changes which rows
 survive the page, never how many the endpoint returns.
+
+**Measured after the fix (RUFU-1337 readout, 2026-12-04):** 10 of 10 multi-token queries asked the semantic
+endpoint, **6 of 10 delivered a `stash://` row to the caller, every one at the reserved last slot (position 4
+of the five-slot page)**, and 4 of 10 delivered nothing; the pre-fix baseline was 3 of 18 with no fixed
+position. The full derivation, the position-4 reservation signature, what the readout does not bound, and the
+two measurement traps live in
+[`docs/research/stash-vector-search-evaluation.md`](research/stash-vector-search-evaluation.md).
+
+<!-- FNXC:StashSemanticDeliveryMeasurement 2026-12-15-22:19 (RUFU-1350):
+The delivery half of semantic recall is landed and measured post-fix (RUFU-1337 readout, 2026-12-04:
+10 of 10 endpoint hits, 6 of 10 delivered stash:// rows at position 4 - the reserved last slot of the
+five-slot page - 4 of 10 nothing; pre-fix baseline 3 of 18, no fixed position). This guide may not restate
+the pre-fix effect as current truth: the scope-filter discard stands, but the five-slot merge cause is fixed
+and measured, and what remains deferred is corpus embedding coverage and the scope filter's admission
+rate, not delivery. Pinned by
+packages/engine/src/__tests__/stash-semantic-delivery-doc-accuracy.test.ts.
+-->
 
 ## 4. Per-project isolation
 
@@ -334,12 +353,15 @@ diacritic keyword matching is the Stash-side deferred follow-up listed below.
    is Settings → Memory → "Stash semantic recall" (RUFU-1313), and the read path has consumed the flag
    since RUFU-126 (`memory-backend.ts:2095`). **Its effect is measured as of 2026-12-04**
    ([`docs/research/stash-vector-search-evaluation.md`](research/stash-vector-search-evaluation.md)): live
-   endpoint, `200` on every authenticated request, and almost never a delivered row — because the scope
-   filter keeps most matches and the `limit: 5` merge keeps the durable-file rows. **The delivery half landed
-   the same day (RUFU-1337)**: the merge reserves one slot for the remote lane, so a usable row survives the page.
-   What remains deferred is corpus embedding coverage (needs `psql` to
+   endpoint, `200` on every authenticated request. **The delivery half landed and measured the same day
+   (RUFU-1337)**: the merge reserves one slot for the remote lane, and the post-fix readout confirms it —
+   10 of 10 queries asked the endpoint, 6 of 10 delivered a `stash://` row at the reserved last slot
+   (position 4), against a pre-fix baseline of 3 of 18 with no fixed position; the full table and the
+   two measurement traps live in the research doc, not restated here. What remains deferred is corpus
+   embedding coverage (needs `psql` to
    `stash-postgres`, or an in-process `getStashReadOutcome(baseUrl, "semantic-search")` sample from a lane
-   holding `fn_secret_get`), and any change to how many matches the project scope filter admits.
+   holding `fn_secret_get`), and any change to how many matches the project scope filter admits — delivery
+   itself is no longer deferred.
 4. Stash-side raw-query passthrough / unaccent-aware keyword matching (`search_events`
    normalized-query-off or `unaccent`/`pg_trgm` matching) — the durable fix for diacritic
    keyword matching that RUFU-173 cannot deliver from this repo: the keyword normalizer strips

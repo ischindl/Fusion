@@ -2,8 +2,9 @@
 
 **Date:** 2026-08-19 (UTC)
 **Status:** Decision + opt-in prototype delivered. The flag is **on** on this host and the lane's
-end-to-end effect is measured (2026-12-04, banner above); the remaining rollout items below stay
-operator-gated.
+end-to-end effect is measured twice on 2026-12-04 - pre-fix (RUFU-1313, the 18-query table in the
+banner) and post-fix (the RUFU-1337 readout, also in the banner); the remaining rollout items below
+stay operator-gated.
 **Companion task documents:** `plan` (full spec), `docs` (condensed evidence + upstream handoff + preflight re-verification) in the RUFU-126 task.
 
 > **Status update 2026-12-03 (RUFU-1313).** Sections 1–2 are a 2026-08 snapshot of a prototype; read
@@ -27,16 +28,20 @@ operator-gated.
 > Stash key server-side, so no key enters the measuring process, and it runs the deployed settings. The
 > Stash backend's own access log (`docker logs --timestamps stash-backend-1`) names the endpoint each read
 > asked with its status. The ON leg is the multi-token query; the OFF leg is the same normalized text asked
-> as a **single token**, which never enters the vector branch (`memory-backend-stash.ts:1691-1699,
-> RUFU-126 D2) and is therefore byte-identical to `stashVectorSearch: false` on that text
-> (both legs end in the same keyword path, which begins at `memory-backend-stash.ts:1700`). `stashVectorSearch`
+> as a **single token**, which never enters the vector branch (the two-token guard
+> `rawTrimmed.split(/\s+/).length >= 2` in `read()`, RUFU-126 D2) and is therefore byte-identical to
+> `stashVectorSearch: false` on that text (both legs end in the same keyword path, the `search_events`
+> request). `stashVectorSearch`
 > was never written: `PUT /api/settings` is a last-write-wins whole-object write and the setting belongs to
 > the lane.
 >
 > **Readout.** `vectorSearchHits` returns rows only on 2xx with ≥1 row surviving the project scope filter
-> and the result-hygiene pass (`memory-backend-stash.ts:1913`, returning at `:1984`); on anything else it
+> and the result-hygiene pass; on anything else it
 > returns `null` and the keyword request goes out. So whether a keyword request follows the semantic one *is*
 > the reading of whether the vector lane returned a usable row — nothing to race, nothing to flip.
+>
+> **Pre-fix table (2026-12-04, RUFU-1313) - superseded as current state by the post-fix readout further
+> down this banner.**
 >
 > 20 multi-token queries were run; 18 are attributable to an access-log window and 2 are excluded rather
 > than averaged in (a key-prefix bug in the log slicing, not a refused call). Corpus: 11 queries in the
@@ -77,16 +82,17 @@ operator-gated.
 > project-vocabulary pairs the legs asked the *same* keyword request yet delivered different pages (0 versus
 > 3-4 remote rows): the durable-file lane scores the **raw** query, so a five-word query fills the five slots
 > with `.fusion/memory/*.md` rows and squeezes the identical keyword answer off the page
-> (`project-memory.ts:409-438` sorts both lanes by score into the page; `register-settings-memory-routes.ts:1691`
-> hardcodes `limit: 5`). That difference is the file lane's reaction to query length, not the vector lane's.
+> (pre-fix `mergeMemoryFileLayerHits` sorted both lanes by score into the page; the operator probe
+> hardcodes `{ query, limit: 5 }`). That difference is the file lane's reaction to query length, not the vector lane's.
 > (2) The page boundary is not stable: `deti` asked three times identically returned three different five-row
 > sets (`fusion-task-RUFU-641`, `-929`, `-379` each took a slot once). Single-shot row-set differences at
 > limit 5 are therefore not lane evidence — which is why the table names rows rather than counts.
 >
-> **What the operator asked, answered.** Switching the row on is not a dead control — the endpoint is asked
-> on every multi-token recall and answers — but on this host today it does not make recall find things it did
-> not: the caller's page went to the durable-file lane in 14 of 18 reads, and where the vector lane was usable
-> the vector row survived the five-slot merge once. The reason is not the endpoint refusing: the scope filter
+> **What the operator asked, answered (pre-fix; the delivery half was fixed the same day, see below).**
+> Switching the row on was not a dead control — the endpoint was asked on every multi-token recall and
+> answered — but before the merge fix it did not make recall find things it did not: the caller's page went
+> to the durable-file lane in 14 of 18 reads, and where the vector lane was usable the vector row survived
+> the five-slot merge once. The reason is not the endpoint refusing: the scope filter
 > discards the bulk of every page it is given (`memory:stash-read-scope` reads on these queries carry
 > `droppedForeignCount` 19-30 of `matchedCount` 19-30), leaving 0-3 own rows against up to 5 durable-file rows.
 > Checklist item 5 below is now answered by an authenticated probe (200, not 401); item 6 is answered as *no*,
@@ -100,13 +106,56 @@ operator-gated.
 > This table stays the **pre-fix** measurement and is deliberately not restated; the scope filter's discard
 > (19-30 of 19-30) and therefore the *number* of usable reads are unchanged by the fix.
 >
-> **Residual gap, unchanged from 2026-12-03.** Corpus embedding coverage is still unmeasured (`psql` to
+> **Measured after the fix (RUFU-1337 readout, 2026-12-04 15:3x UTC).** Instrument unchanged:
+> `POST /api/memory/test` (board :4040), readout through the Stash backend access log
+> (`docker logs --timestamps stash-backend-1`). 10 multi-token queries were run:
+>
+> - **10 of 10** produced a `/me/sessions/events/semantic-search` access-log line;
+> - **6 of 10 delivered a `stash://` row to the caller, every one at position 4 — the last slot of the
+>   five-slot page**;
+> - 4 of 10 delivered nothing.
+>
+> Pre-fix baseline, for contrast: 3 of 18 with no fixed position.
+>
+> **Position 4 is the reservation signature, not chance.** The reservation arm in
+> `mergeMemoryFileLayerHits` writes `page[page.length - 1] = remote[0]` only when the remote lane held a
+> row and the page was full; with page size 5 that index is 4. Pre-fix, a surviving remote row competed on
+> score and could land anywhere on the page. A repeat run must record the position: it is the only number
+> that separates the reservation arm from accidental survival.
+>
+> **What this readout does not bound.** The merge reserves the *remote lane's* slot, and the remote lane is
+> one array — semantic hits when the vector branch is usable, keyword hits otherwise — so a delivered
+> `stash://` row is not by itself proof the semantic leg produced it. A `4 of 10` non-delivery is
+> consistent with the remote lane holding nothing usable after the scope filter. Concept match, corpus
+> embedding coverage, and the scope filter's admission rate are **not** measured by this readout.
+>
+> **Two measurement traps (both paid for).** (1) A single-token query is not the semantic leg: the vector
+> branch requires at least two whitespace tokens (`rawTrimmed.split(/\s+/).length >= 2` in `read()`), so a
+> single-token control never enters it — the pre-fix run once checked its own control leg and mistook it
+> for the ON leg. (2) An empty `docker logs` window is not a broken instrument, often only a traffic-free
+> one; verify by issuing a query inside the same window and seeing its own access-log line.
+>
+> **Residual gap, unchanged from 2026-12-03 - with one split: delivery has left this gap (RUFU-1337 fixed
+> where a usable row can land and the readout above measured it), coverage has not.** Corpus embedding
+> coverage is still unmeasured (`psql` to
 > `stash-postgres` unavailable on both days), and this instrument cannot separate "the endpoint answered 200
 > with an empty list" from "it answered with rows that the scope filter and hygiene pass discarded", because
 > both leave the client identically and `memory:stash-read-scope` is read after the merge. The instrument that
 > separates them is in-process — `getStashReadOutcome(baseUrl, "semantic-search")` sampled between the two
 > lanes of one call — which needs the Stash key and so belongs to an agent lane holding `fn_secret_get`, not
 > to a credential-free probe. Coverage stays unverified, not assumed.
+
+<!-- FNXC:StashSemanticDeliveryMeasurement 2026-12-15-22:19 (RUFU-1350):
+The delivery effect of semantic recall is measured post-fix (RUFU-1337 readout, 2026-12-04: 10 of 10
+queries hit the semantic endpoint, 6 of 10 delivered a stash:// row at position 4 - the reserved last
+slot of the five-slot page - 4 of 10 delivered nothing; pre-fix baseline 3 of 18 with no fixed position).
+No document may restate the pre-fix 18-query table as current state; the table survives as labelled
+history only. Position 4 is the reservation fingerprint: a repeat run must record the position, because
+it is the only number that separates the reservation arm from accidental survival. Two measurement traps
+are standing warnings: a single-token query is not the semantic leg (the vector branch requires at least
+two whitespace tokens), and an empty docker logs window is often just traffic-free, not a broken
+instrument. Pinned by packages/engine/src/__tests__/stash-semantic-delivery-doc-accuracy.test.ts.
+-->
 
 ## Why this evaluation exists
 
@@ -285,6 +334,9 @@ non-finite `rank` → `1.0` (neutral, never NaN-poisons a sort).
    concept-matched events** — 2 of 18 queries returned a concept-matched Stash row to the caller, and the
    rest returned the durable-file lane or the keyword baseline. The flag was not written by this
    measurement; it was already `true`.
+   **Post-fix pointer (RUFU-1337):** the banner's readout measured *delivery and position* (6 of 10
+   queries delivered a `stash://` row, every one at the reserved last slot), not concept match — the
+   concept-match answer above stands unchanged.
 7. **Rollback:** client-side kill switch = set `stashVectorSearch: false` (immediate, no server
    change — the keyword baseline resumes). Server-side rollback is independent (redeploy old
    image); the backfilled embeddings are inert unless vector search is used.
