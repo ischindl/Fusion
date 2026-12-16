@@ -1,7 +1,7 @@
 # Fork extensions — what this build adds, and how we keep contributing upstream
 
 This repository is a private build of [Runfusion/Fusion](https://github.com/Runfusion/Fusion) that
-carries a large private base (1269 commits as of 2026-11-19, including this document's own commit)
+carries a large private base (1874 commits as of 2026-12-16, including this document's own commit)
 on top of upstream. That base is
 **not** a fork of the product's direction: almost all of it is lifecycle depth (self-healing, merge
 correctness, review convergence) plus a set of capabilities upstream deliberately does not ship.
@@ -15,19 +15,23 @@ re-adding something upstream already excluded.
 
 | Fact | Value |
 | --- | --- |
-| Our `main` | `ac71d02915`, dated 2026-11-19 |
-| `origin/main` (upstream tip) | `eb7eef49d5`, dated 2026-10-26 |
-| `merge-base origin/main main` | `eb7eef49d5` — upstream's own tip |
-| Commits we carry on top | **1269** |
-| Distinct task ids in those commits | **756** (five id prefixes: `CWE FN FUSI RUFU STAS`) |
-| Commits upstream has that we lack | **0** |
+| Our `main` | `7c650a2218`, dated 2026-12-16 |
+| `origin/main` (upstream tip) | `eaa4917a19`, dated 2026-12-03 |
+| `merge-base origin/main main` | `eb7eef49d5` — upstream's tip as of 2026-10-26 |
+| Commits we carry on top | **1874** |
+| Distinct task ids in those commits | **1120** (five id prefixes: `CWE FN FUSI RUFU STAS`) |
+| Commits upstream has that we lack | **1** — `eaa4917a19`, CI-only (`.github/workflows/*` setup-java bump) |
 
-The fourth and fifth rows are the whole point of recording this: the merge-base *is* upstream's tip,
-so the divergence is **one-directional**. We are not missing an upstream fix, and "rebase onto
-upstream" would not be a sync — it would be a rewrite of the private base (see *The contribution
-line*). It also means an upstream commit we want is not behind a merge; it is behind nothing.
+The fourth and fifth rows are the whole point of recording this: the merge-base *is* upstream's
+2026-10-26 tip, so the divergence was **one-directional** when first written. As of this revision it
+is no longer strictly so: upstream carries exactly one commit we lack, `eaa4917a19` (2026-12-03),
+and it is CI-only — a `actions/setup-java` version bump across three GitHub Actions workflow files,
+zero product code. The structural point survives it: a rebase onto upstream would still not be a
+sync but a rewrite of the private base (see *The contribution line*), and the one upstream commit we
+lack is optional to consume — our CI is GitLab, so the bump is inert here; if it is ever wanted it
+arrives as a cherry-pick on a `pr/*` branch, never as a pull.
 
-Upstream's tip is 23 days stale relative to this document. That is a choice, not drift: we consume
+Upstream's tip is 13 days stale relative to this document (2026-12-03 → 2026-12-16). That is a choice, not drift: we consume
 upstream by cherry-picking into `pr/*` branches, not by pulling.
 
 ---
@@ -49,11 +53,12 @@ not a matter of opinion.
 
 We do not carry migration `0085` at all — there is nothing for us to move out of the way.
 
-The slot census across `0084`–`0090` (measured 2026-11-19, filename identity) says where the schema
+The slot census across `0084`–`0092` (measured 2026-12-16, filename identity) says where the schema
 divergence actually sits: `0084` and `0085` are upstream-only, `0086`–`0089` are **filename-identical
-in both builds**, and `0090` is ours. So the two trees share four consecutive migrations and differ on
-three — the split is not a wall, it is a seam, and it is a seam that has already moved once (see the
-`0089` correction below, which the last revision of this file got wrong).
+in both builds**, and `0090`–`0092` are ours (`0090` overlap-owner FK repair, `0091` review-lane
+ledger, `0092` task-log projections). So the two trees share four consecutive migrations and differ on
+five — the split is not a wall, it is a seam, and it is a seam that has already moved twice (see the
+`0089` correction below, which an earlier revision of this file got wrong).
 
 ## Capabilities that exist here and not upstream
 
@@ -81,10 +86,12 @@ behaviour; this file records only who owns the capability.
 ## What the base actually consists of
 
 The capability table below is a *claim list* — one row per product-level feature we assert is ours.
-It is not an inventory, and 1269 commits are not visible in ten rows. This section is the inventory,
+It is not an inventory, and 1874 commits are not visible in ten rows. This section is the inventory,
 so that "what do we have that upstream doesn't" is answerable without reading git log.
 
-Measured 2026-11-19 over `merge-base origin/main main..main` for the file-touch and depth numbers; the
+Measured 2026-11-19 over `merge-base origin/main main..main` for the file-touch and depth numbers;
+the geometry rows above were re-measured 2026-12-16. The per-capability inventory is unchanged by
+that re-measurement: upstream's only new commit is CI-only, so no product symbol moved. The
 thematic bucket table below it is still the 2026-11-16 pass, because its patterns are subject keywords
 and re-running it with reworded patterns would move numbers without measuring anything. Two honesty
 limits on the numbers: a
@@ -259,7 +266,7 @@ printf 'migrations here %s upstream %s ours-only %s\n' \
   "$(git ls-tree -r --name-only origin/main | grep -cE "^$MIG/.*\.sql$")" \
   "$(comm -23 <(git ls-files "$MIG/*.sql" | xargs -n1 basename | sort) \
               <(git ls-tree -r --name-only origin/main -- $MIG | xargs -n1 basename | grep '\.sql$' | sort) | wc -l)"
-for n in 0084 0085 0086 0087 0088 0089 0090; do                    # the slot census, name identity
+for n in 0084 0085 0086 0087 0088 0089 0090 0091 0092; do          # the slot census, name identity
   printf '%s  my %s  upstream %s\n' "$n" \
     "$(git ls-files "$MIG/${n}*" | xargs -n1 basename 2>/dev/null)" \
     "$(git ls-tree -r --name-only origin/main -- $MIG | grep "/${n}" | xargs -n1 basename 2>/dev/null)"
@@ -312,7 +319,7 @@ excluded feature is absent, or re-adding a feature upstream moved to `deprecated
 
 ## The contribution line
 
-Carrying 1269 private commits does **not** block upstream PRs, because upstream PRs are not cut from
+Carrying 1874 private commits does **not** block upstream PRs, because upstream PRs are not cut from
 our `main`. Every open PR here is a small cross-repo branch from `ischindl/Fusion` whose base is a
 recent `origin/main` commit and whose commit count is 1–8. Verified: no `pr/*` branch has our `main`
 as an ancestor.
@@ -320,7 +327,7 @@ as an ancestor.
 Rules that keep this true:
 
 1. **Cut `pr/*` branches from `origin/main`, then cherry-pick the shippable commits.** Never from our
-   `main` — that would put 1269 commits in the PR diff.
+   `main` — that would put 1874 commits in the PR diff.
 2. **Never rebase our `main` onto `origin/main`.** That is a different operation from rule 1 and it
    destroys the private base. Rebasing a *small* `pr/*` branch onto current `origin/main` is normal,
    safe, and the fix for a stale `CONFLICTING` PR.
