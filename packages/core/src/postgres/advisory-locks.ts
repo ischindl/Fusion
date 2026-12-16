@@ -234,6 +234,149 @@ two budgets for one interaction drift.
 export const OPERATOR_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS = 20_000;
 
 /*
+FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+Two planning sessions racing for one card's key used to be a death sentence for the loser: the
+acquisition budget (DEFAULT_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS = 5 s) was the whole wall clock, so a
+holder that finished one planning write transaction later refused the waiter, burned its 3-attempt
+recovery budget, and terminally parked the card. Measured 682 occurrences of
+`Planning lifecycle lock acquisition timed out after 5000ms` in one engine log across 40+ cards
+(STAS-537/STAS-544 re-planned 9+ times each over 8 days).
+
+The grace is a SECOND, bounded window granted ONLY after a contention refusal whose holder diagnosis
+proves a LIVE holder for this key (reason `held`). It never applies to a transport refusal, an
+unreadable holder diagnosis, or any non-acquisition phase, and it is not a fresh budget: the stated
+total on a grace-extended refusal quotes base total + granted grace, so the message equals the
+actual wall-clock bound (RUFU-600 Step 2 single-deadline invariant holds with an extended stated
+total; the classifier alternative `timed out after \d+ms` matches any total).
+
+30 s is the defensible point of the 30-60 s band: long enough to ride out one planning write
+transaction or one short-lived competing planner (the measured contention class), short enough that
+a stuck holder still fails the waiter inside a single planning dispatch instead of serializing the
+whole lane behind it. Following the OPERATOR_ constant precedent, this is a named exported constant,
+not a setting: no settings plumbing exists for advisory-locks and this change adds none. The pg
+harness injects smaller values through `contentionGraceMs` on the acquire options.
+*/
+export const PLANNING_LIFECYCLE_CONTENTION_GRACE_MS = 30_000;
+
+/** One grace attempt never waits longer than this, so the holder is re-diagnosed periodically. */
+const PLANNING_LIFECYCLE_CONTENTION_GRACE_ATTEMPT_CAP_MS = 5_000;
+/** Bounded headroom of the server `lock_timeout` over the JS race, so the refusal kind is deterministic. */
+const PLANNING_LIFECYCLE_CONTENTION_GRACE_ATTEMPT_HEADROOM_MS = 25;
+/** Bounded pause between grace attempts; a holder that just released deserves an immediate retry. */
+const PLANNING_LIFECYCLE_CONTENTION_GRACE_BACKOFF_MS = 250;
+
+/** Resolve the injectable grace option: absent falls back to the exported default; non-finite is refused the same way. */
+export function resolvePlanningLifecycleContentionGraceMs(injected: number | undefined): number {
+  if (injected === undefined) return PLANNING_LIFECYCLE_CONTENTION_GRACE_MS;
+  return Number.isFinite(injected) ? Math.max(0, Math.floor(injected)) : PLANNING_LIFECYCLE_CONTENTION_GRACE_MS;
+}
+
+/** Sentinel distinguishing the JS wait timeout from a real query failure inside the grace loop. */
+const CONTENTION_GRACE_JS_TIMEOUT = Symbol("contention-grace-js-timeout");
+
+/*
+FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+The acquisition loop for ONE advisory key, shared by both acquisition surfaces so they cannot drift.
+It replaces the acquisition-phase `runBoundedTransportPhase` call on purpose: that phase ENDS the
+client on its JS timeout, which is final — incompatible with a retry-after-diagnosis loop. This loop
+keeps the session alive across attempts; the surface's teardown still unlocks and destroys it.
+
+Attempt 1 is byte-equivalent to the old phase: it waits the REMAINING budget and re-stamps
+`lock_timeout` from it. Only after a refusal whose diagnosis proves a live holder does the loop
+extend: it grants the grace window once, then re-attempts the blocking `pg_advisory_lock` wait with
+`lock_timeout` re-stamped from the remaining grace (capped per attempt so the holder is re-diagnosed
+periodically) and a bounded backoff between attempts, until the grace deadline. A refusal that
+survives the grace keeps the canonical vocabulary: the timeout message quotes the EXTENDED stated
+total (base + granted grace) and the error carries the last proven holder as a structured field —
+never appended prose, which would un-classify the message (RUFU-014 drift contract).
+
+`diagnoseHolder` is injectable so the pg suite can drive the refusal-with-unreadable-holder negative
+control (a `holder-query-failed` diagnosis gets NO grace and refuses on the original budget); an
+unprovable holder is never laundered into contention grace.
+*/
+export async function acquirePlanningLifecycleKeyWithContentionGrace(args: {
+  client: DedicatedPostgresClient;
+  budget: AcquisitionBudget;
+  key: string;
+  contentionGraceMs: number;
+  diagnoseHolder: () => Promise<PlanningLifecycleKeyDiagnosis | null>;
+  onAttempt?: () => void;
+}): Promise<void> {
+  const { client, budget, key } = args;
+  let statedTotalMs = budget.totalMs;
+  let graceDeadline = 0;
+  let lastRefusalKind: "timeout" | "failure" = "timeout";
+  let lastHolder: PlanningLifecycleHolder | null = null;
+
+  for (;;) {
+    const waitMs = graceDeadline > 0
+      ? Math.min(graceDeadline - Date.now(), PLANNING_LIFECYCLE_CONTENTION_GRACE_ATTEMPT_CAP_MS)
+      : budget.remainingMs();
+    if (waitMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let kind: "granted" | "timeout" | "failure";
+      const query = (async () => {
+        args.onAttempt?.();
+        /*
+        The server bound carries a small bounded headroom over the JS race so the JS timer settles
+        the attempt first and the refusal kind (timeout vs failure) is deterministic; the headroom is
+        bounded overhead inside the same stated total the RUFU-600 Step 2 sentence already tolerates
+        ("cannot exceed the stated deadline by more than the bounded teardown").
+         */
+        await client`SELECT set_config('lock_timeout', ${`${Math.max(1, waitMs + PLANNING_LIFECYCLE_CONTENTION_GRACE_ATTEMPT_HEADROOM_MS)}ms`}, false)`;
+        await client`SELECT pg_advisory_lock(hashtext(${key}))`;
+      })();
+      /*
+      A JS timeout leaves the server-side wait in flight on this session; its late settlement is
+      swallowed here and the next attempt (or the session teardown) is authoritative. Without this
+      handler the late rejection would surface as an unhandled promise rejection.
+      */
+      query.catch(() => undefined);
+      try {
+        await Promise.race([
+          query,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(CONTENTION_GRACE_JS_TIMEOUT), waitMs);
+          }),
+        ]);
+        kind = "granted";
+      } catch (error) {
+        kind = error === CONTENTION_GRACE_JS_TIMEOUT ? "timeout" : "failure";
+        lastRefusalKind = kind === "timeout" ? "timeout" : "failure";
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (kind === "granted") return;
+    } else {
+      lastRefusalKind = "timeout";
+    }
+
+    /* Refused. Grace is earned by a PROVEN live holder, never by an unreadable diagnosis. */
+    if (args.contentionGraceMs <= 0) break;
+    if (graceDeadline > 0 && Date.now() >= graceDeadline) break;
+    const diagnosis = await args.diagnoseHolder().catch(() => null);
+    if (diagnosis?.reason !== "held" || !diagnosis.holder) break;
+    lastHolder = diagnosis.holder;
+    if (graceDeadline === 0) {
+      graceDeadline = Date.now() + args.contentionGraceMs;
+      statedTotalMs = budget.totalMs + args.contentionGraceMs;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, PLANNING_LIFECYCLE_CONTENTION_GRACE_BACKOFF_MS));
+  }
+
+  const message = lastRefusalKind === "timeout"
+    ? planningLifecycleLockTimeoutMessage("acquisition", statedTotalMs)
+    : planningLifecycleLockRefusalMessage("acquisition failed");
+  throw new PlanningLifecycleLockTransportError(message, {
+    phase: "acquisition",
+    reason: "contention",
+    budgetMs: statedTotalMs,
+    waitedMs: budget.elapsedMs,
+    ...(lastHolder ? { holder: lastHolder } : {}),
+  });
+}
+
+/*
 FNXC:PlanningLifecycleLockDeadline 2026-11-11-16:12 (RUFU-600 Step 2):
 One budget governs the WHOLE acquisition now, not each phase separately. The per-phase budgets were the
 compositing bug: session setup, the backend-identity read, PostgreSQL's own `lock_timeout` and cleanup
@@ -338,6 +481,11 @@ async function runBoundedTransportPhase<T>(
   hit it. `acquisition` is the only phase that means contention; every other phase is transport, and
   before the phase rode on the error the two were indistinguishable to the caller that had to choose
   between a 409 an operator can act on and a 500 they cannot.
+
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  Since RUFU-1444 no acquisition surface routes through this phase — acquisition owns its own retry
+  loop (this phase ends the client on JS timeout, which forbids retry-after-diagnosis). The
+  `acquisition` arm of the tag stays as the defensive vocabulary for any future caller that passes it.
    */
   const remainingMs = budget.remainingMs();
   if (remainingMs === 0) {
@@ -397,6 +545,13 @@ export type PlanningLifecycleLockOptions = PlanningLifecycleLockAcquireOptions &
 export type PlanningLifecycleLockAcquireOptions = {
   /** Closed-vocabulary purpose stamped onto the session; defaults to `unknown`. */
   holderLabel?: PlanningLifecycleHolderLabel;
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  Injectable contention-grace window for the acquisition phase (see the constant above). Absent keeps
+  the exported default; the pg harness and any test lane inject sub-second values so a refusal case
+  stays fast instead of waiting out the production 30 s.
+  */
+  contentionGraceMs?: number;
   /**
    * Upper bound on the granted HOLD itself, not on the wait. Absent keeps today's unbounded hold, so no
    * existing lane changes behaviour; the operator Retry lane sets it so a longer budget can never become
@@ -719,23 +874,22 @@ export async function withPlanningLifecycleAdvisoryLock<T>(
     await stampPlanningLifecycleHolderLabel(client, budget, input.holderLabel ?? "unknown", input.taskId);
 
     /*
-    FNXC:PlanningLifecycleLockDeadline 2026-11-11-16:12 (RUFU-600 Step 2):
-    PostgreSQL's own wait bound is re-stamped from the SAME remaining budget the JS race uses, so the
-    server can never wait longer than the caller was promised. HEAD set it once at session setup with the
-    full budget, which let the identity reads spend time the grant wait then spent again.
+    FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+    Acquisition no longer rides `runBoundedTransportPhase` (that phase ends the client on its JS
+    timeout, which is final and incompatible with retry-after-diagnosis). The shared grace loop keeps
+    the same first-attempt semantics — `lock_timeout` re-stamped from the SAME remaining budget the
+    JS race uses, so the server can never wait longer than the caller was promised (RUFU-600 Step 2) —
+    and extends only after a proven live holder.
      */
     dispatched.push(key);
-    await runBoundedTransportPhase(
+    await acquirePlanningLifecycleKeyWithContentionGrace({
       client,
       budget,
-      "acquisition",
-      planningLifecycleLockTimeoutMessage("acquisition", budget.totalMs),
-      planningLifecycleLockRefusalMessage("acquisition failed"),
-      async () => {
-        await client`SELECT set_config('lock_timeout', ${`${Math.max(1, budget.remainingMs())}ms`}, false)`;
-        await client`SELECT pg_advisory_lock(hashtext(${key}))`;
-      },
-    );
+      key,
+      contentionGraceMs: resolvePlanningLifecycleContentionGraceMs(input.contentionGraceMs),
+      diagnoseHolder: () => diagnosePlanningLifecycleAdvisoryKey({ ...input, taskId: input.taskId, timeoutMs: PLANNING_LIFECYCLE_TEARDOWN_BUDGET_MS }),
+      ...(input.onLockAcquisitionAttempt ? { onAttempt: input.onLockAcquisitionAttempt } : {}),
+    });
     if (selfPid !== null) registerPlanningLifecycleSession(selfPid, key, input.holderLabel ?? "unknown");
     return await runBoundedPlanningLifecycleHold(callback, input.maxHoldMs, budget.startedAt);
   } catch (error) {
@@ -851,11 +1005,21 @@ export async function withPlanningLifecycleAdvisoryLocks<T>(
       }
     }
     await stampPlanningLifecycleHolderLabel(client, budget, input.holderLabel ?? "unknown", input.taskIds[0] ?? null);
-    for (const key of keys) {
+    /*
+    FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+    The multi-key surface shares the SAME grace loop per key (each key diagnoses its own holder), so
+    the dependency/lineage/merge-queue lanes cannot drift from the single-key surface. Every key
+    still draws from the ONE end-to-end budget.
+     */
+    for (const [keyIndex, key] of keys.entries()) {
       dispatched.push(key);
-      await runBoundedTransportPhase(client, budget, "acquisition", planningLifecycleLockTimeoutMessage("acquisition", budget.totalMs), planningLifecycleLockRefusalMessage("acquisition failed"), async () => {
-        await client`SELECT set_config('lock_timeout', ${`${Math.max(1, budget.remainingMs())}ms`}, false)`;
-        await client`SELECT pg_advisory_lock(hashtext(${key}))`;
+      await acquirePlanningLifecycleKeyWithContentionGrace({
+        client,
+        budget,
+        key,
+        contentionGraceMs: resolvePlanningLifecycleContentionGraceMs(input.contentionGraceMs),
+        diagnoseHolder: () => diagnosePlanningLifecycleAdvisoryKey({ ...input, taskId: taskIds[keyIndex]!, timeoutMs: PLANNING_LIFECYCLE_TEARDOWN_BUDGET_MS }),
+        ...(input.onLockAcquisitionAttempt ? { onAttempt: input.onLockAcquisitionAttempt } : {}),
       });
     }
     if (selfPid !== null) registerPlanningLifecycleSession(selfPid, keys[0], input.holderLabel ?? "unknown");

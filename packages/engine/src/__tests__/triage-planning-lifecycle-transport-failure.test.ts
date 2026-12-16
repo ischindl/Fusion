@@ -87,6 +87,19 @@ function createPersistedStore(initialTask: Task): { store: TaskStore; task: () =
   return { store, task: () => persisted, logs };
 }
 
+/*
+FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+Since 1859223771 the planning admission refuses a task inside its `nextRecoveryAt` backoff window
+(the `recovery-backoff` live-row chokepoint). This file issues immediate re-passes right after a
+retry scheduled a ~60 s window, so each later pass must first expire that window — otherwise the
+pass models an admission the engine would refuse and never reaches the lock-transport arm under
+test. Test-side repair of a pre-existing red on main (verified failing on the base commit without
+any change from this card); the test's intent (bounded retries then a named park) is unchanged.
+*/
+async function expireRecoveryBackoff(fixture: { store: TaskStore; task: () => Task }): Promise<void> {
+  await (fixture.store.updateTask as ReturnType<typeof vi.fn>)(fixture.task().id, { nextRecoveryAt: null });
+}
+
 describe("triage planning lifecycle lock transport failures (FN-8911)", () => {
   let root: string;
 
@@ -129,6 +142,7 @@ describe("triage planning lifecycle lock transport failures (FN-8911)", () => {
 
     // A new processor models a retry claimed after an engine restart or ownership change.
     mockPromptWithFallback.mockResolvedValueOnce(undefined);
+    await expireRecoveryBackoff(fixture);
     await new TriageProcessor(fixture.store, root).specifyTask(fixture.task());
 
     const retryLog = fixture.logs.at(-1) ?? "";
@@ -144,8 +158,10 @@ describe("triage planning lifecycle lock transport failures (FN-8911)", () => {
     expect(fixture.task().recoveryRetryCount).toBe(2);
 
     mockPromptWithFallback.mockResolvedValueOnce(undefined);
+    await expireRecoveryBackoff(fixture);
     await new TriageProcessor(fixture.store, root).specifyTask(fixture.task());
     mockPromptWithFallback.mockResolvedValueOnce(undefined);
+    await expireRecoveryBackoff(fixture);
     await new TriageProcessor(fixture.store, root).specifyTask(fixture.task());
 
     expect(fixture.task()).toMatchObject({
@@ -167,6 +183,83 @@ describe("triage planning lifecycle lock transport failures (FN-8911)", () => {
     });
     expect(fixture.task().error ?? "").toContain("Planning lifecycle lock transport failure");
     expect(fixture.logs.at(-1)).not.toContain("did not update the authoritative PROMPT.md");
+  });
+
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  The refusal is replayable: the producer's structured fields (reason class, holder label and pid,
+  measured budget/waited) reach the persisted marker AND the card's log line, so an operator can see
+  which session blocked the card and for how long instead of reading an anonymous timeout.
+  */
+  it("persists the replayable contention context on the marker and names the holder in the log", async () => {
+    const fixture = createPersistedStore(createTask());
+    const promptPath = join(root, ".fusion", "tasks", "FN-8911", "PROMPT.md");
+    await mkdir(join(root, ".fusion", "tasks", "FN-8911"), { recursive: true });
+    await writeFile(promptPath, "# Direct PostgreSQL plan\n", "utf8");
+
+    mockPromptWithFallback.mockResolvedValueOnce(undefined);
+    (fixture.store.lockCurrentPlanWhilePlanningLocked as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new PlanningLifecycleLockTransportError(
+        "Planning lifecycle lock acquisition timed out after 35000ms",
+        {
+          phase: "acquisition",
+          reason: "contention",
+          budgetMs: 35_000,
+          waitedMs: 35_120,
+          holder: { label: "planning", pid: 4242, state: "idle", ageMs: 12_000, taskId: "FN-8911", ours: true },
+        },
+      ),
+    );
+    await new TriageProcessor(fixture.store, root).specifyTask(fixture.task());
+
+    expect(fixture.task().planningFailure?.lifecycleLockTransport).toMatchObject({
+      message: "Planning lifecycle lock acquisition timed out after 35000ms",
+      reason: "contention",
+      holderLabel: "planning",
+      holderPid: 4242,
+      budgetMs: 35_000,
+      waitedMs: 35_120,
+      attempt: 1,
+      at: expect.any(String),
+    });
+    const logText = fixture.logs.join("\n");
+    expect(logText).toContain("reason=contention");
+    expect(logText).toContain("holder=planning");
+    expect(logText).toContain("pid=4242");
+    expect(logText).toContain("budget=35000ms");
+    expect(logText).toContain("waited=35120ms");
+  });
+
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  Negative control: a transport-unavailable refusal persists its reason class and invents NOTHING —
+  no holder fields, no measurements the producer never attached.
+  */
+  it("persists a transport-unavailable refusal without inventing holder fields", async () => {
+    const fixture = createPersistedStore(createTask());
+    const promptPath = join(root, ".fusion", "tasks", "FN-8911", "PROMPT.md");
+    await mkdir(join(root, ".fusion", "tasks", "FN-8911"), { recursive: true });
+    await writeFile(promptPath, "# Direct PostgreSQL plan\n", "utf8");
+
+    mockPromptWithFallback.mockResolvedValueOnce(undefined);
+    (fixture.store.lockCurrentPlanWhilePlanningLocked as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new PlanningLifecycleLockTransportError(
+        "Planning lifecycle lock session setup timed out after 5000ms",
+        { phase: "session setup", reason: "transport-unavailable" },
+      ),
+    );
+    await new TriageProcessor(fixture.store, root).specifyTask(fixture.task());
+
+    const marker = fixture.task().planningFailure?.lifecycleLockTransport;
+    expect(marker).toMatchObject({
+      message: "Planning lifecycle lock session setup timed out after 5000ms",
+      reason: "transport-unavailable",
+    });
+    expect(marker?.holderLabel).toBeUndefined();
+    expect(marker?.holderPid).toBeUndefined();
+    expect(marker?.budgetMs).toBeUndefined();
+    expect(marker?.waitedMs).toBeUndefined();
+    expect(fixture.logs.join("\n")).not.toContain("holder=");
   });
 
   it("keeps the ordinary unchanged-PROMPT verdict when no persisted transport marker exists", async () => {

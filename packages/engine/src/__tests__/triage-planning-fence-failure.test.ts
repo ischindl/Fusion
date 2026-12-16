@@ -166,6 +166,16 @@ describe("triage workflow-principal fence refusals (RUFU-288)", () => {
     mockPromptWithFallback.mockImplementationOnce(async () => {
       if (wrotePrompt) await writeFile(promptPath, "# Fenced plan\n\nAuthoritative spec body.\n", "utf8");
     });
+    /*
+    FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+    Since 1859223771 the planning admission refuses a task inside its `nextRecoveryAt` backoff window
+    (the `recovery-backoff` live-row chokepoint). Every attempt after the first must expire the
+    previous retry's window first, or the loop models an admission the engine would refuse and the
+    fence budget never exhausts. Test-side repair of a pre-existing red on main (verified failing
+    without any change from this card); the case's intent (bounded retries then a named park) is
+    unchanged.
+    */
+    await (store.updateTask as ReturnType<typeof vi.fn>)(task.id, { nextRecoveryAt: null });
     await new TriageProcessor(store, root).specifyTask(task);
   }
 

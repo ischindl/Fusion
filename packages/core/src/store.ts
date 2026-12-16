@@ -1510,6 +1510,13 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
         ...this.planningLifecycleSessionTransport(),
         taskId: id,
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        /*
+        FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+        Forwarded in the same conditional-spread style as timeoutMs: the pg harness injects sub-second
+        grace values through this seam; absent keeps the exported production default. The in-process
+        FIFO fallback below stays untouched — grace is a PostgreSQL-session property.
+         */
+        ...(options?.contentionGraceMs === undefined ? {} : { contentionGraceMs: options.contentionGraceMs }),
         holderLabel: options?.holderLabel,
         maxHoldMs: options?.maxHoldMs,
       }, fn);
@@ -1550,6 +1557,8 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
         ...this.planningLifecycleSessionTransport(),
         taskIds: sorted,
         ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        // FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444): same conditional spread as the single-key method.
+        ...(options?.contentionGraceMs === undefined ? {} : { contentionGraceMs: options.contentionGraceMs }),
         holderLabel: options?.holderLabel,
         maxHoldMs: options?.maxHoldMs,
       }, fn);

@@ -17,10 +17,22 @@ This is the store surface (`TaskStore.withPlanningLifecycleLock`) — the one ev
 actually calls — against a second real session holding the same advisory key. A mock cannot stand in: the
 grant, the refusal, and the release-on-disconnect semantics are PostgreSQL's, and the bug being guarded is
 precisely a session that outlived the code that opened it.
+
+RUFU-1444 extended this file with the contention-grace class: a holder finishing inside a bounded grace
+is GRANTED (the old producer refused and the card died), a refusal that survives the grace quotes the
+EXTENDED stated total with the holder in structured fields, and an unreadable holder diagnosis earns no
+grace at all.
 */
 import postgres from "postgres";
 
-import { PlanningLifecycleLockTransportError, diagnosePlanningLifecycleAdvisoryKey, planningLifecycleApplicationName } from "../../postgres/advisory-locks.js";
+import {
+  AcquisitionBudget,
+  PlanningLifecycleLockTransportError,
+  acquirePlanningLifecycleKeyWithContentionGrace,
+  diagnosePlanningLifecycleAdvisoryKey,
+  planningLifecycleApplicationName,
+  planningLifecycleLockTimeoutMessage,
+} from "../../postgres/advisory-locks.js";
 import {
   createSharedPgTaskStoreTestHarness,
   pgDescribe,
@@ -102,8 +114,15 @@ pgDescribe("planning lifecycle lock — the reporter's concurrent acquire", () =
     const holder = await acquireForeignHolder(taskId);
     try {
       const budgetMs = 500;
+      /*
+      FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+      This case holds the foreign holder for the ENTIRE test, so under the production default grace
+      (30 s) it would block for tens of seconds and violate the no-slow-tests rule. Injecting 0 keeps
+      the refusal sub-second; the case's subject (holder named in structured fields, message shape,
+      no leaked session) is unchanged by the grace.
+       */
       const error = await rejectionOf(
-        store.withPlanningLifecycleLock(taskId, async () => "must not run", { holderLabel: "retry", timeoutMs: budgetMs }),
+        store.withPlanningLifecycleLock(taskId, async () => "must not run", { holderLabel: "retry", timeoutMs: budgetMs, contentionGraceMs: 0 }),
       );
       const detail = settleDetail(error);
 
@@ -140,7 +159,9 @@ pgDescribe("planning lifecycle lock — the reporter's concurrent acquire", () =
     const store = h.store();
     const holder = await acquireForeignHolder(taskId);
     try {
-      await rejectionOf(store.withPlanningLifecycleLock(taskId, async () => "must not run", { holderLabel: "retry", timeoutMs: 400 }));
+      // FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444): holder held for the
+      // whole test — inject 0 grace so the refusal stays sub-second (see RACE-B note).
+      await rejectionOf(store.withPlanningLifecycleLock(taskId, async () => "must not run", { holderLabel: "retry", timeoutMs: 400, contentionGraceMs: 0 }));
       const during = await diagnosePlanningLifecycleAdvisoryKey({ ...transportFields(), taskId } as never);
       // Exactly one holder: the waiter's own session is gone, not parked holding nothing useful.
       expect(during.reason).toBe("held");
@@ -184,6 +205,116 @@ pgDescribe("planning lifecycle lock — the reporter's concurrent acquire", () =
     expect(Object.keys(windows).sort()).toEqual(["first", "second"]);
     const [earlier, later] = Object.values(windows).sort((a, b) => a.enteredAt - b.enteredAt);
     expect(later!.enteredAt).toBeGreaterThanOrEqual(earlier!.exitedAt);
+  });
+
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  The defect this card fixes, end to end on the store surface: the holder finishes AFTER the base
+  budget is spent but INSIDE the contention grace, and the waiter must be GRANTED — the old producer
+  refused here and the card died (682 measured occurrences of the 5000 ms refusal in one engine log).
+  */
+  it("grants a waiter whose holder finishes inside the contention grace, after the base budget was spent", async () => {
+    const taskId = "RUFU-1444-GRACE-A";
+    const store = h.store();
+    const holder = await acquireForeignHolder(taskId);
+
+    // The holder finishes 1.5 s in: past the waiter's 500 ms base budget, well inside a 5 s grace.
+    const holderFinishes = new Promise<void>((resolve) => setTimeout(resolve, 1_500));
+    const startedAt = Date.now();
+    const acquired = store.withPlanningLifecycleLock(taskId, async () => "granted", {
+      holderLabel: "retry",
+      timeoutMs: 500,
+      contentionGraceMs: 5_000,
+    });
+    await holderFinishes;
+    await releaseForeignHolder(holder, taskId);
+
+    await expect(acquired).resolves.toBe("granted");
+    const elapsed = Date.now() - startedAt;
+    // The grant rode past the base budget — that is the whole point of the grace.
+    expect(elapsed).toBeGreaterThanOrEqual(500);
+    expect(elapsed).toBeLessThan(5_000);
+  });
+
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  A holder that outlives the grace still refuses, but the refusal is now replayable: the canonical
+  timeout message quotes the EXTENDED stated total (base + granted grace), the holder identity rides
+  structured fields, and the measured wait reflects the extended wait — not an anonymous 5 s.
+  */
+  it("refuses a waiter whose holder outlives the grace, quoting the extended stated total and naming the holder", async () => {
+    const taskId = "RUFU-1444-GRACE-B";
+    const store = h.store();
+    const holder = await acquireForeignHolder(taskId);
+    try {
+      const budgetMs = 500;
+      const graceMs = 1_000;
+      const statedTotal = budgetMs + graceMs;
+      const startedAt = Date.now();
+      const error = await rejectionOf(
+        store.withPlanningLifecycleLock(taskId, async () => "must not run", { holderLabel: "retry", timeoutMs: budgetMs, contentionGraceMs: graceMs }),
+      );
+      const detail = settleDetail(error);
+
+      expect(detail.reason).toBe("contention");
+      expect(detail.phase).toBe("acquisition");
+      expect(detail.holder).toMatchObject({ label: "planning", taskId, pid: holder.pid });
+      // The stated total equals the actual wall-clock bound: base + granted grace.
+      expect(detail.budgetMs).toBe(statedTotal);
+      expect(Number(detail.waitedMs)).toBeGreaterThanOrEqual(statedTotal - 200);
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(statedTotal - 200);
+      /*
+      Negative control (classifier contract): the extended-total message is still the canonical
+      `<phase> timed out after \d+ms` shape, so RUFU-014's anchored classifier keeps matching it.
+      */
+      expect(error.message).toBe(planningLifecycleLockTimeoutMessage("acquisition", statedTotal));
+      expect(error.message).toMatch(/^Planning lifecycle lock acquisition timed out after \d+ms$/);
+      expect(error.message).not.toMatch(/pid \d+/);
+    } finally {
+      await releaseForeignHolder(holder, taskId);
+    }
+  });
+
+  /*
+  FNXC:PlanningLifecycleLockContentionGrace 2026-12-16-21:20 (RUFU-1444):
+  Negative control on the grace gate itself: an UNREADABLE holder diagnosis (holder-query-failed) is
+  never laundered into contention grace. The waiter refuses on the ORIGINAL budget with no extension
+  and no invented holder — driven through the injectable diagnoser the shared loop takes.
+  */
+  it("grants no contention grace when the holder diagnosis is unreadable, refusing on the original budget", async () => {
+    const taskId = "RUFU-1444-GRACE-C";
+    const holder = await acquireForeignHolder(taskId);
+    const client = postgres(h.testUrl(), { max: 1, prepare: false });
+    try {
+      const budget = new AcquisitionBudget(500);
+      const startedAt = Date.now();
+      let error: unknown = null;
+      try {
+        await acquirePlanningLifecycleKeyWithContentionGrace({
+          client,
+          budget,
+          key: taskKey(PROJECT_ID, taskId),
+          contentionGraceMs: 5_000,
+          diagnoseHolder: async () => ({ key: taskKey(PROJECT_ID, taskId), heldByThisProcess: false, holder: null, reason: "holder-query-failed" }),
+        });
+      } catch (caught) {
+        error = caught;
+      }
+      const elapsed = Date.now() - startedAt;
+      expect(error).toBeInstanceOf(PlanningLifecycleLockTransportError);
+      const detail = settleDetail(error);
+      expect(detail.reason).toBe("contention");
+      expect(detail.phase).toBe("acquisition");
+      // Original budget, no extension: the grace was never earned.
+      expect(error.message).toBe(planningLifecycleLockTimeoutMessage("acquisition", 500));
+      expect(detail.holder).toBeUndefined();
+      expect(detail.budgetMs).toBe(500);
+      // No grace window was waited: refusal lands on the base budget, not 5 s later.
+      expect(elapsed).toBeLessThan(2_000);
+    } finally {
+      await client.end({ timeout: 2 }).catch(() => undefined);
+      await releaseForeignHolder(holder, taskId);
+    }
   });
 });
 
