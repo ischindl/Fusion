@@ -3794,6 +3794,65 @@ sweep's candidacy stops being announced about at all, and the record is dropped 
 `wipAdmissionStall`, the notice is a state record that refuses nothing and gates no behavior — it exists so
 that "we already told you" survives an engine restart, which the `Set` it replaced did not.
 
+### A dead worktree pointer is rebased, not deleted (RUFU-538)
+
+`task:reconcile-stale-worktree-path` records the one write the rebase sweep makes: a DEAD Fusion-managed
+worktree pointer — the singular `task.worktree` column or one `workspaceWorktrees[repo].worktreePath` entry —
+rewritten to the same location under the CURRENT project root, once per rebase. It exists because a persisted
+path is a claim about the past, never an address: after `central.projects.path` moved, the reclaim sweep's
+classification (RUFU-537) fixed the teardown side, but rows it never visits and the acquire decision itself kept
+reading the dead string as an address, and on the acquire side that terminalized a card that only needed a
+prune (SANE-480).
+
+The event is deliberately narrow in what it can say. Metadata is `{ taskId, surface, repoRelPath?, outcome,
+priorState, newState }` — ids and fixed enums only: `surface` is `task` or `workspace-repo`, `repoRelPath` is
+the configured member NAME (never a path) and is present only on the workspace surface, `outcome` is `rebased`
+today because a refusal writes NO row (a declined candidate is an engine-log warn, not a state change), and
+`priorState`/`newState` are the closed pair `out-of-root-dead` -> `in-root`. No path, root prefix, or error
+prose ever enters the row; the paths belong in the engine log and the card's History line, which is also where
+the operator reads what moved where.
+
+The sweep writes pointers and nothing else — no status, column, pause, error, or externalBlock write, no
+lifecycle move, and zero git subprocesses — and every candidate is classified by the same RUFU-537
+`classifyWorkspaceWorktreeTeardownPath` predicate before a write is considered: a live directory, a
+worktrunk-shaped path, an ambiguous claim, or any teardown veto (paused, merge-pending, live session) is skipped
+touched-free. It is registered at startup recovery as well as maintenance batch 2, so a restart does not leave
+the dead pointers for the interval to find, and its operator notice is one windowed mailbox message per card per
+window, not one per row.
+
+This event sits deliberately OUTSIDE the curated delivery-pipeline catalogue that `run-audit-catalogue.test.ts`
+locks table-for-table, matching its RUFU-537 siblings: it is documented as prose here, declared in the engine's
+`DatabaseMutationType`, and emitted through the FN-9175 bounded seam under the synthetic `self-healing` agent
+and run id, so a hostile sink cannot alter the rebase it reports.
+
+### Two acquire-side dispositions on the existing collision event (RUFU-538)
+
+The acquire half adds no new event: it adds two dispositions to the existing `worktree:branch-collision-recovery`
+family, because a disposition value on an existing event says the same thing a new event would and a second event
+would double the catalogue surface for one decision. Both are emitted at the attach-failure seams of
+`NativeWorktreeBackend.create`, bounded to one recovery per acquire:
+
+- `stale-registration-pruned-retry` — the requested branch is registered at a Fusion-managed path outside the
+current root whose directory does not exist (the RUFU-537 classifier's `dead-managed-registration` verdict), and
+the acquire ran `git worktree prune` at the real repository, verified the registration is gone, and retried the
+attach. This is the SANE-480 resolution: the branch was the card's own, known at two addresses, one of them dead
+bookkeeping. The disposition is written only when the prune was PROVEN (the post-prune list answers); an entry
+that survives prune, an unreadable list, or any other shape writes no disposition and falls through to the
+existing ladder. The recovery may issue `git worktree prune` and nothing more — never `worktree remove`, never
+`remove --force`, and never a command at a path the code proved only by its shape.
+- `adopted-superseded-root-checkout` — the destination the CURRENT layout derives already hosts the requested
+branch at the same tip (measured directly: the path exists, its symbolic-ref names the branch, and both tips are
+equal), so the acquire adopts it idempotently instead of destroying it. Adoption is wired only at the
+attach-failure seams, so an ordinary fresh acquire keeps the existing ladder byte-for-byte; a tip mismatch is
+never adopted.
+
+Neither disposition carries a path, a root prefix, a branch name, or an error sentence in its metadata: the
+metadata is the fixed ids-and-enums shape the rest of the family carries, and the addresses ride the engine log
+and the card's History line. `live-foreign` and `refused-foreign-unmerged` remain reachable for a conflict that
+survives this reading — RUFU-568's foreign-history protection is unchanged — and the conservative shapes the
+rebase sweep and these arms refuse (a live directory, a worktrunk-shaped path, an ambiguous claim, a sibling
+card's group segment) are the same table documented in `docs/workspaces.md`.
+
 ### The self-healing pass that died silently (RUFU-898)
 
 `sweep:pass-failure` records one pass-level abort of a self-healing maintenance sweep, and

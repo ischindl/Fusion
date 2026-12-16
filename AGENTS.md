@@ -586,6 +586,18 @@ Best-effort audit writes are buffered one level BELOW the seam, never inside it.
     is gone as metadata plus one prune of the surviving clone (`pruned: true`) to drop its stale `.git/worktrees`
     entry, with zero removals — the sweep never runs `git worktree remove` at an address that is not there. A
     path that still exists OUTSIDE the current root is never deleted and never re-anchored.
+  - RUFU-538 (same invariant, the two surfaces RUFU-537 does not visit): a bounded rebase sweep
+    (`task:reconcile-stale-worktree-path`) rewrites a DEAD Fusion-managed pointer — singular `task.worktree` or
+    one `workspaceWorktrees[repo].worktreePath` entry — to the same location under the CURRENT root, once, proof-
+    gated by the same RUFU-537 classifier, ids and fixed enums only, zero git subprocesses, no lifecycle write;
+    and the acquire side stops reading a persisted pointer as its address: the destination comes from the current
+    member layout, a dead superseded-root registration is cleared with **prune only** (`git worktree prune`,
+    never a widened `remove --force`) and the attach retried, and a checkout already at the derived destination
+    is adopted after the tip is measured equal. **The imperative rule: a refusal and a destination may not be
+    authored from persisted paths, and a card may not be terminalized on a registration the engine can prove
+    dead.** `live-foreign` / `refused-foreign-unmerged` remain reachable only for a conflict that survives that
+    reading, and RUFU-568's foreign-history protection is unchanged. See `docs/workspaces.md` and
+    `docs/run-audit.md`.
   - Every refusal is now VISIBLE where the two vetoes used to be bare `continue`s: `shared-repository-address`
     (the pointer names the workspace root or a member's source checkout — the RUFU-390 reuse shape, the user's
     own clone) and `ambiguous-claim` (another repository's registration owns the path) each write one row AND one

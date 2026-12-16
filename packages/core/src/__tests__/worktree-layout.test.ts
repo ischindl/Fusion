@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   assertWorkspaceRepoRelPath,
+  classifySupersededWorktreeRegistration,
   classifyWorkspaceMemberWorktreePath,
   classifyWorkspaceWorktreeTeardownPath,
   isStrictDescendantPath,
@@ -18,6 +19,8 @@ import {
   workspaceRepoSegment,
   workspaceWorktreeGroupSegment,
 } from "../tasks/worktree-layout.js";
+import * as indexBarrel from "../index.js";
+import * as indexGateBarrel from "../index.gate.js";
 
 describe("workspace worktree layout", () => {
   /*
@@ -413,5 +416,104 @@ describe("workspace worktree layout", () => {
       expect(decision?.verdict.state).toBe("re-anchor");
       expect(decision?.verdict.anchorPath).toBe(realpathSync(rootMemberTarget));
     });
+  });
+});
+
+/*
+FNXC:WorktreePathRebase 2026-12-16-06:27 (RUFU-538):
+The superseded-registration conservatism table. Every shape below is a fact the acquire collision
+ladder measures on the SANE-480 production shape (a branch registered under the abandoned root while
+the current layout derives a real checkout elsewhere). The predicate is pure: no fs, no store, so the
+table states every observable from the closed fact set alone.
+*/
+describe("classifySupersededWorktreeRegistration", () => {
+  const currentRoot = "/home/u/saneca-ws";
+
+  it.each([
+    // [name, facts, expected]
+    ["saneca child case (nested member segment after the group)", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/sane-546/saneca",
+      currentRootDir: currentRoot, groupSegment: "sane-546", registeredExists: false, desiredPathHostsBranch: false,
+    }, "dead-managed-registration"],
+    ["saneca nested member case (lager-manager)", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/sane-480/lager-manager",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "dead-managed-registration"],
+    ["legacy .worktrees layout with a dead directory", {
+      registeredPath: "/home/u/saneca/.worktrees/sane-480",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "dead-managed-registration"],
+    ["existing real tree under another root is never superseded", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/sane-480",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: true, desiredPathHostsBranch: false,
+    }, "not-superseded"],
+    ["existing tree under another root while the destination hosts the branch adopts", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/sane-480",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: true, desiredPathHostsBranch: true,
+    }, "same-branch-at-desired-path"],
+    ["worktrunk/custom path with no managed marker is untouched", {
+      registeredPath: "/home/x/proj-worktrees/branch",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "not-superseded"],
+    ["path inside the current root is never superseded", {
+      registeredPath: `${currentRoot}/.fusion/worktrees/sane-480`,
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "not-superseded"],
+    ["group segment naming a sibling card is never superseded", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/sane-481",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "not-superseded"],
+    ["case-folded group segment matches", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/SANE-480",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "dead-managed-registration"],
+    ["empty group segment refuses", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees/sane-480",
+      currentRootDir: currentRoot, groupSegment: "", registeredExists: false, desiredPathHostsBranch: false,
+    }, "not-superseded"],
+    ["marker without a remainder refuses", {
+      registeredPath: "/home/u/saneca/.fusion/worktrees",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    }, "not-superseded"],
+  ] as const)("%s", (_name, facts, expected) => {
+    expect(classifySupersededWorktreeRegistration(facts)).toBe(expected);
+  });
+
+  it.each([".ai-merge", ".fusion-recovery", ".fusion-worktree-locks"])("refuses the %s container segment", (container) => {
+    expect(classifySupersededWorktreeRegistration({
+      registeredPath: `/home/u/saneca/.fusion/worktrees/${container}/sane-480`,
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    })).toBe("not-superseded");
+  });
+
+  it("keys a hybrid path on the modern marker and refuses when its remainder does not start with the group", () => {
+    // The legacy `.worktrees` segment is accepted only when the modern marker is absent. In a hybrid
+    // path the modern marker wins, and the segment after it must be the group segment itself.
+    expect(classifySupersededWorktreeRegistration({
+      registeredPath: "/home/u/saneca/.fusion/worktrees/.worktrees/sane-480",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    })).toBe("not-superseded");
+    expect(classifySupersededWorktreeRegistration({
+      registeredPath: "/home/u/saneca/.worktrees/other/.fusion/worktrees/sane-480",
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: false, desiredPathHostsBranch: false,
+    })).toBe("dead-managed-registration");
+  });
+
+  it("never blesses the in-root adoption shape through this predicate", () => {
+    // The registered path IS the desired destination (variant B shape): a strict descendant of the
+    // current root, so the shape gate refuses and the acquire lane measures that shape directly.
+    expect(classifySupersededWorktreeRegistration({
+      registeredPath: `${currentRoot}/lager-manager/.fusion/worktrees/sane-480`,
+      currentRootDir: currentRoot, groupSegment: "sane-480", registeredExists: true, desiredPathHostsBranch: true,
+    })).toBe("not-superseded");
+  });
+
+  it("exposes the predicate from BOTH barrels (index + index.gate stay in sync)", () => {
+    // The engine-core vitest project resolves @fusion/core through index.gate.ts, so a gate-barrel
+    // omission binds undefined in that lane (the file-scope-lease.test.ts precedent).
+    expect(typeof indexBarrel.classifySupersededWorktreeRegistration).toBe("function");
+    expect(typeof indexGateBarrel.classifySupersededWorktreeRegistration).toBe("function");
+    expect(indexGateBarrel.classifySupersededWorktreeRegistration)
+      .toBe(indexBarrel.classifySupersededWorktreeRegistration);
   });
 });

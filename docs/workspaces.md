@@ -249,6 +249,57 @@ other's memory. It was previously deduped in process memory, which made the row 
 whole retained backlog of every terminal workspace card on every restart — the state did not change across a
 restart, so the row should not have either.
 
+### The rebase sweep and the acquire-side reading (RUFU-538)
+
+The teardown sweep above only visits rows it already owns. The same dead pointer also lives on the singular
+`task.worktree` column, on rows the reclaim sweep never visits, and inside the acquire decision itself — and
+there it is more than noise: after `central.projects.path` moved, a real first acquire read the stale
+bookkeeping as evidence that the card's own branch belonged to somebody else (SANE-480: "Branch fusion/sane-480
+is already checked out at <old root path>" while the card's directory already existed under the new member with
+the identical tip), and the collision guard terminalized a card that only needed a prune.
+
+Two layers close it, one invariant each, and neither reimplements the classifier above:
+
+- **A bounded rebase sweep** (`reconcileStaleWorktreePaths`, registered at startup recovery and maintenance
+  batch 2) rewrites a *dead* Fusion-managed pointer — the singular `task.worktree` or one
+  `workspaceWorktrees[repo].worktreePath` entry — to the same location under the **current** root, once, durably,
+  and records one `task:reconcile-stale-worktree-path` row per rebase. Every candidate passes the same
+  RUFU-537 classifier first: a live directory, a worktrunk-shaped path, an ambiguous claim, or any veto the
+  teardown sweep carries (paused, merge-pending, live session) is skipped untouched. The sweep writes pointers
+  and nothing else — no status, column, pause, or error write, no lifecycle move, and zero git subprocesses —
+  and its audit metadata is ids and fixed enums only; the paths ride the engine log and the card's History line.
+  A clean board writes nothing at all.
+- **The acquire side stops reading a persisted pointer as its address.** The collision judgement derives the
+  destination from the current member layout, so a superseded-root registration no longer proves a live foreign
+  checkout (`live-foreign` / `refused-foreign-unmerged` remain reachable only for a conflict that survives that
+  reading). A dead managed registration under the superseded root is cleared with **prune only** — `git worktree
+  prune` at the real repository, never a widened `git worktree remove --force` — and the acquire retries with the
+  attach form of the branch. A checkout that already exists at the derived destination is adopted after the tip
+  is measured equal, not refused. Every new arm is bounded to one recovery per acquire, and the existing
+  foreign-history protection (RUFU-568) is unchanged: an unattributed dead registration is pruned and names no
+  checkout, it never adopts one.
+
+The conservatism table — every shape that stays byte-identical to today on all three surfaces (rebase sweep,
+prune/retry, destination choice):
+
+| Shape | Never rebased | Never pruned/adopted | Never chooses a destination |
+| --- | --- | --- | --- |
+| Pointer whose directory exists (live) | yes | yes | yes (it is a live checkout, judged on its own) |
+| Path inside the current root | yes | yes | yes |
+| Configured `worktreesDir` the sweep cannot expand identically to acquisition | yes | yes | yes |
+| Container directory (`.ai-merge`, `.fusion-recovery`, `.fusion-worktree-locks`) | yes | yes | yes |
+| Tree whose group segment names another card (sibling) | yes | yes | yes |
+| Worktrunk-shaped / non-Fusion-managed path | yes | yes | yes |
+| Ambiguous claim (another repository's registration owns the path) | yes | yes | yes |
+| Any teardown veto (paused, user-paused, merge-pending, live session, `nextRecoveryAt`, RUFU-390 workspace-root reuse) | yes | yes | n/a (veto, not a destination question) |
+| Genuine pre-group layout | n/a | n/a | yes — keeps its positional destination |
+| Live remembered entry | n/a | n/a | yes — short-circuits with that entry verbatim |
+
+A shape appears in a column only where the invariant has something to say about it: the rebase sweep and the
+prune arms act on the SAME RUFU-537 classification, so a shape one refuses the other refuses too; the
+destination column is the acquire side's own judgement and refuses only the shapes that are not the current
+layout's business to move.
+
 ## A card that owes no commit
 
 A card whose plan changes no tracked file — a memory-only card, an investigation card, a documentation card whose

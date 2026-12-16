@@ -4,6 +4,13 @@ import { access, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Settings, WorktreeContentClassification } from "@fusion/core";
+/*
+FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+The managed-shape predicate is imported from core, never restated: the acquire ladder must judge a
+superseded-root registration with the SAME gate the rebase sweep uses, so one definition of
+"Fusion-managed" serves both.
+*/
+import { classifySupersededWorktreeRegistration } from "@fusion/core";
 import {
   activeSessionRegistry,
   reconcileSelfOwnedActiveSessionForRemoval,
@@ -24,7 +31,7 @@ import {
   parseIndexLockPath,
   tryRemoveStaleLock,
 } from "./worktree-stale-lock.js";
-import { parseStaleRegistrationPath, recoverStaleRegistration } from "./worktree-stale-registration.js";
+import { parseBranchAlreadyCheckedOut, parseStaleRegistrationPath, recoverStaleRegistration, recoverSupersededRegistrationPruneOnly } from "./worktree-stale-registration.js";
 /*
 FNXC:EmptinessPathInvalidation 2026-12-11-15:00 (RUFU-487 step 1):
 removeWorktree is the single chokepoint every checkout-destroying surface routes through (reclaim
@@ -500,6 +507,7 @@ export class NativeWorktreeBackend implements WorktreeBackend {
 
     let staleLockRecoveryAttempted = false;
     let staleRegistrationRecoveryAttempted = false;
+    let supersededRegistrationRecoveryAttempted = false;
     try {
       const created = await createWithBranch(input.branch);
       await installGuardOrCleanup(created.path, created.branch);
@@ -625,6 +633,143 @@ export class NativeWorktreeBackend implements WorktreeBackend {
         });
       }
 
+      /*
+      FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+      The two-addresses-one-dead shape. Git says "'<branch>' is already checked out/used by worktree
+      at '<path>'"; a relocated project makes that sentence TRUE while the branch is still this card's
+      own work: the registration at `<path>` is dead bookkeeping under a superseded root, or it IS the
+      derived destination itself. Neither proves a live foreign checkout, so neither may terminalize the
+      card the way `refused-foreign-unmerged` did (SANE-480). Both resolutions are bounded the same
+      way: the only git this recovery may run is `git worktree prune` (dead bookkeeping only) plus the
+      ordinary create/attach retry - `git worktree remove --force` is never widened into this path, and
+      a registration whose directory still exists is left exactly as it is. The helper runs before the
+      collision inspector AND at the two attach-failure seams below, because those are exactly where a
+      SANE-480 card used to die.
+      */
+      const tryRecoverSupersededRegistration = async (errorOutput: string): Promise<WorktreeCreateResult | null> => {
+        if (supersededRegistrationRecoveryAttempted) return null;
+        const checkedOut = parseBranchAlreadyCheckedOut(errorOutput);
+        if (!checkedOut) return null;
+        supersededRegistrationRecoveryAttempted = true;
+        const registeredPath = checkedOut.registeredPath;
+        const registeredExists = existsSync(registeredPath);
+        const registeredKey = resolve(registeredPath);
+        const destinationKey = resolve(input.worktreePath);
+        if (registeredExists && registeredKey === destinationKey) {
+          /*
+          Variant B - adoption: the checkout git points at IS the derived destination and already
+          hosts this branch's tip. Measured directly (existsSync + tip equality), never through the
+          core predicate, whose shape gate refuses in-root paths by design. A tip mismatch is not an
+          adoption: it falls through to the existing ladder untouched.
+          */
+          try {
+            const { stdout: headStdout } = await execAsync(`git -C ${quoteShellArg(registeredPath)} rev-parse HEAD`, {
+              encoding: "utf-8", timeout: NATIVE_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+            });
+            const { stdout: tipStdout } = await execAsync(`git rev-parse ${quoteShellArg(input.branch)}`, {
+              cwd: input.rootDir, encoding: "utf-8", timeout: NATIVE_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+            });
+            if (headStdout.trim() && headStdout.trim() === tipStdout.trim()) {
+              await installGuardOrCleanup(input.worktreePath, input.branch);
+              await this.deps.audit?.git({
+                type: "worktree:branch-collision-recovery",
+                target: input.worktreePath,
+                metadata: { taskId: input.taskId, disposition: "adopted-superseded-root-checkout" },
+              });
+              return { path: input.worktreePath, branch: input.branch };
+            }
+          } catch {
+            // Not a measurable checkout at the destination; fall through to the existing ladder.
+          }
+          return null;
+        }
+        if (registeredExists) {
+          // A live registration elsewhere is a real conflict: the existing ladder owns it.
+          return null;
+        }
+        /*
+        Variant A - prune-and-retry: the registration is dead AND Fusion-managed under a superseded
+        root. Prune clears the administration entry (the only thing standing between this acquire and
+        a successful attach), then the ordinary attach runs once - the branch already exists, so the
+        retry is the attach form, never a second `-b`. A registration that is not in the managed shape,
+        or a prune that cannot prove the entry gone, writes nothing and changes nothing.
+        */
+        const managedShape = classifySupersededWorktreeRegistration({
+          registeredPath: registeredKey,
+          currentRootDir: resolve(input.rootDir),
+          groupSegment: input.taskId.toLowerCase(),
+          registeredExists: false,
+          desiredPathHostsBranch: false,
+        });
+        if (managedShape !== "dead-managed-registration") return null;
+        const recovery = await recoverSupersededRegistrationPruneOnly({
+          rootDir: input.rootDir,
+          registeredPath,
+          logger: this.deps.logger,
+        });
+        if (!recovery.pruned || recovery.stillRegistered) return null;
+        try {
+          const created = await attachExistingBranch();
+          await installGuardOrCleanup(created.path, created.branch);
+          await this.deps.audit?.git({
+            type: "worktree:branch-collision-recovery",
+            target: input.worktreePath,
+            metadata: { taskId: input.taskId, disposition: "stale-registration-pruned-retry" },
+          });
+          return created;
+        } catch (retryError) {
+          await this.deps.audit?.git({
+            type: "worktree:branch-collision-recovery",
+            target: input.worktreePath,
+            metadata: { taskId: input.taskId, disposition: "stale-registration-pruned-retry-failed", reason: formatError(retryError).detail },
+          });
+          // Fall through to the existing ladder rather than terminalize here.
+          return null;
+        }
+      };
+
+      const preInspectorRecovery = await tryRecoverSupersededRegistration(combinedErrorOutput);
+      if (preInspectorRecovery) return preInspectorRecovery;
+
+      /*
+      FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+      The SANE-480 shape as git 2.56.1 actually reports it (measured 2026-12-16): an attach onto a
+      destination that already hosts the branch fails with `'<destination>' already exists` - a path
+      sentence, not the branch sentence the pre-inspector arm parses. The card's checkout IS the
+      derived destination, so the old ladder's cleanup-and-throw destroyed it and terminalized the
+      card. Measured directly (existsSync + symbolic-ref branch + tip equality) and adopted; a tip
+      mismatch or any unreadable state is not an adoption and falls through untouched. This helper is
+      wired ONLY at the two attach-failure seams, never pre-inspector, so an ordinary fresh acquire
+      (destination absent) keeps the existing ladder byte-for-byte.
+      */
+      const tryAdoptExistingDestinationCheckout = async (errorOutput: string): Promise<WorktreeCreateResult | null> => {
+        if (!/'[^']+'\s+already exists/i.test(errorOutput)) return null;
+        if (!existsSync(input.worktreePath)) return null;
+        try {
+          const { stdout: headRef } = await execAsync(`git -C ${quoteShellArg(input.worktreePath)} symbolic-ref -q HEAD`, {
+            encoding: "utf-8", timeout: NATIVE_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+          });
+          if (headRef.trim() !== `refs/heads/${input.branch}`) return null;
+          const { stdout: headStdout } = await execAsync(`git -C ${quoteShellArg(input.worktreePath)} rev-parse HEAD`, {
+            encoding: "utf-8", timeout: NATIVE_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+          });
+          const { stdout: tipStdout } = await execAsync(`git rev-parse ${quoteShellArg(input.branch)}`, {
+            cwd: input.rootDir, encoding: "utf-8", timeout: NATIVE_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
+          });
+          if (!headStdout.trim() || headStdout.trim() !== tipStdout.trim()) return null;
+          await installGuardOrCleanup(input.worktreePath, input.branch);
+          await this.deps.audit?.git({
+            type: "worktree:branch-collision-recovery",
+            target: input.worktreePath,
+            metadata: { taskId: input.taskId, disposition: "adopted-superseded-root-checkout" },
+          });
+          return { path: input.worktreePath, branch: input.branch };
+        } catch {
+          // Not a measurable checkout at the destination; fall through to the existing ladder.
+          return null;
+        }
+      };
+
       const isBareBranchCollision = /(?:a\s+)?branch named ["']?.+["']? already exists|branch ["']?.+["']? already exists/i.test(combinedErrorOutput);
       if (isBareBranchCollision) {
           /*
@@ -644,6 +789,21 @@ export class NativeWorktreeBackend implements WorktreeBackend {
               });
               return created;
             } catch (attachError) {
+              /*
+              FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+              A dead managed registration under a superseded root must not terminalize the card here:
+              the SAME bounded recovery (parse the refusal, measure the address, prune-only, retry) runs
+              BEFORE the cleanup-and-throw, so a SANE-480 card whose branch is its own work gets its
+              attach instead of a fresh sibling branch or an irreducible park.
+              */
+              const recovered = await tryRecoverSupersededRegistration(
+                `${(attachError as { message?: string })?.message ?? ""}\n${getErrorStderr(attachError) ?? ""}`,
+              );
+              if (recovered) return recovered;
+              const adopted = await tryAdoptExistingDestinationCheckout(
+                `${(attachError as { message?: string })?.message ?? ""}\n${getErrorStderr(attachError) ?? ""}`,
+              );
+              if (adopted) return adopted;
               await cleanupPartialCollisionRecovery();
               throw attachError;
             }
@@ -663,6 +823,15 @@ export class NativeWorktreeBackend implements WorktreeBackend {
             conflictingWorktreePath: input.worktreePath,
             requestingTaskId: input.taskId,
             startPoint: input.startPoint,
+            /*
+            FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+            The current-layout facts travel with the inspection so the inspector never reads a
+            persisted pointer as its authority: a "live" holder that is the derived destination itself
+            is not a foreign checkout.
+            */
+            currentRootDir: input.rootDir,
+            derivedDestinationPath: input.worktreePath,
+            taskGroupSegment: input.taskId.toLowerCase(),
             integrationRef: await resolveIntegrationBranch(input.rootDir, undefined),
           });
           if (inspection.kind === "live-foreign") {
@@ -706,6 +875,20 @@ export class NativeWorktreeBackend implements WorktreeBackend {
               });
               return created;
             } catch (recoveryError) {
+              /*
+              FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+              Same bounded recovery at the reclaimable attach seam: the inspector may have reached
+              `reclaimable` on a branch whose only other address is dead bookkeeping under a superseded
+              root, and the attach is exactly where that shape used to throw.
+              */
+              const recovered = await tryRecoverSupersededRegistration(
+                `${(recoveryError as { message?: string })?.message ?? ""}\n${getErrorStderr(recoveryError) ?? ""}`,
+              );
+              if (recovered) return recovered;
+              const adopted = await tryAdoptExistingDestinationCheckout(
+                `${(recoveryError as { message?: string })?.message ?? ""}\n${getErrorStderr(recoveryError) ?? ""}`,
+              );
+              if (adopted) return adopted;
               await cleanupPartialCollisionRecovery();
               throw recoveryError;
             }

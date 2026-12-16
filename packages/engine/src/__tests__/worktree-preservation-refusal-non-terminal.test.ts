@@ -71,6 +71,14 @@ vi.mock("../worktree/worktree-stale-lock.js", () => ({
 vi.mock("../worktree/worktree-stale-registration.js", () => ({
   parseStaleRegistrationPath: parseStaleRegistrationPathMock,
   recoverStaleRegistration: recoverStaleRegistrationMock,
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+  The mock factory must enumerate every export of the mocked module. The two RUFU-538 additions
+  default to "no superseded registration" (null / not-pruned) so this refusal test exercises the
+  pre-existing paths unchanged; the RUFU-538 recovery arms have their own dedicated suite.
+  */
+  parseBranchAlreadyCheckedOut: () => null,
+  recoverSupersededRegistrationPruneOnly: async () => ({ pruned: false, stillRegistered: true }),
 }));
 vi.mock("../worktree/worktree-prune.js", () => ({
   pruneWorktreeAdminEntries: pruneWorktreeAdminEntriesMock,

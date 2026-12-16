@@ -169,6 +169,17 @@ export interface InspectBranchConflictInput {
   ownerTaskId?: string;
   startPoint?: string;
   integrationRef?: string;
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+  Current-layout facts, optional so every existing caller keeps compiling. When all three are present,
+  the inspector refuses to claim a live foreign checkout whose holder IS the derived destination: a
+  relocated project routes the card's own branch into "already checked out at <derived>", and that is
+  the destination itself, not somebody else's worktree. The union of verdict kinds stays closed - this
+  only removes an unproven claim.
+  */
+  currentRootDir?: string;
+  derivedDestinationPath?: string;
+  taskGroupSegment?: string;
 }
 
 /*
@@ -1503,7 +1514,23 @@ export async function inspectBareBranchCollision(
   // upstream and must never make those inherited commits appear stranded.
   const uniqueCommitResult = await listUniqueBranchCommits(input.repoDir, integrationRef, input.branchName);
 
-  if (livePath && existsSync(livePath)) {
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+  A "live" holder that is the derived destination itself is not a foreign checkout. Without the
+  current-layout facts this shape threw `live-foreign` and terminalized a card whose only collision
+  was its own branch at the address the CURRENT layout derives (SANE-480). The unproven claim is
+  removed here, the verdict union stays closed, and every verdict below is measured exactly as before -
+  the existing prune-release above already cleared registrations whose directories are gone.
+  */
+  const holderIsDerivedDestination = Boolean(
+    input.currentRootDir
+    && input.derivedDestinationPath
+    && input.taskGroupSegment
+    && livePath
+    && resolve(livePath) === resolve(input.derivedDestinationPath),
+  );
+
+  if (livePath && existsSync(livePath) && !holderIsDerivedDestination) {
     /*
     FNXC:BranchAttribution 2026-12-10-23:52 (RUFU-568):
     The live-external throw used to classify every claimed branch by one generic sentence.

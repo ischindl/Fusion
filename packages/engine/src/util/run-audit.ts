@@ -1591,6 +1591,25 @@ export type DatabaseMutationType =
   process, so an idle already-clean workspace board costs this sweep no git calls and no audit rows.
   */
   | "task:reconcile-orphaned-workspace-worktree"
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+  `reconcileStaleWorktreePaths` rewrites a DEAD Fusion-managed worktree pointer (the singular
+  `task.worktree` column or one `workspaceWorktrees[repo].worktreePath` entry) to the same location
+  under the CURRENT project root, once per rebase. It writes pointers and nothing else: no column,
+  status, error, pause, or externalBlock write, no lifecycle move, and zero git subprocesses.
+
+  Metadata is ids/outcomes-only: `{ taskId, surface, repoRelPath?, outcome, priorState, newState }`.
+  - `surface` is the closed enum `task` | `workspace-repo`.
+  - `repoRelPath` is present only for `workspace-repo` (the configured member name, never a path).
+  - `outcome` is the single value `rebased` today; a refusal writes NO row (it is an engine-log warn).
+  - `priorState` / `newState` are closed enums over the pointer's relation to the current root:
+    `out-of-root-dead` -> `in-root`. No path, pointer, root prefix, or error prose ever enters the
+    row - the paths belong in the engine log and the card's History line only.
+
+  Deliberately OUTSIDE the curated `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS` catalogue and out of the
+  `docs/run-audit.md` event tables (prose-only home), matching its RUFU-537 siblings.
+  */
+  | "task:reconcile-stale-worktree-path"
   /**
    * FNXC:AgentTaskStateDrift 2026-06-23-08:50:
    * Self-healing must leave file-scope lease queues intact while recording when stale durable Agent.taskId/state drift is cleared. Metadata: { agentId, taskId, taskColumn, agentState, status, blockedBy, overlapBlockedBy, hadFreshRun, hadActiveExecution, reason }.

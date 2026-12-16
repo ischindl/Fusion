@@ -275,6 +275,7 @@ same keys — the arrangement RUFU-877 documents for `stall-park-release-episode
 in one module.
 */
 import {
+  classifySupersededWorktreeRegistration,
   classifyWorkspaceWorktreeTeardownPath,
   resolveWorkspaceRepoWorktreePath,
   WORKSPACE_TEARDOWN_STALL_METADATA_KEY,
@@ -664,7 +665,7 @@ import { recoverMergeBoundaryEvidenceGap } from "./executor/route-graph-failure-
 import { reapExpiredFusionBrowserLeasesInProduction } from "./agent-browser-lifecycle.js";
 
 import { advanceIntegrationBranchRef } from "./merge/merger-ref-update-advance.js";
-import { isInsideConfiguredWorktreesDir, isReclaimableWorktreeCandidate, isWorktreeContainerDir, resolveAiMergeSearchRoots, resolveWorktreesDir, resolveWorktreesDirScanRoots } from "./worktree/worktree-paths.js";
+import { isInsideConfiguredWorktreesDir, isReclaimableWorktreeCandidate, isWorktreeContainerDir, resolveAiMergeSearchRoots, resolveTaskWorktreePath, resolveWorktreesDir, resolveWorktreesDirScanRoots } from "./worktree/worktree-paths.js";
 import { removeDirectoryWithRetry } from "./worktree/worktree-removal-retry.js";
 import { canonicalFusionBranchName, resolveTaskWorkingBranch } from "./worktree/worktree-names.js";
 import {
@@ -4602,6 +4603,13 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       removed archive role. Periodic maintenance repeats the same idempotent pass until it is empty.
       */
       { name: "reconcile-archived-tasks-into-done", fn: () => this.reconcileArchivedTasksIntoDone().then(() => undefined) },
+      /*
+      FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+      Registered immediately before the deleted-task cleanup so a restart after a project-root change
+      re-points every dead Fusion-managed pointer BEFORE any pass measures or reclaims against it.
+      Zero git subprocesses; pointers only.
+      */
+      { name: "reconcile-stale-worktree-paths", fn: () => this.reconcileStaleWorktreePaths().then(() => undefined) },
       { name: "reconcile-deleted-task-worktrees", fn: () => this.reconcileDeletedTaskWorktrees().then(() => undefined) },
       /*
       FNXC:DormantRetainedRelease 2026-12-12-06:23 (RUFU-753):
@@ -7214,6 +7222,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "reconcile-pending-workspace-land-intents", fn: () => this.reconcilePendingWorkspaceLandIntents() },
           { name: "reconcile-workspace-partial-lands", fn: () => this.reconcileWorkspacePartialLands() },
           { name: "reclaim-phantom-workspace-land-leases", fn: () => this.reclaimPhantomWorkspaceLandLeases() },
+          /*
+          FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+          Batch 2 is the correct batch because it already owns the lane that consumes the pointer:
+          this pass runs immediately BEFORE the reclaim sweep so a card reclaimed after a root move
+          is already up to date when the reclaiming pass measures it. NOTE: `batch2Fns` is skipped
+          wholesale under a global/engine pause, so the startup registration above is the durable
+          guarantee and this entry is the steady-state cadence beside it.
+          */
+          { name: "reconcile-stale-worktree-paths", fn: () => this.reconcileStaleWorktreePaths() },
           { name: "reconcile-orphaned-workspace-worktrees", fn: () => this.reconcileOrphanedWorkspaceWorktrees() },
           /*
           FNXC:WorkspaceMemberRestore 2026-12-09-19:40 (RUFU-677 Step 3):
@@ -27923,6 +27940,221 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       const { [repoRel]: _dropped, ...rest } = overlay;
       this.workspaceTeardownStallOverlay.set(task.id, rest);
     } catch { /* a register that cannot be cleared re-charges on its next pass, which is bounded anyway */ }
+  }
+
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538):
+  The pointer-rebase half of "a persisted worktree path is a claim about the past, never an address".
+  A project-root change leaves every card's `task.worktree` / `workspaceWorktrees[repo].worktreePath`
+  naming an absolute address under the ABANDONED root. The reclaim sweep (RUFU-537) re-anchors the
+  terminal rows it visits, and acquisition (RUFU-1054 singular clear, RUFU-569 member re-derivation)
+  repairs a row on its next acquire - but rows in live lanes and the singular surface had no writer,
+  so every other persisted-pointer consumer (deleted-task cleanup's `refused-ownership` /
+  `outside-managed-root`, overlap-wait identity equality, reset planning, finalization teardown)
+  kept reading a dead address. This pass makes each such pointer true again BEFORE those consumers
+  run, once, durably, and audited.
+
+  What it writes and what it never writes. Pointers and nothing else: no `column`, `status`, `error`,
+  `paused`, or `externalBlock` write, no lifecycle move, and ZERO git subprocesses. A pointer is
+  rebased only when ALL of: the teardown classifier's `re-anchor` verdict (the directory is gone and
+  the CURRENT layout derives a real checkout there), and for the singular surface the new
+  `classifySupersededWorktreeRegistration` managed-shape gate (Fusion-managed marker, this card's
+  group segment, no container segment, outside the current root). A pointer that resolves inside the
+  current root, whose directory exists, whose derived path is also missing (`retire-unregistered` -
+  the reclaim sweep owns it), or whose shape is worktrunk/custom is left byte-identical.
+
+  The veto set is RUFU-537's verbatim: `paused` / `userPaused` / `nextRecoveryAt`,
+  `activeSessionRegistry.isPathActive` over raw, resolved and canonical paths, `isWorkspaceTaskLive`,
+  `isMergePending`, `getActiveMergeTaskId`. A path that cannot be canonicalised is NOT PROVEN, never
+  proven-absent. Two rows naming the same path refuse BOTH (RUFU-537's `ambiguous-claim` stays
+  authoritative inside the reclaim sweep and is never fought here); an unexpandable configured
+  `worktreesDir` reports an engine-log warn and writes nothing.
+
+  Audit is one `task:reconcile-stale-worktree-path` row per rebase through the FN-9175 bounded seam,
+  ids/outcomes-only metadata - a path never enters a row; it rides the engine log and the card's
+  History line. Registration order matters: both registration sites run this BEFORE
+  `reconcile-orphaned-workspace-worktrees` / `reconcile-deleted-task-worktrees` so a card reclaimed
+  after a root move is already up to date when the reclaiming pass measures it.
+  */
+  async reconcileStaleWorktreePaths(): Promise<number> {
+    try {
+      const settings = await this.store.getSettings();
+      if (settings.globalPause || settings.enginePaused) return 0;
+      /*
+      Live, unarchived rows only. Terminal and soft-deleted rows belong to the reclaim sweep and the
+      deleted-task cleanup, whose claim authority this pass must not duplicate or fight.
+      */
+      const tasks = await this.store.listTasks({ slim: true, excludeLog: true });
+      const canonicalize = (value: string): string => {
+        const absolute = resolve(value);
+        try { return realpathSync(absolute); } catch {
+          // A manually removed worktree has no leaf to realpath; canonicalise the existing parent.
+          try { return join(realpathSync(dirname(absolute)), basename(absolute)); } catch { return absolute; }
+        }
+      };
+      const canonicalRootDir = canonicalize(this.options.rootDir);
+      /*
+      Claim index across EVERY scanned row and BOTH surfaces before any write: a path named by two
+      rows is ambiguous and refuses both, exactly as RUFU-537's reclaim-side `ambiguous-claim` veto
+      requires. Indexing first is what lets a refusal be decided without a second opinion.
+      */
+      const pathClaims = new Map<string, Set<string>>();
+      const claimPath = (taskId: string, worktreePath: string): void => {
+        const key = canonicalize(worktreePath);
+        const claims = pathClaims.get(key) ?? new Set<string>();
+        claims.add(taskId);
+        pathClaims.set(key, claims);
+      };
+      for (const task of tasks) {
+        if (task.worktree) claimPath(task.id, task.worktree);
+        for (const entry of Object.values(task.workspaceWorktrees ?? {})) {
+          if (entry?.worktreePath) claimPath(task.id, entry.worktreePath);
+        }
+      }
+      const pathIsSessionActive = (worktreePath: string): boolean =>
+        activeSessionRegistry.isPathActive(worktreePath)
+        || activeSessionRegistry.isPathActive(resolve(worktreePath))
+        || activeSessionRegistry.isPathActive(canonicalize(worktreePath));
+      const announceRebase = async (task: Task, surface: "task" | "workspace-repo", repoRelPath: string | undefined, priorPath: string, anchorPath: string): Promise<void> => {
+        try {
+          await emitBoundedRunAudit(this.store, {
+            agentId: "self-healing",
+            runId: generateSyntheticRunId("reconcile-stale-worktree-paths", task.id),
+            domain: "database",
+            mutationType: "task:reconcile-stale-worktree-path",
+            target: task.id,
+            metadata: {
+              taskId: task.id,
+              surface,
+              ...(repoRelPath ? { repoRelPath } : {}),
+              outcome: "rebased",
+              priorState: "out-of-root-dead",
+              newState: "in-root",
+            },
+          });
+        } catch { /* telemetry can never alter the repair it reports (FN-9175) */ }
+        // The paths belong HERE and on the card's History line only - never in the row above.
+        log.log(`reconcileStaleWorktreePaths: rebased stale pointer for ${task.id}${repoRelPath ? ` (${repoRelPath})` : ""}: ${priorPath} -> ${anchorPath}`);
+        const marker = `[worktree-path-rebase] A stale Fusion-managed worktree pointer from a superseded project root was re-based to the current root (${priorPath} -> ${anchorPath}). Nothing was deleted; the branch and its commits were left untouched.`;
+        try {
+          if (typeof this.store.logEntryOnce === "function") {
+            await this.store.logEntryOnce(task.id, {
+              action: marker,
+              outcome: "rebased",
+              dedupeKey: `worktree-path-rebase:${task.id}`,
+              windowMs: 24 * 60 * 60 * 1000,
+            });
+          } else {
+            await this.store.logEntry(task.id, marker);
+          }
+        } catch { /* history line is best-effort */ }
+      };
+      let rebased = 0;
+      for (const task of tasks) {
+        /*
+        FNXC:WorktreePathRebase 2026-12-16-06:31 (RUFU-538): RUFU-537's veto set, verbatim. A pause,
+        a scheduled recovery, a live session, or queued merge work all veto the repair for the whole
+        pass's view of this card - the same chain the destructive sweep runs, minus its lane filters.
+        */
+        if (task.paused || task.userPaused || task.nextRecoveryAt
+          || this.isWorkspaceTaskLive(task).live
+          || await this.options.isMergePending?.(task.id) === true
+          || this.options.getActiveMergeTaskId?.() === task.id) continue;
+        try {
+          if (isWorkspaceTask(task)) {
+            for (const [repoRel, entry] of Object.entries(task.workspaceWorktrees ?? {})) {
+              const worktreePath = entry?.worktreePath;
+              if (!worktreePath) continue;
+              const pathKey = canonicalize(worktreePath);
+              const claims = pathClaims.get(pathKey);
+              if (!claims || claims.size !== 1) continue; // ambiguous-claim: refuse, write nothing
+              if (pathIsSessionActive(worktreePath)) continue;
+              const repoRootDir = join(this.options.rootDir, repoRel);
+              const derivedMemberPath = resolveWorkspaceRepoWorktreePath(
+                resolveWorkspaceTaskWorktreeDir(this.options.rootDir, settings, task.id), repoRel);
+              const pathState = classifyWorkspaceWorktreeTeardownPath({
+                persistedPath: pathKey,
+                rootDir: canonicalRootDir,
+                repoRootDir: canonicalize(repoRootDir),
+                repoRootExists: existsSync(repoRootDir),
+                persistedExists: existsSync(worktreePath),
+                derived: [{ path: canonicalize(derivedMemberPath), exists: existsSync(derivedMemberPath) }],
+              });
+              // Only `re-anchor` earns a write here; every other verdict leaves the pointer alone.
+              if (pathState.state !== "re-anchor" || !pathState.anchorPath) continue;
+              /*
+              Key-level merge, the same writer RUFU-537's re-anchor uses: it cannot clobber sibling
+              entries, and `requireExistingEntry` refuses to invent an entry that vanished mid-pass.
+              */
+              await this.store.mergeWorkspaceWorktreeEntry(task.id, repoRel, { worktreePath: pathState.anchorPath }, { requireExistingEntry: true });
+              await announceRebase(task, "workspace-repo", repoRel, worktreePath, pathState.anchorPath);
+              rebased++;
+            }
+            continue;
+          }
+          // Singular surface: the managed-shape gate plus the same `re-anchor` verdict.
+          const worktreePath = task.worktree;
+          if (!worktreePath) continue;
+          const pathKey = canonicalize(worktreePath);
+          const claims = pathClaims.get(pathKey);
+          if (!claims || claims.size !== 1) continue;
+          if (pathIsSessionActive(worktreePath)) continue;
+          const derivedPath = resolveTaskWorktreePath(this.options.rootDir, settings, task.id.toLowerCase());
+          const managedShape = classifySupersededWorktreeRegistration({
+            registeredPath: pathKey,
+            currentRootDir: canonicalRootDir,
+            groupSegment: task.id.toLowerCase(),
+            registeredExists: existsSync(worktreePath),
+            desiredPathHostsBranch: false,
+          });
+          if (managedShape === "not-superseded") continue;
+          const pathState = classifyWorkspaceWorktreeTeardownPath({
+            persistedPath: pathKey,
+            rootDir: canonicalRootDir,
+            repoRootDir: canonicalRootDir,
+            repoRootExists: existsSync(this.options.rootDir),
+            persistedExists: existsSync(worktreePath),
+            derived: [{ path: canonicalize(derivedPath), exists: existsSync(derivedPath) }],
+          });
+          if (pathState.state !== "re-anchor" || !pathState.anchorPath) continue;
+          // The singular-pointer relocation precedent: the column is rewritten and nothing else.
+          await this.store.updateTask(task.id, { worktree: pathState.anchorPath });
+          await announceRebase(task, "task", undefined, worktreePath, pathState.anchorPath);
+          rebased++;
+        } catch (error) {
+          // A repair that cannot classify or write refuses silently to the engine log, never to the row.
+          log.warn(`reconcileStaleWorktreePaths: refused ${task.id} pointer repair: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (rebased > 0 && this.options.messageStore) {
+        // At most ONE mailbox notice per cooldown window; counts only, never a path (RUFU-371 pattern).
+        try {
+          const bucket = Math.floor(Date.now() / WEDGE_RENOTIFY_COOLDOWN_MS);
+          await this.options.messageStore.sendMessageOnce(
+            {
+              fromId: "system",
+              fromType: "system",
+              toId: DASHBOARD_USER_ID,
+              toType: "user",
+              type: "system",
+              content: [
+                "Stale worktree pointer rebase (RUFU-538).",
+                `${rebased} persisted worktree pointer(s) from a superseded project root were re-based onto the current root.`,
+                "Nothing was deleted and no card moved; the affected cards carry one History line each.",
+              ].join("\n"),
+              metadata: { rebasedCount: rebased },
+            },
+            `system:stale-worktree-path-rebase:${bucket}`,
+          );
+        } catch {
+          // A mailbox outage suppresses the notice, never the repair, the History line, or the row.
+        }
+      }
+      return rebased;
+    } catch (error) {
+      log.warn(`reconcileStaleWorktreePaths: sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+      return 0;
+    }
   }
 
   async reconcileOrphanedWorkspaceWorktrees(): Promise<number> {

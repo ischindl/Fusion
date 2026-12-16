@@ -5340,8 +5340,15 @@ export {
   read THIS one decision. Mirrored in both barrels per the RUFU-537 note above.
   */
   classifyWorkspaceMemberWorktreePath,
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:27 (RUFU-538):
+  The superseded-registration predicate joins both core barrels by name, as its layout siblings do: the
+  acquire collision ladder consumes it, and `index.gate.ts` mirrors `index.ts` - a symbol present in one
+  and absent from the other binds `undefined` in the engine-core gate lane.
+  */
+  classifySupersededWorktreeRegistration,
 } from "./tasks/worktree-layout.js";
-export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict, WorkspaceMemberWorktreePathInput, WorkspaceMemberWorktreePathDecision } from "./tasks/worktree-layout.js";
+export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict, WorkspaceMemberWorktreePathInput, WorkspaceMemberWorktreePathDecision, SupersededWorktreeRegistrationState, SupersededWorktreeRegistrationFacts } from "./tasks/worktree-layout.js";
 export { buildTaskResetWorktreePlan, SINGULAR_RESET_WORKTREE_REPO_REL } from "./tasks/task-reset-targets.js";
 export type { BuildTaskResetWorktreePlanOptions, TaskResetWorktreePlan, TaskResetWorktreeTarget } from "./tasks/task-reset-targets.js";
 export type { AgentActivityEventType, AgentActivityAttribution, AgentActivityIdProvenance, AgentActivityIdCandidate, AgentActivityAttributionClaim, AgentActivityMetadataValueSpec, AgentActivityEvent, AgentActivityEventInput, AgentActivityQuery } from "./types/agents/agents.js";

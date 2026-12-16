@@ -98,7 +98,7 @@ export function createStore(rows: Task[], settings: Partial<Settings> = {}): Tas
     mergeWorkspaceWorktreeEntry: vi.fn(async (
       id: string,
       repoRel: string,
-      patch: Partial<NonNullable<Task["workspaceWorktrees"]>[string]>,
+      patch: Partial<NonNullable<Task["workspaceWorktrees"]>[string]> | ((freshTask: Task) => Promise<Partial<NonNullable<Task["workspaceWorktrees"]>[string]>>),
       options?: { requireExistingEntry?: boolean; clearSingularWorktree?: boolean },
     ) => {
       const current = tasks.get(id);
@@ -106,9 +106,18 @@ export function createStore(rows: Task[], settings: Partial<Settings> = {}): Tas
       const workspaceWorktrees = current.workspaceWorktrees ?? {};
       const existing = workspaceWorktrees[repoRel];
       if (options?.requireExistingEntry && !existing) return current;
+      /*
+      FNXC:SelfHealingFakeStore 2026-12-16-06:55 (RUFU-538):
+      The workspace acquire path (worktree-acquisition.ts) publishes its durable entry through a
+      CALLBACK-form patch (the creation callback runs inside the advisory-locked merge transaction and
+      returns the entry fields). The object form stays the common case; the function form must be
+      invoked with the current row, or a workspace acquisition driven through this fake completes
+      without a durable result and the test observes a false product failure.
+      */
+      const resolvedPatch = typeof patch === "function" ? await patch(current) : patch;
       const updated = {
         ...current,
-        workspaceWorktrees: { ...workspaceWorktrees, [repoRel]: { ...existing, ...patch } },
+        workspaceWorktrees: { ...workspaceWorktrees, [repoRel]: { ...existing, ...resolvedPatch } },
         ...(options?.clearSingularWorktree ? { worktree: undefined, branch: undefined } : {}),
       } as Task;
       tasks.set(id, updated);

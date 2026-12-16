@@ -367,3 +367,104 @@ export function classifyWorkspaceMemberWorktreePath(
     inRoot: verdict.state === "in-root",
   };
 }
+
+/*
+FNXC:WorktreePathRebase 2026-12-16-06:27 (RUFU-538):
+A project-root change leaves git's worktree bookkeeping (and any persisted pointer) naming a
+Fusion-managed worktree path under the ABANDONED root. When the same branch is later acquired in the
+current repository, git refuses with `Branch <branch> is already checked out at <oldPath>`; the engine
+used to read that registration as proof of a live foreign checkout and terminalize the card
+(`refused-foreign-unmerged` -> sibling-branch mint or irreducible pause) even though the second address
+was dead bookkeeping the project had already moved away from. The operator's SANE-480 evidence:
+the card's directory existed under the NEW member with the identical tip, and a plain
+`git worktree prune` in the old repository released it.
+
+This predicate is the collision-ladder half of that invariant: "a worktree address the project moved
+away from may neither steer a teardown forever nor terminalize a card that only needed a prune." It
+decides, from caller-measured facts ONLY (no store read, no fs read - the same discipline
+`classifyWorkspaceWorktreeTeardownPath` states), whether a registered path is a SUPERSEDED registration:
+
+- The shape gate requires ALL of: a managed marker segment (`.fusion/worktrees`, or the legacy
+  `.worktrees` only when the modern marker is absent from the path), the remainder after the marker
+  beginning with the case-folded group segment, no segment of the path equal to a worktree-container
+  name, and the path NOT a strict descendant of the current root. A worktrunk/custom path with no
+  managed marker, a tree inside the current root, and a sibling card's tree therefore all answer
+  `not-superseded` - this predicate may NEVER authorize acting on a real tree (the RUFU-537
+  conservatism, restated: `out-of-root-existing` shapes stay untouched).
+- `dead-managed-registration`: the shape passes and the registered directory is gone. This is the
+  prune-then-retry license, and nothing stronger.
+- `same-branch-at-desired-path`: the shape passes and the destination the CURRENT layout derives
+  already hosts the branch - the two-addresses-one-dead shape where adoption is safe.
+
+It deliberately does NOT cover the in-root adoption shape (registered path === the desired path):
+that path is a strict descendant of the current root, fails the shape gate, and answers
+`not-superseded`. The acquire lane measures that shape directly (existsSync + branch + tip match) and
+adopts it; folding it in here would require the predicate to bless in-root paths, which is exactly the
+authority a superseded-registration predicate must not carry.
+
+The container names below are the core-side twin of the engine's `isWorktreeContainerDir`
+(`packages/engine/src/worktree/worktree-paths.ts`): core cannot import the engine, so the set is
+declared here and the engine keeps its own copy. Keep the two in sync.
+*/
+export type SupersededWorktreeRegistrationState =
+  /** Not a superseded registration: today's verdicts and destinations apply unchanged. */
+  | "not-superseded"
+  /** A Fusion-managed registration under a root the project left, whose directory is gone: prune-then-retry. */
+  | "dead-managed-registration"
+  /** A superseded registration while the current layout's destination already hosts the branch: adopt. */
+  | "same-branch-at-desired-path";
+
+export interface SupersededWorktreeRegistrationFacts {
+  /** Canonicalised path git's registration or refusal names. */
+  registeredPath: string;
+  /** Canonicalised CURRENT root/repository the collision is measured against. */
+  currentRootDir: string;
+  /** Case-folded task group segment the managed tree keys on (lowercased task id). */
+  groupSegment: string;
+  /** Whether the registered directory exists on disk. Caller-measured. */
+  registeredExists: boolean;
+  /** Whether the destination derived from the CURRENT layout already hosts the branch. Caller-measured. */
+  desiredPathHostsBranch: boolean;
+}
+
+/* Core-side twin of the engine's `isWorktreeContainerDir`; see the FNXC block above. */
+const SUPERSEDED_CONTAINER_DIRNAMES: ReadonlySet<string> = new Set([
+  ".ai-merge",
+  ".fusion-recovery",
+  ".fusion-worktree-locks",
+]);
+
+export function classifySupersededWorktreeRegistration(
+  facts: SupersededWorktreeRegistrationFacts,
+): SupersededWorktreeRegistrationState {
+  const groupSegment = facts.groupSegment.trim().toLowerCase();
+  if (!groupSegment) return "not-superseded";
+  const registeredSegments = resolve(facts.registeredPath).split(sep).filter(Boolean);
+  const currentRoot = resolve(facts.currentRootDir);
+  // Shape gate 1: the registered path must not be inside the CURRENT root - a superseded registration
+  // is by definition an address the current layout does not own.
+  if (isStrictDescendantPath(currentRoot, resolve(facts.registeredPath))) return "not-superseded";
+  // Shape gate 2: no segment may name a worktree container (`.ai-merge`, recovery, locks).
+  if (registeredSegments.some((segment) => SUPERSEDED_CONTAINER_DIRNAMES.has(segment))) return "not-superseded";
+  // Shape gate 3: a managed marker segment, with the group segment immediately after it.
+  // The legacy `.worktrees` marker is accepted only when the modern marker is absent from the path.
+  const hasModernMarker = registeredSegments.some(
+    (segment, index) => segment === "worktrees" && index > 0 && registeredSegments[index - 1] === ".fusion",
+  );
+  let markerIndex = -1;
+  if (hasModernMarker) {
+    markerIndex = registeredSegments.findIndex(
+      (segment, index) => segment === "worktrees" && index > 0 && registeredSegments[index - 1] === ".fusion",
+    );
+  } else {
+    markerIndex = registeredSegments.indexOf(LEGACY_WORKTREES_DIRNAME);
+  }
+  if (markerIndex < 0) return "not-superseded";
+  const remainder = registeredSegments.slice(markerIndex + 1);
+  if (remainder.length === 0) return "not-superseded";
+  if (remainder[0]!.toLowerCase() !== groupSegment) return "not-superseded";
+  // The shape is a Fusion-managed registration for THIS task under a root the project left.
+  if (!facts.registeredExists) return "dead-managed-registration";
+  if (facts.desiredPathHostsBranch) return "same-branch-at-desired-path";
+  return "not-superseded";
+}

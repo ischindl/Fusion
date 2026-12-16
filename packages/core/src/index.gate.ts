@@ -4076,8 +4076,14 @@ export {
   engine-core gate lane and fail `pnpm test:gate` alone.
   */
   classifyWorkspaceMemberWorktreePath,
+  /*
+  FNXC:WorktreePathRebase 2026-12-16-06:27 (RUFU-538):
+  Mirror of the `index.ts` entry for the superseded-registration predicate the acquire collision ladder
+  consumes. A gate-barrel-only omission binds `undefined` in the engine-core gate lane.
+  */
+  classifySupersededWorktreeRegistration,
 } from "./tasks/worktree-layout.js";
-export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict, WorkspaceMemberWorktreePathInput, WorkspaceMemberWorktreePathDecision } from "./tasks/worktree-layout.js";
+export type { WorkspaceWorktreeContext, WorkspaceWorktreeTeardownPathState, WorkspaceWorktreeTeardownPathFacts, WorkspaceWorktreeTeardownPathVerdict, WorkspaceMemberWorktreePathInput, WorkspaceMemberWorktreePathDecision, SupersededWorktreeRegistrationState, SupersededWorktreeRegistrationFacts } from "./tasks/worktree-layout.js";
 export { buildTaskResetWorktreePlan, SINGULAR_RESET_WORKTREE_REPO_REL } from "./tasks/task-reset-targets.js";
 export type { BuildTaskResetWorktreePlanOptions, TaskResetWorktreePlan, TaskResetWorktreeTarget } from "./tasks/task-reset-targets.js";
 /*
