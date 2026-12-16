@@ -1004,3 +1004,180 @@ export function holdReleaseKind(ir: WorkflowIr | undefined, columnId: string): s
 export function isHumanOrEventRelease(release: string | undefined): boolean {
   return release === "manual" || release === "external-event";
 }
+
+/*
+FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130):
+
+The silent-withhold class and its closure. RUFU-393 made a withheld hold->WIP crossing a durable episode;
+RUFU-318/RUFU-372 kept the audit row bounded and named the refusal; RUFU-1064 made a card the sweep never
+reached announce itself; RUFU-1110 gave every MAPPED park gate a History line. What none of those cover:
+a withhold decision that terminates BEFORE the sweep classifies the card as `held` — it writes nothing
+anywhere, and because the arm marks the card evaluated (or pushes a held reason the park-code table
+deliberately does not map) it falls outside every existing announcer. The third state — "card waits and
+nothing is written" — is a defect: "the engine refuses this card forever" becomes indistinguishable from
+"the engine never saw this card".
+
+The invariant this seam carries: EVERY "I am not releasing this card now" decision leaves at least one
+durable trace — an episode (the mapped arms), a bounded History sentence (the two structural arms below),
+or a wait whose meaning the operator already knows (the named ordinary waits). The narration is a THIRD
+announce class beside the starvation and never-evaluated announcers, and it authors NO episode on purpose:
+an episode is a dispatch deferral (`wipAdmissionParkDefersDispatch` / `wipAdmissionParkDefersGraphEntry`
+consume it), and these arms' cards are ready to run — deferring them would freeze dispatchable work (the
+RUFU-393 code-review P0 shape). The sentence also never says `wip-admission-throttled` or
+`plan-admission-throttled` and never quotes occupancy numbers: both labels send the operator to a limit
+slider for a cause that has nothing to do with capacity (AGENTS.md's wrong-knob rule), and the core
+collapse of the gate literals onto `wip-admission-throttled` (task-stall-reason.ts) is exactly why a
+structural refusal must not earn that code.
+*/
+
+/**
+ * How each hold/release sweep withhold arm is traced. `episode` = the arm maps in `SWEEP_ARM_TO_PARK_CODE`
+ * (directly or via the prefix rules) and `publishWipAdmissionHold` writes the durable episode plus its
+ * History mirror. `ordinary-wait` = a documented wait whose meaning the operator already knows (a person,
+ * an event, a schedule, normal dependency queueing, or the sweep's own budget break); it stays quiet.
+ * `narrated` = the two structural arms that reach neither the episode table nor an ordinary-wait meaning:
+ * they get the bounded History sentence `announceHoldNotReleased` writes instead. An UNKNOWN reason
+ * classifies as narrated through the predicate below: a new arm defaults to leaving a trace, never to
+ * silence — the census ratchet in `hold-release-untraced-refusal.test.ts` keeps this table complete.
+ */
+export const HOLD_RELEASE_ARM_TRACING: Readonly<Record<string, "episode" | "narrated" | "ordinary-wait">> = {
+  // Episode arms — every one maps in `SWEEP_ARM_TO_PARK_CODE` (the total refusal map, the sweep keys, or a prefix rule).
+  "downstream-full": "episode",
+  "no-downstream-capacity-column": "episode",
+  "move-rejected-or-no-slot": "episode",
+  "awaiting-planning": "episode",
+  "awaiting-approval": "episode",
+  "plan-premise-stale": "episode",
+  "plan-premise-invalid": "episode",
+  "plan-premise-unavailable": "episode",
+  "plan-premise-exhausted": "episode",
+  "plan-premise-foreign-delivery": "episode",
+  "source-changed": "episode",
+  "unplanned-for-execution": "episode",
+  "capacity-exhausted-or-no-slot": "episode",
+  "reservation-gate-refused": "episode",
+  // Ordinary waits — RUFU-292's rule: a scheduled wait, a human/event hold, normal dependency queueing, and
+  // the sweep's own budget-break verdict are not stalls and keep publishing nothing.
+  "manual-only": "ordinary-wait",
+  "external-event-only": "ordinary-wait",
+  "timer-not-elapsed": "ordinary-wait",
+  "deps-unsatisfied": "ordinary-wait",
+  "sweep-budget-exhausted": "ordinary-wait",
+  // The two structural arms RUFU-1130 narrates: refused before/without an episode, never an ordinary wait.
+  "no-release-target": "narrated",
+  "release-config-unrecognized": "narrated",
+  /*
+  FNXC:HoldReleaseUntracedRefusal 2026-12-16-17:39 (RUFU-1130 landing, arm A3):
+  `store-transport-drop` is RUFU-1196's degraded-candidate reason and it is the SAME silent class this
+  card closes: it never maps in `SWEEP_ARM_TO_PARK_CODE` (RUFU-1196 deliberately kept new held reasons
+  out of that table), so `publishWipAdmissionHold` returned at its first line and the card carried no
+  episode and no History line for a withhold an operator would otherwise never see on the card face.
+  It is not an ordinary wait either — a transport drop is an infrastructure degradation, not a scheduled,
+  human, or dependency wait. Classified narrated and paired with the A3 narration collect in the catch
+  arm of `runHoldReleaseSweep`; the announce seam's own try/catch keeps a History write that races a
+  degraded store from failing the sweep.
+  */
+  "store-transport-drop": "narrated",
+};
+
+/**
+ * Does this held reason need the RUFU-1130 narration line?
+ *
+ * The ordering is the contract. The MAPPED/PREFIX authority (`wipAdmissionParkCodeForHeldReason`) answers
+ * first, so a parameterized reason like `awaiting-planning:<probe>` — mapped by the prefix rule, not by a
+ * literal key — is classified as an episode arm and never double-announced; the census ratchet asserts no
+ * `"narrated"` reason ever matches that authority. Then the ordinary-wait literals stay quiet. Everything
+ * else — a `"narrated"` table entry or an UNKNOWN reason a future arm authors — defaults to `true`, because
+ * a new arm that nobody classified must default to leaving a trace, not to silence.
+ */
+export function holdReleaseArmNeedsNarration(reason: string): boolean {
+  if (wipAdmissionParkCodeForHeldReason(reason) !== undefined) return false;
+  const classification = HOLD_RELEASE_ARM_TRACING[reason];
+  if (classification === "episode" || classification === "ordinary-wait") return false;
+  return true;
+}
+
+/*
+FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130):
+The offending `release` value is free text a board author typed (an unrecognized string like
+`"on-thursday"`), so it is bounded decoration, never the product: control characters stripped, whitespace
+collapsed, capped at 40 characters. The fixed sentence is what an operator reads; the token only says which
+wiring value produced it.
+*/
+const HOLD_RELEASE_NARRATION_TOKEN_MAX_CHARS = 40;
+
+/** Bound and sanitize one free-text token before it may reach a History line. */
+function sanitizeNarrationToken(value: string): string {
+  return value
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, HOLD_RELEASE_NARRATION_TOKEN_MAX_CHARS);
+}
+
+/*
+FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130):
+The fixed sentences, keyed by the sweep-internal reason, in the shape `announceWipAdmissionPark`'s lines
+establish: each names its own gate and never a generic capacity phrase, and each states plainly that no
+capacity limit is involved and that the owner is the board wiring, not a lane. The closed table has one
+builder per narrated arm; an unknown reason gets the generic withheld sentence with its sanitized reason
+token, so a future arm that forgets its builder still says something true and bounded.
+*/
+const HOLD_NOT_RELEASED_SENTENCES: Readonly<
+  Record<string, (fromColumn: string, releaseKind: string | undefined) => string>
+> = {
+  "release-config-unrecognized": (fromColumn, releaseKind) => {
+    const token = releaseKind === undefined ? "unrecorded" : sanitizeNarrationToken(releaseKind) || "unrecorded";
+    return `[hold-release] Not released at ${fromColumn}: the hold column's release kind "${token}" is outside the closed hold vocabulary (manual, timer, capacity, dependency, external-event), so no release gate applies to this card. No capacity limit is involved; the board wiring of this hold column is the owner, not a lane.`;
+  },
+  "no-release-target": (fromColumn) =>
+    `[hold-release] Not released at ${fromColumn}: the hold's release condition is satisfied, but no release target column could be resolved, so there is no crossing for the sweep to evaluate. No capacity limit is involved; the board wiring of this hold column is the owner, not a lane.`,
+};
+
+/** The narration History line for one narrated arm; the sentence body is the product, the token bounded decoration. */
+function holdNotReleasedHistoryLine(
+  observation: { reason: string; fromColumn: string; releaseKind?: string },
+  now: number,
+): string {
+  const builder = HOLD_NOT_RELEASED_SENTENCES[observation.reason];
+  const base = builder
+    ? builder(observation.fromColumn, observation.releaseKind)
+    : `[hold-release] Not released at ${observation.fromColumn}: the hold/release sweep withheld this card for reason ${sanitizeNarrationToken(observation.reason) || "unrecorded"}; no capacity limit is involved, and the board wiring of this hold column is the owner, not a lane.`;
+  return `${base} (hold-release sweep checked ${new Date(now).toISOString()})`;
+}
+
+/**
+ * Write the bounded History sentence for a withhold the sweep never classified as `held`.
+ *
+ * RUFU-1130's seam and its whole contract: one fixed sentence per (card, reason, boundary) per
+ * `WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS` window, written ONLY through the `logEntryOnce` once-seam with
+ * the `logEntry` fallback (the exact shape `announceWipAdmissionPark` uses), so a repeated pass in one
+ * window re-announces nothing. No episode, no `sourceMetadataPatch`, no lifecycle field, no run-audit row:
+ * a narrated arm must leave the card exactly as dispatchable as before, and every store failure is
+ * swallowed — a refusal must never become a lifecycle dependency.
+ */
+export async function announceHoldNotReleased(
+  store: TaskStore,
+  task: Pick<Task, "id">,
+  observation: { reason: string; fromColumn: string; toColumn?: string; releaseKind?: string },
+  now: number = Date.now(),
+): Promise<void> {
+  const seam = store as unknown as {
+    logEntryOnce?: (id: string, input: { action: string; outcome?: string; dedupeKey: string; windowMs: number }) => Promise<boolean>;
+    logEntry?: (id: string, action: string, outcome?: string) => Promise<unknown>;
+  };
+  try {
+    const action = holdNotReleasedHistoryLine(observation, now);
+    if (typeof seam.logEntryOnce === "function") {
+      await seam.logEntryOnce(task.id, {
+        action,
+        dedupeKey: `hold-release-no-episode:${observation.reason}:${observation.fromColumn}->${observation.toColumn ?? "none"}`,
+        windowMs: WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS,
+      });
+      return;
+    }
+    await seam.logEntry?.(task.id, action);
+  } catch {
+    // Degraded narration only: no episode exists for this arm, and a History write must never fail the sweep.
+  }
+}

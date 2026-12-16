@@ -129,7 +129,7 @@ only in an in-process `Map` that a restart wipes and that never reaches the card
 durable episode is what turns "the engine knew why and said nothing" into an operator-visible wait; the
 refresh floor inside `wipAdmissionStallWrite` is what makes calling it from a poll safe.
 */
-import { publishWipAdmissionHold, wipAdmissionReleaseAttemptIsCooling, wipRefusalGateFromHeldReason, wipRefusalHeldReason } from "./wip-admission-park.js";
+import { announceHoldNotReleased, publishWipAdmissionHold, wipAdmissionReleaseAttemptIsCooling, wipRefusalGateFromHeldReason, wipRefusalHeldReason } from "./wip-admission-park.js";
 import {
   MAX_NEVER_EVALUATED_ANNOUNCEMENTS_PER_PASS,
   NEVER_EVALUATED_ANNOUNCE_AFTER_PASSES,
@@ -3242,6 +3242,27 @@ export async function runHoldReleaseSweep(
     own per-entry count, so no third wait counter exists anywhere.
     */
     let drainedEntries: ReleaseQueueEntry[] = [];
+    /*
+    FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130 Step 2):
+    The two structural arms below refuse a card BEFORE the sweep classifies it as `held` (or push a held
+    reason the park-code table deliberately does not map), so they reached no episode author, no History
+    line, and — because arm A1 marks the card evaluated — not even the never-evaluated announcer. The
+    third state, "card waits and nothing is written", is the defect: "the engine refuses this card
+    forever" was indistinguishable from "the engine never saw this card".
+
+    Collect-only inside the candidate loop: the array holds the observations, the post-loop publish
+    region drains them under `postLoop.remainingWrites()` / `postLoop.spendWrites(...)` exactly as the
+    other post-loop writes do, so the loop's DB cost profile is untouched. NO episode is authored here on
+    purpose — an episode is a dispatch deferral (`wipAdmissionParkDefersDispatch` / `wipAdmissionParkDefersGraphEntry`
+    consume it), and these arms' cards are ready to run; deferring them would freeze dispatchable work,
+    which is the RUFU-393 code-review P0 shape restated. NO synthetic `result.held` entry, NO `trackHeld`,
+    NO `evaluatedTaskIds` change: the `toEqual`/`toHaveLength`/`byReason` assertions on the held
+    composition are the tripwire, and `trackHeld`'s held-since clock would change meaning.
+    */
+    const pendingReleaseNarrations: Array<{
+      taskId: string;
+      observation: { reason: string; fromColumn: string; toColumn?: string; releaseKind?: string };
+    }> = [];
     for (let index = 0; index < tasksForReleaseEvaluation.length; index += 1) {
       /*
       FNXC:StoreTransportFailure 2026-12-02-20:07 (RUFU-1196):
@@ -3376,9 +3397,39 @@ export async function runHoldReleaseSweep(
             }
             shouldRelease = true;
           }
-          if (!shouldRelease) { evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+          if (!shouldRelease) {
+            /*
+            FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130 Step 2, arm A1):
+            Reaching this line with `shouldRelease === false` means `release` is a string outside the
+            five-value trait vocabulary (`manual`/`external-event` returned above, `timer`, `dependency`
+            and `capacity` each set or return their own verdict): a hand-authored or load-validated IR
+            carrying e.g. `release: "on-thursday"`. Every branch falls through, the card is marked
+            evaluated, and before this arm wrote NOTHING anywhere — the silent withhold this card closes.
+            The observation is collected for the post-loop narration drain; the control flow below stays
+            byte-identical.
+            */
+            pendingReleaseNarrations.push({
+              taskId: task.id,
+              observation: { reason: "release-config-unrecognized", fromColumn: task.column, releaseKind: release },
+            });
+            evaluatedTaskIds.add(task.id);
+            return { kind: "skip" };
+          }
           const target = resolveReleaseTarget(ir, task.column, release === "capacity");
-          if (!target) { trackHeld(task.id, "no-release-target", deps.now()); result.held.push({ taskId: task.id, reason: "no-release-target" }); evaluatedTaskIds.add(task.id); return { kind: "skip" }; }
+          if (!target) {
+            /*
+            FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130 Step 2, arm A2):
+            `no-release-target` DOES enter `result.held`, but `wipAdmissionParkCodeForHeldReason` has no key
+            and no prefix rule for it, so `publishWipAdmissionHold` returns at its first line and the card
+            carries no episode, no History line, no badge. The held entry stays byte-identical; the
+            observation joins the same collect-only narration queue as arm A1.
+            */
+            pendingReleaseNarrations.push({
+              taskId: task.id,
+              observation: { reason: "no-release-target", fromColumn: task.column },
+            });
+            trackHeld(task.id, "no-release-target", deps.now()); result.held.push({ taskId: task.id, reason: "no-release-target" }); evaluatedTaskIds.add(task.id); return { kind: "skip" };
+          }
           targetByTaskId.set(task.id, target);
           return { kind: "proceed", target, release };
         });
@@ -3461,6 +3512,17 @@ export async function runHoldReleaseSweep(
         if (firstDropToken === null) firstDropToken = drop.dropToken ?? "unknown";
         trackHeld(task.id, "store-transport-drop", deps.now());
         result.held.push({ taskId: task.id, reason: "store-transport-drop" });
+        /*
+        FNXC:HoldReleaseUntracedRefusal 2026-12-16-17:39 (RUFU-1130 landing, arm A3):
+        The transport drop reaches `result.held` with a reason the park-code table deliberately does not
+        map (RUFU-1196's own rule), so the publish loop wrote the card no episode and no History line —
+        the silent withhold class RUFU-1130 closes. Collect the observation for the same post-loop
+        narration drain as arms A1/A2; the held composition and `trackHeld` stay byte-identical.
+        */
+        pendingReleaseNarrations.push({
+          taskId: task.id,
+          observation: { reason: "store-transport-drop", fromColumn: task.column },
+        });
         schedulerLog.warn(
           `[hold-release] candidate ${task.id} hit a store transport drop `
           + `(${drop.dropToken ?? "unknown"}/${drop.syscall ?? "unknown"}, burst ${drop.dropBurstCount}); `
@@ -3921,6 +3983,33 @@ export async function runHoldReleaseSweep(
           ...(refusal?.holders !== undefined ? { heldBy: refusal.holders } : {}),
         }, deps.now());
         postLoop.observeSliceCost(postLoop.now() - publishStartedMs, 1);
+        postLoop.spendWrites(1);
+      }
+      /*
+      FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130 Step 2):
+      Drain the two structural-arm narrations the candidate loop collected, inside the publish phase and
+      under the SAME allowance the publish fan-out uses: per item, the write starts only when the remaining
+      allowance can be believed to pay for it (the RUFU-1296 bound, not a report after the fact), and every
+      started write charges `spendWrites(1)` and teaches the carried estimate its cost. No new phase name
+      is introduced — `POST_LOOP_PHASES` is a closed set asserted by the bound tests, and the narration is
+      a card-annotation write in the publish phase, so its withheld count rides the same phase key.
+      A pass whose allowance is exhausted writes zero narration lines and returns its verdicts intact; the
+      next pass owes the line again, deduped by `announceHoldNotReleased`'s window key.
+      */
+      let narrationIndex = 0;
+      for (const narration of pendingReleaseNarrations) {
+        narrationIndex += 1;
+        if (
+          postLoop.expired()
+          || postLoop.remainingWrites() <= 0
+          || postLoop.writesAffordableByAllowance(postLoop.remainingAllowanceMs()) < 1
+        ) {
+          postLoop.withhold("post-loop-publish", pendingReleaseNarrations.length - narrationIndex + 1);
+          break;
+        }
+        const narrationStartedMs = postLoop.now();
+        await announceHoldNotReleased(store, { id: narration.taskId }, narration.observation, deps.now());
+        postLoop.observeSliceCost(postLoop.now() - narrationStartedMs, 1);
         postLoop.spendWrites(1);
       }
     });

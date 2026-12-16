@@ -8,7 +8,10 @@ import { TASK_WIP_ADMISSION_READINESS_REASONS, type TaskWipAdmissionStallEpisode
 import {
   WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS,
   WIP_ADMISSION_SWEEP_NODE,
+  HOLD_RELEASE_ARM_TRACING,
+  announceHoldNotReleased,
   clearWipAdmissionPark,
+  holdReleaseArmNeedsNarration,
   holdReleaseKind,
   isHumanOrEventRelease,
   publishWipAdmissionHold,
@@ -621,5 +624,149 @@ describe("wipAdmissionReadinessReasonFromHeldReason", () => {
       "capacity-rejection-without-facts"] as const) {
       expect(wipAdmissionGateIsReadinessClass(code)).toBe(false);
     }
+  });
+});
+
+/*
+FNXC:HoldReleaseUntracedRefusal 2026-12-13-14:44 (RUFU-1130):
+Unit coverage for the narration seam. The classification table must agree with the park-code authority (no
+narrated reason maps, no episode reason fails to map), the predicate must delegate to that authority FIRST
+so parameterized readiness/reservation reasons never double-announce, and the announce function must write
+through the once-seam with the reused window, a bounded sanitized token, the logEntry fallback, and a
+swallowed failure — authors NO episode and NO lifecycle write.
+*/
+describe("holdReleaseArmNeedsNarration (RUFU-1130)", () => {
+  it("classifies mapped literals as episode arms", () => {
+    for (const reason of ["downstream-full", "no-downstream-capacity-column", "move-rejected-or-no-slot",
+      "awaiting-approval", "unplanned-for-execution", "plan-premise-stale", "source-changed",
+      "capacity-exhausted-or-no-slot", "reservation-gate-refused"]) {
+      expect(HOLD_RELEASE_ARM_TRACING[reason], `missing classification: ${reason}`).toBe("episode");
+      expect(holdReleaseArmNeedsNarration(reason), `mapped arm must not narrate: ${reason}`).toBe(false);
+    }
+  });
+
+  it("classifies parameterized reasons through the prefix authority, never through the literal table", () => {
+    // A literal-only lookup would misread both of these as unknown-and-narrated.
+    expect(holdReleaseArmNeedsNarration("awaiting-planning:probe-x")).toBe(false);
+    expect(holdReleaseArmNeedsNarration("awaiting-planning:seed-prompt")).toBe(false);
+    expect(holdReleaseArmNeedsNarration("reservation-gate-refused:file-scope")).toBe(false);
+  });
+
+  it("keeps the documented ordinary waits quiet", () => {
+    for (const reason of ["manual-only", "external-event-only", "timer-not-elapsed", "deps-unsatisfied", "sweep-budget-exhausted"]) {
+      expect(HOLD_RELEASE_ARM_TRACING[reason], `missing classification: ${reason}`).toBe("ordinary-wait");
+      expect(holdReleaseArmNeedsNarration(reason), `ordinary wait must not narrate: ${reason}`).toBe(false);
+    }
+  });
+
+  it("narrates the two structural arms and defaults unknown reasons to narrated", () => {
+    expect(HOLD_RELEASE_ARM_TRACING["no-release-target"]).toBe("narrated");
+    expect(HOLD_RELEASE_ARM_TRACING["release-config-unrecognized"]).toBe("narrated");
+    expect(holdReleaseArmNeedsNarration("no-release-target")).toBe(true);
+    expect(holdReleaseArmNeedsNarration("release-config-unrecognized")).toBe(true);
+    // A new arm nobody classified defaults to leaving a trace, never to silence.
+    expect(holdReleaseArmNeedsNarration("brand-new-arm")).toBe(true);
+  });
+
+  it("never classifies a narrated reason as a mapped gate", () => {
+    for (const [reason, classification] of Object.entries(HOLD_RELEASE_ARM_TRACING)) {
+      if (classification === "narrated") {
+        expect(wipAdmissionParkCodeForHeldReason(reason), `narrated reason must stay unmapped: ${reason}`).toBeUndefined();
+      }
+    }
+  });
+});
+
+describe("announceHoldNotReleased (RUFU-1130)", () => {
+  it("writes through the once-seam with the no-episode dedupe key and the reused window", async () => {
+    const { store, logEntryOnce, updateTask } = makeStore();
+    await announceHoldNotReleased(
+      store,
+      { id: "RUFU-393" },
+      { reason: "release-config-unrecognized", fromColumn: "todo", releaseKind: "on-thursday" },
+      T0,
+    );
+    expect(logEntryOnce).toHaveBeenCalledTimes(1);
+    const [taskId, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string; dedupeKey: string; windowMs: number }];
+    expect(taskId).toBe("RUFU-393");
+    expect(input.dedupeKey).toBe("hold-release-no-episode:release-config-unrecognized:todo->none");
+    expect(input.windowMs).toBe(WIP_ADMISSION_STALL_ANNOUNCE_WINDOW_MS);
+    expect(input.action.startsWith("[hold-release] Not released")).toBe(true);
+    expect(input.action).toContain("on-thursday");
+    expect(input.action).toContain("No capacity limit is involved");
+    // The narration authors no episode and no lifecycle write.
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  it("carries the resolved target into the dedupe key when one is known", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await announceHoldNotReleased(
+      store,
+      { id: "RUFU-393" },
+      { reason: "no-release-target", fromColumn: "hold", toColumn: "in-progress" },
+      T0,
+    );
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { dedupeKey: string }];
+    expect(input!.dedupeKey).toBe("hold-release-no-episode:no-release-target:hold->in-progress");
+  });
+
+  it("names the missing release target in its own sentence, never a capacity phrase", async () => {
+    const { store, logEntryOnce } = makeStore();
+    await announceHoldNotReleased(store, { id: "RUFU-393" }, { reason: "no-release-target", fromColumn: "todo" }, T0);
+    const [, input] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string }];
+    expect(input!.action).toContain("no release target column could be resolved");
+    // The sentence never borrows a capacity label or quotes occupancy numbers (the wrong-knob rule).
+    expect(input!.action).not.toContain("wip-admission-throttled");
+    expect(input!.action).not.toContain("plan-admission-throttled");
+    expect(input!.action).not.toMatch(/\d+\s*(of|\/)\s*\d+/);
+  });
+
+  it("bounds and sanitizes the offending release token", async () => {
+    // Control characters are stripped, whitespace collapsed.
+    const { store, logEntryOnce } = makeStore();
+    await announceHoldNotReleased(
+      store,
+      { id: "RUFU-393" },
+      { reason: "release-config-unrecognized", fromColumn: "todo", releaseKind: "a\u0000b\tc   d  \ne" },
+      T0,
+    );
+    const [, first] = logEntryOnce.mock.calls[0] as unknown as [string, { action: string }];
+    expect(first!.action).toContain("abc d e");
+    expect(first!.action).not.toContain("\u0000");
+    expect(first!.action).not.toContain("\t");
+    // The token is capped at 40 characters: the quoted token in the sentence is the bounded decoration.
+    const { store: longStore, logEntryOnce: longOnce } = makeStore();
+    await announceHoldNotReleased(
+      longStore,
+      { id: "RUFU-393" },
+      { reason: "release-config-unrecognized", fromColumn: "todo", releaseKind: "x".repeat(100) },
+      T0,
+    );
+    const [, second] = longOnce.mock.calls[0] as unknown as [string, { action: string }];
+    const quoted = /the hold column's release kind "([^"]*)"/.exec(second!.action);
+    expect(quoted, "the sentence must quote exactly one bounded token").not.toBeNull();
+    expect(quoted![1]).toHaveLength(40);
+    expect(second!.action).not.toContain("x".repeat(41));
+  });
+
+  it("falls back to logEntry with a positional string when the store lacks logEntryOnce", async () => {
+    const { store, logEntry } = makeStore({ logEntryOnce: undefined } as unknown as Partial<TaskStore>);
+    await announceHoldNotReleased(store, { id: "RUFU-393" }, { reason: "release-config-unrecognized", fromColumn: "todo" }, T0);
+    expect(logEntry).toHaveBeenCalledTimes(1);
+    const [taskId, action] = logEntry.mock.calls[0] as unknown as [string, string];
+    expect(taskId).toBe("RUFU-393");
+    expect(action.startsWith("[hold-release] Not released")).toBe(true);
+  });
+
+  it("swallows every store failure so a refusal never becomes a lifecycle dependency", async () => {
+    const { store } = makeStore({ logEntryOnce: vi.fn(async () => { throw new Error("log sink down"); }) } as unknown as Partial<TaskStore>);
+    await expect(announceHoldNotReleased(store, { id: "RUFU-393" }, { reason: "no-release-target", fromColumn: "todo" }, T0))
+      .resolves.toBeUndefined();
+    const { store: rejecting } = makeStore({ logEntryOnce: vi.fn(async () => { throw new Error("rejected"); }) } as unknown as Partial<TaskStore>);
+    await expect(announceHoldNotReleased(rejecting, { id: "RUFU-393" }, { reason: "no-release-target", fromColumn: "todo" }, T0))
+      .resolves.toBeUndefined();
+    // A store with no log seam at all still resolves.
+    await expect(announceHoldNotReleased({} as TaskStore, { id: "RUFU-393" }, { reason: "no-release-target", fromColumn: "todo" }, T0))
+      .resolves.toBeUndefined();
   });
 });
