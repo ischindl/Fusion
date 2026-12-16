@@ -879,6 +879,9 @@ export function __resetStashReadDiagnosticsForTests(): void {
   // drop counts (the dedupe markers below would otherwise stay armed across cases).
   stashReadScopeDiagnostics.clear();
   lastStashReadScopeAuditAt.clear();
+  // RUFU-1349: the semantic-lane verdict shares the same reset for the same reason — a suite
+  // must not inherit another case's gate verdict or lane counts.
+  stashVectorLaneDiagnostics.clear();
 }
 
 /*
@@ -969,6 +972,78 @@ function recordStashReadScope(
 export function getStashReadScope(baseUrl?: string, discriminator?: string): StashReadScope | null {
   if (!baseUrl || !discriminator) return null;
   return stashReadScopeDiagnostics.get(scopeDiagnosticsKey(baseUrl, discriminator)) ?? null;
+}
+
+/*
+FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+The semantic lane's OWN verdict, recorded at the gate that acts on it. Two measured misreadings motivated
+this record (RUFU-1313's 18-query A/B and RUFU-1337's follow-up, both 2026-12-04): a single-token query
+was counted as the semantic-ON leg because the response could not say whether semantic ran at all, and an
+empty `docker logs stash-backend-1` window was read as a broken instrument. The record answers "did the
+vector gate let this query through, and what did the lane see" with counts and one closed reason — never
+row text — so one probe call replaces the container-log reconstruction.
+
+Deliberately NOT sticky, unlike `StashReadScope`: the scope record is sticky because one turn reports
+once; a probe reports per probe, so a stale `attempted: true` surviving a flag flip or a one-token query
+would recreate the exact misreading this record exists to remove. Last write wins, unconditionally, and
+the dual-lane pair writes twice per probe (scoped first, then the `legacyLane()` twin) so `lane` names
+the LAST lane asked.
+*/
+
+/** Why the semantic lane did or did not run for this query. Closed set — the route renders it verbatim. */
+export const STASH_VECTOR_LANE_REASONS = [
+  "attempted",
+  "flag-off",
+  "empty-query",
+  "single-token",
+  "capability-cached",
+] as const;
+export type StashVectorLaneReason = (typeof STASH_VECTOR_LANE_REASONS)[number];
+
+/**
+ * What this process last has to say about the semantic lane for one (server, project) pair.
+ * Counts, booleans and enum strings only — no snippet, no score, no distance, no file body, because
+ * the memory test response that echoes this is reachable without any credential.
+ */
+export interface StashVectorLaneState {
+  /** The `stashVectorSearch` flag exactly as the backend resolved it (strict `=== true`). */
+  enabled: boolean;
+  /** True only when the gate let the query through to a real semantic-search attempt. */
+  attempted: boolean;
+  /** The closed verdict for THIS query: why the lane ran, or in one word why it did not. */
+  reason: StashVectorLaneReason;
+  /** Which lane wrote this record — the scoped lane, or the personal lane (single-lane or twin). */
+  lane: "scoped" | "personal";
+  /** Rows the lane DELIVERED (0 when it fell through to keyword or was refused). */
+  rowCount: number;
+  /** Rows the server answered for the semantic query, before the project-scope filter. */
+  matchedCount: number;
+  /** Answered rows that belong to this project. */
+  ownCount: number;
+  /** Answered rows dropped because they belong to another project. */
+  droppedForeignCount: number;
+  /** Answered rows the identity rule could not attribute at all. */
+  droppedUnidentifiedCount: number;
+  /** The `limit` the caller asked for. */
+  limit: number;
+  /** Epoch ms of the read that produced the record (the probe's freshness gate reads this). */
+  at: number;
+}
+
+/** Bound mirrors `STASH_READ_SCOPE_DIAGNOSTICS_MAX`: (server, project) pairs per process are small. */
+const STASH_VECTOR_LANE_DIAGNOSTICS_MAX = 64;
+
+const stashVectorLaneDiagnostics = new Map<string, StashVectorLaneState>();
+
+/**
+ * Last semantic-lane verdict for one (Stash server, project) pair, or null when this process has run
+ * no search through this backend's gate for it (or either half of the key is missing). Both arguments
+ * are required on the same reasoning `getStashReadScope` states: an absent discriminator would ask
+ * about every project on the server at once.
+ */
+export function getStashVectorLaneState(baseUrl?: string, discriminator?: string): StashVectorLaneState | null {
+  if (!baseUrl || !discriminator) return null;
+  return stashVectorLaneDiagnostics.get(scopeDiagnosticsKey(baseUrl, discriminator)) ?? null;
 }
 
 /**
@@ -2281,14 +2356,41 @@ export class StashMemoryBackend implements MemoryBackend {
     // no-vector response is cached for this baseUrl. null → fall through;
     // the keyword path below is byte-identical (RUFU-121).
     const rawTrimmed = req.trim();
-    if (
-      this.vectorSearch &&
-      rawTrimmed.length > 0 &&
-      rawTrimmed.split(/\s+/).length >= 2 &&
-      this.vectorSearchAvailable()
-    ) {
+    /*
+    FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+    The four conjuncts the vector gate reads are computed ONCE here and drive both the branch and the
+    record written from them, so the answer can never disagree with the branch that ran (the
+    single-derivation rule `stashProjectIdentityFor` states for identity). `attempted` is the only
+    reason that reaches `vectorSearchHits`; every other reason reports zeros, because the lane made no
+    semantic request and has nothing to count. Last write wins, unconditionally: a record written by
+    an earlier probe or a concurrent agent recall must never survive as this read's verdict.
+    */
+    const vectorReason = this.vectorLaneReasonFor(rawTrimmed);
+    if (vectorReason === "attempted") {
       const vectorHits = await this.vectorSearchHits(rawTrimmed, limit, rootDir);
-      if (vectorHits) return { rows: vectorHits, outcome: "ok" as const, count: vectorHits.length };
+      // A lane that fell through to keyword still reports its own counts: what the semantic search
+      // matched and what the scope filter dropped is the operator's question even when the page
+      // below it answers.
+      this.recordVectorLaneState(rootDir, {
+        reason: "attempted",
+        rowCount: vectorHits.rows?.length ?? 0,
+        matchedCount: vectorHits.matchedCount,
+        ownCount: vectorHits.ownCount,
+        droppedForeignCount: vectorHits.droppedForeignCount,
+        droppedUnidentifiedCount: vectorHits.droppedUnidentifiedCount,
+        limit,
+      });
+      if (vectorHits.rows) return { rows: vectorHits.rows, outcome: "ok" as const, count: vectorHits.rows.length };
+    } else {
+      this.recordVectorLaneState(rootDir, {
+        reason: vectorReason,
+        rowCount: 0,
+        matchedCount: 0,
+        ownCount: 0,
+        droppedForeignCount: 0,
+        droppedUnidentifiedCount: 0,
+        limit,
+      });
     }
     /*
     FNXC:RUFU121TopicRemoval 2026-08-18-19:53:
@@ -2413,10 +2515,10 @@ export class StashMemoryBackend implements MemoryBackend {
       dropped, never trusted: an unattributable row is exactly what this narrowing exists to exclude.
       */
       const folderGated = options.folderSessionIds
-        ? scoped.filter(
+        ? scoped.kept.filter(
             (item) => typeof item.session_id === "string" && options.folderSessionIds!.has(item.session_id),
           )
-        : scoped;
+        : scoped.kept;
       const filtered = hygieneStashItems(folderGated, limit);
       // FNXC:RUFU133StashScore 2026-08-25-20:17:
       // RUFU-133: maxRank = the max usable rank across ALL surviving items
@@ -2506,6 +2608,68 @@ export class StashMemoryBackend implements MemoryBackend {
   }
 
   /*
+  FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+  The gate's verdict as one closed word, computed from the SAME conjuncts the vector `if` in
+  `singleLaneSearch` reads — this helper is not a second opinion about the gate, it IS the gate's
+  condition expressed as a vocabulary, so the recorded reason and the taken branch cannot diverge.
+  Order matters and mirrors the conjunct order: flag, then query shape, then capability cache.
+  */
+  private vectorLaneReasonFor(rawTrimmed: string): StashVectorLaneReason {
+    if (!this.vectorSearch) return "flag-off";
+    if (rawTrimmed.length === 0) return "empty-query";
+    if (rawTrimmed.split(/\s+/).length < 2) return "single-token";
+    if (!this.vectorSearchAvailable()) return "capability-cached";
+    return "attempted";
+  }
+
+  /*
+  FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+  THE single writer of the semantic-lane record, called at the vector gate. Keyed by the same
+  (baseUrl, discriminator) pair as the scope record and bounded the same way. Unconditional
+  last-write-wins — see the module block at `StashVectorLaneState` for why this record is deliberately
+  NOT sticky. The dual-lane twin (RUFU-1348) runs the same gate on the same pair and overwrites this
+  record with `lane: "personal"`, which is what makes the answer name the LAST lane asked.
+  */
+  private recordVectorLaneState(
+    rootDir: string,
+    args: {
+      reason: StashVectorLaneReason;
+      rowCount: number;
+      matchedCount: number;
+      ownCount: number;
+      droppedForeignCount: number;
+      droppedUnidentifiedCount: number;
+      limit: number;
+    },
+  ): void {
+    const identity = stashProjectIdentityFor(rootDir);
+    // A root with no discriminator has no queryable key; writing one would park an unanswerable row.
+    if (!identity.discriminator) return;
+    const key = scopeDiagnosticsKey(this.baseUrl, identity.discriminator);
+    const stamped: StashVectorLaneState = {
+      enabled: this.vectorSearch,
+      attempted: args.reason === "attempted",
+      reason: args.reason,
+      lane: this.dualLaneActive() ? "scoped" : "personal",
+      rowCount: args.rowCount,
+      matchedCount: args.matchedCount,
+      ownCount: args.ownCount,
+      droppedForeignCount: args.droppedForeignCount,
+      droppedUnidentifiedCount: args.droppedUnidentifiedCount,
+      limit: args.limit,
+      at: this.now(),
+    };
+    if (stashVectorLaneDiagnostics.has(key) || stashVectorLaneDiagnostics.size < STASH_VECTOR_LANE_DIAGNOSTICS_MAX) {
+      stashVectorLaneDiagnostics.set(key, stamped);
+      return;
+    }
+    // Insert-order eviction, mirroring every other Stash map in this module.
+    const oldest = stashVectorLaneDiagnostics.keys().next();
+    if (!oldest.done) stashVectorLaneDiagnostics.delete(oldest.value);
+    stashVectorLaneDiagnostics.set(key, stamped);
+  }
+
+  /*
   FNXC:Rufu126VectorSearch 2026-08-19-10:50:
   RUFU-126 (D1): one semantic-search attempt. Returns mapped hits on 2xx with
   a non-empty results array; null on ANY other outcome (network error/timeout,
@@ -2515,12 +2679,26 @@ export class StashMemoryBackend implements MemoryBackend {
   422/500 and network errors are never cached (transient/malformed — retry next
   call). The raw trimmed query is sent UN-normalized (the embedder tokenizes on its
   own), capped at 200 chars.
+
+  FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+  The attempt now also hands its lane counts back alongside `rows` (the RUFU-927 out-param reasoning:
+  `MemorySearchResult[]` is the shape every caller destructures, so the counts ride beside the rows,
+  not inside them). A non-array or empty answer reports zeros with `rowCount: 0`; a refusal (the catch
+  arm) reports zeros too — the read-outcome record below already names WHY, and this record must never
+  invent a number the server did not answer.
   */
   private async vectorSearchHits(
     rawQuery: string,
     limit: number,
     rootDir: string,
-  ): Promise<MemorySearchResult[] | null> {
+  ): Promise<{
+    rows: MemorySearchResult[] | null;
+    matchedCount: number;
+    ownCount: number;
+    droppedForeignCount: number;
+    droppedUnidentifiedCount: number;
+  }> {
+    const zeroCounts = { matchedCount: 0, ownCount: 0, droppedForeignCount: 0, droppedUnidentifiedCount: 0 };
     const q = rawQuery.slice(0, 200);
     // FNXC:StashReadWindow 2026-11-21-12:36 (RUFU-1146): same window-before-scope repair as the
     // keyword route, bounded by THIS route's own validated ceiling. No widening ladder here: an
@@ -2536,7 +2714,7 @@ export class StashMemoryBackend implements MemoryBackend {
         // Empty list → keyword fallback. RUFU-994: the vector lane records ITS OWN endpoint,
         // so a semantic-search refusal is never attributed to the keyword route.
         this.noteReadOutcome("semantic-search", Array.isArray(items) ? "no-match" : "malformed", 0);
-        return null;
+        return { rows: null, ...zeroCounts };
       }
       const scoped = this.scopeItemsToProject(
         items.filter((it): it is StashSearchResultItem => Boolean(it) && typeof it === "object"),
@@ -2546,7 +2724,7 @@ export class StashMemoryBackend implements MemoryBackend {
       // FNXC:StashResultHygiene 2026-11-21-12:56 (RUFU-1088): same hygiene pass as the keyword route,
       // with THIS lane's text order (`content` first) so a row is judged on the text it would deliver.
       const own = hygieneStashItems(
-        scoped,
+        scoped.kept,
         limit,
         (it) => (it.content ?? it.snippet ?? "").substring(0, 500),
       );
@@ -2587,7 +2765,13 @@ export class StashMemoryBackend implements MemoryBackend {
       // RUFU-994: an answered semantic hit records the semantic endpoint as healthy. RUFU-1088: the
       // count is the delivered page, after hygiene.
       this.noteReadOutcome("semantic-search", rows.length > 0 ? "ok" : "no-match", rows.length);
-      return rows.length > 0 ? rows : null;
+      return {
+        rows: rows.length > 0 ? rows : null,
+        matchedCount: scoped.matchedCount,
+        ownCount: scoped.ownCount,
+        droppedForeignCount: scoped.droppedForeignCount,
+        droppedUnidentifiedCount: scoped.droppedUnidentifiedCount,
+      };
     } catch (err) {
       this.noteReadOutcome("semantic-search", this.readFailureCode(err), 0);
       const status = this.stashErrorStatus(err);
@@ -2599,7 +2783,7 @@ export class StashMemoryBackend implements MemoryBackend {
           expiresAt: this.now() + STASH_VECTOR_NEGATIVE_CACHE_TTL_MS,
         });
       }
-      return null;
+      return { rows: null, ...zeroCounts };
     }
   }
 
@@ -2672,7 +2856,13 @@ export class StashMemoryBackend implements MemoryBackend {
     items: StashSearchResultItem[],
     rootDir: string,
     limit: number,
-  ): StashSearchResultItem[] {
+  ): {
+    kept: StashSearchResultItem[];
+    matchedCount: number;
+    ownCount: number;
+    droppedForeignCount: number;
+    droppedUnidentifiedCount: number;
+  } {
     const identity = stashProjectIdentityFor(rootDir);
     const classification = classifyStashReadScope(items, identity);
     recordStashReadScope(
@@ -2688,7 +2878,20 @@ export class StashMemoryBackend implements MemoryBackend {
       },
       this.now(),
     );
-    return classification.kept;
+    /*
+    FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+    The classification's counts are handed back alongside the kept rows — the SAME values this method
+    already wrote to `recordStashReadScope`, so the semantic-lane record and the scope record cannot
+    disagree about one read. The kept-rows value and the audit write above are byte-identical to the
+    pre-RUFU-1349 shape; this only stops discarding numbers the method already computed.
+    */
+    return {
+      kept: classification.kept,
+      matchedCount: items.length,
+      ownCount: classification.ownCount,
+      droppedForeignCount: classification.foreignCount,
+      droppedUnidentifiedCount: classification.unidentifiedCount,
+    };
   }
 
   /** Classify a read failure, attributing a credential-less attempt to us, not to the server. */

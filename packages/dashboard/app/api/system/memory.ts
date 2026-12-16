@@ -290,6 +290,44 @@ export interface StashReadScope {
   at: number;
 }
 
+/*
+FNXC:MemoryTestInstrument 2026-12-14-22:21 (RUFU-1349):
+Client mirrors of the two instrument records the memory test response now carries, mirroring the same
+local-declaration pattern `StashReadScope` above uses. Counts, booleans and enum strings only — this
+payload is reachable without any credential, so no recalled text ever rides it.
+*/
+
+/** Why the semantic lane did or did not run for the probed query. Closed set, verbatim from core. */
+export type StashVectorLaneReason =
+  | "attempted"
+  | "flag-off"
+  | "empty-query"
+  | "single-token"
+  | "capability-cached";
+
+/** The semantic lane's recorded verdict for the (server, project) pair the probe exercised. */
+export interface StashVectorLaneState {
+  enabled: boolean;
+  attempted: boolean;
+  reason: StashVectorLaneReason;
+  lane: "scoped" | "personal";
+  rowCount: number;
+  matchedCount: number;
+  ownCount: number;
+  droppedForeignCount: number;
+  droppedUnidentifiedCount: number;
+  limit: number;
+  at: number;
+}
+
+/** Pre-merge sizes of the two memory lanes the probe's search merged. */
+export interface MemorySearchLaneCounts {
+  remoteCount: number;
+  fileCount: number;
+  mergedCount: number;
+  limit: number;
+}
+
 export interface MemoryRetrievalTestResult {
   query: string;
   /** Which backend this probe actually asked — the configured one, not always qmd. */
@@ -314,6 +352,18 @@ export interface MemoryRetrievalTestResult {
   stashScopeRefusal?: string | null;
   /** Last scoped-read drop counts for this project (see `MemoryBackendStatus.stashReadScope`). */
   stashReadScope?: StashReadScope | null;
+  /*
+  FNXC:MemoryTestInstrument 2026-12-14-22:21 (RUFU-1349):
+  The three instrument fields. ALL OPTIONAL on purpose: hand-built fixtures (MemorySection tests,
+  settings-mobile, SettingsModal mocks) construct this object by hand, and a required field would turn
+  every one of them red at typecheck without adding one bit of truth.
+  */
+  /** The `stashVectorSearch` flag exactly as the backend resolved it. */
+  stashVectorSearch?: boolean;
+  /** The semantic lane's verdict for THIS probe, or null when it did not run / is not observable. */
+  semanticLane?: StashVectorLaneState | null;
+  /** Pre-merge sizes of the two memory lanes, or null when the two-lane path did not run. */
+  lanes?: MemorySearchLaneCounts | null;
   qmdInstallCommand: string;
   results: MemorySearchResult[];
 }

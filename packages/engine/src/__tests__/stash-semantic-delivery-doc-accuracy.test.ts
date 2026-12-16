@@ -101,12 +101,24 @@ describe("stash semantic delivery docs (RUFU-1350)", () => {
     });
 
     it("the five-slot page the position-4 claim assumes is the deployed request shape", () => {
-      expect(read(SETTINGS_MEMORY_ROUTES)).toContain("{ query, limit: 5 }");
+      /*
+      FNXC:StashSemanticDeliveryDocAccuracy 2026-12-16-01:34:
+      RUFU-1349 widened the deployed request object with an `onSearchLaneCounts` out-param, so the old
+      closed literal `{ query, limit: 5 }` no longer appears verbatim; the anchor keeps what it guarded
+      (the deployed page size is 5) by pinning the `{ query, limit: 5,` opening of the object instead.
+      */
+      expect(read(SETTINGS_MEMORY_ROUTES)).toContain("{ query, limit: 5,");
     });
 
     it("the single-token measurement trap is pinned by the real two-token branch guard", () => {
+      /*
+      FNXC:StashSemanticDeliveryDocAccuracy 2026-12-16-01:34:
+      RUFU-1349 moved the gate's conjuncts into `vectorLaneReasonFor` so the recorded reason and the
+      taken branch share one derivation; the two-token guard survives as the `single-token` refusal
+      (`length < 2`), asserted here as the same construct.
+      */
       // Re-read from the file: this line carries a regex, and the docs' warning cites it verbatim.
-      expect(read(STASH_BACKEND)).toContain("rawTrimmed.split(/\\s+/).length >= 2");
+      expect(read(STASH_BACKEND)).toContain("rawTrimmed.split(/\\s+/).length < 2");
     });
   });
 

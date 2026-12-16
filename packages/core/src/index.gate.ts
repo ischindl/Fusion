@@ -3451,6 +3451,9 @@ export {
   DEFAULT_MEMORY_BACKEND,
   isQmdAvailable,
   hasProjectMemoryContent,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349): the ONE resolution of the stashVectorSearch
+  // flag, so the memory test route and resolveMemoryBackend cannot drift about what "enabled" means.
+  isStashVectorSearchEnabled,
 } from "./memory/memory-backend.js";
 
 /*
@@ -3499,6 +3502,12 @@ export {
   stashProjectIdentityFor,
   reportStashReadScope,
   STASH_READ_SCOPE_MUTATION_TYPE,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349): the semantic lane's own verdict record —
+  // closed reason set, bounded reader, so the memory test response can say whether semantic ran and
+  // what it matched without anyone re-deriving the gate's decision a second time. Both barrels must
+  // carry it: a value missing from the reduced gate barrel binds to undefined and comparisons pass.
+  getStashVectorLaneState,
+  STASH_VECTOR_LANE_REASONS,
 } from "./memory/memory-backend-stash.js";
 export type {
   StashEvent,
@@ -3518,6 +3527,9 @@ export type {
   StashProjectIdentity,
   StashReadScope,
   StashReadScopeOutcomeCode,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349): the semantic-lane record and its closed reason.
+  StashVectorLaneState,
+  StashVectorLaneReason,
 } from "./memory/memory-backend-stash.js";
 
 // FNXC:RUFU121StashSettingsInCore 2026-08-18-19:53: (RUFU-121) Stash settings/secret
@@ -3539,6 +3551,10 @@ export type {
   MemoryGetResult,
   MemorySearchOptions,
   MemorySearchResult,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:45 (RUFU-1349): the two-lane search's pre-merge sizes, the
+  // payload of the onSearchLaneCounts out-param. Both barrels carry it: a type missing from the reduced
+  // gate barrel would bind to undefined at a consumer.
+  MemorySearchLaneCounts,
   MemoryCaptureEvent,
   MemoryCaptureResult,
   MemoryCaptureEventType,

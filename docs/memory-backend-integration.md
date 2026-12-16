@@ -171,6 +171,29 @@ rate, not delivery. Pinned by
 packages/engine/src/__tests__/stash-semantic-delivery-doc-accuracy.test.ts.
 -->
 
+### How to measure what a Stash recall actually did (RUFU-1349, 2026-12-14)
+
+`POST /api/memory/test` answers with the facts that used to require `docker logs stash-backend-1` archaeology.
+Three fields beyond the surviving page:
+
+- `stashVectorSearch` — the flag exactly as the backend resolved it (strict `=== true`), so an absent or
+  non-boolean setting reads `false` the same way the gate reads it.
+- `semanticLane` — the semantic lane's recorded verdict for the probe that just ran: `reason` from the closed
+  set `attempted` / `flag-off` / `empty-query` / `single-token` / `capability-cached`, `attempted`, which
+  read lane wrote it (`scoped` or `personal`), and the counts `rowCount`, `matchedCount`, `ownCount`,
+  `droppedForeignCount`, `droppedUnidentifiedCount`, `limit`, `at`. `null` when the probed backend was not
+  Stash or the record predates the probe (a stale verdict is never echoed as this probe's).
+- `lanes` — the pre-merge sizes the two-lane search actually saw: `remoteCount`, `fileCount`, `mergedCount`,
+  `limit`. `null` when the two-lane path did not run (a one-lane backend has no merge to conceal).
+
+The rule the probe keeps: it reads nothing and writes nothing new. No settings write (the switch stays
+operator-owned — `PUT /api/settings` is last-write-wins over the whole object), no new HTTP call (the values
+are the read's own locals, handed out through an out-param and a per-(server, project) record written at the
+vector gate that acts on them), and no new run-audit event. The payload carries counts, booleans and enum
+strings only — no recalled snippet, score, file body, or URL — because the endpoint is reachable without any
+credential. A one-token query is now self-labelling (`reason: "single-token"`) instead of silently taking
+the keyword route, which is the misreading RUFU-1313's A/B made.
+
 ## 4. Per-project isolation
 
 Memory events carry a **provenance discriminator** derived from the project root (e.g.
@@ -357,10 +380,14 @@ diacritic keyword matching is the Stash-side deferred follow-up listed below.
    (RUFU-1337)**: the merge reserves one slot for the remote lane, and the post-fix readout confirms it —
    10 of 10 queries asked the endpoint, 6 of 10 delivered a `stash://` row at the reserved last slot
    (position 4), against a pre-fix baseline of 3 of 18 with no fixed position; the full table and the
-   two measurement traps live in the research doc, not restated here. What remains deferred is corpus
-   embedding coverage (needs `psql` to
-   `stash-postgres`, or an in-process `getStashReadOutcome(baseUrl, "semantic-search")` sample from a lane
-   holding `fn_secret_get`), and any change to how many matches the project scope filter admits — delivery
+   two measurement traps live in the research doc, not restated here.
+   **The measurement half landed 2026-12-14 (RUFU-1349)**: `POST /api/memory/test` now answers with
+   `stashVectorSearch`, `semanticLane` (matched/kept/dropped counts and a closed `reason` set) and `lanes`
+   (pre-merge remote/file/merged counts) — see §3's "How to measure what a Stash recall actually did". The
+   `psql` / in-process `getStashReadOutcome(baseUrl, "semantic-search")` reconstruction this item used to
+   route readers to is no longer needed to observe what a recall delivered. What remains deferred is corpus
+   embedding coverage (why the scope filter discards most matches is a corpus question, answerable only by
+   looking at the corpus itself) and any change to how many matches the project scope filter admits — delivery
    itself is no longer deferred.
 4. Stash-side raw-query passthrough / unaccent-aware keyword matching (`search_events`
    normalized-query-off or `unaccent`/`pg_trgm` matching) — the durable fix for diacritic

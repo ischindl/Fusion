@@ -209,6 +209,36 @@ export interface MemorySearchOptions {
   index whose empty page asserted "every word token was searched".
   */
   onProjectLaneDegradation?: (verdict: MemoryProjectLaneVerdict) => void;
+  /*
+  FNXC:MemoryTestInstrument 2026-12-14-22:45 (RUFU-1349):
+  The pre-merge sizes of the two-lane memory search, as an OUT-PARAM for the same reason RUFU-927's
+  lane-degradation channel is one: `MemorySearchResult[]` is the returned shape every caller
+  destructures, including the recall lanes this card must not touch, so widening the return value
+  would touch every lane to move one diagnostic. An optional callback is additive: a caller that never
+  passes it sees byte-identical behavior.
+
+  It fires ONLY on the `searchesDurableMemoryFileLayer` two-lane branch of `searchProjectMemory`, at
+  most once, with the counts the merge itself consumed — so a short page reads as "the merge chose the
+  other source" instead of "nothing was there". Backends with one lane, and the session-start cue
+  formatter (a separate caller that passes no options object of its own), never fire it: reporting
+  zeros for a lane that never ran is the false number this card exists to remove.
+  */
+  onSearchLaneCounts?: (counts: MemorySearchLaneCounts) => void;
+}
+
+/**
+ * What the two-lane memory search held BEFORE the merge and what the merge delivered. Counts only —
+ * no row text, no scores — so the payload that carries it stays credential-safe.
+ */
+export interface MemorySearchLaneCounts {
+  /** Rows the remote (backend) lane answered, before the merge. */
+  remoteCount: number;
+  /** Rows the durable file layer produced, before the merge. */
+  fileCount: number;
+  /** Rows the merged page delivered (after both reserved-slot arms). */
+  mergedCount: number;
+  /** The page limit the merge was given. */
+  limit: number;
 }
 
 export interface MemorySearchResult {
@@ -2143,6 +2173,18 @@ type MemorySettings = {
   [key: string]: unknown;
 };
 
+/*
+FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349):
+The ONE resolution of the `stashVectorSearch` flag, strict `=== true`, extracted from the inline
+comparison in `resolveMemoryBackend` so the memory test route and the backend cannot drift about what
+"enabled" means. The parameter is `unknown` on purpose, mirroring `stashBaseUrlFromSettings`: readers
+hold three different settings shapes and only this one key is ever read. Behaviour is byte-identical
+to the previous inline comparison — undefined/false/any other value stays disabled.
+*/
+export function isStashVectorSearchEnabled(settings?: unknown): boolean {
+  return (settings as { stashVectorSearch?: unknown } | undefined)?.stashVectorSearch === true;
+}
+
 // ── Resolution Functions ─────────────────────────────────────────────
 
 /**
@@ -2173,7 +2215,9 @@ export function resolveMemoryBackend(settings?: MemorySettings): MemoryBackend {
       // project settings into the materialized backend. Strict `=== true` —
       // undefined/false/any other value keeps the keyword-only baseline.
       // The shared registry default instance (above) stays vector-disabled.
-      const vectorSearch = settings?.["stashVectorSearch"] === true;
+      // RUFU-1349: the comparison moved into `isStashVectorSearchEnabled` — the same strict `=== true`,
+      // now the one exported resolution the memory test route reads through.
+      const vectorSearch = isStashVectorSearchEnabled(settings);
       /*
       FNXC:StashProjectScope 2026-12-03-15:42 (RUFU-1154):
       The scope is read here and nowhere else, because this is the seam that materializes a per-project

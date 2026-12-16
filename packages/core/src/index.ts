@@ -4163,6 +4163,9 @@ export {
   MEMORY_BACKEND_SETTINGS_KEYS,
   DEFAULT_MEMORY_BACKEND,
   isQmdAvailable,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349): the ONE resolution of the stashVectorSearch
+  // flag, so the memory test route and resolveMemoryBackend cannot drift about what "enabled" means.
+  isStashVectorSearchEnabled,
 } from "./memory/memory-backend.js";
 
 /*
@@ -4240,6 +4243,11 @@ export {
   stashProjectIdentityFor,
   reportStashReadScope,
   STASH_READ_SCOPE_MUTATION_TYPE,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349): the semantic lane's own verdict record —
+  // closed reason set, bounded reader, so the memory test response can say whether semantic ran and
+  // what it matched without anyone re-deriving the gate's decision a second time.
+  getStashVectorLaneState,
+  STASH_VECTOR_LANE_REASONS,
   // FNXC:StashMemoryIndex 2026-12-06-01:55: the derived file-index transport, exported so engine (which owns
   // the curator's section parser and may not be imported by core) can publish rows without restamping the
   // identity or guessing the batch ceiling.
@@ -4273,6 +4281,9 @@ export type {
   StashProjectIdentity,
   StashReadScope,
   StashReadScopeOutcomeCode,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:30 (RUFU-1349): the semantic-lane record and its closed reason.
+  StashVectorLaneState,
+  StashVectorLaneReason,
   // FNXC:StashMemoryIndex 2026-12-06-01:55: structural row + closed publish outcome for the file index.
   StashMemoryIndexSection,
   StashMemoryIndexPublishResult,
@@ -4327,6 +4338,9 @@ export type {
   MemoryGetResult,
   MemorySearchOptions,
   MemorySearchResult,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:45 (RUFU-1349): the two-lane search's pre-merge sizes, the
+  // payload of the onSearchLaneCounts out-param.
+  MemorySearchLaneCounts,
   // FNXC:StashResultHygiene 2026-11-21-12:56 (RUFU-1088): the honesty label rides on the result object,
   // so every renderer that prints a score (the engine's `fn_memory_search`, the proactive cue) must be
   // able to name the values without re-declaring them.

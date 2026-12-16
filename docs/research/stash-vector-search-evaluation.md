@@ -35,6 +35,13 @@ stay operator-gated.
 > was never written: `PUT /api/settings` is a last-write-wins whole-object write and the setting belongs to
 > the lane.
 >
+> **Update 2026-12-14 (RUFU-1349):** the access-log reconstruction this instrument required is replaced by
+> the probe answer itself. `POST /api/memory/test` now carries `stashVectorSearch` (the resolved flag),
+> `semanticLane` (whether the semantic lane ran for this query, why not via a closed `reason` set, and its
+> matched/kept/dropped counts), and `lanes` (pre-merge remote/file/merged row counts). A one-token query is
+> now self-labelling as `single-token` instead of silently taking the keyword route — the exact misreading
+> this evaluation made on the OFF leg.
+>
 > **Readout.** `vectorSearchHits` returns rows only on 2xx with ≥1 row surviving the project scope filter
 > and the result-hygiene pass; on anything else it
 > returns `null` and the keyword request goes out. So whether a keyword request follows the semantic one *is*
@@ -48,6 +55,10 @@ stay operator-gated.
 > project's own vocabulary, 9 chat-shaped queries with weak durable-file overlap, and the 24-hour Stash
 > access log as the seed for their shapes. `stashVectorSearch` measured `true` behaviourally — the semantic
 > request leaves the process on all 18.
+>
+> **Update 2026-12-14 (RUFU-1349):** the 18-query attribution above needed the Stash access log because the
+> probe answer carried none of these facts. It now does (`semanticLane.matchedCount` / `droppedForeignCount`
+> per query, `lanes` for the pre-merge sizes), so a repeat A/B is one query per leg with no container access.
 >
 > | Corpus query | `semantic-search` | fell through to keyword | rows the ON leg delivered (`stash://` / durable-file) | keyword-only (flag-off-equivalent) leg on the same normalized text |
 > | --- | --- | --- | --- | --- |

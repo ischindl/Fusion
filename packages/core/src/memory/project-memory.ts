@@ -567,7 +567,24 @@ export async function searchProjectMemory(
         backend.search(rootDir, searchOptions).then((r) => r ?? []).catch(() => []),
         searchDurableMemoryFileLayer(rootDir, searchOptions, backend.type),
       ]);
-      return mergeMemoryFileLayerHits(remote, fileHits, memorySearchLimit(options.limit));
+      /*
+      FNXC:MemoryTestInstrument 2026-12-14-22:45 (RUFU-1349):
+      The merge's INPUTS are the numbers the operator needs: a five-row page that kept no file row is
+      "the merge chose the remote lane", not "the file layer was empty". The counts are reported from
+      the same locals the merge consumed, so the number is the size the merge actually saw, and the
+      returned array is byte-identical to the pre-RUFU-1349 shape (the callback is additive; callers
+      that never pass it see nothing). Fired ONLY on this two-lane path: the session-start cue
+      formatter at the second `Promise.all` below is a separate caller and must stay untouched.
+      */
+      const limit = memorySearchLimit(options.limit);
+      const page = mergeMemoryFileLayerHits(remote, fileHits, limit);
+      options.onSearchLaneCounts?.({
+        remoteCount: remote.length,
+        fileCount: fileHits.length,
+        mergedCount: page.length,
+        limit,
+      });
+      return page;
     }
     return await backend.search(rootDir, searchOptions);
   } catch {

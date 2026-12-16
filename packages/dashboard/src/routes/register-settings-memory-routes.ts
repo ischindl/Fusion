@@ -22,6 +22,12 @@ import {
   getStashReadScope,
   stashProjectIdentityFor,
   stashBaseUrlFromSettings,
+  // FNXC:MemoryTestInstrument 2026-12-14-22:21 (RUFU-1349): the semantic lane's recorded verdict and the
+  // one flag resolution, so the probe answer names what the read computed instead of a local variable.
+  getStashVectorLaneState,
+  isStashVectorSearchEnabled,
+  type MemorySearchLaneCounts,
+  type StashVectorLaneState,
   // FNXC:StashScopeDiscovery 2026-12-04-20:52: the scope reader, the scope provisioner, and the key resolver
   // that lets the reader authenticate. All three are needed at this one surface: a route that discovered a
   // scope but could not resolve the key would report `key-unresolved` for a server whose secret is fine.
@@ -1706,9 +1712,19 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
       if (target.testedBackend === "qmd" && qmdAvailable) {
         await refreshQmdProjectMemoryIndex(rootDir, { force: true });
       }
+      /*
+      FNXC:MemoryTestInstrument 2026-12-14-22:21 (RUFU-1349):
+      The probe captures the instant it started so the semantic-lane record below can be gated on
+      freshness: a record written BEFORE this probe (an earlier probe, or a concurrent agent recall on
+      the same server) must never be echoed as this probe's verdict — the same class of lie this card
+      removes, in the opposite direction. The lane counts ride the search's own out-param, so no new
+      read and no new HTTP call is made to produce them.
+      */
+      const probeStartedAt = Date.now();
+      let laneCounts: MemorySearchLaneCounts | null = null;
       const results = await searchProjectMemory(
         rootDir,
-        { query, limit: 5 },
+        { query, limit: 5, onSearchLaneCounts: (counts) => { laneCounts = counts; } },
         settingsForMemoryTestTarget(settings, target),
         undefined,
         // A Stash-targeted probe IS a Stash read surface, so it takes the one secrets reader like
@@ -1750,6 +1766,30 @@ export function registerSettingsMemoryRoutes(ctx: ApiRoutesContext, deps: Settin
             stashBaseUrlFromSettings(settings),
             stashProjectIdentityFor(rootDir).discriminator,
           ) ?? null,
+        /*
+        FNXC:MemoryTestInstrument 2026-12-14-22:21 (RUFU-1349):
+        The three facts the two measured misreadings (RUFU-1313's 18-query A/B and RUFU-1337's
+        follow-up, both 2026-12-04) had to reconstruct from `docker logs stash-backend-1`: whether
+        semantic recall was switched on for this project, whether the semantic lane actually ran for
+        THIS query and what it matched/dropped, and how big each lane was before the merge. The record
+        is the one the gate wrote during the probe that just ran — read here, never re-derived — and
+        it is reported only when the probed backend was Stash AND the record postdates this probe's
+        start, so a stale verdict from another read can never masquerade as this probe's.
+
+        Boundary: counts, booleans and enum strings ONLY — no recalled snippet, no score, no file
+        body, no URL — because this payload is reachable without any credential.
+        */
+        stashVectorSearch: isStashVectorSearchEnabled(settings),
+        semanticLane:
+          (() => {
+            if (target.testedBackend !== "stash") return null;
+            const record: StashVectorLaneState | null = getStashVectorLaneState(
+              stashBaseUrlFromSettings(settings),
+              stashProjectIdentityFor(rootDir).discriminator,
+            );
+            return record && record.at >= probeStartedAt ? record : null;
+          })(),
+        lanes: laneCounts,
         results,
       });
     } catch (err: unknown) {
