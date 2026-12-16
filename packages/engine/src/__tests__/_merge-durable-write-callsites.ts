@@ -297,6 +297,13 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   removeMaterializedSelection: { kind: "writer", reason: "persists or mutates TaskStore state" },
   renewCheckoutLease: { kind: "writer", reason: "persists or mutates TaskStore state" },
   renewSymbolLocks: { kind: "writer", reason: "persists or mutates TaskStore state" },
+  /*
+  FNXC:WorkflowSwitchContinuation 2026-12-16-11:42 (RUFU-1068):
+  The workflow-switch continuation apply step. A writer by durable semantics: it
+  cancels undeclared-node work items, clears stale IR pins on the task row, emits
+  the `task:workflow-switch-continuation` audit row, and appends the History line.
+  */
+  reconcileTaskContinuationAfterWorkflowSwitch: { kind: "writer", reason: "retires undeclared task continuations, clears stale IR pins, and records the switch-continuation audit row and History line" },
   reconcileTaskOverlapWaits: { kind: "writer", reason: "reconciles abandoned overlap episodes and scheduling indicators" },
   repairOverlapBlocker: { kind: "writer", reason: "persists or mutates TaskStore state" },
   replaceActiveTaskWorkflowContinuation: { kind: "writer", reason: "persists or mutates TaskStore state" },

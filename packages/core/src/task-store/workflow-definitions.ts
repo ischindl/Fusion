@@ -42,6 +42,7 @@ import { downgradeIrToV1IfPure, parseWorkflowIr, serializeWorkflowIr } from "../
 import { resolveDefaultOnOptionalGroupIds } from "../workflows/workflow-optional-steps.js";
 import { upgradeLegacyCodingPostMergeVerificationStepIds } from "../workflows/builtin-post-merge-group.js";
 import { resolveSwitchReconciliation } from "../workflows/workflow-reconciliation.js";
+import { reconcileTaskContinuationAfterWorkflowSwitchImpl } from "./workflow-switch-continuation-ops.js";
 import { WORKFLOW_COMPILED_STEP_TEMPLATE_PREFIX } from "../store.js";
 import { resolveWorkflowIrForTask } from "../workflows/workflow-ir-resolver.js";
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
@@ -1003,6 +1004,17 @@ A built-in revision retains its original identity. Migration 0079 converges pers
         });
       }
     }
+    /*
+    FNXC:WorkflowSwitchContinuation 2026-12-16-11:42:
+    AFTER the column re-home, reconcile the card's live graph position against the
+    target IR (RUFU-1068). The bare seam already ran this apply step (this seam
+    delegates to `store.selectTaskWorkflow`), so in production this second call is
+    an idempotent no-op — it exists because a future bare-seam-free caller of this
+    seam must still get a reconciled card, and because the operation must never
+    double-emit: zero retirements means zero writes, zero audit rows, zero History
+    lines.
+    */
+    await reconcileTaskContinuationAfterWorkflowSwitchImpl(store, taskId, workflowId, "select-and-reconcile");
     /*
     FNXC:WorkflowColumns 2026-07-28-00:00 (U12 — PR #2512 review, greptile P1):
     Report the column the task ACTUALLY has, not the one we asked for.

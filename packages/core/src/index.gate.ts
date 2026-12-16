@@ -799,6 +799,7 @@ export {
   IncompatibleFieldChangeError,
   resolveEntryColumnId,
   resolveSwitchReconciliation,
+  resolveSwitchContinuationReconciliation,
   computeRemovedOccupiedColumns,
   computeIncompatibleFieldChanges,
   assertRehomeTargetValid,
@@ -808,6 +809,8 @@ export {
 } from "./workflows/workflow-reconciliation.js";
 export type {
   SwitchReconciliation,
+  SwitchContinuationRow,
+  SwitchContinuationReconciliation,
   ColumnOccupancy,
   IncompatibleFieldChange,
   ReconciliationAbort,

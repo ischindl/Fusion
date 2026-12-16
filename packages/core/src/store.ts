@@ -251,6 +251,7 @@ import { flushAgentLogBufferImpl, appendAgentLogBatchImpl } from "./task-store/a
 import { refineTaskImpl, updateTaskDependenciesImpl } from "./task-store/update-task-deps.js";
 import { createFollowUpTaskImpl, type CreateFollowUpTaskOptions } from "./task-store/follow-up-ops.js";
 import { createWorkflowStepImpl, updateWorkflowStepImpl, updateWorkflowDefinitionImpl, deleteWorkflowDefinitionImpl, setDefaultWorkflowIdImpl, selectTaskWorkflowImpl } from "./task-store/workflow-ops.js";
+import { reconcileTaskContinuationAfterWorkflowSwitchImpl, type SwitchContinuationApplyResult, type WorkflowSwitchContinuationSource } from "./task-store/workflow-switch-continuation-ops.js";
 import { initImpl, setupActivityLogListenersImpl, reconcileOrphanedTaskDirsImpl, watchImpl, migrateAgentLogEntriesImpl, migrateMovedSettingsImpl, recoverStaleTransitionPendingImpl, migrateLegacyWorkflowStepsImpl, emitTaskLifecycleEventSafelyImpl } from "./task-store/lifecycle-ops.js";
 import { TaskDeletedOutboxConsumer } from "./task-store/task-deleted-outbox-consumer.js";
 import { updateStepImpl, startStepImpl, acquireMergeQueueLeaseImpl, mergeTaskImpl } from "./task-store/merge-queue-ops.js";
@@ -5574,6 +5575,22 @@ Issue #2149 requires read-only type filtering to occur in the file-store before 
     const out = await selectTaskWorkflowAndReconcileImpl(this, taskId, workflowId);
     this.bumpWorkflowSelectionEpoch();
     return out;
+  }
+  /**
+   * FNXC:WorkflowSwitchContinuation 2026-12-16-11:42 (RUFU-1068):
+   * Reconcile the task's active `kind:"task"` continuations against a workflow's IR.
+   * Both switch seams call this internally after their commits; it is exposed as a
+   * public member so a caller that reconciles outside a switch can reuse the same
+   * apply step. Idempotent: zero retirements means zero writes, zero audit rows,
+   * zero History lines. Classified as a writer in the merge-orphan durable-write
+   * census (it cancels work items, clears pins, and emits the audit row).
+   */
+  async reconcileTaskContinuationAfterWorkflowSwitch(
+    taskId: string,
+    workflowId: string,
+    source: WorkflowSwitchContinuationSource,
+  ): Promise<SwitchContinuationApplyResult> {
+    return reconcileTaskContinuationAfterWorkflowSwitchImpl(this, taskId, workflowId, source);
   }
   async clearTaskWorkflowSelection(taskId: string): Promise<void> {
     await clearTaskWorkflowSelectionImpl(this, taskId);

@@ -15,6 +15,7 @@ import {resolveDefaultWorkflowIr, resolveEffectiveDefaultWorkflowId, isBuiltinWo
 import "../builtin-traits.js";
 import {normalizeWorkflowIcon, type WorkflowDefinition, type WorkflowDefinitionUpdate} from "../workflows/workflow-definition-types.js";
 import {resolveDefaultOnOptionalGroupIds} from "../workflows/workflow-optional-steps.js";
+import {reconcileTaskContinuationAfterWorkflowSwitchImpl} from "./workflow-switch-continuation-ops.js";
 import {isBuiltinWorkflowId} from "../workflows/builtin-workflows.js";
 import {fromJson} from "../db/db.js";
 import {__setTaskActivityLogLimitsForTesting} from "../task-store/comments.js";
@@ -655,7 +656,18 @@ export async function selectTaskWorkflowImpl(store: TaskStore, taskId: string, r
     // prior-step cleanup) so it can't interleave with a concurrent select/clear
     // or executor updateTask on the same task. updateTaskUnlocked is used inside
     // because the per-task lock is non-reentrant.
-    return store.withTaskLock(taskId, async () => {
+    /*
+    FNXC:WorkflowSwitchContinuation 2026-12-16-11:42:
+    The task lock is RELEASED before the continuation apply step runs. Ordering is
+    contractual, not stylistic: `withTaskWorkflowSerialization` must be the first lock
+    in a transaction and callers never hold two task locks, so reconciling the graph
+    position inside the lock would nest a non-reentrant acquire. The selection commit
+    above is the authority; the apply step only retires continuations the target IR
+    does not declare and is idempotent, so a failure inside it can never un-commit the
+    switch (it fails safe internally). `moves.ts` already cancels active continuations
+    after a committed move — this ordering is precedent, not invention.
+    */
+    const ids = await store.withTaskLock(taskId, async () => {
       const def = await store.getWorkflowDefinition(workflowId);
       if (!def) throw new Error(`Workflow '${workflowId}' not found`);
       // KTD-1/R6: fragments are reusable single-node palette templates, not
@@ -718,4 +730,6 @@ export async function selectTaskWorkflowImpl(store: TaskStore, taskId: string, r
 
       return ids;
     });
+    await reconcileTaskContinuationAfterWorkflowSwitchImpl(store, taskId, workflowId, "select");
+    return ids;
   }

@@ -102,6 +102,60 @@ export function resolveSwitchReconciliation(
 }
 
 /*
+FNXC:WorkflowSwitchContinuation 2026-12-16-11:42:
+A workflow switch reconciles the card's COLUMN (resolveSwitchReconciliation above)
+and, since RUFU-1068, also the graph POSITION the card's durable continuation
+occupies. Measured defect: a card parked on node `plan-review` was switched to a
+workflow whose IR declares no `plan-review`, and both switch seams left the row
+ACTIVE — every downstream placement consumer ignores a continuation naming a node
+the IR does not declare, so the card sat non-dispatchable for 48 minutes with zero
+evidence anywhere.
+
+This is the PURE policy half: does the target IR declare the top-level node each
+active `kind:"task"` row sits on? Membership is `ir.nodes` only — a foreach/loop/
+optional-group template's inner node id is NEVER membership, because the graph run
+places continuations at top-level nodes and the engine's placement authority
+(resolveResumePlacement, engine-owned) reads the same set. Retiring is the chosen
+path, never repointing: placement has exactly one authority and core must not grow
+a second one that could replay a node the card already completed.
+*/
+
+/** The minimal row shape the continuation policy needs from a work item. */
+export interface SwitchContinuationRow {
+  id: string;
+  nodeId: string;
+}
+
+/** The closed decision of a switch-continuation reconciliation: rows the target
+ *  IR still declares (KEEP) and rows it does not (RETIRE, with the node each sat
+ *  on — node ids are ids, never prose). */
+export interface SwitchContinuationReconciliation {
+  kept: SwitchContinuationRow[];
+  retired: SwitchContinuationRow[];
+}
+
+/**
+ * Resolve which of a card's active `kind:"task"` continuation rows the target IR
+ * still declares. A row whose `nodeId` is a top-level node of `newWorkflowIr` is
+ * kept; every other row must be retired so the card re-enters through the normal
+ * scheduler/column placement path. Pure — the caller performs the retirement and
+ * records the evidence. Empty input yields an empty decision (no retirement).
+ */
+export function resolveSwitchContinuationReconciliation(
+  newWorkflowIr: WorkflowIr,
+  rows: readonly SwitchContinuationRow[],
+): SwitchContinuationReconciliation {
+  const declared = new Set(newWorkflowIr.nodes.map((node) => node.id));
+  const kept: SwitchContinuationRow[] = [];
+  const retired: SwitchContinuationRow[] = [];
+  for (const row of rows) {
+    if (declared.has(row.nodeId)) kept.push(row);
+    else retired.push(row);
+  }
+  return { kept, retired };
+}
+
+/*
 FNXC:WorkflowColumns 2026-07-28-00:00 (U12 — PR #2513 review):
 A workflow SWITCH commits the new selection first, then re-homes the card. When the
 destination rejects the move (capacity), `rehomeOccupant` swallows the error — so the

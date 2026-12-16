@@ -282,6 +282,12 @@ Both numbers now live on the CARD, in `tasks.source_metadata` under the key `str
 
 Repeated per-item failures of one continuation now leave a durable record in two places. The queryable one is the existing `sweep:candidate-failure` row (see the RUFU-898 section below): one per `(sweep, card, stage, 6-hour window)`, and for this sweep it is the durable record of a permanently failing continuation row. The second lives on the row itself: one state-preserving compare-and-set writes `retryAfter` at the width the shipped deferral ladder dictates (`nextReclaimDeferralMs` — the same rung lookup the wait path consumes), anchors `deferredSince` on first observation, and records a bounded one-line failure identity (`reconcileStrandedWorkflowContinuations: <ErrorName>: <message truncated to 200 chars>`) in the row's own `lastError` column, which health reporting deliberately excludes. Past `RECLAIM_DEFERRAL_HORIZON_MS` the stamp is refused, so the bound stops postponing and the row stays due and examinable; `runnable`/`retrying` rows and holds owned by a due-gated seam (`workflow-principal-*` families, the human-merge-approval marker) are never stamped, because a stamp would hide the row from the only seam that can release it. One class carries no stamp at all: when the row's OWN transition write is what throws, nothing writable exists, the per-window `sweep:candidate-failure` row is the only durable record, and the row deliberately stays due forever — hiding a row whose writes are failing is the freeze RUFU-299 removed.
 
+### Workflow switch continuation retirement (RUFU-1068)
+
+A workflow switch reconciles the card's COLUMN; RUFU-1068 makes it reconcile the card's durable graph position too. When a card is switched to a workflow whose IR does not declare the node its `kind:"task"` continuation row is parked on, the row is retired (`packages/core/src/task-store/workflow-switch-continuation-ops.ts`, wired after the selection commits in BOTH switch seams - bare `selectTaskWorkflowImpl` and `selectTaskWorkflowAndReconcileImpl`) with `lastError: "superseded-by-workflow-switch"`; declared siblings survive through the cancel primitive's `excludeIds`, and a stale `workflowIrPin` trio naming an undeclared node is cleared with the retirement. Placement after the switch stays the exclusive province of `resolveResumePlacement` - the apply step retires, it never re-points.
+
+`task:workflow-switch-continuation` records each reconciled switch with ids, counts, and fixed enums only: `workflowId`, `fromColumn`, `toColumn`, `retiredCount`, `keptCount`, `undeclaredNodeIds` (capped at 8), `pinCleared`, `outcome: "retired"`, and `source` (`select` | `select-and-reconcile`). Zero retirements write zero rows, zero History lines, and zero writes - the seam is idempotent, so the reconciling seam's double invocation in production emits exactly one record. It is deliberately OUTSIDE the curated delivery-pipeline catalogue (the member-shape guard accepts lowercase event prefixes only) and complements `task:workflow-switch-torn`, which records a torn COLUMN switch: one names the position left behind, the other names the column left torn.
+
 ### Stranded deferral horizon
 
 RUFU-299 bounded that ladder. The rung width was always written ahead of `now`, so a hold parked at the 6-hour rung vanished from `listDueWorkflowWorkItems` — which gates on `retry_after <= now OR retry_after IS NULL` — and the sweep that had just named the wedge could not see the row until the rung expired. A wait whose blocker never clears was therefore re-measured four times a day at best, and its deferral looked like a healthy quiescent card. The horizon is now seven days from a durable episode anchor, `workflow_work_items.deferred_since` (migration `0095`), which the sweep stamps at the first deferral and re-stamps — never slides forward — on every later one. The anchor cannot be derived from `retry_after` (that is the thing being bounded) or from `updated_at` (the sweep's own transition writes bump it every deferral), so it is its own column; the horizon is a code constant, not a setting, because the value is a safety bound and no project should be able to dial it away. At the horizon the sweep refuses its own cadence control: `action: "reveal"` clears `retryAfter` and the anchor under a compare-and-set, which re-parks the card into its own hold and re-raises its stall/wedge within one pass, so a stuck wait can no longer hide from an operator for longer than a week.
@@ -5232,4 +5238,50 @@ FROM run_audit_events
 WHERE mutation_type = 'task:review-input-base-drift'
 GROUP BY target, step, recorded, resolved, outcome
 ORDER BY count(*) DESC;
+```
+
+## The switch that left the card on a node the target graph never declared (RUFU-1068)
+
+`task:workflow-switch-continuation` records one apply-step retirement: a workflow switch committed, and
+the card's active `kind:"task"` continuation was still standing on a node the TARGET workflow's IR does
+not declare. Before RUFU-1068 both switch seams reconciled the column only; a continuation naming e.g.
+`plan-review` survived the switch into a workflow that declares no `plan-review`, every downstream
+placement consumer ignored the row (debug-log only), and the card sat non-dispatchable with zero
+evidence anywhere — the measured 48-minute silence on card RUFU-1061, with no `wipAdmissionStall`, no
+`task:workflow-run-suspended`, and no `overlapBlockedBy` edge. "A switch after which nothing happens" is
+now a queryable class with this name, not an empty state.
+
+When it fires: exactly once per switch that retired at least one continuation row, through
+`emitBoundedRunAuditWithOutcome` (awaited, mirroring the sibling `task:workflow-switch-torn`):
+`agentId: "system"`, `runId: workflow-switch-continuation-<taskId>`, `domain: "database"`, `target` =
+the task id; a non-recorded bounded outcome is announced on the module log, never persisted as prose.
+A switch that retired nothing — the no-op, the legal switch between two IRs sharing node ids, and the
+reconciling seam's second (delegated) call — emits NOTHING, so the no-evidence pair is the healthy
+shape and the evidence flood cannot happen.
+
+Metadata is a CLOSED set: `workflowId`, `fromColumn`, `targetColumn`, `retiredCount`, `keptCount`,
+`undeclaredNodeIds` (capped at 8), `pinCleared`, `outcome` (`retired`), `source`
+(`select` | `select-and-reconcile`). Node ids are ids; verdict text, error prose, and payload text
+never enter the row. One matching History sentence on the card is written only when a retirement
+landed.
+
+It complements `task:workflow-switch-torn` (the sibling column-reconciliation abort: the re-home
+failed and the switch was refused) rather than duplicating it — torn means the switch did NOT commit,
+continuation means the switch committed and a graph position had to be dropped so the card re-enters
+through the one placement authority (`resolveResumePlacement`, engine-side). The row never repoints a
+continuation: core has no second placement authority. Like the other post-merge and lane diagnostics
+here, this event is deliberately OUTSIDE the curated delivery-pipeline catalogue (which
+`run-audit-catalogue.test.ts` locks table-for-table), so it is documented as prose and the lock stays
+green.
+
+```sql
+-- Which switches dropped a graph position, and on which nodes?
+SELECT target, metadata->>'workflowId' AS workflow,
+       metadata->>'source' AS source,
+       metadata->'undeclaredNodeIds' AS dropped_nodes,
+       metadata->>'pinCleared' AS pin_cleared, max(created_at) AS last
+FROM run_audit_events
+WHERE mutation_type = 'task:workflow-switch-continuation'
+GROUP BY target, workflow, source, dropped_nodes, pin_cleared
+ORDER BY last DESC;
 ```
