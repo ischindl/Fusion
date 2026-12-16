@@ -21,9 +21,15 @@ vi.mock("../concurrency/concurrency.js", () => ({
 
 import {
   CAPACITY_GATE_IDS,
+  CAPACITY_IR_RESOLVE_BUDGET_MS,
+  CAPACITY_SAFE_COMPUTE_DEFAULT_TIMEOUT_MS,
+  CAPACITY_STALL_PHASES,
+  CAPACITY_STORE_OUTCOMES,
+  capacityGateFactsAuditMetadata,
   computeDeferralCapacityGateFacts,
   computeGateFacts,
   safeComputeDeferralCapacityGateFacts,
+  type CapacityGateFactsInput,
   type CapacityFactsStoreSurface,
 } from "../workflows/capacity-gate-facts.js";
 
@@ -49,14 +55,22 @@ const ownConfigIr = () => irWith([
   { id: "in-progress", name: "In progress", traits: [{ trait: "wip", config: { limit: 2 } }] },
 ]);
 
-/** The default-workflow shape with NO wip config → the limit arrives through the
- *  `settings.maxConcurrent` read-through → bounds as `maxConcurrent`. */
+/*
+FNXC:CapacityGateFacts 2026-12-16-15:50:
+The default-workflow shape with NO wip config → the limit arrives through the
+`settings.maxConcurrent` read-through → bounds as `maxConcurrent`.
+RUFU-564 added `archived` to DEFAULT_WORKFLOW_COLUMN_IDS, so the fixture must carry the
+archived lane too or `isDefaultWorkflowColumns()` answers false and the read-through ceiling
+resolves to Infinity (the fixture drift this comment replaces was measured red on main at
+the RUFU-946 base commit).
+*/
 const readThroughIr = () => irWith([
   { id: "triage", name: "Triage", traits: [{ trait: "intake" }] },
   { id: "todo", name: "Todo", traits: [{ trait: "hold", config: { release: "capacity" } }] },
   { id: "in-progress", name: "In progress", traits: [{ trait: "wip" }] },
   { id: "in-review", name: "In review", traits: [{ trait: "human-review" }, { trait: "merge-blocker" }] },
   { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+  { id: "archived", name: "Archived", traits: [{ trait: "archived" }] },
 ]);
 
 /** A column without the wip trait at all: the operator's ruling — null means no trait, and
@@ -429,6 +443,14 @@ describe("capacity gate facts — safe wrapper isolation", () => {
     expect(safe.capacityComputeOutcome).toBe("threw");
     expect(safe.capacityLimit).toBeNull();
     expect(safe.capacityUsed).toBeNull();
+    /*
+    FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+    The poisoned IR throws inside the gate walk, AFTER the store read assigned its answer — so the
+    async threw arm reports the store health it actually measured (`ok`) and the phase that was
+    entered, never the old unset-default `not-required` claim.
+    */
+    expect(safe.capacityStoreOutcome).toBe("ok");
+    expect(safe.capacityStallPhase).toBe("gate-walk");
   });
 
   it("the safe wrapper never writes the task row and never rethrows from a rejecting host", async () => {
@@ -521,5 +543,196 @@ describe("capacity gate facts — safe wrapper isolation", () => {
       now: NOW,
     });
     expect(listTasks).toHaveBeenCalledTimes(1);
+  });
+});
+
+/*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+The shipped lie this block deletes as a possibility: RUFU-372's first cut paired `timed-out` with
+`not-required` on every scheduler-seam deferral (227/227 rows in a 28h window, measured
+2026-11-11), because the bounded compute was killed inside the IR-resolution await BEFORE it ever
+reached `store.listTasks()` and the unset scratch value defaulted to `not-required` — a value whose
+documented meaning is "the store was not needed". The invariants pinned here:
+1. `not-required` is produced by EXACTLY ONE writer (the host-free else branch of the store
+   branch); every early exit before it reports `unreached`.
+2. Every early-exiting row names the phase that consumed the bound (`capacityStallPhase`).
+3. The IR phase carries its own sub-budget: abandonment degrades to no-IR, caps the outcome at
+   `partial`, and is visible on the row instead of silently eating the wrapper's whole bound.
+4. A completed row never grows the phase key, and no arm ever rethrows.
+*/
+describe("capacity gate facts — honest stall attribution (RUFU-946)", () => {
+  it("exposes the four-value store vocabulary including unreached, and the closed stall-phase enum", () => {
+    expect([...CAPACITY_STORE_OUTCOMES]).toEqual(["ok", "failed", "not-required", "unreached"]);
+    expect([...CAPACITY_STALL_PHASES]).toEqual(["ambient", "ir-resolve", "store-read", "gate-walk"]);
+    expect(CAPACITY_IR_RESOLVE_BUDGET_MS).toBeLessThan(CAPACITY_SAFE_COMPUTE_DEFAULT_TIMEOUT_MS);
+  });
+
+  it("a never-settling irResolver can never pair timed-out with not-required", async () => {
+    /*
+    The deterministic reproduction of the measured 227-row population, at the module seam: a
+    never-settling IR resolver with an otherwise-healthy store. The IR sub-budget is set ABOVE the
+    wrapper bound so the wrapper's timeout is the binding event — the row must then name the phase
+    that ate the bound (`ir-resolve`) and report `unreached`, the only honest store health for a
+    compute that never reached the store branch.
+    */
+    vi.useFakeTimers();
+    try {
+      const store = storeWith([taskFixture({ id: "H-1", column: "in-progress" })]);
+      const running = safeComputeDeferralCapacityGateFacts({
+        store,
+        irResolver: () => new Promise<WorkflowIr>(() => undefined),
+        irResolveBudgetMs: 500,
+        timeoutMs: 50,
+        targetColumn: "in-progress",
+        now: NOW,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      const facts = await running;
+      expect(facts.capacityComputeOutcome).toBe("timed-out");
+      expect(facts.capacityStoreOutcome).toBe("unreached");
+      expect(facts.capacityStallPhase).toBe("ir-resolve");
+      expect(facts.capacityGate).toBe("unknown");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an abandoned IR phase caps the snapshot at partial and keeps the store facts it did prove", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = storeWith([taskFixture({ id: "H-1", column: "in-progress" })]);
+      const running = safeComputeDeferralCapacityGateFacts({
+        store,
+        irResolver: () => new Promise<WorkflowIr>(() => undefined),
+        irResolveBudgetMs: 10, // below the wrapper bound: abandonment is the binding event
+        timeoutMs: 100,
+        targetColumn: "in-progress",
+        now: NOW,
+      });
+      await vi.advanceTimersByTimeAsync(120);
+      const facts = await running;
+      expect(facts.capacityComputeOutcome).toBe("partial");
+      expect(facts.capacityStallPhase).toBe("ir-resolve");
+      expect(facts.capacityStoreOutcome).toBe("ok");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a hanging listTasks reports the store-read phase and unreached, never not-required", async () => {
+    vi.useFakeTimers();
+    try {
+      const running = safeComputeDeferralCapacityGateFacts({
+        store: { listTasks: () => new Promise<Task[]>(() => undefined) },
+        ir: readThroughIr(),
+        targetColumn: "in-progress",
+        timeoutMs: 50,
+        now: NOW,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      const facts = await running;
+      expect(facts.capacityComputeOutcome).toBe("timed-out");
+      expect(facts.capacityStoreOutcome).toBe("unreached");
+      expect(facts.capacityStallPhase).toBe("store-read");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a hanging ambient sourceProvider reports the ambient phase", async () => {
+    vi.useFakeTimers();
+    try {
+      const running = safeComputeDeferralCapacityGateFacts({
+        sourceProvider: () => new Promise(() => undefined),
+        ir: readThroughIr(),
+        targetColumn: "in-progress",
+        timeoutMs: 50,
+        now: NOW,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      const facts = await running;
+      expect(facts.capacityComputeOutcome).toBe("timed-out");
+      expect(facts.capacityStoreOutcome).toBe("unreached");
+      expect(facts.capacityStallPhase).toBe("ambient");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a timeout inside the gate walk keeps the healthy store answer and names gate-walk", async () => {
+    vi.useFakeTimers();
+    try {
+      const store = {
+        listTasks: vi.fn(async () => [taskFixture({ id: "H-1", column: "in-progress" })]),
+        listAgents: () => new Promise<unknown[]>(() => undefined),
+      } as unknown as CapacityFactsStoreSurface;
+      const running = safeComputeDeferralCapacityGateFacts({
+        store,
+        ir: readThroughIr(),
+        targetColumn: "in-progress",
+        assignedAgentId: "agent-1",
+        timeoutMs: 50,
+        now: NOW,
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      const facts = await running;
+      expect(facts.capacityComputeOutcome).toBe("timed-out");
+      expect(facts.capacityStoreOutcome).toBe("ok");
+      expect(facts.capacityStallPhase).toBe("gate-walk");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a rejecting irResolver still degrades to no IR, never rethrows, and a complete row carries no phase", async () => {
+    const facts = await computeGateFacts({
+      store: storeWith([taskFixture({ id: "H-1", column: "in-progress" })]),
+      irResolver: async () => {
+        throw new Error("ir store down");
+      },
+      targetColumn: "in-progress",
+      now: NOW,
+    });
+    expect(facts.capacityComputeOutcome).toBe("complete");
+    expect(facts.capacityStoreOutcome).toBe("ok");
+    // A completed row has no lost bound to attribute: absence keeps meaning "phase unproven".
+    expect("capacityStallPhase" in facts).toBe(false);
+  });
+
+  it("an async throw before the store read reports unreached and no phase", async () => {
+    // A hostile input read inside the async compute: the throw happens before any phase was
+    // entered, so the row reports the store health it never reached (`unreached`) and grows no
+    // phase key — absence of the phase is "unproven", never "no stall".
+    const hostile = new Proxy({} as Record<string, unknown>, {
+      get(target, prop) {
+        if (prop === "agentActivityWindowMs") throw new Error("hostile input");
+        return target[prop as string];
+      },
+    });
+    const safe = await safeComputeDeferralCapacityGateFacts(hostile as CapacityGateFactsInput);
+    expect(safe.capacityComputeOutcome).toBe("threw");
+    expect(safe.capacityStoreOutcome).toBe("unreached");
+    expect("capacityStallPhase" in safe).toBe(false);
+  });
+
+  it("the audit metadata mapping defaults an unset store health to unreached and forwards the phase only when present", () => {
+    const stalled = capacityGateFactsAuditMetadata({
+      capacityGate: "unknown",
+      capacityLimit: null,
+      capacityUsed: null,
+      capacityOldestHolderAgeMs: null,
+      capacityComputeOutcome: "timed-out",
+      capacityStallPhase: "ir-resolve",
+    });
+    expect(stalled).toMatchObject({ capacityStoreOutcome: "unreached", capacityStallPhase: "ir-resolve" });
+    const completed = capacityGateFactsAuditMetadata({
+      capacityGate: "unknown",
+      capacityLimit: null,
+      capacityUsed: null,
+      capacityOldestHolderAgeMs: null,
+      capacityComputeOutcome: "complete",
+      capacityStoreOutcome: "ok",
+    });
+    expect(completed).not.toHaveProperty("capacityStallPhase");
   });
 });

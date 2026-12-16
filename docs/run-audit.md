@@ -1098,7 +1098,8 @@ Two additions make the row answer the question instead:
 | `capacityUsed` | Occupancy at the measurement instant — the refusal's own triple on a refusal row, one live snapshot elsewhere. `null` when no gate binds. |
 | `capacityHeldBy` | Holder ids, capped at **5** on this row (`CAPACITY_HOLDER_ID_CAP`). The durable park episode on the card carries a wider cap of 20 (`WIP_ADMISSION_HOLDER_ID_CAP`) — a different surface with a different bound, so size a "who holds my slot" query off the row's 5. `[]` means the pool was consulted and is genuinely empty; the key's ABSENCE means holders were never recorded. Those two sentences are different claims and the card face renders them apart. |
 | `capacityOldestHolderAgeMs` | Age of the longest-held occupant, or `null`. Answers "is a slot busy or just wedged?" — 5 s old is normal churn, 2 d 19 h is the incident shape. |
-| `capacityComputeOutcome`, `capacityStoreOutcome`, `capacityAgentGateError` | Fixed enums describing how much of the snapshot could be taken at all: `complete` / `partial` / `timed-out` / `threw`, `ok` / `failed` / `not-required`, `store-rejected` / `unavailable`. The failure of the diagnostic is itself reportable, because a diagnostic that fails silently is what left 185 rows unanswerable. `unavailable` means no agent ledger was reachable at all — agent rows live on `AgentStore`, never on the `TaskStore` the other inputs come from, so both production wirings resolve a reader explicitly (the executor's own store, else the task store's `getIntakeOwnerAgentStore()`); a row that says `unavailable` names missing wiring, not an empty agent set. |
+| `capacityComputeOutcome`, `capacityStoreOutcome`, `capacityAgentGateError` | Fixed enums describing how much of the snapshot could be taken at all: `complete` / `partial` / `timed-out` / `threw`, `ok` / `failed` / `not-required` / `unreached`, `store-rejected` / `unavailable`. The failure of the diagnostic is itself reportable, because a diagnostic that fails silently is what left 185 rows unanswerable. `not-required` means the HOST-FREE wiring only (store present but `listTasks` missing, or carried-facts-only construction); `unreached` (RUFU-946) means the compute was cut off, or gave up, before it could decide whether the store host was needed — a row that never consulted the store may never claim `not-required`, `ok`, or `failed`. `unavailable` means no agent ledger was reachable at all — agent rows live on `AgentStore`, never on the `TaskStore` the other inputs come from, so both production wirings resolve a reader explicitly (the executor's own store, else the task store's `getIntakeOwnerAgentStore()`); a row that says `unavailable` names missing wiring, not an empty agent set. |
+| `capacityStallPhase` | Closed enum `ambient` / `ir-resolve` / `store-read` / `gate-walk` (RUFU-946): which await phase consumed the bounded compute's time budget. Present iff `capacityComputeOutcome` is `partial` / `timed-out` / `threw` AND a phase was actually entered; ABSENCE means the phase is unproven (e.g. a synchronous programmer error before the first await), never "no stall". A completed row never carries it. The measured 2026-11-11 defect this answers: 227/227 scheduler-seam rows in a 28 h window paired `timed-out` with `not-required` because the IR-resolution await ate the whole 750 ms bound before `listTasks()` ran — a pair that described neither the lost race nor the real cost. Queries that counted `timed-out`-with-`not-required` as "the diagnostic failed uselessly" now split by phase. |
 
 <!-- FNXC:CapacityAttribution 2026-11-24-16:42 (RUFU-1059): whose numbers these are, widened without changing one key on this row. -->
 
@@ -1133,6 +1134,16 @@ while a `pause` row, a `hold` row, and every structural-hold sentinel row grow n
 since keys there would claim a limit was consulted when none was. A static scan
 (`capacity-gate-facts-call-site-ratchet.test.ts`) forbids both the
 raw compute spelling and any direct await of the facts provider.
+
+Two shipped changes keep the seam snapshot inside its bound (RUFU-946). **Seam rows forward the boundary's
+own IR**: the hold→wip seam park carries the run's resolved IR on the in-memory suspension payload, so the
+bounded snapshot skips the duplicate workflow-selection/definition store read that measured 2026-11-11 as
+the phase eating the entire 750 ms budget on every scheduler-seam deferral; the forwarded IR is an
+in-process reference only — the durable continuation keeps carrying `irHash`. **The IR fallback carries its
+own sub-budget**: for payloads without the IR (older producers, harnesses) the lazy resolver races a 350 ms
+sub-budget inside the compute, and its abandonment is visible as `partial` +
+`capacityStallPhase: "ir-resolve"` with the store facts the snapshot still proved, instead of silently
+consuming the wrapper's whole budget in front of the store read it sits in front of.
 
 Two rules keep the surface honest. **Absence is meaningful**: a non-capacity row carries no capacity block at
 all — `pause`, `hold`, and the principal-routing / human-merge sentinels. The sentinel test runs on the

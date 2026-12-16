@@ -16,7 +16,7 @@ what a refusing branch already held; this file pins the second slice's rules at 
    exact defect RUFU-442 removed, and it is the property most likely to be "helpfully" added back.
 */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Task } from "@fusion/core";
+import type { Task, WorkflowIr } from "@fusion/core";
 import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS, wipAdmissionCountsDisproveFullness } from "@fusion/core";
 import { TaskExecutor } from "../executor.js";
 import { WorkflowGraphTaskRunner } from "../workflows/workflow-graph-task-runner.js";
@@ -26,6 +26,49 @@ import {
   WORKFLOW_PRINCIPAL_HOLD_IR_HASH,
 } from "../workflows/workflow-column-boundary.js";
 import { createMockStore } from "./executor-test-helpers.js";
+
+/*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+The IR resolver is the seam's hung-phase seam: the executor's fallback resolver calls
+`resolveWorkflowIrForTask`, so the mock controls whether the suspension branch can stall there.
+Default behaviour mirrors the real resolver against the harness's mocked definition; individual
+tests make the SECOND call never settle to reproduce a hung IR read without hanging the executor's
+own pre-run reads.
+*/
+const { mockResolveWorkflowIrForTask } = vi.hoisted(() => ({
+  mockResolveWorkflowIrForTask: vi.fn(),
+}));
+vi.mock("@fusion/core", async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>;
+  return {
+    ...actual,
+    resolveWorkflowIrForTask: (...args: unknown[]) => mockResolveWorkflowIrForTask(...args),
+  };
+});
+
+/** The harness workflow's IR — the same shape `store.getWorkflowDefinition` resolves. */
+const HARNESS_IR = harnessIr(2);
+
+/** The IR the CURRENT harness instance resolves — tests that raise `wipLimit` keep the resolver's
+ *  answer consistent with the mocked definition (RUFU-946: the resolver mock stands in for the
+ *  real resolver's read of that same definition). */
+let activeHarnessIr: WorkflowIr | undefined;
+
+/** Resolve every IR read. */
+function resolveAlways(): void {
+  mockResolveWorkflowIrForTask.mockImplementation(async () => activeHarnessIr ?? HARNESS_IR);
+}
+
+/** Resolve the executor's PRE-RUN reads, then never settle a later one — the hung-IR-read repro.
+ *  Only safe for a SINGLE dispatch: every dispatch re-reads the IR up front (:972), so a second
+ *  dispatch would hang the executor before it ever reaches the suspension branch. */
+function resolveFirstThenHang(): void {
+  let calls = 0;
+  mockResolveWorkflowIrForTask.mockImplementation(async () => {
+    calls += 1;
+    return calls === 1 ? activeHarnessIr ?? HARNESS_IR : new Promise<WorkflowIr>(() => undefined);
+  });
+}
 
 /** The executor's repo root only needs to be a string here; no git work happens on these paths. */
 const REPO = ".";
@@ -47,6 +90,9 @@ const CAPACITY_METADATA_KEYS = [
   "capacityStoreOutcome",
   "capacityColumn",
   "capacityOccupants",
+  // FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946): the phase key belongs to the closed set —
+  // a structural hold consulted no pool and entered no phase, so it must grow none of these either.
+  "capacityStallPhase",
 ] as const;
 
 function holder(id: string, ageMs: number): Task {
@@ -62,6 +108,20 @@ function holder(id: string, ageMs: number): Task {
     steps: [],
     dependencies: [],
   } as unknown as Task;
+}
+
+/** The IR the harness's mocked workflow definition resolves, for any given wip ceiling. */
+function harnessIr(wipLimit: number): WorkflowIr {
+  return {
+    version: "v2",
+    name: "wf-e",
+    columns: [
+      { id: "todo", name: "Todo", traits: [{ trait: "hold", config: { release: "external-event" } }] },
+      { id: "in-progress", name: "In progress", traits: [{ trait: "wip", config: { limit: wipLimit } }] },
+    ],
+    nodes: [{ id: "start", kind: "prompt", column: "in-progress", config: {} }],
+    edges: [],
+  } as unknown as WorkflowIr;
 }
 
 /**
@@ -94,17 +154,12 @@ function harness(
   store.getTask.mockResolvedValue(task);
   store.getSettings.mockResolvedValue({ maxConcurrent: 2, experimentalFeatures: { workflowGraphExecutor: true } });
   store.getTaskWorkflowSelectionAsync = vi.fn().mockResolvedValue({ workflowId: "wf-e", stepIds: [] });
+  // RUFU-946: the IR-resolver mock answers with THIS instance's IR, so a test that raises the wip
+  // ceiling keeps the resolver's answer consistent with the mocked definition below.
+  activeHarnessIr = harnessIr(options.wipLimit ?? 2);
   store.getWorkflowDefinition = vi.fn().mockResolvedValue({
     id: "wf-e",
-    ir: {
-      version: "v2",
-      columns: [
-        { id: "todo", name: "Todo", traits: [{ trait: "hold", config: { release: "external-event" } }] },
-        { id: "in-progress", name: "In progress", traits: [{ trait: "wip", config: { limit: options.wipLimit ?? 2 } }] },
-      ],
-      nodes: [{ id: "start", kind: "prompt", column: "in-progress", config: {} }],
-      edges: [],
-    },
+    ir: activeHarnessIr,
   });
   store.listTasks = vi.fn(options.listTasks ?? (async () => []));
   store.recordRunAuditEvent = vi.fn().mockResolvedValue(undefined);
@@ -134,6 +189,11 @@ describe("task:workflow-run-suspended — every capacity-bearing row answers the
   beforeEach(() => {
     resetWorkflowRunSuspendedNoticeState();
     vi.useRealTimers();
+    // Default: every IR read resolves the current harness IR (the real resolver's behaviour against
+    // the mocked definition). Seam-specific tests override this to reproduce a hung IR read.
+    activeHarnessIr = undefined;
+    mockResolveWorkflowIrForTask.mockReset();
+    resolveAlways();
   });
 
   it("answers with the refusal's own numbers and names the ceiling it came from", async () => {
@@ -366,6 +426,112 @@ describe("task:workflow-run-suspended — every capacity-bearing row answers the
 });
 
 /*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+The seam production path. Measured 2026-11-11: 227/227 scheduler-seam rows in a 28h window paired
+`timed-out` with `not-required` because the bounded snapshot resolved the workflow IR from the
+store BEFORE it ever reached `listTasks()`, and the wrapper's 750 ms bound died inside that await.
+The boundary now forwards its own IR on the suspension payload, so the snapshot skips the duplicate
+read; the resolver survives only as the bounded fallback for payloads without it, and its
+abandonment is visible (`partial` + `capacityStallPhase: "ir-resolve"`) instead of silent.
+*/
+describe("task:workflow-run-suspended — the seam stops paying for an IR read the run already has", () => {
+  beforeEach(() => {
+    resetWorkflowRunSuspendedNoticeState();
+    vi.useRealTimers();
+    activeHarnessIr = undefined;
+    mockResolveWorkflowIrForTask.mockReset();
+    resolveAlways();
+  });
+
+  it("a seam suspension carrying the boundary IR completes with real store health and never re-reads the IR", async () => {
+    // The direct kill-shot for the 227-row population: even with an IR read that would hang forever
+    // if it were ever made, the seam row completes — the forwarded IR is what the snapshot uses.
+    resolveFirstThenHang();
+    const { task, store, rows } = harness(
+      {
+        nodeId: "start",
+        reason: "scheduler-owned-seam",
+        fromColumn: "todo",
+        toColumn: "in-progress",
+        source: "scheduler-seam",
+        ir: HARNESS_IR,
+      },
+      { listTasks: async () => [holder("RUFU-H1", 3 * 60 * 60_000), holder("RUFU-H2", 60_000)] },
+    );
+
+    await new TaskExecutor(store, REPO).executeWorkflowGraph(task);
+
+    const meta = rows()[0].metadata;
+    expect(meta.capacityComputeOutcome).toBe("complete");
+    expect(meta.capacityStoreOutcome).toBe("ok");
+    expect(meta.capacityGate).toBe("columnWip");
+    expect(meta.capacityLimit).toBe(2);
+    expect(meta.capacityUsed).toBe(2);
+    expect(meta.capacityHeldBy).toEqual(["RUFU-H1", "RUFU-H2"]);
+    // The resolver ran exactly once: the executor's pre-run column-agent read. The suspension
+    // branch made no IR read at all — a second call would have hung the snapshot.
+    expect(mockResolveWorkflowIrForTask).toHaveBeenCalledTimes(1);
+    expect(store.listTasks).toHaveBeenCalledTimes(1);
+    // The new key is emitted only when a phase was entered; a complete row never grows it.
+    expect("capacityStallPhase" in meta).toBe(false);
+  });
+
+  it("a seam suspension WITHOUT the IR keeps the resolver fallback bounded and honest", async () => {
+    // No `ir` on the payload (older producer): the fallback resolver is hung. The compute's own
+    // 350 ms IR sub-budget abandons the phase, the store read behind it still runs, and the row
+    // reports the abandonment — it can never again burn the full wrapper bound reporting a lost
+    // capacity race beside an unset store health.
+    resolveFirstThenHang();
+    const { task, store, rows } = harness(
+      {
+        nodeId: "start",
+        reason: "scheduler-owned-seam",
+        fromColumn: "todo",
+        toColumn: "in-progress",
+        source: "scheduler-seam",
+      },
+      { listTasks: async () => [holder("RUFU-H1", 3 * 60 * 60_000)] },
+    );
+
+    await new TaskExecutor(store, REPO).executeWorkflowGraph(task);
+
+    const meta = rows()[0].metadata;
+    expect(meta.capacityComputeOutcome).toBe("partial");
+    expect(meta.capacityStallPhase).toBe("ir-resolve");
+    expect(meta.capacityStoreOutcome).toBe("ok");
+    // The old shipped pair is unreachable: a stalled IR phase never pairs with `not-required`.
+    expect(meta.capacityStoreOutcome).not.toBe("not-required");
+    expect(store.listTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the stall phase out of the wait identity (RUFU-442's rule)", async () => {
+    // Two dispatches of the SAME seam wait produce one row regardless of what the snapshot
+    // measures in between: the phase key is audit metadata, never part of the notice signature.
+    // Every dispatch resolves (the executor re-reads the IR up front each pass), so this asserts
+    // the bound itself; the hung-resolver honesty is pinned by the tests above.
+    const h = harness(
+      {
+        nodeId: "start",
+        reason: "scheduler-owned-seam",
+        fromColumn: "todo",
+        toColumn: "in-progress",
+        source: "scheduler-seam",
+        ir: HARNESS_IR,
+      },
+      { listTasks: async () => [holder("RUFU-H1", 60_000)] },
+    );
+    const executor = new TaskExecutor(h.store, REPO);
+    await executor.executeWorkflowGraph(h.task);
+    await executor.executeWorkflowGraph(h.task);
+
+    expect(h.rows()).toHaveLength(1);
+    // Both dispatches read the IR only through the executor's pre-run call: the seam snapshot with
+    // the forwarded IR never adds an IR read of its own.
+    expect(mockResolveWorkflowIrForTask).toHaveBeenCalledTimes(2);
+  });
+});
+
+/*
 FNXC:WipAdmissionSampleConsistency 2026-11-23-09:25 (RUFU-942):
 Surface 2 of three. This row is the only one of the three that reads its numbers from TWO sources: the raw
 refusal triple rides straight from the suspension, while `stallCode`/`stallPoolId` ride from the episode the
@@ -391,6 +557,11 @@ describe("task:workflow-run-suspended — the stall code is re-proved by the sam
   beforeEach(() => {
     resetWorkflowRunSuspendedNoticeState();
     vi.useRealTimers();
+    // RUFU-946: reset the shared IR-resolver mock so a prior test's hung-resolver repro cannot
+    // leak into this block (every dispatch re-reads the IR up front and would hang on it).
+    activeHarnessIr = undefined;
+    mockResolveWorkflowIrForTask.mockReset();
+    resolveAlways();
   });
 
   function suspensionFor(

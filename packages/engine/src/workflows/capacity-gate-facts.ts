@@ -77,18 +77,55 @@ export type CapacityAgentGateError = (typeof CAPACITY_AGENT_GATE_ERRORS)[number]
 export const CAPACITY_COMPUTE_OUTCOMES = ["complete", "partial", "timed-out", "threw"] as const;
 export type CapacityComputeOutcome = (typeof CAPACITY_COMPUTE_OUTCOMES)[number];
 
-/** Bounded vocabulary for the snapshot host. `not-required` is the host-free path (carried
- *  rejection facts only), NOT a failure. */
-export const CAPACITY_STORE_OUTCOMES = ["ok", "failed", "not-required"] as const;
+/*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+`unreached` closes the measured lie. RUFU-372's first shipped shape paired `timed-out` with
+`not-required` on every scheduler-seam deferral (227/227 rows in a 28h window, measured
+2026-11-11), because the bounded compute was killed inside the IR-resolution await BEFORE it ever
+reached `store.listTasks()` — and the unset scratch value silently defaulted to `not-required`,
+a value whose documented meaning is "the store was not needed". `unreached` is the honest answer
+for that shape: the compute was cut off, or gave up, before it could decide whether the store host
+was needed. `not-required` keeps its documented meaning and is now produced by EXACTLY ONE writer:
+the store branch's host-free else clause (store present, `listTasks` missing, or carried-facts-only
+construction). No row may pair `timed-out`/`threw`/`partial` with `not-required`.
+*/
+export const CAPACITY_STORE_OUTCOMES = ["ok", "failed", "not-required", "unreached"] as const;
 export type CapacityStoreOutcome = (typeof CAPACITY_STORE_OUTCOMES)[number];
+
+/*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+The compute's await phases, in walk order. A row that exits early names the phase that consumed
+its bound here; ABSENCE of the phase on an early row means no phase was proven entered (e.g. a
+synchronous programmer error before the first await), never "no stall".
+*/
+export const CAPACITY_STALL_PHASES = ["ambient", "ir-resolve", "store-read", "gate-walk"] as const;
+export type CapacityStallPhase = (typeof CAPACITY_STALL_PHASES)[number];
 
 /** Monitors read single rows under time pressure; five holder ids answer "who holds the slots"
  *  while keeping the metadata row bounded. */
 export const CAPACITY_HOLDER_ID_CAP = 5;
 
-/** Default bound for the safe wrapper. A deferral path must not stall on a diagnostic; 750 ms is
- *  comfortably above a healthy listTasks+walk and far below any watchdog budget. */
+/*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+Default bound for the safe wrapper. A deferral path must not stall on a diagnostic.
+The old comment claimed 750 ms is "comfortably above a healthy listTasks+walk" — a premise the
+2026-11-11 measurement contradicted: every scheduler-seam row in a 28h window lost the bound
+inside the IR-resolution await BEFORE `listTasks` ran, so the bound was never protecting the walk
+it claimed to. 750 STAYS the default: do not raise it without fresh measurement. The IR phase now
+carries its own sub-budget ({@link CAPACITY_IR_RESOLVE_BUDGET_MS}) so a slow IR read can no longer
+starve the store read sitting behind it, and the timeout arm names the phase that ate the bound.
+*/
 export const CAPACITY_SAFE_COMPUTE_DEFAULT_TIMEOUT_MS = 750;
+
+/*
+FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+Sub-budget for the lazy IR-resolution phase, deliberately well below the 750 ms wrapper bound. An
+IR read that outgrows it is ABANDONED: the snapshot proceeds without the IR (the pre-existing
+rejection posture), the abandonment rides the row as `capacityStallPhase: "ir-resolve"`, and the
+terminal outcome caps at `partial` — instead of the slow IR read consuming the wrapper's entire
+budget in front of the store read it sits in front of. Injectable for fake-timer tests.
+*/
+export const CAPACITY_IR_RESOLVE_BUDGET_MS = 350;
 
 /** Agent-activity recency window: an agent whose heartbeat is newer than this counts active
  *  (the assumeRunningIfRecent shape; injectable so tests never wait on real clocks). */
@@ -107,6 +144,13 @@ export interface CapacityGateFacts {
   capacityAgentGateError?: CapacityAgentGateError;
   capacityComputeOutcome?: CapacityComputeOutcome;
   capacityStoreOutcome?: CapacityStoreOutcome;
+  /*
+  FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+  Which phase consumed the bound, on every row that exited early after entering one. ABSENCE means
+  "no phase proven lost" — a completed row never carries it, and a synchronous programmer-error row
+  cannot know one — never "no stall". Closed enum {@link CAPACITY_STALL_PHASES}.
+  */
+  capacityStallPhase?: CapacityStallPhase;
 }
 
 /** The minimal store surface the snapshot host needs. `listAgents` is optional: without it the
@@ -233,6 +277,10 @@ export interface CapacityGateFactsInput {
   now?: number;
   /** Safe-wrapper wall-clock bound; injectable for fake-timer tests. */
   timeoutMs?: number;
+  /** Sub-budget for the lazy IR-resolution phase; injectable for fake-timer tests. Defaults to
+   *  {@link CAPACITY_IR_RESOLVE_BUDGET_MS}. Abandonment degrades to no-IR and caps the outcome at
+   *  `partial`; it never rethrows and never surfaces a late resolver settlement. */
+  irResolveBudgetMs?: number;
   /** Shared IR-resolution cache so the two canonical walks cannot re-read the same workflow. */
   caches?: CapacityEnrichmentCaches;
 }
@@ -254,6 +302,14 @@ interface FactsScratch {
   oldestAgeMs?: number | null;
   agentGateError?: CapacityAgentGateError;
   storeOutcome?: CapacityStoreOutcome;
+  /*
+  FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+  `phase` is the last await site entered; `abandonedPhase` records an IR-resolution phase the
+  compute gave up on (sub-budget fired) and caps the terminal outcome at `partial`. Both are
+  internal: the completed path never copies `phase` onto the facts.
+  */
+  phase?: CapacityStallPhase;
+  abandonedPhase?: CapacityStallPhase;
 }
 
 function factsFromScratch(scratch: FactsScratch): CapacityGateFacts {
@@ -262,7 +318,14 @@ function factsFromScratch(scratch: FactsScratch): CapacityGateFacts {
     capacityLimit: scratch.limit ?? null,
     capacityUsed: scratch.used ?? null,
     capacityOldestHolderAgeMs: scratch.oldestAgeMs ?? null,
-    capacityStoreOutcome: scratch.storeOutcome ?? "not-required",
+    /*
+    FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+    An unset storeOutcome reports `unreached`, never `not-required`: every complete-path caller
+    reaches this point AFTER the store branch assigned `ok`/`failed`/`not-required`, so the only
+    way to arrive here unset is a compute that was cut off or gave up before the store branch —
+    and claiming "the store was not needed" for that shape is the measured 227-row lie.
+    */
+    capacityStoreOutcome: scratch.storeOutcome ?? "unreached",
   };
   // `[]` is a distinct answer from absent: it means the pool WAS consulted and is genuinely empty (or
   // has no recorded occupants), while absence means nobody could record holders at all. Collapsing them
@@ -273,6 +336,20 @@ function factsFromScratch(scratch: FactsScratch): CapacityGateFacts {
 }
 
 function withOutcome(scratch: FactsScratch, outcome: CapacityComputeOutcome): CapacityGateFacts {
+  /*
+  FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+  An abandoned IR-resolution phase caps the snapshot at `partial` and rides the row: an abandoned
+  phase is by definition an incomplete snapshot, and an abandonment that stayed invisible would
+  let a slow IR read masquerade as a healthy complete answer. The completed path otherwise never
+  grows the phase key — a completed row has no lost bound to attribute.
+  */
+  if (outcome === "complete" && scratch.abandonedPhase) {
+    return {
+      ...factsFromScratch(scratch),
+      capacityComputeOutcome: "partial",
+      capacityStallPhase: scratch.abandonedPhase,
+    };
+  }
   return { ...factsFromScratch(scratch), capacityComputeOutcome: outcome };
 }
 
@@ -408,6 +485,7 @@ async function computeGateFactsProgressive(
   complete and quietly names no holders at all.
   */
   if (input.sourceProvider) {
+    scratch.phase = "ambient";
     let ambient: CapacityFactsAmbientSource | undefined;
     try {
       ambient = await input.sourceProvider();
@@ -431,16 +509,47 @@ async function computeGateFactsProgressive(
   let tasks: Task[] | undefined;
 
   if (input.ir === undefined && input.irResolver) {
+    /*
+    FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+    The IR phase carries its OWN sub-budget under the wrapper's single bound. Measured
+    2026-11-11: every scheduler-seam row (227/227 in a 28h window) lost the full 750 ms bound
+    inside this await and reported `timed-out` + `not-required`, while the store read behind it
+    never ran. Abandonment now degrades to "no IR" (the pre-existing rejection posture), is
+    recorded on the scratch (capping the outcome at `partial` via {@link withOutcome}), and the
+    losing resolver promise keeps a settlement handler so a late settlement never surfaces. The
+    timer is cleared and unref'd exactly like the wrapper's own.
+    */
+    scratch.phase = "ir-resolve";
+    const irBudgetMs = input.irResolveBudgetMs ?? CAPACITY_IR_RESOLVE_BUDGET_MS;
+    let irTimer: ReturnType<typeof setTimeout> | undefined;
     let resolvedIr: WorkflowIr | undefined;
     try {
-      resolvedIr = await input.irResolver({ taskId: input.deferredTaskId });
-    } catch {
-      resolvedIr = undefined;
+      const pending = input.irResolver({ taskId: input.deferredTaskId });
+      const raced = await Promise.race([
+        pending.then(
+          (ir) => ({ kind: "resolved" as const, ir }),
+          () => ({ kind: "rejected" as const }),
+        ),
+        new Promise<{ kind: "abandoned" }>((resolve) => {
+          irTimer = setTimeout(() => resolve({ kind: "abandoned" }), irBudgetMs);
+          if (irTimer && typeof irTimer === "object" && "unref" in irTimer) irTimer.unref();
+        }),
+      ]);
+      if (raced.kind === "abandoned") {
+        scratch.abandonedPhase = "ir-resolve";
+      } else if (raced.kind === "resolved") {
+        resolvedIr = raced.ir;
+      }
+      // `rejected` keeps resolvedIr undefined: the pre-existing "a rejecting resolver degrades to
+      // no IR, never to a throw" posture, unchanged.
+    } finally {
+      if (irTimer) clearTimeout(irTimer);
     }
     input = { ...input, ir: resolvedIr };
   }
 
   if (typeof store?.listTasks === "function") {
+    scratch.phase = "store-read";
     try {
       tasks = await store.listTasks();
       scratch.storeOutcome = "ok";
@@ -448,8 +557,11 @@ async function computeGateFactsProgressive(
       scratch.storeOutcome = "failed";
     }
   } else {
+    // Host-free: the ONLY writer of `not-required` (RUFU-946). The store was consulted for the
+    // decision that matters and answered "this wiring needs no host" — a live answer, not a gap.
     scratch.storeOutcome = "not-required";
   }
+  scratch.phase = "gate-walk";
 
   // Gate 1 — the store's own refusal. The rejection came from the in-transaction check, which
   // only ever fires on a capacity-bearing column, so a carried refusal always names a column
@@ -617,13 +729,20 @@ export async function safeComputeDeferralCapacityGateFacts(
     computePromise = computeGateFactsProgressive(input, scratch);
   } catch {
     // Synchronous programmer error before any await: bounded outcome, never a rethrow.
+    /*
+    FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+    `unreached`, not `not-required`: nothing ran, so no phase was entered and the store host was
+    never consulted — the honest store health is "the compute gave up before it could decide".
+    No `capacityStallPhase` here: absence of the phase means "unproven", which is exactly what a
+    synchronous throw before the first await is.
+    */
     return {
       capacityGate: "unknown",
       capacityLimit: null,
       capacityUsed: null,
       capacityOldestHolderAgeMs: null,
       capacityComputeOutcome: "threw",
-      capacityStoreOutcome: "not-required",
+      capacityStoreOutcome: "unreached",
     };
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -643,7 +762,8 @@ export async function safeComputeDeferralCapacityGateFacts(
   if (winner.kind === "threw") {
     // Whatever the compute proved before throwing survives — a carried refusal's classification is
     // written first, so a throw later in the walk still reports which gate bound. Only the error
-    // classification is added on top of the partial.
+    // classification is added on top of the partial. `?? "unreached"` closes the leak where an
+    // unset scratch value reached this arm before the store branch assigned one (RUFU-946).
     const threwPartial = factsFromScratch(scratch);
     return {
       ...threwPartial,
@@ -651,15 +771,20 @@ export async function safeComputeDeferralCapacityGateFacts(
       capacityUsed: threwPartial.capacityUsed ?? null,
       capacityOldestHolderAgeMs: threwPartial.capacityOldestHolderAgeMs ?? null,
       capacityComputeOutcome: "threw",
-      capacityStoreOutcome: scratch.storeOutcome,
+      capacityStoreOutcome: scratch.storeOutcome ?? "unreached",
+      // FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946): the phase entered, when one was.
+      ...(scratch.phase ? { capacityStallPhase: scratch.phase } : {}),
     };
   }
   // Timeout: return the partial the compute already proved, or the empty unknown. The compute
   // continues harmlessly in the background (its result is dropped); the timer is cleared above.
+  // RUFU-946: the unset-default `not-required` claim is gone (factsFromScratch now reports
+  // `unreached`), and the row names the phase that ate the wrapper's bound.
   const partial = factsFromScratch(scratch);
   return {
     ...partial,
     capacityComputeOutcome: partial.capacityGate === "unknown" ? "timed-out" : "partial",
+    ...(scratch.phase ? { capacityStallPhase: scratch.phase } : {}),
   };
 }
 
@@ -692,7 +817,14 @@ export function capacityGateFactsAuditMetadata(
       ? { capacityOldestHolderAgeMs: facts.capacityOldestHolderAgeMs }
       : {}),
     capacityComputeOutcome: facts.capacityComputeOutcome ?? "complete",
-    capacityStoreOutcome: facts.capacityStoreOutcome ?? "not-required",
+    /*
+    FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+    The unset-health fallback is `unreached`, never `not-required`: a facts object that never
+    reached the store branch cannot claim the store was not needed. `capacityStallPhase` is
+    emitted only when present — absence keeps meaning "phase unproven", never "no stall".
+    */
+    capacityStoreOutcome: facts.capacityStoreOutcome ?? "unreached",
+    ...(facts.capacityStallPhase ? { capacityStallPhase: facts.capacityStallPhase } : {}),
     ...(facts.capacityAgentGateError ? { capacityAgentGateError: facts.capacityAgentGateError } : {}),
   };
 }

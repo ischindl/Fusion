@@ -301,6 +301,16 @@ export type WorkflowColumnBoundaryEntryResult =
       nulls is a real answer and still carries the keys.
       */
       capacityFacts?: CapacityGateFacts;
+      /*
+      FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+      The run's OWN resolved IR, forwarded in-memory by the seam park. The boundary that refused the
+      crossing already holds it (`deps.ir`), so the executor's bounded snapshot must not pay for a
+      duplicate IR store read it can skip — that duplicate read is what ate the 750 ms bound on
+      every measured scheduler-seam deferral. An in-process reference ONLY: nothing persists the
+      suspension payload beyond the named `irHash` field, and the executor keeps `irResolver` as the
+      fallback for payloads without it (older producers, harnesses).
+      */
+      ir?: WorkflowIr;
     };
 
 /** A capacity suspension's park identity, carried from the branch that refused the crossing. */
@@ -781,6 +791,13 @@ export function createWorkflowColumnBoundary(
             code: "scheduler-seam",
             eligible: !isHumanOrEventRelease(holdReleaseKind(deps.ir, fromColumn)),
           },
+          /*
+          FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+          The seam forwards the run's own IR so the executor's bounded snapshot skips a duplicate
+          workflow-IR store read. In-process reference only — the durable continuation keeps
+          carrying `irHash`, and no serialization of the suspension payload exists on this path.
+          */
+          ir: deps.ir,
         } as const;
         await deps.onSuspend?.(suspension);
         /*

@@ -1783,8 +1783,16 @@ export async function executeWorkflowGraph(
           takes exactly one full bounded snapshot, because "which gate" must have an answer for every
           capacity-bearing class even when the answer is `unknown` beside nulls.
         ONLY the safe wrapper may run here: this is a deferral report, and a second unbounded await on
-        a path that already swallowed a refusal is how an explain-wait becomes a hung dispatch. The IR
-        resolves inside the wrapper's bound via `irResolver` for the same reason.
+        a path that already swallowed a refusal is how an explain-wait becomes a hung dispatch.
+
+        FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+        The seam no longer pays for an IR read the run already holds. The boundary that refused the
+        crossing forwards its own resolved IR on the in-memory suspension payload (`ir`), and THIS
+        site passes it straight to the bounded snapshot; `irResolver` remains only as the fallback
+        for payloads without it (older producers, harnesses) and now races its own sub-budget inside
+        the compute, so a slow IR read can no longer eat the whole 750 ms bound in front of the
+        store read it sits in front of — the measured shape was 227/227 seam rows reporting
+        `timed-out` + `not-required` without the store ever being consulted.
         */
         const suspensionReason = suspension?.reason;
         /*
@@ -1826,6 +1834,9 @@ export async function executeWorkflowGraph(
                       agents: resolveCapacityAgentSurface(deps.store, deps.options.agentStore),
                     }
                   : {}),
+                // FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946): the boundary-supplied IR wins;
+                // the resolver is the bounded fallback for payloads that carry none.
+                ...(suspension?.ir ? { ir: suspension.ir } : {}),
                 irResolver: async ({ taskId }) =>
                   taskId ? await resolveWorkflowIrForTask(deps.store, taskId) : undefined,
                 targetColumn: suspension?.toColumn ?? undefined,

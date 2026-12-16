@@ -714,6 +714,14 @@ export interface WorkflowGraphExecutorResult {
      * FNXC:CapacityGateFacts 2026-11-02-19:56 (RUFU-372).
      */
     capacityFacts?: import("./capacity-gate-facts.js").CapacityGateFacts;
+    /*
+    FNXC:CapacityGateFacts 2026-12-16-13:33 (RUFU-946):
+    Mirrors the boundary's suspended arm — the run's own resolved IR, forwarded in-memory by the
+    seam park so the executor's bounded snapshot skips a duplicate IR store read. The boundary
+    result is thrown through `WorkflowGraphSuspended` unchanged, so both sides must gain the field
+    in the same change or the marker loses it. Never persisted; the durable row keeps `irHash` only.
+    */
+    ir?: import("@fusion/core").WorkflowIr;
   };
 }
 
