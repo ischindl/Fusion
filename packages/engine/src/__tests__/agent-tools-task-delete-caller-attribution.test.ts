@@ -7,9 +7,11 @@ the target id there, which made the guard fire on every chat delete (no chat age
 task, observed live twice while closing duplicate card RUFU-235).
 
 Two facts make the shape non-obvious and therefore worth pinning rather than eyeballing:
-- A chat session carries no ambient task, so `taskId` must be ABSENT from the object. Passing
-  `taskId: undefined` satisfies the guard but keeps an own key, which is why the assertion below is
-  `hasOwnProperty` and not just a value check.
+- The caller slot has exactly one sanctioned writer (FNXC:TaskDeleteCallerSlot 2026-12-12-07:00, RUFU-951):
+  a session's OWN bound task via `options.callerTaskId`, never the delete argument. An unbound chat
+  session forwards nothing, so `taskId` must be ABSENT from the object; passing `taskId: undefined`
+  satisfies the guard but keeps an own key, which is why the assertion below is `hasOwnProperty` and
+  not just a value check.
 - `callerKind` must be sent explicitly. `buildDeleteCallerAuditFields` defaults an absent kind to
   `api-unattributed`, which would mislabel an AI-tool delete in the persisted `task:deleted` row and
   rewrite the operator's mailbox notice away from the `agent-tool` sentence.
@@ -89,6 +91,35 @@ describe("createTaskDeleteTool caller attribution (chat lane)", () => {
     // The success text is what the chat agent reports back to the operator.
     expect(result.isError).toBeFalsy();
     expect((result.content[0] as { text: string }).text).toBe("Deleted FN-target");
+  });
+
+  /*
+  FNXC:TaskDeleteCallerSlot 2026-12-12-07:00 (RUFU-951):
+  The caller slot has one sanctioned writer — the session's bound task forwarded through
+  `options.callerTaskId`. The tool forwards an EQUAL id untouched (the store refuses; suppressing it
+  here would be the laundering RUFU-951 exists to remove), and an absent option stays an absent key,
+  not an own `taskId: undefined`.
+  */
+  it("forwards a bound caller task as the audit taskId without touching the delete target", async () => {
+    await createTaskDeleteTool(tracked.store, { callerTaskId: "FN-caller" }).execute("call-1b", { id: "FN-target" });
+
+    expect(tracked.calls).toHaveLength(1);
+    expect(tracked.calls[0]!.id).toBe("FN-target");
+    const auditContext = tracked.calls[0]!.auditContext;
+    expect(auditContext!.taskId).toBe("FN-caller");
+    // The target id never leaks into the caller slot.
+    expect(auditContext!.taskId).not.toBe("FN-target");
+    // Chat-lane identity is unchanged by the caller seam.
+    expect(auditContext!.agentId).toBe("chat");
+    expect(auditContext!.runId).toMatch(/^chat-delete-FN-target-\d+$/);
+    expect(auditContext!.callerKind).toBe("agent-tool");
+  });
+
+  it("keeps the caller slot absent when the option is present but carries no bound task", async () => {
+    await createTaskDeleteTool(tracked.store, { callerTaskId: undefined }).execute("call-1c", { id: "FN-target" });
+
+    const auditContext = tracked.calls[0]!.auditContext;
+    expect(Object.prototype.hasOwnProperty.call(auditContext!, "taskId")).toBe(false);
   });
 
   it("still forwards the tombstone and lineage params it exposes", async () => {

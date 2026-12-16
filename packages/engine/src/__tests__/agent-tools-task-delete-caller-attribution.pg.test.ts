@@ -18,6 +18,13 @@ resolves and no sink flush is needed before reading it.
 A genuine self-delete still refusing is pinned where the guard lives
 (`packages/core/src/__tests__/postgres/store-self-delete-guard.pg.test.ts`) and is deliberately not
 re-implemented here.
+
+FNXC:TaskDeleteCallerSlot 2026-12-12-07:53 (RUFU-951):
+The cases below close the half RUFU-236 left open. The caller slot now has exactly one sanctioned
+writer — the session's own bound task forwarded through `options.callerTaskId` — so this file proves
+both directions against the real guard: a bound caller equal to the target is REFUSED with
+`cannot delete itself` (the guard is un-laundered, never weakened), a bound caller on a DIFFERENT
+card proceeds and persists that caller, and an unbound session still persists `callerTaskId: null`.
 */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import {
@@ -90,6 +97,15 @@ pgTest("chat-lane fn_task_delete caller attribution (RUFU-236)", () => {
     recorded." An absent callerKind would instead persist `api-unattributed`.
     */
     expect(rows[0]!.metadata).toMatchObject({ callerKind: "agent-tool", callerTaskId: null });
+    /*
+    FNXC:TaskDeleteCallerSlot 2026-12-12-07:53 (RUFU-951):
+    The unbound path stays byte-identical to the delivered RUFU-236 behavior, and the persisted
+    caller id is provably not the deleted id in every arm — an audit row that records the victim as
+    the perpetrator is the second half of the original defect.
+    */
+    const persistedCaller = (rows[0]!.metadata as { callerTaskId: string | null }).callerTaskId;
+    expect(persistedCaller).toBeNull();
+    expect(persistedCaller).not.toBe(target.id);
 
     /*
     The persisted values, not a hand-written fixture, decide what the operator reads: feed the audit
@@ -107,6 +123,56 @@ pgTest("chat-lane fn_task_delete caller attribution (RUFU-236)", () => {
     ).toContain(
       "An AI agent deleted it with the `fn_task_delete` tool. The calling task was not recorded.",
     );
+  });
+
+  /*
+  FNXC:TaskDeleteCallerSlot 2026-12-12-07:53 (RUFU-951):
+  Rebuilds the pre-fix condition on purpose: the caller id the host handed the tool IS the target.
+  The tool forwards it untouched (suppressing an equal id in the tool would be the laundering this
+  card exists to remove) and the STORE refuses. This is the surviving half of the original defect —
+  the guard must still bite when a caller is genuinely bound to the card it is deleting.
+  */
+  it("refuses a caller-equals-target delete with cannot delete itself, leaving the card live", async () => {
+    const store = h.store();
+    const target = await store.createTask({
+      title: "Card the session is bound to",
+      description: "The bound session must not delete its own card behind the operator's back",
+      column: "todo",
+    });
+
+    const result = await createTaskDeleteTool(store, { callerTaskId: target.id }).execute("chat-run-4", { id: target.id });
+
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("cannot delete itself");
+    // The refusal left the card live and wrote no delete audit: the guard is un-laundered.
+    await expect(store.getTask(target.id)).resolves.toBeTruthy();
+    expect(await store.getRunAuditEventsAsync({ taskId: target.id, mutationType: "task:deleted" })).toHaveLength(0);
+  });
+
+  it("persists a bound caller from a different card and never the deleted target", async () => {
+    const store = h.store();
+    const caller = await store.createTask({
+      title: "Bound caller card",
+      description: "The session executing this card asks the chat tool to delete another card",
+      column: "todo",
+    });
+    const target = await store.createTask({
+      title: "Foreign target card",
+      description: "Deleted from a task-bound chat session",
+      column: "todo",
+    });
+
+    const result = await createTaskDeleteTool(store, { callerTaskId: caller.id }).execute("chat-run-5", { id: target.id });
+    expect(result.isError).toBeFalsy();
+    expect((result.content[0] as { text: string }).text).toBe(`Deleted ${target.id}`);
+
+    const rows = await store.getRunAuditEventsAsync({ taskId: target.id, mutationType: "task:deleted" });
+    expect(rows).toHaveLength(1);
+    const meta = rows[0]!.metadata as { callerKind: TaskDeleteCallerKind; callerTaskId: string | null };
+    expect(meta.callerKind).toBe("agent-tool");
+    expect(meta.callerTaskId).toBe(caller.id);
+    // The victim is never recorded as the perpetrator.
+    expect(meta.callerTaskId).not.toBe(target.id);
   });
 
   it("still surfaces a live-dependency refusal through the tool result", async () => {

@@ -189,6 +189,59 @@ describe("createChatFusionToolset — permission-parity regression", () => {
     }
   });
 
+  /*
+  FNXC:TaskDeleteCallerSlot 2026-12-12-07:53 (RUFU-951):
+  The chat host is the one sanctioned supplier of the delete caller slot: it forwards its OWN bound
+  task id (actionGateContext.taskId) into createTaskDeleteTool, never the delete argument. A bound
+  session therefore reaches the store's self-delete guard; an unbound session forwards nothing and
+  the caller slot stays an absent key (honest `callerTaskId: null` downstream), not an own
+  `taskId: undefined`.
+  */
+  it("forwards the session's bound task as the delete caller, never the delete target", async () => {
+    const deleteTask = vi.fn(async (id: string) => ({ id }));
+    const taskStore = { getSettings: vi.fn(async () => ({})), deleteTask } as unknown as TaskStore;
+    const tools = await createChatFusionToolset({
+      taskStore,
+      agentStore: baseAgentStore,
+      rootDir: "/project",
+      agentId: "agent-abc",
+      missionMutationGated: true,
+      actionGateContext: { taskId: "RUFU-bound" } as any,
+    });
+    const deleteTool = tools.find((t) => t.name === "fn_task_delete");
+    expect(deleteTool).toBeDefined();
+    await deleteTool!.execute("call-1", { id: "RUFU-target" });
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    expect(deleteTask.mock.calls[0]![0]).toBe("RUFU-target");
+    const auditContext = (deleteTask.mock.calls[0]![1] as { auditContext: Record<string, unknown> }).auditContext;
+    expect(auditContext.taskId).toBe("RUFU-bound");
+    // The target id never populates the caller slot.
+    expect(auditContext.taskId).not.toBe("RUFU-target");
+    expect(auditContext.agentId).toBe("chat");
+    expect(auditContext.callerKind).toBe("agent-tool");
+    expect(String(auditContext.runId)).toMatch(/^chat-delete-RUFU-target-\d+$/);
+  });
+
+  it("leaves the delete caller slot absent when the session has no bound task", async () => {
+    const deleteTask = vi.fn(async (id: string) => ({ id }));
+    const taskStore = { getSettings: vi.fn(async () => ({})), deleteTask } as unknown as TaskStore;
+    const tools = await createChatFusionToolset({
+      taskStore,
+      agentStore: baseAgentStore,
+      rootDir: "/project",
+      agentId: "agent-abc",
+      missionMutationGated: true,
+      actionGateContext: {} as any,
+    });
+    const deleteTool = tools.find((t) => t.name === "fn_task_delete");
+    expect(deleteTool).toBeDefined();
+    await deleteTool!.execute("call-2", { id: "RUFU-target" });
+    expect(deleteTask).toHaveBeenCalledTimes(1);
+    const auditContext = (deleteTask.mock.calls[0]![1] as { auditContext: Record<string, unknown> }).auditContext;
+    // Absence is the contract: an own `taskId: undefined` key would be a different persisted shape.
+    expect(Object.prototype.hasOwnProperty.call(auditContext, "taskId")).toBe(false);
+  });
+
   it("does not regress existing read-only tools", async () => {
     const taskStore = baseTaskStore();
     const tools = await createChatFusionToolset({

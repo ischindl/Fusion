@@ -981,12 +981,23 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
     bound in project-scoped chat: they target the factory's ambient task id, which project
     chat does not have (binding "" makes them operate on no task). The executor/heartbeat
     lanes bind those with a concrete current-task id.
+
+    FNXC:TaskDeleteCallerSlot 2026-12-12-07:53 (RUFU-951):
+    The comment above stays true about the ambient TARGET id — project chat has none, which is
+    why fn_task_update/fn_task_add_dep/fn_task_promote stay unbound here. It says nothing about
+    the delete tool's CALLER attribution slot: that id is a different fact (who asked, not what
+    is being deleted), so the delete tool now forwards `actionGateContext?.taskId` through
+    createTaskDeleteTool's callerTaskId option. The chat host is the one sanctioned source of
+    that value; the delete argument never populates it. A genuinely task-bound session therefore
+    gets a live self-delete guard, and an unbound session (every chat host today —
+    createChatMissionGateContexts does not set taskId) forwards nothing and keeps the honest
+    `callerTaskId: null` record.
     */
     if (actionGateContext) {
       tools.push(
         createTaskArchiveTool(taskStore),
         createTaskUnarchiveTool(taskStore),
-        createTaskDeleteTool(taskStore),
+        createTaskDeleteTool(taskStore, { callerTaskId: actionGateContext?.taskId }),
         createTaskRetryTool(taskStore, { isMergePending, resetInReviewMergeRetry, rerouteFailedNoVerdictPreMergeReview }),
         createTaskPauseTool(taskStore),
         createTaskUnpauseTool(taskStore),

@@ -692,7 +692,18 @@ const COORDINATOR_WRITE_TOOL_DISPOSITIONS: Record<string, WriteToolInventoryEntr
   only surfaces (step ledger, prompt body, declared scope), and a fence write is not one of those.
   */
   createTaskParkForOperatorTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
-  createTaskDeleteTool: { disposition: "target-forced", reason: "required `id` per the operator's cross-card authorization contract" },
+  /*
+  FNXC:TaskDeleteCallerSlot 2026-12-12-07:53 (RUFU-951):
+  The reason states the caller-vs-target rule so nobody re-introduces the RUFU-236 laundering to make
+  this entry "pass": the declared `id` is the delete TARGET only, and the store's audit caller slot
+  (the self-delete guard input) is written exclusively from the factory's `callerTaskId` option,
+  which the chat host fills from the session's bound task. The self-delete check itself stays the
+  store's; the tool never compares caller to target.
+  */
+  createTaskDeleteTool: {
+    disposition: "target-forced",
+    reason: "required `id` is the delete TARGET, never the caller: the audit caller slot is written only from the factory's callerTaskId option (the session's bound task), and the store's self-delete guard stays the store's",
+  },
   /*
   FNXC:CrossCardWriteAuth 2026-12-07-17:29 (RUFU-779):
   RUFU-779 classified the archive family and `closeTaskOutsideWorkflow` as durable writers, which

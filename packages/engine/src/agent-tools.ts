@@ -5641,7 +5641,16 @@ export function createTaskUnarchiveTool(store: TaskStore): ToolDefinition {
   };
 }
 
-export function createTaskDeleteTool(store: TaskStore): ToolDefinition {
+export interface TaskDeleteToolOptions {
+  /**
+   * FNXC:TaskDeleteCallerSlot 2026-12-12-07:00 (RUFU-951):
+   * The session's OWN bound task id, and the only sanctioned writer of the caller slot. Supplied by
+   * the chat host from `actionGateContext.taskId`; never derived from the delete argument. Absent for
+   * an unbound session, which stays honest absence (`callerTaskId: null`). */
+  callerTaskId?: string;
+}
+
+export function createTaskDeleteTool(store: TaskStore, options: TaskDeleteToolOptions = {}): ToolDefinition {
   return {
     name: "fn_task_delete",
     label: "Delete Task",
@@ -5670,8 +5679,23 @@ export function createTaskDeleteTool(store: TaskStore): ToolDefinition {
           `packages/cli/src/extension.ts`, which forwards a caller task id only when its context really has one.
           The guard itself is correct and untouched — pinned by
           `packages/core/src/__tests__/postgres/store-self-delete-guard.pg.test.ts`.
+
+          FNXC:TaskDeleteCallerSlot 2026-12-12-07:00 (RUFU-951):
+          RUFU-236 made the caller slot absent; this makes it structurally one-writer. The slot has
+          exactly one sanctioned writer — the session's own bound task, forwarded through
+          `options.callerTaskId` (the chat host fills it from `actionGateContext.taskId`) — so the
+          delete argument can never populate it and the store's self-delete guard is reachable from
+          the chat lane instead of permanently satisfied by absence. The key is spread conditionally on
+          a truthy caller: an equal id is forwarded and the STORE refuses (comparing here and dropping
+          it would be the laundering this invariant exists to remove), and absence stays absence — no
+          own `taskId: undefined` key.
           */
-          auditContext: { agentId: "chat", runId: `chat-delete-${params.id}-${Date.now()}`, callerKind: "agent-tool" },
+          auditContext: {
+            agentId: "chat",
+            runId: `chat-delete-${params.id}-${Date.now()}`,
+            callerKind: "agent-tool",
+            ...(options.callerTaskId ? { taskId: options.callerTaskId } : {}),
+          },
         });
         return { content: [{ type: "text" as const, text: `Deleted ${task.id}` }], details: { taskId: task.id } };
       } catch (err: unknown) {
