@@ -249,9 +249,18 @@ interface StashSearchResultItem {
   /**
    * FNXC:RUFU133StashScore 2026-08-25-20:17:
    * RUFU-133: server-provided per-event relevance score (normalized
-   * ts_rank) shipped by the local Stash branch
-   * `fusion-rufu-133-keyword-score` (undeployed). The tier-1 relevance
-   * input, clamped to [0,1] by the mapping helper.
+   * ts_rank) shipped by the upstream Stash branch
+   * `fusion-rufu-133-keyword-score`. The tier-1 relevance input, clamped
+   * to [0,1] by the mapping helper.
+   *
+   * FNXC:MemoryPluginContract 2026-12-16-03:37:
+   * RUFU-1494: this comment carried the blanket present-tense claim
+   * "(undeployed)", which was never measured from this repository — the
+   * same falsified class RUFU-1494 corrected in
+   * docs/memory-plugin-contract.md §3.3.1/§3.3.2. Whether the deployed
+   * Stash image carries the additive score/rank fields is deliberately
+   * stated as unmeasured here, not guessed in either direction. Comment-only
+   * edit; no behavior change.
    */
   score?: number;
   [key: string]: unknown;

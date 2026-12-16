@@ -407,14 +407,27 @@ The residual scale difference is the positional fallback (2.0 first hit,
 1.0 thereafter) only — exercised by undeployed servers that supply neither
 field.
 
-**Upstream dependency.** The endpoint ships in a local Stash branch
-(`fusion-rufu-126-sessions-semantic-search`, plus `sentence-transformers` in
-requirements and a history-event embedding backfill task) — **not yet merged
-or deployed**. Against an unpatched server the vector path 404s and falls
-back transparently (once negatively cached per process). Operator rollout
-steps (image rebuild with the embedder, backfill, verification, flag
-enablement) are checklist form in
+**Upstream dependency.** The semantic-search endpoint is deployed and
+answering, as measured 2026-12-03/04: an unauthenticated probe through the
+frontend proxy answered `HTTP 401 (route exists, auth-gated)`, and
+authenticated semantic-search queries answered `200` on 18/18 attributed
+queries (banner 2026-12-03/04, RUFU-1313/RUFU-1337 lineage, in
+`docs/research/stash-vector-search-evaluation.md`). What is NOT verified from
+this repository: whether the upstream Stash branch
+`fusion-rufu-126-sessions-semantic-search` (plus `sentence-transformers` in
+requirements and a history-event embedding backfill task) has been merged
+upstream — the measurement covers the deployed route's answering behavior, not
+its source. Against an unpatched server the vector path 404s and falls back
+transparently (once negatively cached per process); that sentence stays true as
+a conditional. Operator rollout steps (image rebuild with the embedder,
+backfill, verification, flag enablement) are checklist form in
 `docs/research/stash-vector-search-evaluation.md`.
+
+<!--
+FNXC:MemoryPluginContract 2026-12-16-03:37:
+RUFU-1494 corrected this section's blanket present-tense claim "not yet merged or deployed" for the semantic-search branch. It was falsified by the authenticated 2026-12-03/04 probes (401 route-exists on the unauthenticated leg, 200 on 18/18 attributed authenticated queries). The old sentence is kept as labelled history below, per the RUFU-1350 discipline: a present-tense deployment claim is only ever as true as the probe that measured it, and "not measured" must be written as "not measured", never guessed in either direction.
+
+History (pre-2026-12-16 wording): "The endpoint ships in a local Stash branch (fusion-rufu-126-sessions-semantic-search, plus sentence-transformers in requirements and a history-event embedding backfill task) — **not yet merged or deployed**." -->
 
 #### 3.3.2 Stash keyword-search scoring (RUFU-133)
 
@@ -445,11 +458,22 @@ mapping (pinned by the RUFU-121 URL-contract and RUFU-133 test blocks in
 `packages/core/src/memory/__tests__/memory-backend-stash.test.ts`).
 
 **Upstream dependency.** The additive `score` field (normalized ts_rank,
-response-model-only — no DB column, no migration) ships on the local Stash
-branch `fusion-rufu-133-keyword-score` — **not yet merged or deployed**
-(handoff note: RUFU-133 task doc `stash-handoff`). Once an image built from
-that branch is deployed, `search()` automatically uses tiers 1/2 — no
+response-model-only — no DB column, no migration) ships on the upstream Stash
+branch `fusion-rufu-133-keyword-score` (handoff note: RUFU-133 task doc
+`stash-handoff`). The Fusion side of this feature — the three-tier 0..1
+mapping above — is merged into Fusion `main` (changeset
+`.changeset/rufu-133-stash-keyword-score.md`). Deliberately NOT claimed here:
+whether the branch has been merged upstream, and whether the deployed Stash
+image carries the additive `score`/`rank` fields — neither was measured from
+this repository (both are "not measured", not "not shipped"). Once a deployed
+image supplies the fields, `search()` automatically uses tiers 1/2 — no
 Fusion change required.
+
+<!--
+FNXC:MemoryPluginContract 2026-12-16-03:37:
+RUFU-1494 corrected this section's blanket present-tense claim "not yet merged or deployed" for the keyword-score branch. Measured state as of 2026-12-16: the Fusion-side three-tier mapping is merged into main (changeset + shipped code); the upstream merge state and the deployed image's field presence are UNMEASURED, and the correction says so instead of guessing. The conditional "Once an image built from that branch is deployed..." stays true as a conditional and was kept.
+
+History (pre-2026-12-16 wording): "The additive score field ... ships on the local Stash branch fusion-rufu-133-keyword-score — **not yet merged or deployed** (handoff note: RUFU-133 task doc stash-handoff)." -->
 
 ### 3.4 Registry Contract (Function-Based)
 
