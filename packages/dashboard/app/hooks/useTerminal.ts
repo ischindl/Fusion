@@ -1,5 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { appendTokenQuery } from "../auth";
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 3: the terminal WS had an empty onerror body ("Errors are handled by onclose") and
+an onclose reconnect loop, so a proxy-redirected upgrade failed as invisibly as the badge WS did.
+Both failure paths now consult the same shared classification authority (budgeted); the WS URL
+resolves to the keepalive control target inside the authority because a plain GET of the upgrade
+route has no meaningful HTTP answer while the session question is the same cookie/proxy gate.
+*/
+import { consultLiveTransportHealth } from "../utils/live-transport-health";
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected" | "reconnecting";
 
@@ -462,6 +471,10 @@ export function useTerminal(sessionId: string | null, projectId?: string): UseTe
         return;
       }
 
+      // RUFU-1192: an unintentional close that will retry is a failure signal; consult
+      // the shared authority so a session loss behind a proxy becomes visible.
+      consultLiveTransportHealth(appendTokenQuery(wsUrl));
+
       /**
        * FNXC:Terminal 2026-07-11-18:20:
        * FN-7824: A cold first launch can close the WebSocket before the backend is ready often enough to exhaust the normal reconnect budget. Never-opened sockets must keep retrying with capped backoff and stay in the reconnecting affordance so operators do not need a manual Reconnect click. Sockets that have opened at least once are real mid-session drops and keep the bounded give-up behavior, while permanent 4000/4004 closes remain terminal above.
@@ -495,6 +508,9 @@ export function useTerminal(sessionId: string | null, projectId?: string): UseTe
     };
 
     ws.onerror = () => {
+      // RUFU-1192: the empty body used to make a redirect-looping upgrade invisible. A WS
+      // error is always followed by close; consult here too so the first signal is classified.
+      consultLiveTransportHealth(appendTokenQuery(wsUrl));
       // Errors are handled by onclose
     };
   }, [sessionId, projectId]);

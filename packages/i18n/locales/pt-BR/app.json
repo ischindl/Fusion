@@ -8988,12 +8988,7 @@
     "queued": "Na fila",
     "daysAgo_one": "{{count}}d atrás",
     "running": "Em execução",
-    "overlapQueue": "Fila de sobreposição",
-    "buildIdentityTitle": "",
-    "buildUnknown": "",
-    "engineModeEmbedded": "",
-    "engineModeExternal": "",
-    "engineModeNone": ""
+    "overlapQueue": "Fila de sobreposição"
   },
   "commandCenter": {
     "area": {
@@ -12220,5 +12215,12 @@
       "phaseAge": "",
       "rebuilds": ""
     }
+  },
+  "liveTransport": {
+    "title": "",
+    "bodyProxy": "",
+    "bodyFusion": "",
+    "bodyStalled": "",
+    "reload": ""
   }
 }

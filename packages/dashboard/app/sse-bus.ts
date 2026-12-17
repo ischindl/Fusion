@@ -2,6 +2,23 @@ import { appendTokenQuery } from "./auth";
 import { visibleEdgeStaggerDelayMs } from "./hooks/visibilitySuspension";
 import { pushTrace } from "./utils/dashboardTraceBuffer";
 import { recordResumeEvent } from "./utils/resumeInstrumentation";
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+The bus routes every failure path through the shared classification authority instead of
+silently looping forceReconnect. The keepalive probe now observes the proxy redirect with
+redirect: "manual" and reports the classified outcome; error/heartbeat paths consult the
+budgeted shared probe; liveness (open/message/heartbeat) self-clears a latched loss.
+*/
+import {
+  clearLiveTransportHealth,
+  classifyLiveTransportProbe,
+  consultLiveTransportHealth,
+  liveTransportShapeFromResponse,
+  probeLiveTransportHealth,
+  rearmLiveTransportProbeLanes,
+  reportLiveTransportDeliveryStall,
+  reportLiveTransportProbeOutcome,
+} from "./utils/live-transport-health";
 
 // Shared EventSource multiplexer.
 //
@@ -23,6 +40,16 @@ const RECONNECT_DELAY_MS = 3_000;
  */
 const CLIENT_KEEPALIVE_INTERVAL_MS = 30_000;
 const CLIENT_KEEPALIVE_TIMEOUT_MS = 5_000;
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 4: an inconclusive keepalive answer (abort/timeout/no control URL) proves nothing
+about the session on its own, so it never latches the authority and never reconnects by itself.
+But a channel whose keepalive stays inconclusive three intervals in a row is a channel the operator
+can never see data on again — the silent-death shape this task exists for. Three consecutive
+inconclusive answers now drive exactly ONE bounded forceReconnect; the streak resets on any `ok`
+answer and on every liveness event (resetHeartbeat), so a healthy stream can never accumulate one.
+*/
+export const SSE_INCONCLUSIVE_KEEPALIVE_LIMIT = 3;
 const VISIBILITY_REOPEN_DEDUPE_MS = 1_000;
 const CLIENT_ID_STORAGE_KEY = "fusion:sse-client-id";
 
@@ -73,6 +100,14 @@ interface Channel {
    */
   suspended: boolean;
   /**
+   * FNXC:DashboardLiveTransport 2026-12-17-14:45:
+   * RUFU-1192 Step 4: consecutive inconclusive keepalive answers. Drives the
+   * SSE_INCONCLUSIVE_KEEPALIVE_LIMIT bound; reset on any `ok` keepalive answer and on every
+   * liveness event (resetHeartbeat), never on a definite-dead answer (that path reconnects
+   * immediately and the fresh channel starts at zero).
+   */
+  inconclusiveKeepaliveStreak: number;
+  /**
    * FNXC:DashboardSSE 2026-07-26-16:20:
    * Pending staggered onReconnect fan-out timers (see `fanOutReconnect`). Tracked per channel so
    * teardown/suspend/close can cancel them: a hidden tab must hold NO armed timer, and a cancelled
@@ -83,6 +118,15 @@ interface Channel {
 
 const channels = new Map<string, Channel>();
 let lastVisibilityReopenAt = 0;
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 4: the visibility-reopen dedupe used to DROP the second flip of a double-flip
+(visible -> hidden -> visible inside the 1s window), which could leave a channel that died during
+the hidden interval dead until the next visibility event. The dedupe now DEFERS: at most one
+pending timer carries the deferred reopen to the end of the window. Cancelled on pagehide and in
+__resetSseBus so no handle outlives the bus.
+*/
+let pendingVisibilityReopenTimer: ReturnType<typeof setTimeout> | null = null;
 let hiddenSuspendTimer: ReturnType<typeof setTimeout> | null = null;
 /**
  * FNXC:DashboardSSE 2026-07-26-16:20:
@@ -204,12 +248,33 @@ async function probeClientKeepalive(channel: Channel): Promise<"ok" | "definite-
   try {
     const res = await window.fetch(url, {
       method: "POST",
+      /*
+      FNXC:DashboardLiveTransport 2026-12-17-14:45:
+      redirect: "manual" is the discriminator. A default-following fetch launders a proxy 302 to
+      the IdP into a CORS rejection (indistinguishable from a blip) or a followed 200 HTML login
+      shell; manual makes the redirect itself observable as an opaqueredirect (status 0) answer
+      that the shared classifier names proxy-session-lost.
+      */
+      redirect: "manual",
       cache: "no-store",
       signal: controller?.signal,
     });
-    return res.ok ? "ok" : "definite-dead";
+    if (res.ok) {
+      reportLiveTransportProbeOutcome("transport-healthy", "sse-keepalive");
+      return "ok";
+    }
+    // Non-ok answers carry the cause: the daemon's 401 JSON is fusion-session-lost;
+    // an opaqueredirect or a non-JSON 401 is proxy-session-lost; anything else
+    // (404, 5xx) classifies unknown and stays silent by contract.
+    reportLiveTransportProbeOutcome(
+      classifyLiveTransportProbe(liveTransportShapeFromResponse(res)),
+      "sse-keepalive",
+    );
+    return "definite-dead";
   } catch (error) {
     const aborted = error instanceof DOMException && error.name === "AbortError";
+    // A reject (aborted or not) proves nothing about the session: no classification,
+    // no latch. The tri-state below still drives the existing reconnect behavior.
     return aborted ? "inconclusive" : "definite-dead";
   } finally {
     if (timeout !== null) {
@@ -218,8 +283,59 @@ async function probeClientKeepalive(channel: Channel): Promise<"ok" | "definite-
   }
 }
 
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 4: one seam folds every keepalive answer into the inconclusive bound. `ok` clears
+the streak (liveness); `inconclusive` grows it and at SSE_INCONCLUSIVE_KEEPALIVE_LIMIT consecutive
+answers drives exactly one bounded forceReconnect — the silent-death shape. `definite-dead` is not
+handled here: its callers already reconnect immediately through their own cause, and the fresh
+channel starts the streak at zero.
+*/
+function recordKeepaliveOutcome(
+  channel: Channel,
+  status: "ok" | "definite-dead" | "inconclusive",
+): void {
+  if (status === "ok") {
+    channel.inconclusiveKeepaliveStreak = 0;
+    return;
+  }
+  if (status !== "inconclusive") return;
+  /*
+  FNXC:DashboardLiveTransport 2026-12-17-14:45:
+  A channel with no keepalive control URL (remote origin, non-/api/events stream) has no control
+  plane to accumulate a bound against: its "inconclusive" answers are absence-of-mechanism, not a
+  failing mechanism. Counting them would reconnect a healthy remote channel every third resume.
+  */
+  if (!createControlUrl(channel.url, "keepalive")) return;
+
+  channel.inconclusiveKeepaliveStreak += 1;
+  if (channel.inconclusiveKeepaliveStreak < SSE_INCONCLUSIVE_KEEPALIVE_LIMIT) return;
+
+  channel.inconclusiveKeepaliveStreak = 0;
+  console.warn("[sse-bus] keepalive inconclusive bound reached", {
+    url: channel.url,
+    limit: SSE_INCONCLUSIVE_KEEPALIVE_LIMIT,
+  });
+  forceReconnect(channel, "keepalive-inconclusive");
+}
+
 function sendClientKeepalive(channel: Channel): void {
-  void probeClientKeepalive(channel);
+  /*
+  FNXC:DashboardLiveTransport 2026-12-17-14:45:
+  The interval keepalive used to discard its own answer. A "definite-dead" result now drives the
+  reconnect the interval was already paying for: the probe observed a non-ok (or rejecting) control
+  answer, so the stream behind it is not trustworthy and the bus reconnects through the same bounded
+  forceReconnect path every other failure cause uses. "inconclusive" (abort/timeout) stays quiet here;
+  its consecutive bound is the Step-4 concern (SSE_INCONCLUSIVE_KEEPALIVE_LIMIT).
+  */
+  void probeClientKeepalive(channel).then((status) => {
+    if (status === "definite-dead") {
+      forceReconnect(channel, "keepalive-dead");
+      return;
+    }
+    // RUFU-1192 Step 4: `ok` clears the bound; inconclusive answers accumulate into it.
+    recordKeepaliveOutcome(channel, status);
+  });
 }
 
 function startClientKeepalive(channel: Channel): void {
@@ -315,6 +431,12 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const closeAllChannels = () => {
     console.info("[sse-bus] pagehide", { channelCount: channels.size });
     pushTrace("sse-bus", "pagehide", { channelCount: channels.size });
+    // RUFU-1192 Step 4: a pagehide tears every channel down; a deferred visibility reopen must
+    // not survive it and reopen a channel into a page that is leaving.
+    if (pendingVisibilityReopenTimer) {
+      clearTimeout(pendingVisibilityReopenTimer);
+      pendingVisibilityReopenTimer = null;
+    }
     for (const channel of Array.from(channels.values())) {
       if (channel.closed) continue;
       tearDownChannelTransport(channel);
@@ -351,11 +473,16 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
     }
   };
 
-  const reopenVisibleChannels = () => {
+  /*
+  FNXC:DashboardLiveTransport 2026-12-17-14:45:
+  RUFU-1192 Step 4: the reopen body is extracted so BOTH the immediate path and the deferred
+  dedupe path run the identical sequence. The visibility re-check stays inside: the deferred timer
+  can fire after the tab went hidden again, and a hidden document is owned by the suspend path —
+  the reopen stamps the window and stays quiet.
+  */
+  const runVisibilityReopen = () => {
+    lastVisibilityReopenAt = Date.now();
     if (document.visibilityState !== "visible") return;
-    const now = Date.now();
-    if (now - lastVisibilityReopenAt < VISIBILITY_REOPEN_DEDUPE_MS) return;
-    lastVisibilityReopenAt = now;
 
     console.info("[sse-bus] visibilitychange", { visibilityState: document.visibilityState, channelCount: channels.size });
     pushTrace("sse-bus", "visibilitychange", { visibilityState: document.visibilityState, channelCount: channels.size });
@@ -401,9 +528,32 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       void probeClientKeepalive(channel).then((status) => {
         if (status === "definite-dead") {
           forceReconnect(channel, "external");
+          return;
         }
+        // RUFU-1192 Step 4: the resume probe feeds the same inconclusive bound as the interval.
+        recordKeepaliveOutcome(channel, status);
       });
     }
+  };
+
+  /*
+  FNXC:DashboardLiveTransport 2026-12-17-14:45:
+  RUFU-1192 Step 4: inside the dedupe window the flip is no longer dropped — at most one deferred
+  reopen is queued to run at the end of the window, so a double-flip whose second visible arrives
+  after the channel died still ends with a live transport instead of a silently dead one.
+  */
+  const reopenVisibleChannels = () => {
+    if (document.visibilityState !== "visible") return;
+    const sinceLast = Date.now() - lastVisibilityReopenAt;
+    if (sinceLast >= VISIBILITY_REOPEN_DEDUPE_MS) {
+      runVisibilityReopen();
+      return;
+    }
+    if (pendingVisibilityReopenTimer) return;
+    pendingVisibilityReopenTimer = setTimeout(() => {
+      pendingVisibilityReopenTimer = null;
+      runVisibilityReopen();
+    }, VISIBILITY_REOPEN_DEDUPE_MS - sinceLast);
   };
 
   const handleVisibilityChange = () => {
@@ -509,12 +659,32 @@ function fanOutReconnect(channel: Channel): void {
 
 function resetHeartbeat(channel: Channel): void {
   if (channel.heartbeatTimer) clearTimeout(channel.heartbeatTimer);
+  /*
+  FNXC:DashboardLiveTransport 2026-12-17-14:45:
+  Liveness is liveness: an open, message, heartbeat, or named-event arrival proves the session is
+  alive right now, so a latched loss (or delivery stall) self-clears here. The probe-driven clear in
+  reportLiveTransportProbeOutcome covers the case where no events flow but an authorized probe answers.
+  */
+  clearLiveTransportHealth();
+  // RUFU-1192 Step 4: liveness resets the inconclusive-keepalive bound — a stream that is
+  // delivering events cannot be a silently dead transport.
+  channel.inconclusiveKeepaliveStreak = 0;
   channel.heartbeatTimer = setTimeout(() => {
     forceReconnect(channel, "heartbeat-timeout");
   }, HEARTBEAT_TIMEOUT_MS);
 }
 
-function forceReconnect(channel: Channel, cause: "heartbeat-timeout" | "error" | "external" = "external"): void {
+function forceReconnect(
+  channel: Channel,
+  cause:
+    | "heartbeat-timeout"
+    | "error"
+    | "external"
+    | "keepalive-dead"
+    /* RUFU-1192 Step 4: the SSE_INCONCLUSIVE_KEEPALIVE_LIMIT bound's reconnect cause. */
+    | "keepalive-inconclusive"
+    = "external",
+): void {
   console.warn("[sse-bus] forceReconnect", {
     cause,
     url: channel.url,
@@ -549,6 +719,28 @@ function forceReconnect(channel: Channel, cause: "heartbeat-timeout" | "error" |
   // A suspended channel is deliberately quiet: never let a late error/heartbeat callback from the
   // torn-down EventSource schedule a reconnect while the tab is hidden.
   if (channel.closed || channel.suspended) return;
+
+  /*
+  FNXC:DashboardLiveTransport 2026-12-17-14:45:
+  The error/heartbeat paths used to be a silent forceReconnect loop: a stream that could never
+  re-open (proxy redirect, dead session) produced the same observable nothing as a healthy bus.
+  They now consult the shared probe + classifier through the budgeted authority — at most one probe
+  per interval per target, so ten rapid reconnect cycles never become ten probes against the
+  rate-limited /api/events routes. A heartbeat-timeout whose probe answers transport-healthy is the
+  "connected but no events arriving" case: it latches the delivery-stall wording instead of naming
+  a cause the page cannot prove. Loss and unknown classifications are reported by the probe itself;
+  unknown stays silent.
+  */
+  if (cause === "heartbeat-timeout") {
+    void probeLiveTransportHealth(channel.url).then((classification) => {
+      if (classification === "transport-healthy") {
+        reportLiveTransportDeliveryStall("heartbeat-timeout");
+      }
+    });
+  } else if (cause === "error") {
+    consultLiveTransportHealth(channel.url);
+  }
+
   if (channel.subscribers.size === 0 || channel.reconnectTimer) return;
 
   // Guard against reconnecting a channel that has been closed while the heartbeat timer fired.
@@ -644,6 +836,8 @@ function openChannel(channel: Channel): void {
   scheduleHiddenSuspend();
 
   es.addEventListener("open", () => {
+    // A successful open re-arms any quieted probe lanes: the network answered.
+    rearmLiveTransportProbeLanes();
     resetHeartbeat(channel);
     const reconnect = channel.hasOpenedOnce;
     channel.hasOpenedOnce = true;
@@ -795,6 +989,7 @@ export function subscribeSse(url: string, sub: SseSubscription = {}): () => void
       hasOpenedOnce: false,
       closed: false,
       suspended: false,
+      inconclusiveKeepaliveStreak: 0,
       reconnectFanoutTimers: new Set(),
     };
     channels.set(url, channel);
@@ -851,6 +1046,12 @@ export function __resetSseBus(): void {
   resyncGapsByUrl.clear();
   memoryClientId = null;
   lastVisibilityReopenAt = 0;
+  // RUFU-1192 Step 4: a deferred visibility reopen outlives channels like the suspend timer does;
+  // it must not fire into (or reopen) a later test file's bus.
+  if (pendingVisibilityReopenTimer) {
+    clearTimeout(pendingVisibilityReopenTimer);
+    pendingVisibilityReopenTimer = null;
+  }
   // The hidden-suspend grace timer and its hidden-since anchor outlive channels; leaving either set
   // retains a handle and can fire into (or silently suspend) a later test file's bus.
   clearHiddenSuspendState();

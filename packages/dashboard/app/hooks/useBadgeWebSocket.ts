@@ -25,6 +25,16 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type { IssueInfo, PrInfo } from "@fusion/core";
 import { appendTokenQuery } from "../auth";
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 3: the badge WS had an empty onerror body and an onclose that rescheduled forever,
+so a proxy-redirected upgrade loop was observably identical to a healthy idle socket. Both failure
+paths now consult the same shared classification authority the board channel uses (budgeted, so a
+reconnect loop produces at most one classified probe per interval). The WS URL resolves to the
+keepalive control target inside the authority: the session question is the same cookie/proxy gate
+for every same-origin transport, and a plain GET of /api/ws has no meaningful HTTP answer.
+*/
+import { consultLiveTransportHealth } from "../utils/live-transport-health";
 
 interface BadgeUpdatedMessage {
   type: "badge:updated";
@@ -291,10 +301,17 @@ class BadgeWebSocketStore {
         return;
       }
 
+      // RUFU-1192: an unintentional close while reconnection is wanted is a failure signal;
+      // consult the authority so a session loss behind a proxy becomes visible.
+      consultLiveTransportHealth(appendTokenQuery(url));
+
       this.scheduleReconnect(contextVersionAtConnect);
     };
 
     ws.onerror = () => {
+      // RUFU-1192: the empty body used to make a redirect-looping upgrade invisible. A WS
+      // error is always followed by close; consult here too so the first signal is classified.
+      consultLiveTransportHealth(appendTokenQuery(url));
       // Closed socket is handled by onclose.
     };
   }

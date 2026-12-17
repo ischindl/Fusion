@@ -1403,3 +1403,128 @@ The fields are cumulative ids/counts only — no paths, no verdicts, no checkout
 shape (which pass reused what, and why anything was re-proven) lives in the
 `worktree:emptiness-proof-cadence` run-audit rows — see `docs/run-audit.md` — while this block is the
 cheap cumulative answer for an operator who is not querying the audit store.
+
+## Live-transport loss classification (RUFU-1192)
+
+A dashboard tab left open behind a session proxy (Traefik + oauth2-proxy on rtm3) used to stop
+receiving live updates with no error, no login prompt, and no banner — the defect RUFU-1192
+removes. The client now classifies its own transport failure and the classification is readable
+from the page itself, so the next freeze is answered from a measurement instead of a guess.
+
+### The closed classification enum
+
+`packages/dashboard/app/utils/live-transport-health.ts` is the single classification authority
+for every live consumer (SSE board channel, resilient streams, badge/terminal WebSockets). Every
+probe answer lands in exactly one of four values:
+
+| Classification | What the page observed | Who owns the fix |
+| --- | --- | --- |
+| `proxy-session-lost` | The probe answered with a redirect (observable as `opaqueredirect`/status 0 under `redirect: "manual"`), a followed redirect chain, an inline HTML login shell (2xx + `text/html`), or a 401 that is not the daemon's JSON. | The proxy/session layer in front of Fusion — e.g. oauth2-proxy `--cookie-refresh` without `offline_access` in `--scope`, or the edge posture where `/api/*` should answer 401 instead of 302 to the IdP. Deploy-branch configuration; see the RUFU-1192 deploy REQUEST. |
+| `fusion-session-lost` | Fusion's own middleware answered 401 with its JSON payload. | The dashboard's own session. The daemon-exact 401 JSON payload separately opens the token-recovery page (a bearer token is missing/invalid); an SSO deployment has no token to paste, which is why the two surfaces never share a latch. |
+| `transport-healthy` | An authorized stream answer (204, `text/event-stream`, JSON). Self-clears a previously latched loss. | Nothing — this is the healthy answer. |
+| `unknown` | Abort/timeout, network rejection, or an unclassifiable status (404, 5xx). **Silent by contract**: never latches, never renders the banner. A blip must not accuse the session. | — |
+
+A fifth latched kind, `delivery-stalled`, is producer-side, not a classifier output: the
+transport answered healthy but delivered no events. If the operator's evidence shows
+`transport-healthy` while events stopped, the owner is the delivery path past the proxy — a
+different card, not this classification.
+
+### Reading it from the frozen window
+
+At the freeze moment, in the same browser tab:
+
+```js
+window.__fusionDebug.dashboardTraces.get().slice(-40)
+window.__fusionDebug.resumeInstrumentation.get().slice(-40)
+```
+
+Both rings carry the classification records (`view: "live-transport"`) with the probe
+discriminator (e.g. `POST <origin>/api/events/keepalive`) and the consecutive-unknown count.
+Healthy keepalive answers are recorded only on transition, so a healthy tab's rings stay quiet
+and a loss episode is what stands out.
+
+The banner (`LiveTransportBanner`) renders the latched class with one wording per class and one
+action — a top-level reload to `/`, the only request shape the SSO mint path honors. It clears
+itself when a later probe answers authorized; there is no dismiss that would hide a still-true
+condition.
+
+### The two measurements an agent session cannot take
+
+Recorded as **unmeasured from any agent session**, by design:
+
+1. The operator's own trace at the freeze moment (the `window.__fusionDebug` reads above must be
+   taken from the frozen tab, in the frozen moment — an agent cannot reach into a user's browser).
+2. `docker logs rtm3-sso-fusion-priv` — the proxy container's own log at the freeze window, which
+   shows whether the proxy refused the session cookie (its own 302/401 answers) before the edge
+   ever reached Fusion.
+
+Cross-check rule: if the page's own classification says `proxy-session-lost` and the docker log
+shows the proxy dropping the session, branch 1 (config/edge) is confirmed. If the page says
+`transport-healthy` while the board is frozen, branch 3 applies and the delivery owner is a
+separate card.
+
+## Live-transport classification runbook (`live-transport`, RUFU-1192)
+
+The dashboard's live transport (SSE board channel, resilient streams, badge/terminal WebSockets) feeds
+one classification authority, `packages/dashboard/app/utils/live-transport-health.ts`. Every
+classification is recorded in the two client rings the operator already reads, so a freeze in a
+proxied deployment is answered from the page's own trace instead of a guess.
+
+### What each classification means
+
+The closed classifier enum is exactly four values; the latched banner adds one producer-side kind:
+
+- `proxy-session-lost` — the session-cookie probe was redirected, answered opaqueredirect/status 0,
+  answered 401 with a non-JSON body, or got a 2xx HTML login shell where a stream was expected.
+  Meaning: the login at the FRONT of the server (e.g. Traefik + oauth2-proxy) expired or the proxy
+  cannot refresh it. The remedy is re-login at the IdP; in an oauth2-proxy deployment with
+  `--cookie-refresh`, check whether the proxy can refresh its own token (the card RUFU-1192 records
+  `--cookie-refresh=1h` without `offline_access` in `--scope` as the prime suspect).
+- `fusion-session-lost` — the probe answered 401 with the daemon's own JSON payload
+  (`{"error":"Unauthorized","message":"Valid bearer token required"}` shape). Meaning: Fusion's own
+  session/token expired. On a local (unproxied) deployment this is the bearer token path.
+- `transport-healthy` — an authorized stream answer (2xx, non-HTML). This NEVER raises the banner by
+  itself; it clears a latched loss and its appearance while events still do not arrive is the
+  delivery-owner signal (branch 3 of RUFU-1192): the events are lost between the server and the
+  browser, past the proxy, and the owner is delivery, not session.
+- `unknown` — abort timeout, network reject, or any shape the classifier cannot prove a cause for.
+  Stays silent by contract: a single blip never accuses the session.
+- `delivery-stalled` (banner kind, not a classifier output) — the producer side latched this when
+  the transport answered healthy but delivered no events; the banner says so without naming a cause.
+
+### Reading the rings at the freeze moment
+
+In the operator's own frozen tab, in the same browser:
+
+```js
+window.__fusionDebug.dashboardTraces.get().slice(-40)
+window.__fusionDebug.resumeInstrumentation.get().slice(-40)
+```
+
+Look for `pushTrace("live-transport", "classification", ...)` entries (dashboardTraces ring) and
+`recordResumeEvent` entries with `reason: "classification:<class>"` (resumeInstrumentation ring).
+The discriminator field names which consumer/probe produced the answer (sse-bus keepalive, auth
+fetch detector, resilient stream, WebSocket). No token, full URL query, or header value is ever
+recorded in a trace.
+
+Discrimination the rings answer:
+
+1. Repeated `proxy-session-lost` or `fusion-session-lost` → the transport failed on session grounds;
+   the banner wording names which login expired.
+2. Repeated `sse-error` traces with classification `unknown` and no latch → momentary failures the
+   classifier refused to escalate; if updates still do not arrive, keep the tab open and re-read.
+3. `transport-healthy` classification while events are still absent → the socket is healthy and the
+   events are lost in delivery past the proxy; this is a different owner (file the follow-up task the
+   runbook prescribes, not a session fix).
+
+### The two operator-only measurements an agent session cannot take
+
+- The trace from the operator's own frozen window (`window.__fusionDebug` reads above) — recorded as
+  UNMEASURED in RUFU-1192; the app now records the discriminating evidence itself so the next
+  occurrence is answered from the page.
+- `docker logs rtm3-sso-fusion-priv` on the rtm3 host — proxy-side view of the session; also
+  UNMEASURED from any agent session.
+
+Neither measurement gates the client deliverable: the classification, consumers, resume path, and
+visible state are deterministic in the jsdom test lane. If the cross-check later proves branch 3
+(socket open, events not delivered past the proxy), the delivery owner is separate work.

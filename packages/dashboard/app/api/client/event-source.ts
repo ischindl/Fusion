@@ -3,6 +3,16 @@
  * Resilient EventSource client peeled from legacy.ts for shared SSE reconnect semantics.
  */
 import { appendTokenQuery } from "../../auth";
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 3: the resilient streams had two silent shapes — the CONNECTING early return
+that trusts a browser retry which can loop forever against a proxy redirect, and the fatal
+"Connection lost" that some consumers never render. Both now consult the same shared
+classification authority as the board channel, so a stream that stops mid-generation
+reports the loss once (budgeted) instead of freezing. The deliberate "not hidden-suspended"
+contract and the lastEventId replay semantics below are unchanged.
+*/
+import { consultLiveTransportHealth } from "../../utils/live-transport-health";
 
 export type StreamConnectionState = "connected" | "reconnecting";
 
@@ -124,6 +134,11 @@ export function createResilientEventSource(
 
     source.onerror = () => {
       if (closedByUser || eventSource !== source) return;
+
+      // Every error shape (CONNECTING browser-retry loop, scheduled retry, fatal) consults
+      // the shared authority. The probe is budgeted per target, so a reconnect loop produces
+      // at most one classified probe per interval — never one per retry cycle.
+      consultLiveTransportHealth(appendTokenQuery(url));
 
       const readyState = source.readyState;
       if (readyState === EventSource.CONNECTING) {

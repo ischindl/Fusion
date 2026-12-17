@@ -2,6 +2,11 @@ import { describe, it, expect, afterEach, vi, beforeEach } from "vitest";
 import { MockEventSource } from "../../vitest.setup";
 import { subscribeSse, __resetSseBus, __sseBusChannelCount } from "../sse-bus";
 import { clearTraces, getTraces } from "../utils/dashboardTraceBuffer";
+import {
+  __resetLiveTransportHealthForTests,
+  getLiveTransportHealth,
+  subscribeLiveTransportHealth,
+} from "../utils/live-transport-health";
 
 function expectEventsUrl(url: string, projectId?: string): void {
   const parsed = new URL(url, "http://localhost");
@@ -299,5 +304,291 @@ describe("sse-bus", () => {
     expect(events).toContain("pageshow");
     expect(events).toContain("visibilitychange");
     expect(events).toContain("forceReconnect");
+  });
+});
+
+// FNXC:DashboardLiveTransport 2026-12-17-14:45:
+// RUFU-1192 Step 2 acceptance: the bus acts on the keepalive answer it used to discard, and its
+// error/heartbeat paths route through the shared classification authority. Shape 1 (proxy redirect)
+// and shape 2 (daemon 401 JSON) must reach a visible state via subscribeSse + _emit("error");
+// transport-healthy and AbortError must raise nothing; ten rapid reconnect cycles must produce at
+// most one probe per interval bound and one latched state, never one probe per 3s cycle; and
+// multiple channels failing at once must produce ONE latched state (one banner), not one per channel.
+describe("sse-bus live-transport classification (RUFU-1192)", () => {
+  const originalFetch = window.fetch;
+
+  function stubFetch(responder: () => Response | Promise<Response>): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(() => Promise.resolve(responder()));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  function keepaliveCalls(fetchMock: ReturnType<typeof vi.fn>): number {
+    // The bus's own liveness keepalives carry clientId=; the classification probe
+    // posted by the shared authority does not. Count only the latter.
+    return fetchMock.mock.calls.filter(
+      ([url]) => String(url).includes("/api/events/keepalive") && !String(url).includes("clientId="),
+    ).length;
+  }
+
+  const opaqueredirectResponse = () =>
+    ({ status: 0, type: "opaqueredirect", headers: new Headers(), redirected: false }) as Response;
+
+  beforeEach(() => {
+    __resetLiveTransportHealthForTests();
+  });
+
+  afterEach(() => {
+    __resetLiveTransportHealthForTests();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    Object.defineProperty(window, "fetch", { value: originalFetch, configurable: true });
+  });
+
+  it("reconnects when the interval keepalive answers definite-dead", async () => {
+    vi.useFakeTimers();
+    stubFetch(() =>
+      new Response(null, { status: 401, headers: { "content-type": "application/json" } }),
+    );
+
+    const unsub = subscribeSse("/api/events", {});
+    // First keepalive probe (at subscribe) answers definite-dead -> reconnect.
+    await vi.advanceTimersByTimeAsync(3_200);
+    expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2);
+
+    // The interval keepalive now drives the same reconnect instead of discarding.
+    const beforeInterval = MockEventSource.instances.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(3_200);
+    expect(MockEventSource.instances.length).toBeGreaterThan(beforeInterval);
+    expect(getLiveTransportHealth()?.classification).toBe("fusion-session-lost");
+    unsub();
+  });
+
+  it("shape 1: an error event whose probe answers opaqueredirect latches proxy-session-lost", async () => {
+    vi.useFakeTimers();
+    stubFetch(opaqueredirectResponse);
+
+    const unsub = subscribeSse("/api/events", {});
+    MockEventSource.instances[0]!._emit("error");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getLiveTransportHealth()?.classification).toBe("proxy-session-lost");
+    unsub();
+  });
+
+  it("shape 2: an error event whose probe answers the daemon 401 JSON latches fusion-session-lost", async () => {
+    vi.useFakeTimers();
+    stubFetch(() => new Response(null, { status: 401, headers: { "content-type": "application/json" } }));
+
+    const unsub = subscribeSse("/api/events", {});
+    MockEventSource.instances[0]!._emit("error");
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getLiveTransportHealth()?.classification).toBe("fusion-session-lost");
+    unsub();
+  });
+
+  it("transport-healthy and AbortError answers raise nothing", async () => {
+    vi.useFakeTimers();
+
+    // Healthy control answer: the error was a blip, the session is fine.
+    stubFetch(() => new Response(null, { status: 204 }));
+    const unsubA = subscribeSse("/api/events", {});
+    MockEventSource.instances[0]!._emit("error");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getLiveTransportHealth()).toBeNull();
+    unsubA();
+
+    // AbortError timeout: unanswerable, therefore silent.
+    vi.resetAllMocks();
+    stubFetch(() => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    });
+    const unsubB = subscribeSse("/api/events?projectId=p2", {});
+    MockEventSource.instances[MockEventSource.instances.length - 1]!._emit("error");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getLiveTransportHealth()).toBeNull();
+    unsubB();
+  });
+
+  it("budgets the probe under ten rapid error cycles: at most one probe per interval, one latched state", async () => {
+    vi.useFakeTimers();
+    const fetchMock = stubFetch(opaqueredirectResponse);
+    const notifications: unknown[] = [];
+    const unsubscribeAuthority = subscribeLiveTransportHealth((state) => notifications.push(state));
+
+    const unsub = subscribeSse("/api/events", {});
+    // Ten error cycles without letting the 30s interval elapse: every consult is
+    // budget-cached except the first, so exactly ONE keepalive probe fires.
+    for (let i = 0; i < 10; i += 1) {
+      const es = MockEventSource.instances[MockEventSource.instances.length - 1]!;
+      es._emit("error");
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(keepaliveCalls(fetchMock)).toBe(1);
+    // One banner: a single state transition, never one notification per cycle.
+    expect(notifications).toHaveLength(1);
+    expect(getLiveTransportHealth()?.classification).toBe("proxy-session-lost");
+    unsubscribeAuthority();
+    unsub();
+  });
+
+  it("produces one latched state (one banner) when multiple channels fail at once", async () => {
+    vi.useFakeTimers();
+    const fetchMock = stubFetch(opaqueredirectResponse);
+    const notifications: unknown[] = [];
+    const unsubscribeAuthority = subscribeLiveTransportHealth((state) => notifications.push(state));
+
+    const unsubA = subscribeSse("/api/events?projectId=pA", {});
+    const unsubB = subscribeSse("/api/events?projectId=pB", {});
+    for (const es of MockEventSource.instances) {
+      es._emit("error");
+    }
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Both channels resolve to the same keepalive control target: one probe, one latch.
+    expect(keepaliveCalls(fetchMock)).toBe(1);
+    expect(notifications).toHaveLength(1);
+    expect(getLiveTransportHealth()?.classification).toBe("proxy-session-lost");
+    unsubscribeAuthority();
+    unsubA();
+    unsubB();
+  });
+});
+
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 4 acceptance: the resume path's two silent shapes. (1) The visibility-reopen
+dedupe used to DROP the second flip of a double-flip, which could leave a channel dead until
+the next visibility event; it now DEFERS, and the deferred reopen must end with exactly one
+live EventSource, never a duplicate. (2) An inconclusive keepalive answer (abort/timeout)
+proves nothing alone, but SSE_INCONCLUSIVE_KEEPALIVE_LIMIT consecutive answers drive exactly
+ONE bounded reconnect; a healthy answer clears the bound and answers below the bound never
+reconnect.
+*/
+describe("sse-bus resume path (RUFU-1192 Step 4)", () => {
+  const DEDUPE_WINDOW_MS = 1_000; // VISIBILITY_REOPEN_DEDUPE_MS (module-private)
+  const RECONNECT_DELAY_MS = 3_000; // RECONNECT_DELAY_MS (module-private)
+
+  function setVisible(state: "visible" | "hidden"): void {
+    Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  function stubHealthy(): void {
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(null, { status: 204 }))));
+  }
+
+  function stubInconclusive(): void {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.reject(new DOMException("The operation was aborted.", "AbortError"))),
+    );
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("a double-flip resume ends with exactly one live EventSource", async () => {
+    vi.useFakeTimers();
+    stubHealthy();
+    subscribeSse("/api/events", {});
+    expect(MockEventSource.instances).toHaveLength(1);
+
+    // First visible flip: the immediate reopen runs (the channel is live, so it probes).
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Second flip: hidden, then visible again INSIDE the dedupe window.
+    setVisible("hidden");
+    setVisible("visible");
+
+    // The windowed flip is no longer dropped: the deferred reopen lands at the window end.
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The deferred reopen found a live channel: exactly one EventSource, never a duplicate.
+    expect(MockEventSource.instances).toHaveLength(1);
+  });
+
+  it("a deferred reopen still repairs a channel that died during the hidden interval", async () => {
+    vi.useFakeTimers();
+    stubHealthy();
+    subscribeSse("/api/events", {});
+    const first = MockEventSource.instances[0]!;
+
+    // First visible flip stamps the dedupe window while the channel is still live.
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The stream dies (server close, no browser retry) and the tab flips hidden->visible
+    // inside the window: the old dedupe DROPPED this reopen, leaving the dead stream dead.
+    first.readyState = MockEventSource.CLOSED;
+    setVisible("hidden");
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The deferred reopen replaced the dead stream: exactly one more EventSource.
+    expect(MockEventSource.instances).toHaveLength(2);
+  });
+
+  it("three consecutive inconclusive keepalive answers reconnect exactly once", async () => {
+    vi.useFakeTimers();
+    stubInconclusive();
+    subscribeSse("/api/events", {}); // probe #1 (streak 1)
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Resume probe #2 via an immediate visible flip (streak 2, below the bound).
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Resume probe #3 via the next flip: the bound fires here.
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The bounded reconnect lands exactly one replacement stream.
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAY_MS);
+    expect(MockEventSource.instances).toHaveLength(2);
+
+    // A healthy answer clears the bound...
+    stubHealthy();
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+
+    // ...and two inconclusive answers below the bound never reconnect again.
+    stubInconclusive();
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible");
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAY_MS);
+    expect(MockEventSource.instances).toHaveLength(2);
+  });
+
+  it("liveness events reset the inconclusive bound", async () => {
+    vi.useFakeTimers();
+    stubInconclusive();
+    subscribeSse("/api/events", {}); // probe #1 (streak 1)
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible"); // probe #2 (streak 2)
+    await vi.advanceTimersByTimeAsync(0);
+
+    // A stream event is liveness: resetHeartbeat clears the streak before the bound can fire.
+    MockEventSource.instances[0]!._emit("heartbeat");
+    await vi.advanceTimersByTimeAsync(DEDUPE_WINDOW_MS);
+    setVisible("visible"); // probe #3 after reset: streak 1, below the bound
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(RECONNECT_DELAY_MS);
+
+    expect(MockEventSource.instances).toHaveLength(1);
   });
 });

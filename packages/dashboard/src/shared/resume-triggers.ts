@@ -7,6 +7,12 @@ FNXC:DashboardResume 2026-08-28-00:13:
 FN-205 found the client emitting the supported `focus` trigger while the diagnostics route used a stale
 local list and rejected the entire batch. This browser- and server-safe registry is the single vocabulary
 so valid resume diagnostics cannot drift between the two bundles.
+
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 adds the `live-transport` trigger so every live-transport classification is recorded
+through recordResumeEvent (and therefore visible in window.__fusionDebug) instead of being
+silently dropped by the closed-vocabulary validator. Additive only: the diagnostics route and
+the registry test both consume this list, so both halves stay in sync by construction.
 */
 export const RESUME_TRIGGERS = [
   "visibility",
@@ -19,6 +25,7 @@ export const RESUME_TRIGGERS = [
   "route-active",
   "route-inactive",
   "project-context-change",
+  "live-transport",
 ] as const;
 
 export type ResumeTrigger = (typeof RESUME_TRIGGERS)[number];

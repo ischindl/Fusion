@@ -459,3 +459,131 @@ describe("recovery latch resolution (cold-start race)", () => {
     window.removeEventListener(AUTH_TOKEN_RECOVERY_RESOLVED_EVENT, resolved);
   });
 });
+
+/*
+FNXC:DashboardLiveTransport 2026-12-17-16:20:
+RUFU-1192 Step 6 — the auth posture stops swallowing the answer. The fetch-level detector used to
+return with no signal for a 401 whose content-type was not application/json and for every non-401
+status; behind Traefik + oauth2-proxy those shapes (proxy redirect, inline login shell, non-JSON
+401) are exactly the session-loss evidence the live-transport banner must show. These tests pin
+the routing: proxy shapes reach the shared authority, the daemon-exact 401 JSON still opens ONLY
+the token-recovery latch, and an endpoint-scoped JSON 401 (not the daemon payload) accuses no
+session at all.
+*/
+describe("live-transport authority routing (RUFU-1192 Step 6)", () => {
+  // One resetModules generation so auth.ts and the authority share the same
+  // module instances (a second resetModules would fork the registry).
+  async function loadAuthAndTransportModules() {
+    vi.resetModules();
+    const [auth, health] = await Promise.all([
+      import("../auth"),
+      import("../utils/live-transport-health"),
+    ]);
+    return { auth, health };
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.history.replaceState({}, "", "/");
+    delete (window as Window & { __fnAuthFetchInstalled?: boolean }).__fnAuthFetchInstalled;
+  });
+
+  it("routes a non-JSON 401 to the authority and does NOT raise the token-recovery latch", async () => {
+    window.fetch = vi.fn(async () =>
+      new Response("<html>login</html>", { status: 401, headers: { "content-type": "text/html" } }),
+    ) as unknown as typeof window.fetch;
+
+    const { auth, health } = await loadAuthAndTransportModules();
+    health.__resetLiveTransportHealthForTests();
+    auth.installAuthFetch();
+
+    const recoveryHandler = vi.fn();
+    window.addEventListener(auth.AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, recoveryHandler);
+
+    const response = await fetch("/api/tasks");
+    expect(response.status).toBe(401);
+    await vi.waitFor(() => {
+      expect(health.getLiveTransportHealth()?.classification).toBe("proxy-session-lost");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(auth.hasDaemonAuthFailure()).toBe(false);
+    expect(recoveryHandler).not.toHaveBeenCalled();
+
+    window.removeEventListener(auth.AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, recoveryHandler);
+  });
+
+  it("raises the proxy class for an opaqueredirect response to an /api fetch", async () => {
+    // redirect: "manual" surfaces a proxy 302 to the IdP as this filtered shape;
+    // jsdom does not construct it natively, so fabricate it like the probe tests do.
+    window.fetch = vi.fn(async () =>
+      ({ status: 0, type: "opaqueredirect", headers: new Headers(), redirected: false }) as Response,
+    ) as unknown as typeof window.fetch;
+
+    const { auth, health } = await loadAuthAndTransportModules();
+    health.__resetLiveTransportHealthForTests();
+    auth.installAuthFetch();
+
+    await fetch("/api/tasks");
+    await vi.waitFor(() => {
+      expect(health.getLiveTransportHealth()?.classification).toBe("proxy-session-lost");
+    });
+    expect(auth.hasDaemonAuthFailure()).toBe(false);
+  });
+
+  it("raises nothing for a normal 200 JSON /api response", async () => {
+    window.fetch = vi.fn(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    ) as unknown as typeof window.fetch;
+
+    const { auth, health } = await loadAuthAndTransportModules();
+    health.__resetLiveTransportHealthForTests();
+    auth.installAuthFetch();
+
+    await fetch("/api/tasks");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(health.getLiveTransportHealth()).toBeNull();
+    expect(auth.hasDaemonAuthFailure()).toBe(false);
+  });
+
+  it("stays silent for an endpoint-scoped JSON 401 (not a session accusation)", async () => {
+    window.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ error: "Unauthorized", message: "Project auth required" }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      ),
+    ) as unknown as typeof window.fetch;
+
+    const { auth, health } = await loadAuthAndTransportModules();
+    health.__resetLiveTransportHealthForTests();
+    auth.installAuthFetch();
+
+    await fetch("/api/project-auth");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(health.getLiveTransportHealth()).toBeNull();
+    expect(auth.hasDaemonAuthFailure()).toBe(false);
+  });
+
+  it("keeps the daemon-exact 401 JSON on the token-recovery latch only", async () => {
+    window.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({ error: "Unauthorized", message: "Valid bearer token required" }),
+        { status: 401, headers: { "content-type": "application/json" } },
+      ),
+    ) as unknown as typeof window.fetch;
+
+    const { auth, health } = await loadAuthAndTransportModules();
+    health.__resetLiveTransportHealthForTests();
+    auth.installAuthFetch();
+
+    await fetch("/api/tasks");
+    await vi.waitFor(() => {
+      expect(auth.hasDaemonAuthFailure()).toBe(true);
+    });
+    // The daemon's own 401 is the token-recovery page's subject, not the
+    // transport banner's: the authority stays clear on this shape.
+    expect(health.getLiveTransportHealth()).toBeNull();
+  });
+});

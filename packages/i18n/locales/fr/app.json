@@ -8988,12 +8988,7 @@
     "queued": "En attente",
     "daysAgo_one": "",
     "running": "En cours",
-    "overlapQueue": "File de chevauchement",
-    "buildIdentityTitle": "",
-    "buildUnknown": "",
-    "engineModeEmbedded": "",
-    "engineModeExternal": "",
-    "engineModeNone": ""
+    "overlapQueue": "File de chevauchement"
   },
   "commandCenter": {
     "area": {
@@ -12220,5 +12215,12 @@
       "phaseAge": "",
       "rebuilds": ""
     }
+  },
+  "liveTransport": {
+    "title": "",
+    "bodyProxy": "",
+    "bodyFusion": "",
+    "bodyStalled": "",
+    "reload": ""
   }
 }

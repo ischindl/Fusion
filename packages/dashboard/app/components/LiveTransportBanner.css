@@ -1,0 +1,9 @@
+/*
+FNXC:DashboardLiveTransport 2026-12-17-14:45:
+RUFU-1192 Step 5: banner styling reuses the shared Banner primitive; this file only owns the
+component-specific layout. Design tokens only (banner-style-consistency gate): no raw px, no
+hex/rgba, no left accent borders.
+*/
+.live-transport-banner__content { display: flex; align-items: center; gap: var(--space-sm); min-width: 0; }
+.live-transport-banner__message { margin: 0; line-height: 1.4; }
+.live-transport-banner__actions { flex-shrink: 0; }

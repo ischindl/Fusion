@@ -21,6 +21,7 @@ import { TaskIdIntegrityBanner } from "../TaskIdIntegrityBanner";
 import { DbCorruptionBanner } from "../DbCorruptionBanner";
 import { SetupWarningBanner } from "../SetupWarningBanner";
 import { ApprovalNotificationBanner } from "../ApprovalNotificationBanner";
+import { LiveTransportBanner } from "../LiveTransportBanner";
 import { GitHubStarPrompt } from "../GitHubStarPrompt";
 
 /*
@@ -124,6 +125,16 @@ export function DashboardBanners({
         isActive={isMigrationStatusBannerActive(dashboardHealth)}
         progressLabel={dashboardHealth?.migration?.label}
       />
+      {/*
+      FNXC:DashboardLiveTransport 2026-12-17-14:45:
+      RUFU-1192 Step 5: rendered OUTSIDE the project gate — live-transport health is a
+      page-level fact (the SSE/WS channels behind a session proxy die regardless of which
+      project view is open), exactly like MigrationInProgressBanner. The banner self-subscribes
+      to the shared authority, so it renders only while a loss is latched. `suppressed` hands
+      the screen to the daemon token-recovery full-screen page while it owns remediation, so
+      the operator never sees two auth stories at once.
+      */}
+      <LiveTransportBanner suppressed={authTokenRecoveryOpen} />
       {viewMode === "project" && currentProject && (
         <>
           <TestModeBanner isActive={isTestMode} />

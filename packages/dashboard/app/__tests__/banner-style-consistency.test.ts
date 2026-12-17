@@ -6,6 +6,7 @@ const bannerCss = [
   "EngineUnavailableBanner.css", "EngineStatusBanner.css", "OAuthReloginBanner.css", "SessionNotificationBanner.css",
   "CliBinaryInstallBanner.css", "UpdateAvailableBanner.css", "MergeAdvanceNotice.css", "TaskIdIntegrityBanner.css",
   "DbCorruptionBanner.css", "SetupWarningBanner.css", "ApprovalNotificationBanner.css", "CapacityRiskBanner.css",
+  "LiveTransportBanner.css",
 ];
 
 function stripVarCalls(line: string): string { return line.replace(/var\([^)]*\)/g, ""); }

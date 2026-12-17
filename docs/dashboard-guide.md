@@ -2825,6 +2825,25 @@ The same truth backs the start action: `POST /api/engine/start` answers the same
 
 If the dashboard is running without engine management, the banner stays informational and offers no start action. Start the full server with `fn serve` to enable one-click engine startup and live task execution.
 
+### Live-transport loss banner (RUFU-1192)
+
+When the dashboard's background connection stops delivering updates and the page can prove WHY, a single sticky **Live updates interrupted** banner appears above the project content. It replaces the previous silent failure mode — a tab behind a login proxy (Traefik + oauth2-proxy) that stops updating with no error, no login prompt, and no banner, recoverable only by a hard reload.
+
+The classification is a single authority shared by every live consumer (the SSE board channel, resilient API streams, the badge and terminal WebSockets, and the auth fetch detector), so all transports reporting the same failure land in the same state with the same wording. The banner has exactly three wordings and one action:
+
+| What the banner says | What it means | What you can do |
+|---|---|---|
+| **Your sign-in at the access proxy has expired…** | The login in FRONT of the server (the auth proxy) expired or cannot be refreshed; the probe answered with a redirect or a login page where a stream was expected. | **Reload page** — performs a top-level navigation to `/`, the only request shape the proxy's login-mint path honors, which takes you back through the normal IdP login. |
+| **Your Fusion session has expired…** | Fusion's own API answered its 401 JSON rejection — the dashboard's session, not the proxy's, expired. | **Reload page** — same single top-level reload. |
+| **This page is connected, but live updates are not arriving…** | The transport answered healthy but no events arrived. The page deliberately does NOT name a cause it cannot prove. | **Reload page** to re-establish the connection; if this repeats on a proxied deployment, the events are lost in delivery past the proxy — a delivery problem, not a session problem (see the runbook in `docs/diagnostics.md`). |
+
+Boundaries this design keeps:
+
+- The banner is **deliberately distinct from the daemon token-recovery page**: that page asks for a bearer token, and a proxy deployment has no token to paste. The new banner never offers a token affordance, and the token-recovery page suppresses the banner (one unauthorized surface speaks at a time).
+- An unclassifiable failure (a single transport error, an aborted probe, a network blip) shows **nothing** — the banner never accuses your session from a bare error. Only a classified loss speaks.
+- There is no dismiss action: the state is still true until it is actually fixed, and it clears itself when a later probe answers authorized (a successful reload or recovery clears the latch without a page action).
+- The banner renders at both desktop and mobile widths with the same single action; its state and diagnostic traces are readable from the operator console rings (`window.__fusionDebug.dashboardTraces` / `resumeInstrumentation`) — the measurement runbook lives in `docs/diagnostics.md`.
+
 ### Identifying high-impact blockers
 
 Use blocker fan-out signals on task cards and in the footer status bar to spot blockers with high downstream impact:
@@ -4172,3 +4191,35 @@ What the card deliberately did **not** do: no default `limit` in the core store 
 silently truncate engine scheduler and sweep callers that page by cursor); no worker, pool, or
 V8-heap increase; and enrichment stays bounded by the page it returns rather than by a smaller
 constant, because shrinking that constant would drop a badge from rows that are on screen.
+
+## Live transport banner
+
+<!-- FNXC:DashboardLiveTransport 2026-12-17-17:05: RUFU-1192 documents the one visible state for a silently dead live channel: three wordings, one action, self-clearing, and the two surfaces it is deliberately distinct from. -->
+
+When the background connection can no longer deliver updates — the shape that used to present as
+a page that "just stopped updating" behind a login proxy — the dashboard says so instead of
+falling silent. A single warning banner appears above the board (desktop and mobile alike) with
+one of three wordings, because the three causes have fixes in different places:
+
+- **Proxy sign-in expired** — the login at the access proxy in front of the server expired, so
+  updates stopped. The banner names the proxy sign-in, not Fusion.
+- **Fusion session expired** — Fusion's own session answered unauthorized. The banner names the
+  Fusion session.
+- **Updates not arriving** — the connection is still open and authorized, but no events are
+  coming through. The banner says so without naming a cause it cannot prove.
+
+The banner has exactly **one action: "Reload page"**, which performs a top-level reload to `/` —
+the only request shape the proxy's sign-in mint path honors. There is no dismiss: the condition
+stays true until it is fixed, and the banner **clears itself** as soon as a later probe answers
+authorized, so a recovered connection never leaves a stale warning behind.
+
+Two surfaces it is deliberately **not**:
+
+- It is not the token-recovery page. That page asks you to paste a daemon bearer token, which a
+  proxy deployment never has; while the token-recovery page is open, the transport banner stays
+  suppressed so only one unauthorized surface speaks at a time.
+- It is not one of the engine-status banners. Those describe the engine's own health; this banner
+  describes whether *your page* is still receiving live updates.
+
+The classification behind each wording (and the trace rings an operator can read at the moment
+something freezes) is documented in `docs/diagnostics.md` → Live-transport loss classification.

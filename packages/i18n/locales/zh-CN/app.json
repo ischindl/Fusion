@@ -8988,12 +8988,7 @@
     "queued": "已排队",
     "daysAgo_one": "",
     "running": "运行中",
-    "overlapQueue": "重叠队列",
-    "buildIdentityTitle": "",
-    "buildUnknown": "",
-    "engineModeEmbedded": "",
-    "engineModeExternal": "",
-    "engineModeNone": ""
+    "overlapQueue": "重叠队列"
   },
   "commandCenter": {
     "area": {
@@ -12220,5 +12215,12 @@
       "phaseAge": "",
       "rebuilds": ""
     }
+  },
+  "liveTransport": {
+    "title": "",
+    "bodyProxy": "",
+    "bodyFusion": "",
+    "bodyStalled": "",
+    "reload": ""
   }
 }

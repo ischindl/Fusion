@@ -24,6 +24,12 @@
  * become no-ops.
  */
 
+import {
+  classifyLiveTransportProbe,
+  liveTransportShapeFromResponse,
+  reportLiveTransportProbeOutcome,
+} from "./utils/live-transport-health";
+
 const STORAGE_KEY = "fn.authToken";
 export const URL_TOKEN_PARAM = "token";
 /** Query param name used when we can't set an Authorization header (EventSource, WebSocket). */
@@ -259,25 +265,58 @@ function clearDaemonAuthFailure(): void {
   }
 }
 
-async function detectDaemonAuthFailure(response: Response): Promise<void> {
-  if (response.status !== 401) {
+/*
+FNXC:DashboardLiveTransport 2026-12-17-16:20:
+The fetch-level detector used to be silent for every shape it did not recognize: a non-401
+status returned immediately, and a 401 whose content-type was not application/json returned
+with no signal. Behind Traefik + oauth2-proxy that silence IS the defect — the proxy answers an
+expired session with a redirect to the IdP (observable as opaqueredirect/status 0 under
+redirect: "manual", or a followed chain via response.redirected) or with an inline login shell
+(2xx + text/html), and a non-JSON 401 is the proxy's answer, not the daemon's. Those shapes now
+route to the shared live-transport authority (the ONE classification authority), which latches
+the banner for `proxy-session-lost`, self-clears on `transport-healthy`, and stays silent for
+`unknown` (404/5xx/blips never accuse the session). The authority's own classifier decides which
+shapes count — this seam adds no second re-interpretation. `unknown` is not even reported: a
+report would record a trace row per failing fetch, and the authority's contract is that unknown
+never speaks.
+*/
+function reportTransportShapeToAuthority(response: Response): void {
+  const classification = classifyLiveTransportProbe(liveTransportShapeFromResponse(response));
+  if (classification === "unknown") {
     return;
   }
+  reportLiveTransportProbeOutcome(classification, `auth-fetch:${response.status}`);
+}
 
-  try {
-    const responseClone = response.clone();
-    const contentType = responseClone.headers.get("content-type") ?? "";
-    if (!contentType.toLowerCase().includes("application/json")) {
+/*
+FNXC:DashboardLiveTransport 2026-12-17-16:20:
+What stays here, and why: the EXACT daemon 401 JSON payload still opens the token-recovery page
+(emitDaemonAuthRecoverySignal) — that path means "your bearer token is missing/invalid" and the
+recovery wall is the right affordance. Everything else leaves the latch alone: a 401 with a
+non-JSON body goes to the authority (a proxy/session answer; an SSO deployment has no token to
+paste), and a JSON 401 whose message is NOT the daemon's stays silent by design — a JSON body
+proves the request reached Fusion, and a mismatched message (e.g. endpoint-scoped "Project auth
+required") is an endpoint decision, not proof of a session loss. The response is still returned
+untouched to callers and the body is only read on a clone.
+*/
+async function detectDaemonAuthFailure(response: Response): Promise<void> {
+  if (response.status === 401) {
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType.toLowerCase().includes("application/json")) {
+      try {
+        const responseClone = response.clone();
+        const payload = await responseClone.json();
+        if (isDaemonAuthUnauthorizedPayload(payload)) {
+          emitDaemonAuthRecoverySignal();
+        }
+      } catch {
+        // If body parsing fails, leave response untouched for callers.
+      }
       return;
     }
-
-    const payload = await responseClone.json();
-    if (isDaemonAuthUnauthorizedPayload(payload)) {
-      emitDaemonAuthRecoverySignal();
-    }
-  } catch {
-    // If body parsing fails, leave response untouched for callers.
   }
+
+  reportTransportShapeToAuthority(response);
 }
 
 /**

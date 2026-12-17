@@ -4203,6 +4203,13 @@ export default interface Resources {
       "viewOptions": "View",
       "workflowLabel": "Workflow"
     },
+    "liveTransport": {
+      "bodyFusion": "Your Fusion session has expired, so this page stopped receiving live updates. Reload to sign in again.",
+      "bodyProxy": "Your sign-in at the access proxy has expired, so this page stopped receiving live updates. Reload to sign in again.",
+      "bodyStalled": "This page is connected, but live updates are not arriving. Reload to re-establish the live connection.",
+      "reload": "Reload page",
+      "title": "Live updates interrupted"
+    },
     "mailbox": {
       "agent": "Agent",
       "agents": "Agents",
