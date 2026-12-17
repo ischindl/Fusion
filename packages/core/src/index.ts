@@ -5527,7 +5527,7 @@ export { MOBILE_NAV_PRIMARY_SELECTABLE_ITEMS, MOBILE_NAV_PRIMARY_ITEM_NAVIGATION
 /* FNXC:HumanPlanApproval 2026-09-15-07:30: FN-408 remediation — arming the requirement neutralizes Fast so the card can actually be planned, reviewed and decided. */
 /* FNXC:HumanPlanApproval 2026-09-15-06:24: FN-408 execution-entry fence, deliberately separate from the planning-dispatch approval hold. */
   // [upstream-merge addition]
-export { TASK_LOG_READ_ONLY_SUFFIX, buildTaskLogReadOnlyMessage, buildTaskNotFoundMessage, isTaskLogWriteRefusal } from "./task-store/task-log-write-refusal.js";  // [upstream-merge addition]
+export { TASK_LOG_READ_ONLY_SUFFIX, buildTaskLogReadOnlyMessage, buildTaskNotFoundMessage, buildTaskLogNotPersistedMessage, isTaskLogWriteRefusal } from "./task-store/task-log-write-refusal.js";  // [upstream-merge addition]
 export { applyPauseAccounting, computePauseAccountingPatch } from "./tasks/task-pause-accounting.js";  // [upstream-merge addition]
   // [upstream-merge addition]
 export { BUILTIN_WORKFLOW_MODEL_LANE_SETTINGS } from "./workflows/builtin-workflow-settings.js";  // [upstream-merge addition]

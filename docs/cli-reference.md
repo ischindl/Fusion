@@ -1243,6 +1243,15 @@ fn task pause FN-001
 fn task unpause FN-001
 ```
 
+`fn task log` proves its own write before announcing it (RUFU-817). After the append, the command
+re-checks the task it got back: if the persisted history cannot confirm the entry that was just written,
+no success line is printed — the command prints `Error: Task <id> task log entry did not land: …`
+and exits non-zero, and the operator should re-run it. The command never retries on its own, because a
+refused append is not provably absent from the card and an automatic retry could duplicate the note.
+A successful write also prints the resulting `History: <n> entries` count, so "it worked" is checkable
+at a glance; note that the count plateaus at the 1 000-entry retention cap, so a steady count there is
+not automatically a lost write.
+
 `fn task retry` accepts the card in its current lane and never restarts a stage it should not. Besides a
 card-level failure and a stranded required pre-merge gate, it reaches **a planning run that exhausted in
 the card's own planning lane**: a card parked `queued`, `needs-replan`, `failed`, or `stuck-killed` whose

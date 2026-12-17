@@ -1446,6 +1446,22 @@ The row exists because the park is the whole point of the fix: without it a stop
 curated delivery-pipeline catalogue, following the same precedent as `task:planning-admission-stalled`,
 which is why it is documented here as prose rather than as a catalogue table row.
 
+## The task-log append that could not be proven (RUFU-817)
+
+RUFU-817: `task:log-append-not-persisted` records the one arm of `logEntryImpl` where the persisted state
+cannot confirm the entry that was just appended: the append resolved, but the hydrated merged History
+view does not carry the entry the writer minted (matched on exact timestamp plus action - never on the
+outcome, which `appendTaskLogEntries` truncates). The core seam then rejects with the not-persisted
+wording before any success-side effect runs, and the CLI prints no success line for the write. Metadata
+is the closed set `{ taskId, outcome: "not-persisted", hadRunContext }` under `agentId: "task-log-append"`
+and a run id derived from the task and the entry timestamp; entry text, action prose, and error messages
+never enter the row. Emission is the FN-9177 bounded core seam on the lost-write arm only, so an absent,
+throwing, rejecting, or hanging sink cannot alter the rejection: the throw and its message are identical
+in every sink state. The event sits deliberately outside the curated delivery-pipeline catalogue - the
+same precedent as `task:planning-reseed-cycle` - because a lost append is a write-honesty diagnostic on
+one card, not a delivery-pipeline step, which is why it is documented here as prose rather than as a
+catalogue table row.
+
 ## Stuck-kill budget charge (RUFU-901)
 
 RUFU-901: `task:stuck-kill-charged` records one stuck-detector kill charging the shared

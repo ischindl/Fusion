@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import { resolveCommentAuthor } from "../comment-author.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
@@ -2180,13 +2180,58 @@ export async function runTaskRename(id: string, title: string, projectName?: str
   });
 }
 
+/*
+FNXC:TaskLogAppendProof 2026-12-17-17:10 (RUFU-817):
+CLI-side proof predicate for `fn task log`. A log append is never announced as landed before the
+returned task proves it landed: the entry must carry the exact action text with a timestamp at or after
+the moment the write started (unparseable legacy timestamps never satisfy the proof, and a non-array
+log proves nothing - fail closed). This mirrors core's taskLogEntryProvesAppend but is deliberately
+timestamp-floor-based rather than exact-match-based, because the CLI holds the Task it got back, not
+the entry the store minted.
+
+NO automatic retry: a refused append is not provably ABSENT from the card (the write may have landed
+while the proof could not confirm it), so an automatic retry could duplicate the operator's note. The
+error message tells the operator to re-run the command themselves; the rejection propagates unchanged
+(withBoardWrite rethrows everything but LockRetryExhaustedError; retryOnLock retries SQLite lock errors
+only) and lands in bin.ts's top-level catch, which prints `Error: ...` and exits 1.
+*/
+export function taskLogProvesAppend(
+  log: unknown,
+  message: string,
+  startedAtMs: number,
+): boolean {
+  if (!Array.isArray(log)) return false;
+  return log.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const candidate = entry as { timestamp?: unknown; action?: unknown };
+    if (candidate.action !== message) return false;
+    if (typeof candidate.timestamp !== "string") return false;
+    const parsed = Date.parse(candidate.timestamp);
+    return !Number.isNaN(parsed) && parsed >= startedAtMs;
+  });
+}
+
 export async function runTaskLog(id: string, message: string, outcome?: string, projectName?: string) {
   // FNXC:CliBoardMutation 2026-07-09-00:00 (FN-7734): single board write.
   await withBoardWrite(projectName, { id, action: "log entry" }, async (context) => {
-    await context.store.logEntry(id, message, outcome);
+    const startedAtMs = Date.now();
+    const task: Task = await context.store.logEntry(id, message, outcome);
+
+    /*
+    FNXC:TaskLogAppendProof 2026-12-17-17:12 (RUFU-817):
+    The success line below is printed ONLY after the returned task proves the append landed. FUSI-200
+    was filed on this command printing its success line while the card's History count stayed frozen;
+    an unproven write now exits non-zero with the core not-persisted error instead of smiling.
+    */
+    if (!taskLogProvesAppend(task.log, message, startedAtMs)) {
+      throw new Error(buildTaskLogNotPersistedMessage(id));
+    }
 
     console.log();
     console.log(`  ✓ ${id}: logged "${message}"`);
+    // The count that silently stalled at 60 is now visible on every write (plateaus at the 1000-entry
+    // retention cap - a steady count there is not automatically a lost write).
+    console.log(`  History: ${task.log?.length ?? 0} entries`);
     console.log();
   });
 }

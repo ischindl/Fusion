@@ -2126,7 +2126,15 @@ describe("project-aware task command behavior", () => {
 
   it("runTaskUpdate, runTaskLog, runTaskMerge, runTaskDuplicate, and runTaskRefine use resolved project context", async () => {
     const updateStep = vi.fn().mockResolvedValue({ ...makeTask({ id: "FN-123" }), steps: [{ name: "Step 1", status: "done" }] });
-    const logEntry = vi.fn().mockResolvedValue(undefined);
+    /*
+    FNXC:TaskLogAppendProof 2026-12-17-17:20 (RUFU-817): this shared fixture states its intent under the
+    fail-closed proof: runTaskLog no longer accepts an unproven resolution, so the mock resolves a Task
+    whose log carries the appended action with a fresh timestamp - the shape a landed append returns.
+    */
+    const logEntry = vi.fn().mockImplementation(async (_id: string, action: string) => ({
+      ...makeTask({ id: "FN-123" }),
+      log: [{ timestamp: new Date().toISOString(), action }],
+    }));
     const getTask = vi.fn().mockResolvedValue(makeTask({ id: "FN-123", column: "in-review" }));
     const duplicateTask = vi.fn().mockResolvedValue(makeTask({ id: "FN-124" }));
     const refineTask = vi.fn().mockResolvedValue(makeTask({ id: "FN-125" }));
@@ -5594,5 +5602,82 @@ describe("task workspace-restore", () => {
     await expect(runTaskWorkspaceRestore("FN-001", "demo-project")).rejects.toThrow("process.exit:0");
     const output = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
     expect(output).toContain("repo-a: skipped (worktree-live)");
+  });
+});
+
+/*
+FNXC:TaskLogAppendProof 2026-12-17-17:25 (RUFU-817):
+The CLI half of the FUSI-200 contract: `fn task log` never prints its success line for a write the
+returned task cannot prove. Each case below is one unproven shape (missing action, an hour-old
+identical note, an unprovable undefined log) plus the proven shape and a store-side rejection. The
+rejection propagates unchanged - withBoardWrite rethrows everything but LockRetryExhaustedError - so
+the command exits non-zero through the top-level catch instead of smiling.
+*/
+describe("runTaskLog write proof (RUFU-817)", () => {
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+  });
+
+  const resolveWithLogEntry = (logEntry: ReturnType<typeof vi.fn>) => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { logEntry } as unknown as TaskStore,
+    });
+  };
+
+  const printedOutput = () => logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+
+  it("prints the success line and the History count when the returned task proves the append", async () => {
+    resolveWithLogEntry(vi.fn().mockImplementation(async (_id: string, action: string) => ({
+      ...makeTask({ id: "FN-123" }),
+      log: [{ timestamp: new Date().toISOString(), action }],
+    })));
+
+    await runTaskLog("FN-123", "hello", undefined, "demo-project");
+
+    const output = printedOutput();
+    expect(output).toContain('FN-123: logged "hello"');
+    expect(output).toContain("History: 1 entries");
+  });
+
+  it("rejects and prints no success line when the returned log lacks the action", async () => {
+    resolveWithLogEntry(vi.fn().mockResolvedValue(makeTask({ id: "FN-123", log: [] })));
+
+    await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).rejects.toThrow(/did not land/);
+    expect(printedOutput()).not.toContain("logged");
+  });
+
+  it("rejects when the same action survives only with an hour-old timestamp (the earlier note, not this append)", async () => {
+    const hourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    resolveWithLogEntry(vi.fn().mockResolvedValue(makeTask({
+      id: "FN-123",
+      log: [{ timestamp: hourAgo, action: "hello" }],
+    })));
+
+    await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).rejects.toThrow(/did not land/);
+    expect(printedOutput()).not.toContain("logged");
+  });
+
+  it("rejects when the returned log is not an array (unprovable - fail closed)", async () => {
+    resolveWithLogEntry(vi.fn().mockResolvedValue(makeTask({ id: "FN-123", log: undefined })));
+
+    await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).rejects.toThrow(/did not land/);
+    expect(printedOutput()).not.toContain("logged");
+  });
+
+  it("propagates a store-side not-persisted rejection and prints no success line", async () => {
+    resolveWithLogEntry(vi.fn().mockRejectedValue(new Error("Task FN-123 task log entry did not land: re-run")));
+
+    await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).rejects.toThrow(/did not land/);
+    expect(printedOutput()).not.toContain("logged");
   });
 });

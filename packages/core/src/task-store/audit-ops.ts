@@ -35,7 +35,7 @@ import {
 import { getLiveTaskColumn } from "./async/async-comments-attachments.js";
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
 import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
-import { buildTaskLogReadOnlyMessage, buildTaskNotFoundMessage } from "./task-log-write-refusal.js";
+import { buildTaskLogNotPersistedMessage, buildTaskLogReadOnlyMessage, buildTaskNotFoundMessage } from "./task-log-write-refusal.js";
 import { recordRunAuditEventWithinTransaction } from "../postgres/data-layer.js";
 import * as schema from "../postgres/schema/index.js";
 import { observeOverlapWaitTransitionInTransaction } from "./overlap-wait-ops.js";
@@ -435,6 +435,42 @@ export async function checkAndRecordUnplannedExecutionBlockImpl(
   return recorded;
 }
 
+/*
+FNXC:TaskLogAppendProof 2026-12-17-15:30 (RUFU-817):
+Proof predicate for a just-appended History entry. It matches on the exact `timestamp` string plus
+`action` and NEVER on `outcome`: `appendTaskLogEntries` writes the writer's own timestamp verbatim
+(task-log-entries.ts, `timestamp: entry.timestamp`) but truncates the outcome through
+`truncateTaskLogOutcome`, so a truncated outcome can legitimately differ from what the writer minted
+while the append DID land - matching on outcome would false-refuse a successful write. Identity on
+timestamp+action is safe because each append mints a fresh `new Date().toISOString()`; two distinct
+appends can only collide here on an identical millisecond AND identical action text, and a collision
+is still an honest answer (an entry with that identity is present, so the note exists on the card).
+A non-array hydrated view proves nothing (malformed-row contract) and answers false.
+*/
+export function taskLogEntryProvesAppend(
+  hydrated: readonly TaskLogEntry[] | null | undefined,
+  written: TaskLogEntry,
+): boolean {
+  if (!Array.isArray(hydrated)) return false;
+  return hydrated.some(
+    (entry) => entry !== null && typeof entry === "object"
+      && entry.timestamp === written.timestamp
+      && entry.action === written.action,
+  );
+}
+
+/*
+FNXC:TaskLogAppendProof 2026-12-17-15:32 (RUFU-817):
+The October plan's advisory-lock transaction rewrite around the append is DELIBERATELY NOT RESTORED.
+RUFU-312 (2026-11-01) replaced the whole-`tasks.log` read-modify-write with a single INSERT into
+`project.task_log_entries`, so there is no read-modify-write left to serialize; lock plumbing around an
+INSERT would be pattern novelty without a defect. What this seam now owes instead is PROOF: after the
+shared hydration read it already performs (the RUFU-312/RUFU-615 cost bound forbids a second read), it
+checks the hydrated merged view for the exact entry it wrote and rejects with the named not-persisted
+error when the persisted state cannot confirm it - a log append is never announced as landed before it
+is proven landed. Callers that print success (the CLI `fn task log`) re-check the same proof from the
+returned Task before printing their line.
+*/
 export async function logEntryImpl(store: TaskStore, id: string, action: string, outcome?: string, runContext?: RunMutationContext): Promise<Task> {
     return store.withTaskLock(id, async () => {
       const layer = store.asyncLayer!;
@@ -519,6 +555,32 @@ export async function logEntryImpl(store: TaskStore, id: string, action: string,
         taskId: id,
         legacyLog,
       });
+      /*
+      FNXC:TaskLogAppendProof 2026-12-17-15:34 (RUFU-817):
+      The proof rides the hydration read this seam already performs - no second read, no widened read.
+      An append the persisted state cannot confirm rejects here, BEFORE the mirror write, the cache copy,
+      and the `task:updated` emission, so no success-side effect ever fires for a lost entry. Both arms
+      (with and without runContext) converge on this single check.
+      */
+      if (!taskLogEntryProvesAppend(task.log, entry)) {
+        /*
+        FNXC:TaskLogAppendProof 2026-12-17-16:50 (RUFU-817):
+        Exactly one bounded audit row for the lost append, ids/counts/fixed outcomes only - entry text,
+        action prose, and error messages never enter the row. Telemetry must not change the outcome: the
+        FN-9177 bounded seam absorbs absent, throwing, rejecting, and hanging sinks, and the throw below
+        is byte-identical in every case.
+        */
+        void emitBoundedRunAudit(store, {
+          taskId: id,
+          agentId: "task-log-append",
+          runId: `task-log-append:${id}:${entry.timestamp}`,
+          domain: "database",
+          mutationType: "task:log-append-not-persisted",
+          target: id,
+          metadata: { taskId: id, outcome: "not-persisted", hadRunContext: Boolean(runContext) },
+        });
+        throw new Error(buildTaskLogNotPersistedMessage(id));
+      }
       await store.writeTaskJsonFile(store.taskDir(id), task);
       if (store.isWatching) {
         store.taskCache.set(id, { ...task });
