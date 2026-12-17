@@ -1,4 +1,273 @@
 /*
+FNXC:TaskLogProjectionsV2In0105 2026-12-17-12:12:
+The v2 envelope markers (surfacing prefix slots, doneMarkerAt, verificationBufferFailure) are
+produced by project.fusion_task_log_projections(), but the deployed body of that function predates
+the markers: migration 0092 created it and was then edited in place, and migrations never re-run,
+so every installed database still holds the v1 body. A backfill that recomputes log_recent through
+a v1 function can never converge - the v<>'2' filter keeps matching its own output - which is what
+hung the automatic and manual runs of this migration for hours (measured 2026-12-17: 8.5 h and
+2.6 h of non-converging PASS 1, board crash-looping on its lock). The v2 body is therefore
+installed HERE, inside the migration that depends on it, before the first read: idempotent on
+fresh installs (0092 already carries the v2 body there) and the convergence prerequisite on
+installed ones. Source body: migration 0092 lines 126-379, verbatim.
+*/
+
+CREATE OR REPLACE FUNCTION project.fusion_task_log_projections(p_log jsonb)
+RETURNS TABLE(timing_total_ms double precision, log_recent jsonb)
+LANGUAGE plpgsql IMMUTABLE
+AS $fn$
+DECLARE
+  v_len        int := 0;
+  v_i          int;
+  v_e          jsonb;
+  v_a          text;
+  v_o          text;
+  v_t          text;
+  v_ts         double precision;
+  v_timing     double precision := 0;
+  v_num        double precision;
+  v_match      text[];
+  v_latest     text;
+  v_latest_ms  double precision := '-infinity';
+  v_surf       text;
+  v_surf_ms    double precision := '-infinity';
+  v_unparse    int := 0;
+  v_re_ord     int[]  := '{}';
+  v_re_ts      text[] := '{}';
+  v_re_ms      double precision[] := '{}';
+  v_in_ord     int[]  := '{}';
+  v_in_ts      text[] := '{}';
+  v_in_ms      double precision[] := '{}';
+  v_re_json    jsonb;
+  v_re_drop    double precision;
+  v_in_json    jsonb;
+  v_in_drop    double precision;
+  /*
+  FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+  THE v2 MARKER SIGNALS' RUNNING STATE. The three surfacing slots are parallel arrays keyed by prefix
+  index (1 = stale-paused-todo, 2 = stale-paused-review, 3 = in-review-stalled) so the identical
+  newest-candidate rule runs once per prefix; `v_mk_ms` starts at -infinity exactly like the TypeScript
+  side's NEGATIVE_INFINITY slots. The done marker and the verification buffer failure are single slots.
+  Every one of them is updated ONLY behind the shared parse gate below — an entry whose timestamp fails
+  `fusion_task_log_ts_ms` is invisible to them and counted in `v_unparse`, which is the envelope's own
+  "I cannot prove this" signal (RUFU-636 vocabulary), so a corrupted entry can never silently erase a
+  marker.
+  */
+  v_mk_prefixes text[] := ARRAY['Stale paused todo surfaced', 'Stale paused review surfaced', 'In-review stalled surfaced'];
+  v_mk_p        int;
+  v_mk_code     text[] := ARRAY[NULL, NULL, NULL];
+  v_mk_at       text[] := ARRAY[NULL, NULL, NULL];
+  v_mk_ms       double precision[] := ARRAY['-infinity', '-infinity', '-infinity'];
+  v_mk_trunc    boolean := false;
+  v_mk_code_txt text;
+  v_mk_close    int;
+  v_done_at     text;
+  v_done_ms     double precision := '-infinity';
+  v_ver_kind    text;
+  v_ver_best    text;
+  v_ver_ms      double precision := '-infinity';
+  v_tail_code  text;
+  v_tail_first text;
+  v_tail_reason text;
+  v_tail_count int := 0;
+  v_tail_at    text[] := '{}';
+  v_code       text;
+  v_ord        int := 0;
+BEGIN
+  IF p_log IS NULL OR jsonb_typeof(p_log) <> 'array' THEN
+    RETURN QUERY SELECT 0::double precision, project.fusion_task_log_recent_empty();
+    RETURN;
+  END IF;
+
+  v_len := jsonb_array_length(p_log);
+  v_i := 0;
+  WHILE v_i < v_len LOOP
+    v_e := p_log -> v_i;
+    IF v_e IS NULL OR jsonb_typeof(v_e) <> 'object' THEN
+      v_i := v_i + 1;
+      CONTINUE;
+    END IF;
+    v_a := CASE WHEN jsonb_typeof(v_e -> 'action')    = 'string' THEN v_e ->> 'action'    ELSE '' END;
+    v_o := CASE WHEN jsonb_typeof(v_e -> 'outcome')   = 'string' THEN v_e ->> 'outcome'   ELSE '' END;
+    v_t := CASE WHEN jsonb_typeof(v_e -> 'timestamp') = 'string' THEN v_e ->> 'timestamp' ELSE '' END;
+
+    -- computeTimedExecutionMs, over the WHOLE log and never windowed.
+    IF strpos(v_a, '[timing]') > 0 OR strpos(v_o, '[timing]') > 0 THEN
+      v_match := regexp_match(v_a || E'\n' || v_o, '(\d+(?:\.\d+)?)ms\y', 'i');
+      IF v_match IS NOT NULL THEN
+        -- `isfinite()` is not portable across builds, and `Number.isFinite` is what the TypeScript side
+        -- calls. A 400-digit run casts to infinity here and reads as Infinity there — both skip it.
+        v_num := v_match[1]::double precision;
+        IF v_num = v_num AND v_num <> 'infinity'::double precision AND v_num <> '-infinity'::double precision THEN
+          v_timing := v_timing + v_num;
+        END IF;
+      END IF;
+    END IF;
+
+    v_ts := project.fusion_task_log_ts_ms(NULLIF(v_t, ''));
+    IF v_ts IS NULL THEN
+      v_unparse := v_unparse + 1;
+      v_i := v_i + 1;
+      CONTINUE;
+    END IF;
+
+    -- The two stalled-review heuristics are tested independently: one entry can match both.
+    IF strpos(v_a, 'Auto-recovered: eligible in-review task re-enqueued for merge') > 0 THEN
+      v_re_ord := v_re_ord || v_ord;
+      v_re_ts  := v_re_ts  || v_t;
+      v_re_ms  := v_re_ms  || v_ts;
+    END IF;
+    IF v_a  ~ $pat$Invalid transition: '[^']+' → '[^']+'$pat$
+       OR v_o ~ $pat$Invalid transition: '[^']+' → '[^']+'$pat$ THEN
+      v_in_ord := v_in_ord || v_ord;
+      v_in_ts  := v_in_ts  || v_t;
+      v_in_ms  := v_in_ms  || v_ts;
+    END IF;
+
+    IF v_ts > v_latest_ms THEN
+      v_latest    := v_t;
+      v_latest_ms := v_ts;
+    END IF;
+    IF starts_with(v_a, 'In-review stall surfaced [') AND v_ts > v_surf_ms THEN
+      v_surf    := v_t;
+      v_surf_ms := v_ts;
+    END IF;
+
+    /*
+    FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+    THE v2 MARKER SIGNALS, identical rules to the TypeScript derivation. Surfacing: for each of the three
+    engine prefixes, the newest entry starting with `${prefix} [` wins (max parseable timestamp, ties keep
+    the first — the strict `>` of the TypeScript side); its bracketed code is the text between the opening
+    bracket and the first closing one, NULL when the bracket is malformed or empty, and a code over 64
+    chars is stored capped AND raises the explicit truncation marker (never silent). Done marker: the newest
+    entry whose action is EXACTLY `Task marked done by agent`. Verification buffer failure: the newest
+    entry whose action contains any of the three literals, the kind being the first literal in predicate
+    order (test, build, buffer) — the kind carries what distinguishes output-size-shaped failures from
+    the two exit-0 failures.
+    */
+    FOR v_mk_p IN 1..3 LOOP
+      IF starts_with(v_a, v_mk_prefixes[v_mk_p] || ' [') THEN
+        v_mk_code_txt := substr(v_a, length(v_mk_prefixes[v_mk_p]) + 3);
+        v_mk_close := position(']' in v_mk_code_txt);
+        IF v_mk_close > 1 THEN
+          v_mk_code_txt := left(v_mk_code_txt, v_mk_close - 1);
+        ELSE
+          v_mk_code_txt := NULL;
+        END IF;
+        IF v_ts > v_mk_ms[v_mk_p] THEN
+          v_mk_ms[v_mk_p] := v_ts;
+          v_mk_at[v_mk_p] := v_t;
+          IF v_mk_code_txt IS NOT NULL AND length(v_mk_code_txt) > 64 THEN
+            v_mk_code[v_mk_p] := left(v_mk_code_txt, 64);
+            v_mk_trunc := true;
+          ELSE
+            v_mk_code[v_mk_p] := v_mk_code_txt;
+          END IF;
+        END IF;
+      END IF;
+    END LOOP;
+    IF v_a = 'Task marked done by agent' AND v_ts > v_done_ms THEN
+      v_done_ms := v_ts;
+      v_done_at := v_t;
+    END IF;
+    v_ver_kind := CASE
+      WHEN strpos(v_a, '[verification] test command failed (exit 0)') > 0 THEN 'test'
+      WHEN strpos(v_a, '[verification] build command failed (exit 0)') > 0 THEN 'build'
+      WHEN strpos(v_a, 'output exceeded buffer') > 0 THEN 'buffer'
+      ELSE NULL
+    END;
+    IF v_ver_kind IS NOT NULL AND v_ts > v_ver_ms THEN
+      v_ver_ms := v_ts;
+      v_ver_best := v_ver_kind;
+    END IF;
+
+    v_ord := v_ord + 1;
+    v_i   := v_i + 1;
+  END LOOP;
+
+  -- `ms DESC, ord ASC` is the same total order the TypeScript side sorts by, because two implementations
+  -- that disagreed about which of two equal-timestamp entries survived would make the equivalence proof
+  -- flake on data that has nothing wrong with it.
+  SELECT jsonb_agg(x.t ORDER BY x.ord),
+         (SELECT ms FROM unnest(v_re_ord, v_re_ms) AS u(ord, ms) ORDER BY ms DESC, ord ASC OFFSET 16 LIMIT 1)
+    INTO v_re_json, v_re_drop
+    FROM (SELECT ord, t, ms FROM unnest(v_re_ord, v_re_ts, v_re_ms) AS u(ord, t, ms)
+           ORDER BY ms DESC, ord ASC LIMIT 16) x;
+  SELECT jsonb_agg(x.t ORDER BY x.ord),
+         (SELECT ms FROM unnest(v_in_ord, v_in_ms) AS u(ord, ms) ORDER BY ms DESC, ord ASC OFFSET 16 LIMIT 1)
+    INTO v_in_json, v_in_drop
+    FROM (SELECT ord, t, ms FROM unnest(v_in_ord, v_in_ts, v_in_ms) AS u(ord, t, ms)
+           ORDER BY ms DESC, ord ASC LIMIT 16) x;
+
+  -- The trailing identical-stall run, walked backwards from the end exactly as the reader does.
+  v_tail_first := NULL;
+  v_i := v_len - 1;
+  WHILE v_i >= 0 LOOP
+    v_e := p_log -> v_i;
+    IF v_e IS NULL OR jsonb_typeof(v_e) <> 'object' THEN
+      v_i := v_i - 1;
+      CONTINUE;
+    END IF;
+    v_a := CASE WHEN jsonb_typeof(v_e -> 'action')    = 'string' THEN v_e ->> 'action'    ELSE '' END;
+    v_t := CASE WHEN jsonb_typeof(v_e -> 'timestamp') = 'string' THEN v_e ->> 'timestamp' ELSE '' END;
+    v_tail_first := v_a;
+    EXIT;
+  END LOOP;
+  v_tail_code := project.fusion_task_stall_code(v_tail_first);
+  IF v_tail_code IS NOT NULL THEN
+    -- `btrim(x)` alone trims spaces only; the JavaScript side calls `.trim()`, so the ASCII set is explicit.
+  v_tail_reason := btrim(COALESCE(project.fusion_task_stall_reason(v_tail_first), ''), E' \t\n\r\f\v');
+    v_i := v_len - 1;
+    WHILE v_i >= 0 LOOP
+      v_e := p_log -> v_i;
+      IF v_e IS NULL OR jsonb_typeof(v_e) <> 'object' THEN
+        v_i := v_i - 1;
+        CONTINUE;
+      END IF;
+      v_a := CASE WHEN jsonb_typeof(v_e -> 'action')    = 'string' THEN v_e ->> 'action'    ELSE '' END;
+      v_t := CASE WHEN jsonb_typeof(v_e -> 'timestamp') = 'string' THEN v_e ->> 'timestamp' ELSE '' END;
+      v_code := project.fusion_task_stall_code(v_a);
+      IF v_code IS DISTINCT FROM v_tail_code THEN EXIT; END IF;
+      IF btrim(COALESCE(project.fusion_task_stall_reason(v_a), ''), E' \t\n\r\f\v') <> v_tail_reason THEN EXIT; END IF;
+      v_tail_count := v_tail_count + 1;
+      IF coalesce(array_length(v_tail_at, 1), 0) < 16 THEN
+        v_tail_at := v_tail_at || v_t;
+      END IF;
+      v_i := v_i - 1;
+    END LOOP;
+  END IF;
+
+  RETURN QUERY SELECT
+    v_timing,
+    jsonb_build_object(
+      'v', 2,
+      'latestAt', v_latest,
+      'stallSurfacedAt', v_surf,
+      'unparseableCount', v_unparse,
+      'reenqueueAt', coalesce(v_re_json, '[]'::jsonb),
+      'reenqueueNewestDroppedAt', v_re_drop,
+      'invalidTransitionAt', coalesce(v_in_json, '[]'::jsonb),
+      'invalidTransitionNewestDroppedAt', v_in_drop,
+      'tailCode', v_tail_code,
+      'tailReason', CASE WHEN length(v_tail_reason) > 200 THEN left(v_tail_reason, 200) ELSE v_tail_reason END,
+      'tailReasonTruncated', coalesce(length(v_tail_reason) > 200, false),
+      'tailCount', v_tail_count,
+      'tailAt', to_jsonb(v_tail_at),
+      'tailTruncated', v_tail_count > 16,
+      'surfacingPausedTodoCode', v_mk_code[1],
+      'surfacingPausedTodoAt', v_mk_at[1],
+      'surfacingPausedReviewCode', v_mk_code[2],
+      'surfacingPausedReviewAt', v_mk_at[2],
+      'surfacingInReviewStalledCode', v_mk_code[3],
+      'surfacingInReviewStalledAt', v_mk_at[3],
+      'surfacingCodeTruncated', v_mk_trunc,
+      'doneMarkerAt', v_done_at,
+      'verificationBufferFailure', v_ver_best
+    );
+END
+$fn$;
+
+/*
 FNXC:TaskLogProjections 2026-12-16-20:00 (RUFU-635):
 The envelope version 2 backfill. The v2 marker signals (three surfacing prefix slots, the done-marker
 timestamp, the verification-buffer-failure kind) are derived by `project.fusion_task_log_projections()`
