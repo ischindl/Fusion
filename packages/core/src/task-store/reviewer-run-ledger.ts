@@ -165,6 +165,50 @@ export function isEngineLossReviewerRun(row: { failureReasons?: string[] | null 
 }
 
 /*
+FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+The FOURTH cause-shaped exemption beside `engine-lost:`, the lane-capability decline signature, and the two
+epoch-closure prefixes — and the first one written by the reviewer lane ITSELF. A provider that answers every
+candidate model with the same 400 "Model is unavailable" is an infrastructure outage, the third instance of the
+class RUFU-286 opened for `429` throttles and RUFU-288 for planning-fence refusals: it self-clears without anyone
+touching the card, and the card cannot repair it. Measured 2026-11-08/09 (RUFU-540, RUFU-366): the cause sentence
+lived only on the gate row — ZERO ledger rows carried it table-wide — so the dispatch sweep's anti-loop budget
+could neither charge nor exempt it, and the card waited 5 h 18 m with nothing on its History naming the wait.
+
+Owned here for the reason this module already states for every sibling prefix: the writer (the reviewer
+escalation seam), the budget read (`unfinishedAttempts`), and the backoff clock (the dispatch sweep) live in
+different packages, and a drifted literal between them silently re-charges the outage class to the card's budget.
+The detail text is fixed and carries NO model identifiers: the row witnesses the CLASS, never the candidates.
+*/
+export const REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX = "no-usable-model:";
+
+/** Fixed witness detail — never contains a model identifier, provider URL, or the cause sentence. */
+export const NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL = "no usable model for the reviewer lane (provider availability refusal)";
+
+/** Whether a terminal attempt died on the no-usable-model lane outage class. */
+export function isNoUsableModelReviewerRun(row: { failureReasons?: string[] | null }): boolean {
+  return (row.failureReasons ?? []).some((reason) => reason.startsWith(REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX));
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-12:44 (RUFU-916):
+The re-probe backoff, code-owned beside the prefix it keys on. Chosen in Step 1's probe against the measured
+`DEFAULT_REVIEW_TICK_MS = 15_000` (60x the tick) and the measured 5 h 18 min recovery interval (RUFU-540):
+BASE 15 min makes a short blip cost one extra dispatch; CEILING 4 h bounds a long outage to 6 re-probes/day
+and still re-probes IN-WINDOW for an outage of the measured length (15 min, +30 min, +1 h, +2 h, then 4 h
+ cadence). The clock is the ledger's own `completedAt` values, so the backoff survives a process restart
+with no new task column and no per-card volatile state (RUFU-871's read-projection constraint).
+*/
+export const NO_USABLE_MODEL_REPROBE_BASE_MS = 15 * 60 * 1000;
+export const NO_USABLE_MODEL_REPROBE_CEILING_MS = 4 * 60 * 60 * 1000;
+
+/** Exponential re-probe horizon: `min(BASE * 2^(witnessedAttempts - 1), CEILING)`, floored at one witnessed attempt. */
+export function noUsableModelReprobeDelayMs(witnessedAttempts: number): number {
+  const n = Math.max(1, Math.floor(witnessedAttempts));
+  // 2^(n-1) reaches Infinity only past ~1024 attempts; Math.min with the ceiling keeps the horizon finite.
+  return Math.min(NO_USABLE_MODEL_REPROBE_BASE_MS * 2 ** (n - 1), NO_USABLE_MODEL_REPROBE_CEILING_MS);
+}
+
+/*
 FNXC:ReviewDispatchClaimAttribution 2026-11-29-22:22 (review-claim-attribution):
 Whether an open attempt's own lease window still defends it, which is the ONLY question RUFU-1222's lease
 column is allowed to answer: `claim_run_id` is deliberately NOT read here. Attributing a row and defending a
@@ -429,6 +473,38 @@ export async function declineReviewerRunForLane(
       status: "failed",
       at: input.at,
       failureReasons: [input.reason],
+    });
+  });
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+The no-usable-model witness, mirroring `declineReviewerRunForLane`'s guarantees exactly: keyed on
+(card, this reviewer), closes only the live row this reviewer owns, returns false when no live row exists or
+another lane owns it, writes no column, takes no lifecycle action, and is safe to call from every wake. The
+one addition is the identity refusal: the graph seam can legitimately pass `agentId: undefined`, and a witness
+that GUESSED an identity would settle another lane's row or misattribute the close — an unknown reviewer
+identity refuses the write instead.
+
+A missing ledger row is a legitimate state, not an error: the sweep's `never-dispatched` path then owns the
+card, and the reviewer's audit row records that honest absence (`witness: "absent"`).
+*/
+export async function witnessNoUsableModelReviewerRunFailure(
+  store: TaskStore,
+  input: { taskId: string; reviewerAgentId: string | null | undefined; at: string },
+): Promise<boolean> {
+  if (!input.reviewerAgentId) return false;
+  const { layer, projectId } = requireProjectId(store, "witnessNoUsableModelReviewerRunFailure", input.taskId);
+  return layer.transactionImmediate(async (tx: DbTransaction) => {
+    const live = await findLiveReviewerRun(tx, { projectId, taskId: input.taskId });
+    if (!live || live.reviewerAgentId !== input.reviewerAgentId) return false;
+    return completeReviewerRunInTransaction(tx, {
+      projectId,
+      id: live.id,
+      taskId: input.taskId,
+      status: "failed",
+      at: input.at,
+      failureReasons: [`${REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX} ${NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL}`],
     });
   });
 }

@@ -238,6 +238,58 @@ export function isProviderThrottleEnvelopeError(errorMessage: string): boolean {
   return PROVIDER_THROTTLE_ENVELOPE_PATTERN.test(errorMessage) || PROVIDER_THROTTLE_ENUM_PATTERN.test(errorMessage);
 }
 
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+"No usable model for this lane" is an INFRASTRUCTURE refusal, the third instance of the class RUFU-286 opened
+for `429` throttles and RUFU-288 for planning-fence refusals: it self-clears without anyone touching the card,
+the card cannot repair it, and recording it as a work outcome (a no-verdict review failure) spends a budget the
+failure never earned. Measured on 2026-11-08/09 (RUFU-540, RUFU-366): every candidate model answered the same
+400 `[400]: Upstream request failed: Model is unavailable.`, the gate row recorded a verdict-less `failed`
+outcome, and the card waited 5 h 18 m with no announcement; the models answered normally by the next dispatch.
+
+This is NOT a throttle: `isProviderThrottleEnvelopeError` requires rate-limit tokens and a 400 carries none, so
+the class gets its own name and cadence instead of riding `throttleStreak`. It is also NOT the auth-tier or
+model-not-found shapes (`isModelAuthTierIncompatibilityError` requires "not supported/available", the
+not-found list requires "not found / no such model / unknown model") — "is unavailable" matches neither, which
+is why the reviewer lane fell to the bad-review fallback ladder with this cause.
+
+Anchoring is load-bearing: the token is the literal availability refusal `model ... is unavailable`, never a
+bare 400 (a bare 400 is a real defect) and never the pi fallback wrapper alone. pi's
+`Unable to select a usable model after N attempts` wrapper also wraps durable classes (RUFU-286's lesson), so it
+fires ONLY when its tail names this availability refusal. Hard usage caps stay excluded first and win: an
+account state no retry fixes is never an availability refusal.
+*/
+const MODEL_AVAILABILITY_REFUSAL_PATTERN = /\bmodel\b[\s\S]{0,80}\bis unavailable\b/i;
+const PI_FALLBACK_WRAPPER_PATTERN = /unable to select a usable model after\s+\d+\s+attempt/i;
+
+/**
+ * Detect the "no usable model for this lane" provider refusal — pi's
+ * `[400]: Upstream request failed: Model is unavailable.` shape including its per-model `(400)` tail, and
+ * pi's fallback wrapper ONLY when its tail carries the same availability refusal. Infrastructure class:
+ * self-clearing, card-unrepairable, exempt from the review dispatch attempt budget at the lane that owns it
+ * (see the reviewer escalation seam and the review dispatch sweep). Returns `false` for bare 400s, auth
+ * shapes, hard usage caps, and the pi wrapper without an availability tail.
+ */
+export function isNoUsableModelForLaneError(errorMessage: string): boolean {
+  if (!errorMessage || typeof errorMessage !== "string") {
+    return false;
+  }
+  // Hard usage caps are operator/account states, never availability refusals — precedence insurance, same
+  // exclusion order as the throttle predicate above.
+  if (PROVIDER_HARD_USAGE_CAP_PATTERN.test(errorMessage)) {
+    return false;
+  }
+  // Auth/credential shapes are operator-actionable classes; an availability refusal is never one of them.
+  if (isTransientAuthCredentialError(errorMessage)) {
+    return false;
+  }
+  if (MODEL_AVAILABILITY_REFUSAL_PATTERN.test(errorMessage)) {
+    return true;
+  }
+  // pi's wrapper alone must NOT fire: it also wraps durable classes at session creation (RUFU-286).
+  return PI_FALLBACK_WRAPPER_PATTERN.test(errorMessage) && MODEL_AVAILABILITY_REFUSAL_PATTERN.test(errorMessage);
+}
+
 /**
  * Check if an error message indicates a transient network/infrastructure error.
  *

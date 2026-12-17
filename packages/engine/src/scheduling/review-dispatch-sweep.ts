@@ -14,6 +14,8 @@ import {
   resolveWorkflowIrForTaskWithProvenance,
   isEngineLossReviewerRun,
   isEpochClosedReviewerRun,
+  isNoUsableModelReviewerRun,
+  noUsableModelReprobeDelayMs,
   REVIEWER_RUN_BUDGET_REVIVAL_REASON_PREFIX,
   REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX,
   reviewerRunLaneDeclineSignature,
@@ -179,6 +181,16 @@ export type ReviewDispatchClass =
   | "no-reviewer"
   /** The reviewer is mid-session on a different card; a second start would kill it. */
   | "reviewer-busy"
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+  B7 — the provider answered EVERY candidate model with the same availability refusal ("Model is unavailable",
+  measured on RUFU-540 / RUFU-366, 2026-11-08/09). This is infrastructure, not a review outcome: the card waits
+  on a bounded, ANNOUNCED backoff derived from the terminal ledger rows that carry the no-usable-model witness,
+  and the dispatch attempt budget is NEVER charged for it (the exemption in `unfinishedAttempts`). The bucket
+  can never route to `parked` — RUFU-532's budget revival stays unreachable for this class by construction.
+  Past the backoff window the card falls through to the ordinary exhausted-ledger arms and re-probes.
+  */
+  | "no-usable-model-backoff"
   /** Inside the grace window after the card entered the lane. */
   | "awaiting-handoff";
 
@@ -304,6 +316,14 @@ export interface ReviewDispatchSweepOptions {
  * the reasoned invalidation the Retry writes, NOT on `invalidatedAt`: `dispatch()` supersedes the previous attempt
  * on every re-dispatch, so exempting invalidation generally would make `maxAttempts` inert and re-open the
  * unbounded-dispatch polarity RUFU-381 measured. Both guards are asserted in `review-lane-dispatch-sweep.test.ts`.
+ *
+ * FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+ * Another exemption is the no-usable-model witness, and it is the only one written by the reviewer lane
+ * itself rather than by a sweep or an operator. The same reasoning as RUFU-682's lane decline: the attempt died
+ * BEFORE any model could be reached, on infrastructure nobody can repair from the card, so charging it would
+ * (a) spend the card's budget on an outage and (b) land it in `parked` — "attempts spent" — when the true fact
+ * is "the provider refused every model". The exemption keeps the existing clauses byte-identical; the
+ * re-probe cadence is the sweep's own announced backoff, not the budget.
  */
 function unfinishedAttempts(rows: ReviewerRunRow[]): number {
   return rows.filter(
@@ -312,8 +332,44 @@ function unfinishedAttempts(rows: ReviewerRunRow[]): number {
       && row.status !== "skipped"
       && !isEngineLossReviewerRun(row)
       && reviewerRunLaneDeclineSignature(row) === null
-      && !isEpochClosedReviewerRun(row),
+      && !isEpochClosedReviewerRun(row)
+      && !isNoUsableModelReviewerRun(row),
   ).length;
+}
+
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+The no-usable-model backoff, derived ONLY from terminal ledger rows that carry the witness prefix — never from
+a task field, because a field would be reset by paths that must not reset the outage clock (Retry, epoch close).
+BASE 15 min, CEILING 4 h, and the doubling formula live in the core ledger module beside the prefix they key on
+(SINGLE authority — this resolver consumes them, it does not restate them): an outage costs roughly 6 re-probes
+a day at the ceiling instead of 4 a minute, and a card that keeps dying keeps stretching the wait instead of
+burning budget. `resolveNoUsableModelBackoff` returns null unless the NEWEST terminal row is itself a witnessed
+failure: a later non-witnessed terminal row is a newer fact (a dispatch reached the reviewer and failed for
+another reason) and must keep its existing disposition.
+*/
+export interface NoUsableModelBackoff {
+  /** Terminal witnessed rows for this card (the budget the backoff doubles against). */
+  attempts: number;
+  backoffMs: number;
+  /** Wall-clock instant the next re-probe is eligible at (newest witnessed completion + backoff). */
+  nextEligibleMs: number;
+}
+
+export function resolveNoUsableModelBackoff(
+  rows: ReviewerRunRow[],
+): NoUsableModelBackoff | null {
+  const newest = newestRow(rows);
+  if (!newest || newest.completedAt === null || !isNoUsableModelReviewerRun(newest)) return null;
+  const witnessed = rows.filter(
+    (row) => row.completedAt !== null && isNoUsableModelReviewerRun(row),
+  );
+  const attempts = witnessed.length;
+  const lastCompletedMs = Math.max(
+    ...witnessed.map((row) => Date.parse(row.completedAt as string)),
+  );
+  const backoffMs = noUsableModelReprobeDelayMs(attempts);
+  return { attempts, backoffMs, nextEligibleMs: lastCompletedMs + backoffMs };
 }
 
 /*
@@ -576,6 +632,16 @@ export function classifyReviewCard(input: {
     on a two-reviewer pool are told, permanently, that nobody will review them.
     */
     if (isCapacityWait(input.activeRun, input.task.id)) return skip("reviewer-busy");
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+    The no-usable-model wait, placed after the capacity wait and BEFORE the budget arms. While the window is
+    open the card is a named wait (B7), never `parked`: RUFU-532's revival would spend the card's ONE bounded
+    epoch on an outage nobody can fix, and the exemption in `unfinishedAttempts` already keeps the budget whole.
+    When the window closes this arm stops matching and the card falls through to the ordinary exhausted-ledger
+    arms — a re-probe at the ceiling cadence, never a terminal park authored by this class.
+    */
+    const noUsableModel = resolveNoUsableModelBackoff(rows);
+    if (noUsableModel && input.now < noUsableModel.nextEligibleMs) return skip("no-usable-model-backoff");
     if (unfinishedAttempts(rows) >= input.maxAttempts) return skip("parked");
     return { bucket: "stalled-attempt", dispatch: true, supersedeFirst: false, nextRound };
   }
@@ -1078,6 +1144,16 @@ export class ReviewDispatchSweep {
       }
       classes[effective.bucket] += 1;
       this.logBucketChange(candidate.task.id, effective.bucket, effectiveRows);
+      /*
+      FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+      The B7 announcement: the card's wait is named on the card itself (cause class + next eligible instant),
+      deduped per episode window, plus one deduped run-audit row through the bounded seam. The sweep is the
+      wait's owner, so the sentence it writes is the only place the operator can read WHY a review is waiting
+      without querying the ledger — which is exactly what RUFU-540's 5 h 18 m wait had nowhere to record.
+      */
+      if (effective.bucket === "no-usable-model-backoff") {
+        await this.announceNoUsableModelBackoff(candidate.task, effectiveRows);
+      }
       if (effective.bucket === "capability-declined") {
         await this.announceCapabilityDecline(
           candidate.task,
@@ -1692,6 +1768,63 @@ export class ReviewDispatchSweep {
     }
   }
 
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+  The B7 announcement and its deduped audit companion. Two deliveries, one episode:
+    1. ONE History sentence per (card, window) through `logEntryOnce` at the shared refusal window, naming the
+       cause class, the witnessed-attempt count, and the next eligible instant (ISO) — the two facts an operator
+       needs to tell "waiting on the provider" from "nobody will review this".
+    2. ONE run-audit row per (card, window) through the FN-9175 bounded seam, emitted only when the History line
+       was actually written (the dedupe is the announcement's), so a sustained outage stays countable at the
+       announce cadence instead of once per 15-second tick. Metadata is ids/counts/fixed enums only; the cause
+       sentence, model identifiers, and provider prose never enter it.
+  Both are non-fatal: a store without `logEntryOnce` keeps the log line (duck-typed, RUFU-382 convention) and a
+  hostile audit sink cannot alter the classification, the exemption, or the backoff.
+  */
+  private async announceNoUsableModelBackoff(task: Task, rows: ReviewerRunRow[]): Promise<void> {
+    const backoff = resolveNoUsableModelBackoff(rows);
+    if (!backoff) return;
+    const nextEligibleIso = new Date(backoff.nextEligibleMs).toISOString();
+    const sentence = `Review of ${task.id} is waiting on a provider availability refusal (no usable model - infrastructure class, self-clearing without operator action). ${backoff.attempts} witnessed attempt(s); next review re-probe eligible at ${nextEligibleIso} (backoff ${Math.round(backoff.backoffMs / 60_000)} min). The dispatch attempt budget is not charged for this class.`;
+    let announced = false;
+    try {
+      if (typeof this.options.store.logEntryOnce === "function") {
+        announced = await this.options.store.logEntryOnce(task.id, {
+          action: sentence,
+          outcome: "waiting",
+          dedupeKey: `review-no-usable-model-backoff:${task.id}`,
+          windowMs: ReviewDispatchSweep.REFUSAL_HISTORY_WINDOW_MS,
+        });
+      } else {
+        await this.options.store.logEntry?.(task.id, sentence);
+        announced = true;
+      }
+    } catch (error) {
+      log.debug(`${this.projectTag}Could not record the no-usable-model wait for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!announced) return;
+    try {
+      await emitBoundedRunAudit(this.options.store, {
+        runId: `review-no-usable-model:${task.id}`,
+        agentId: "review-dispatch-sweep",
+        taskId: task.id,
+        domain: "database",
+        mutationType: "task:review-no-usable-model",
+        target: task.id,
+        metadata: {
+          taskId: task.id,
+          source: "dispatch-sweep-deferral",
+          outcome: "deferred",
+          witnessedAttempts: backoff.attempts,
+          backoffMs: backoff.backoffMs,
+        },
+      });
+    } catch (error) {
+      // Bounded-seam telemetry can never alter the deferral it reports.
+      log.debug(`${this.projectTag}Could not record the no-usable-model audit row for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   /**
    * FNXC:ReviewVerdictSurface 2026-11-28-07:19 (RUFU-1243):
    * Name WHY a card's review attempts are spent with no gate row, on the card itself.
@@ -1820,6 +1953,20 @@ export class ReviewDispatchSweep {
       log.log(`${this.projectTag}${bucket}: ${taskId} (${detail})`);
       return;
     }
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+    The B7 log line names the next eligible instant, because a bare bucket count cannot answer "when will this
+    be tried again" — the question this card was filed with. The instant is re-derived from the same pure
+    resolver the classifier used, so the line and the disposition cannot disagree.
+    */
+    if (bucket === "no-usable-model-backoff") {
+      const backoff = resolveNoUsableModelBackoff(rows);
+      const waitDetail = backoff
+        ? `${detail}, nextProbe=${new Date(backoff.nextEligibleMs).toISOString()}, witnessed=${backoff.attempts}`
+        : detail;
+      log.warn(`${this.projectTag}${bucket}: ${taskId} (${waitDetail}) - provider availability refusal, budget not charged`);
+      return;
+    }
     log.warn(`${this.projectTag}${bucket}: ${taskId} (${detail}) — no reviewer work dispatched`);
   }
 }
@@ -1838,6 +1985,7 @@ function emptyClasses(): Record<ReviewDispatchClass, number> {
     "nothing-to-review": 0,
     "no-reviewer": 0,
     "reviewer-busy": 0,
+    "no-usable-model-backoff": 0,
     "awaiting-handoff": 0,
   };
 }

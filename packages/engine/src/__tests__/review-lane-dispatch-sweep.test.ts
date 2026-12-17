@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX, REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX, REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN } from "@fusion/core";
+import { CODE_REVIEW_GROUP_ID, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, REVIEWER_RUN_OPERATOR_EPOCH_REASON_PREFIX, REVIEWER_RUN_ENGINE_LOSS_REASON_PREFIX, REVIEWER_RUN_CHECKOUT_UNRECORDED_REASON_TOKEN, REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX, NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL, NO_USABLE_MODEL_REPROBE_BASE_MS, NO_USABLE_MODEL_REPROBE_CEILING_MS } from "@fusion/core";
 import type { AgentHeartbeatRun, ReviewerRunRow, Task, WorkflowStepResult } from "@fusion/core";
 import {
   countOptionalStepRevisionAttempts,
@@ -15,6 +15,7 @@ import {
   DEFAULT_REVIEW_START_LATENCY_MS,
   DEFAULT_REVIEW_TICK_MS,
   REVIEW_DISPATCH_BUDGET_KEY,
+  resolveNoUsableModelBackoff,
   ReviewDispatchSweep,
 } from "../scheduling/review-dispatch-sweep.js";
 
@@ -834,5 +835,156 @@ describe("review dispatch budget revival bound", () => {
     expect(countOptionalStepRevisionAttempts({ log: withReviewReset }, codeReviewKey, "Code Review")).toBe(3);
     expect(countOptionalStepRevisionAttempts({ log: withReviewReset }, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID)).toBe(0);
     expect(countOptionalStepRevisionAttempts({ log: [...withReviewReset, revivalEntry(1)] }, REVIEW_DISPATCH_BUDGET_KEY, CODE_REVIEW_GROUP_ID)).toBe(1);
+  });
+});
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-13:58 (RUFU-916):
+The no-usable-model lane outage: the provider answered EVERY candidate model with the same 400
+availability refusal (measured RUFU-540 / RUFU-366, 2026-11-08/09). The witnessed terminal ledger rows are
+exempt from the dispatch attempt budget, the card waits on a durable ledger-derived backoff instead of
+parking, and the wait is announced on the card. The budget cases above (plain `failed` charged,
+`dispatch-failed:` counted, parking at the ceiling, engine-lost/epoch exemptions) stay green unweakened —
+this block adds the new class beside them, never over them.
+*/
+describe("review lane: no-usable-model lane outage (RUFU-916)", () => {
+  function witnessed(completedAt: string, index: number): ReviewerRunRow {
+    return {
+      ...finished("failed"),
+      id: `revrun_num_${index}`,
+      completedAt,
+      failureReasons: [`${REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX} ${NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL}`],
+    } as ReviewerRunRow;
+  }
+
+  const minutesBeforeNow = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
+
+  it("does not spend the dispatch budget on witnessed outage rows, however many", () => {
+    // Ten witnessed deaths against a declared budget of DEFAULT_REVIEW_MAX_ATTEMPTS = 3: the class is
+    // exempt by construction, so the card can never reach `parked` through this cause.
+    const rows = Array.from({ length: 10 }, (_, i) => witnessed(minutesBeforeNow(10 + i), i));
+    const decision = decide(rows);
+    expect(decision.bucket).toBe("no-usable-model-backoff");
+    expect(decision.dispatch).toBe(false);
+    expect(decision.bucket).not.toBe("parked");
+  });
+
+  it("holds the card in the named backoff while the window is open, derived from the row's own timestamp", () => {
+    // One witnessed death 10 minutes ago: base backoff is 15 min, so the next re-probe is NOT yet eligible.
+    const decision = decide([witnessed(minutesBeforeNow(10), 0)]);
+    expect(decision.bucket).toBe("no-usable-model-backoff");
+    expect(decision.dispatch).toBe(false);
+
+    // 20 minutes ago the same single death is past the 15-min base window: the card falls through and
+    // re-probes (unfinishedAttempts exempts the witnessed row, so this is a fresh dispatch, not parked).
+    const reprobe = decide([witnessed(minutesBeforeNow(20), 0)]);
+    expect(reprobe.bucket).toBe("stalled-attempt");
+    expect(reprobe.dispatch).toBe(true);
+  });
+
+  it("re-probes at the ceiling past a long outage instead of parking, and never consumes the budget revival", () => {
+    // Five witnessed attempts: backoff = min(15min * 2^4, 4h) = 4h (the ceiling).
+    const rows = Array.from({ length: 5 }, (_, i) => witnessed(minutesBeforeNow(239 - i), i));
+    const inside = decide(rows);
+    expect(inside.bucket).toBe("no-usable-model-backoff");
+    expect(inside.dispatch).toBe(false);
+
+    // Past the ceiling window the card re-probes at the ceiling cadence — dispatch, never `parked`, so
+    // RUFU-532's single budget revival (reachable ONLY from `parked`) stays unreachable for this class.
+    const rowsPast = Array.from({ length: 5 }, (_, i) => witnessed(minutesBeforeNow(241 + i), i));
+    const past = decide(rowsPast);
+    expect(past.bucket).toBe("stalled-attempt");
+    expect(past.dispatch).toBe(true);
+    expect(past.bucket).not.toBe("parked");
+  });
+
+  it("still charges a plain failed row and still parks at the budget ceiling", () => {
+    const plain = [
+      { ...finished("failed") },
+      { ...finished("failed") },
+      { ...finished("failed") },
+    ];
+    const decision = decide(plain);
+    expect(decision.bucket).toBe("parked");
+    expect(decision.dispatch).toBe(false);
+  });
+
+  it("leaves a skipped row on its existing arm", () => {
+    const decision = decide([finished("skipped")]);
+    expect(decision.bucket).toBe("nothing-reviewable");
+    expect(decision.dispatch).toBe(false);
+  });
+
+  it("treats a live row as a different fact from a witnessed terminal row", () => {
+    // A witnessed terminal death followed by a NEW live attempt: the newest row is running, so the
+    // backoff resolver must refuse and the ordinary live-row arms keep their dispositions.
+    const rows = [witnessed(minutesBeforeNow(30), 0), attempt({ id: "revrun_live", startedAt: minutesBeforeNow(1) })];
+    const decision = decide(rows);
+    expect(decision.bucket).not.toBe("no-usable-model-backoff");
+    expect(decision.bucket).not.toBe("parked");
+  });
+
+  it("resolves null for a no-ledger-row card, an unwitnessed history, and a newer non-witnessed terminal row", () => {
+    expect(resolveNoUsableModelBackoff([])).toBeNull();
+    expect(resolveNoUsableModelBackoff([finished("failed")])).toBeNull();
+    // A witnessed death followed by a LATER non-witnessed terminal row: the newer fact wins and keeps
+    // its existing disposition.
+    const mixed = [witnessed(minutesBeforeNow(60), 0), { ...finished("failed"), id: "revrun_newer", completedAt: minutesBeforeNow(5) }];
+    expect(resolveNoUsableModelBackoff(mixed)).toBeNull();
+  });
+
+  it("names the wait on the card once per episode window and counts it once in run-audit", async () => {
+    const logOnceCalls: Array<{ action: string; outcome?: string; dedupeKey: string; windowMs: number }> = [];
+    let announceAccepted = true;
+    const auditEvents: Array<Record<string, unknown>> = [];
+    const store = {
+      logEntryOnce: async (_taskId: string, input: { action: string; outcome?: string; dedupeKey: string; windowMs: number }) => {
+        logOnceCalls.push(input);
+        return announceAccepted;
+      },
+      recordRunAuditEvent: (event: Record<string, unknown>) => {
+        auditEvents.push(event);
+      },
+    };
+    const sweep = new ReviewDispatchSweep({
+      store: store as never,
+      agentStore: { listAgents: async () => [] } as never,
+      heartbeatMonitor: { executeHeartbeat: async () => {} } as never,
+    });
+    const announce = (sweep as unknown as {
+      announceNoUsableModelBackoff(task: Task, rows: ReviewerRunRow[]): Promise<void>;
+    }).announceNoUsableModelBackoff.bind(sweep);
+    const rows = [witnessed(minutesBeforeNow(10), 0)];
+
+    // First announcement in the window: the History line lands and the audit row follows it.
+    announceAccepted = true;
+    await announce(reviewTask(), rows);
+    expect(logOnceCalls).toHaveLength(1);
+    expect(logOnceCalls[0]!.dedupeKey).toBe(`review-no-usable-model-backoff:${TASK_ID}`);
+    expect(logOnceCalls[0]!.action).toContain("no usable model");
+    expect(logOnceCalls[0]!.action).toContain(new Date(NOW + 5 * 60_000).toISOString()); // next eligible instant (15-min base from the death 10 min ago)
+    expect(auditEvents).toHaveLength(1);
+
+    // Second announcement inside the same window: the store dedupes it, and NO second audit row is emitted.
+    announceAccepted = false;
+    await announce(reviewTask(), rows);
+    expect(logOnceCalls).toHaveLength(2);
+    expect(auditEvents).toHaveLength(1);
+
+    // The audit metadata is ids/counts/fixed enums only: never a model identifier, never the cause sentence.
+    const event = auditEvents[0]!;
+    expect(event.mutationType).toBe("task:review-no-usable-model");
+    const metadata = event.metadata as Record<string, unknown>;
+    expect(Object.keys(metadata).sort()).toEqual(["backoffMs", "outcome", "source", "taskId", "witnessedAttempts"].sort());
+    expect(metadata.source).toBe("dispatch-sweep-deferral");
+    expect(metadata.outcome).toBe("deferred");
+    expect(metadata.witnessedAttempts).toBe(1);
+    const serialized = JSON.stringify(event);
+    expect(serialized).not.toContain("Model is unavailable");
+    expect(serialized).not.toContain("oc/");
+  });
+
+  it("keeps the backoff constants at the Step 1 probe values", () => {
+    expect(NO_USABLE_MODEL_REPROBE_BASE_MS).toBe(15 * 60_000);
+    expect(NO_USABLE_MODEL_REPROBE_CEILING_MS).toBe(4 * 60 * 60_000);
   });
 });

@@ -5402,6 +5402,18 @@ export {
   isReviewerCheckoutUnrecorded,
   deriveReviewerRunCloseReason,
   composeEngineLossReviewerRunCloseReason,
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916): the no-usable-model witness family is mirrored into BOTH
+  barrels exactly like the engine-loss/lane-decline/epoch siblings — the engine-core merge-gate project resolves
+  `@fusion/core` through the reduced barrel, so a one-barrel export binds `undefined` there.
+  */
+  witnessNoUsableModelReviewerRunFailure,
+  isNoUsableModelReviewerRun,
+  REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX,
+  NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL,
+  NO_USABLE_MODEL_REPROBE_BASE_MS,
+  NO_USABLE_MODEL_REPROBE_CEILING_MS,
+  noUsableModelReprobeDelayMs,
 } from "./task-store/reviewer-run-ledger.js";
 export type { ReviewerRunRow, ReviewerRunStatus, ReviewerRunCloseReason } from "./task-store/reviewer-run-ledger.js";
 /*

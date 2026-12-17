@@ -54,6 +54,7 @@ import {
   resetHeartbeatErrorRecoveryMetadata,
   resolveErrorRecoveryLimit,
 } from "../agent-heartbeat.js";
+import { isOperatorActionableAgentError } from "../errors/transient-error-detector.js";
 
 const mockedCreateFnAgent = vi.mocked(createFnAgent);
 
@@ -144,6 +145,25 @@ function createSession(promptImpl: () => Promise<void>) {
 }
 
 describe("heartbeat error-recovery primitives", () => {
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-14:15 (RUFU-916):
+  This cause is NOT operator-actionable today: a durable agent dying on "Model is unavailable" falls to
+  the generic RECOVERABLE branch (bare `error` + bounded auto-retry, then
+  `agent:error-retry-exhausted`), and never to an `error-unrecoverable` park. Do NOT change this
+  classification to a durable park without RUFU-286's cooldown shape (throttleStreak + cooldownUntilAt):
+  the cause self-clears without operator action (measured on RUFU-540 — the models answered normally at
+  the next dispatch 5 h 18 min later), so an unrecoverable park would strand a card on infrastructure
+  nobody can repair from the card. The recorded sentence shape is the reviewer lane's; the bare
+  provider sentence is what a heartbeat session would throw.
+  */
+  it("does not classify the no-usable-model cause as operator-actionable", () => {
+    expect(isOperatorActionableAgentError("Code Review failed before producing a verdict: [400]: Upstream request failed: Model is unavailable. [oc/mimo-v2.5-free (400)]")).toBe(false);
+    expect(isOperatorActionableAgentError("[400]: Upstream request failed: Model is unavailable.")).toBe(false);
+    // The adjacent operator-actionable classes keep their own shapes (control).
+    expect(isOperatorActionableAgentError("invalid api key")).toBe(true);
+    expect(isOperatorActionableAgentError("403 unauthorized")).toBe(true);
+  });
+
   it("resolves a minimum bounded retry limit from optional settings", () => {
     expect(resolveErrorRecoveryLimit(undefined)).toBe(5);
     expect(resolveErrorRecoveryLimit({ heartbeatErrorRecoveryAttempts: 3 } as never)).toBe(3);

@@ -2041,6 +2041,76 @@ describe("reviewStep — provider errors are not review verdicts", () => {
     expect((error as ReviewerProviderError).classification).toBe("transient");
     vi.useRealTimers();
   });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-12:44 (RUFU-916):
+  The recorded production cause sentence (RUFU-540/RUFU-366, measured 2026-11-08/09): every candidate
+  model answered the same 400 availability refusal. The reviewer must escalate it as its OWN named class
+  ("no-usable-model"), create exactly ONE session (classifyError stays "permanent", so the 2 s withRetry
+  transient storm provably does not fire — asserted here, not changed), and never enter the bad-review
+  fallback ladder: `reviewerFallbackRetryCount` exists to bound BAD REVIEWS, and spending it on a provider
+  outage would fail a card for something nobody was ever able to review.
+  */
+  const NO_USABLE_MODEL_ERROR = "[400]: Upstream request failed: Model is unavailable. [oc/mimo-v2.5-free (400), oc/nemotron-3-ultra-free (400), oc/deepseek-v4-flash-free (400), oc/hy3-free (400), oc/north-mini-code-free (400)]";
+
+  it("escalates the no-usable-model lane outage as its own named ReviewerProviderError class", async () => {
+    mockedCreateFnAgent.mockResolvedValue(createMockSession("unused"));
+    mockedPromptWithFallback.mockRejectedValue(new Error(NO_USABLE_MODEL_ERROR));
+
+    const error = await reviewStep(
+      "/tmp/worktree", "FN-NUM", 2, "Outage", "code", "# prompt", "abc123", {
+        defaultProvider: "openai-codex",
+        defaultModelId: "gpt-5.2",
+      },
+    ).then(() => null, (err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ReviewerProviderError);
+    expect((error as ReviewerProviderError).classification).toBe("no-usable-model");
+    // Exactly one session: no fallback-model re-hit, no same-model strict-prompt rerun, and no
+    // withRetry transient storm (classifyError keeps returning "permanent" for this cause).
+    expect(mockedCreateFnAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not spend the reviewer fallback budget or re-hit any model on the no-usable-model cause", async () => {
+    mockedCreateFnAgent.mockResolvedValue(createMockSession("unused"));
+    mockedPromptWithFallback.mockRejectedValue(new Error(NO_USABLE_MODEL_ERROR));
+
+    const task = { id: "FN-NUM2", column: "in-review", description: "d", dependencies: [], steps: [], currentStep: 0, log: [], prompt: "# prompt", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", reviewerFallbackRetryCount: 0 };
+    const logEntryOnce = vi.fn().mockResolvedValue(true);
+    const store = {
+      getSettings: vi.fn().mockResolvedValue({}),
+      getTask: vi.fn().mockImplementation(async () => task),
+      updateTask: vi.fn().mockImplementation(async (_id: string, patch: Record<string, unknown>) => Object.assign(task, patch)),
+      logEntry: vi.fn().mockResolvedValue(undefined),
+      logEntryOnce,
+      appendAgentLog: vi.fn().mockResolvedValue(undefined),
+    };
+
+    await expect(
+      reviewStep("/tmp/worktree", "FN-NUM2", 2, "Outage", "code", "# prompt", "abc123", {
+        store: store as any,
+        taskId: "FN-NUM2",
+        // A configured fallback must NOT be spent: the provider refused EVERY candidate model.
+        projectValidatorFallbackProvider: "openai",
+        projectValidatorFallbackModelId: "gpt-5-mini",
+      }),
+    ).rejects.toBeInstanceOf(ReviewerProviderError);
+
+    expect(mockedCreateFnAgent).toHaveBeenCalledTimes(1);
+    expect(store.updateTask).not.toHaveBeenCalledWith(
+      "FN-NUM2",
+      expect.objectContaining({ reviewerFallbackRetryCount: expect.anything() }),
+    );
+    expect(task.reviewerFallbackRetryCount).toBe(0);
+    // The wait is announced on the card: one History sentence per episode window, deduped.
+    expect(logEntryOnce).toHaveBeenCalledWith(
+      "FN-NUM2",
+      expect.objectContaining({
+        action: expect.stringContaining("no usable model"),
+        dedupeKey: "review-no-usable-model:FN-NUM2",
+      }),
+    );
+  });
 });
 
 /*

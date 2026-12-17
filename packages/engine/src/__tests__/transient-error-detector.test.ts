@@ -5,6 +5,7 @@ import { describe, it, expect } from "vitest";
 import {
   isTransientError as isTransientErrorViaLeaf,
   isProviderThrottleEnvelopeError as isProviderThrottleEnvelopeErrorViaLeaf,
+  isNoUsableModelForLaneError as isNoUsableModelForLaneErrorViaLeaf,
 } from "../errors/transient-error-patterns.js";
 import {
   isTransientError,
@@ -23,6 +24,7 @@ import {
   isNonContinuableSessionError,
   isDependencyBootstrapConfigurationBlock,
   isNonPlanDefectPlanReviewFailure,
+  isNoUsableModelForLaneError,
   TRANSIENT_ERROR_PATTERNS,
 } from "../errors/transient-error-detector.js";
 import { isUsageLimitError } from "../errors/usage-limit-detector.js";
@@ -834,6 +836,115 @@ describe("Transient Error Detector", () => {
       // The detector must stay a pure re-export — a divergent copy would let the merge
       // classifier (which imports the leaf) and the executor drift apart again.
       expect(isTransientErrorViaLeaf).toBe(isTransientError);
+    });
+  });
+
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+  The recorded cause sentence from the 2026-11-08/09 outage (RUFU-540 / RUFU-366 mirrors, re-measured in the
+  store census: 1 prefix-exact current-output row + 17 priorAttempt rows across 11 tasks, every latest row
+  `passed`). The predicate is the ONE home of this pattern; every adjacent class keeps its own shape and stays
+  a non-match, because a second copy of the pattern or an over-broad match would re-open the misclassification
+  this card exists to remove.
+  */
+  describe("isNoUsableModelForLaneError", () => {
+    const recordedSentence =
+      "Code Review failed before producing a verdict: [400]: Upstream request failed: Model is unavailable. [oc/mimo-v2.5-free (400), oc/nemotron-3-ultra-free (400), oc/deepseek-v4-flash-free (400), oc/hy3-free (400), oc/north-mini-code-free (400)]";
+
+    it("fires on the recorded cause sentence and re-exports identically from the leaf", () => {
+      expect(isNoUsableModelForLaneError(recordedSentence)).toBe(true);
+      expect(isNoUsableModelForLaneErrorViaLeaf).toBe(isNoUsableModelForLaneError);
+      expect(isNoUsableModelForLaneErrorViaLeaf(recordedSentence)).toBe(true);
+    });
+
+    it("fires on the bare availability refusal token", () => {
+      expect(isNoUsableModelForLaneError("[400]: Upstream request failed: Model is unavailable.")).toBe(true);
+      expect(isNoUsableModelForLaneError("provider refused: the model is unavailable right now")).toBe(true);
+    });
+
+    it("fires on pi's wrapper ONLY when its tail names the availability refusal", () => {
+      expect(
+        isNoUsableModelForLaneError(
+          "Unable to select a usable model after 3 attempts (primary oc/mimo-v2.5-free): [400] Model is unavailable.",
+        ),
+      ).toBe(true);
+    });
+
+    it("does NOT fire on the pi wrapper without an availability tail (RUFU-286's lesson)", () => {
+      expect(
+        isNoUsableModelForLaneError(
+          "Unable to select a usable model after 1 attempt (primary unknown model, no fallback configured, trigger: prompt-time): 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}",
+        ),
+      ).toBe(false);
+      expect(
+        isNoUsableModelForLaneError(
+          "Unable to select a usable model after 2 attempts (primary example/model, trigger: session-create)",
+        ),
+      ).toBe(false);
+    });
+
+    it("does NOT fire on a bare 400 — a bare 400 is a real defect", () => {
+      expect(isNoUsableModelForLaneError("[400]: invalid_request_error: messages.0.content is required")).toBe(false);
+      expect(isNoUsableModelForLaneError("400 Bad Request")).toBe(false);
+    });
+
+    it("does NOT fire on auth text", () => {
+      const authShapes = [
+        "401 {\"type\":\"authentication_error\",\"message\":\"Invalid authentication credentials\"}",
+        "invalid api key provided",
+        "403 unauthorized",
+        "403 forbidden: model access is not enabled for this account",
+      ];
+      for (const shape of authShapes) {
+        expect(isNoUsableModelForLaneError(shape), shape).toBe(false);
+      }
+    });
+
+    it("does NOT fire on hard usage caps", () => {
+      const capShapes = [
+        "400 {\"type\":\"insufficient_quota\",\"message\":\"Your budget has been exhausted. Please purchase more.\"}",
+        "quota exceeded for this account",
+        "usage limit reached",
+      ];
+      for (const shape of capShapes) {
+        expect(isNoUsableModelForLaneError(shape), shape).toBe(false);
+      }
+    });
+
+    it("does NOT fire on the FN-8654 credential-rotation envelope", () => {
+      // The rotation seam (packages/engine/src/credential-instance-rotation.ts) records its classes as
+      // fixed-enum audit metadata, never as model-availability refusals.
+      expect(isNoUsableModelForLaneError("credential:instance-rotation-exhausted")).toBe(false);
+      expect(isNoUsableModelForLaneError("credential instance rotation failed: rotation-failed-limit")).toBe(false);
+    });
+
+    it("keeps the adjacent classifiers on their own shapes and non-matching", () => {
+      // Auth-tier incompatibility requires "not supported/available"; the cause says "is unavailable".
+      expect(isModelAuthTierIncompatibilityError(recordedSentence)).toBe(false);
+      expect(isNoUsableModelForLaneError("The model is not supported when using Codex with a ChatGPT account")).toBe(false);
+      // Model-not-found requires "not found / no such model / unknown model".
+      expect(isProviderModelNotFoundError(recordedSentence)).toBe(false);
+      expect(isNoUsableModelForLaneError("404 not_found_error: The model not found")).toBe(false);
+      // The 429 throttle envelope is its own class (RUFU-286).
+      expect(isProviderThrottleEnvelopeError(recordedSentence)).toBe(false);
+      // The reasoning-effort family owns the 1210 envelope and deliberately does NOT match the
+      // availability sentence (thinking-effort-rejection.test.ts pins that direction); this predicate
+      // owns the sentence and must not match the effort envelope.
+      expect(isNoUsableModelForLaneError("Console): Upstream request failed: [1210] Invalid API parameter, please check the documentation.")).toBe(false);
+      expect(isNoUsableModelForLaneError("Model is unavailable")).toBe(true);
+    });
+
+    it("is not operator-actionable and does not change classifyError's three-valued union", () => {
+      expect(isOperatorActionableAgentError(recordedSentence)).toBe(false);
+      // classifyError keeps its "usage-limit" | "transient" | "permanent" union: this cause stays
+      // "permanent" so the 2 s in-review transient retry storm does not fire, and the reviewer escalation
+      // seam recognizes the class through THIS predicate, not through classifyError.
+      expect(classifyError(recordedSentence)).toBe("permanent");
+    });
+
+    it("keeps a plan-review death on this cause in place instead of taking the replan route", () => {
+      // Whitelist addition in isNonPlanDefectPlanReviewFailure (RUFU-916 step 5): infrastructure, not a plan defect.
+      expect(isNonPlanDefectPlanReviewFailure({ errorMessage: recordedSentence })).toBe(true);
     });
   });
 });

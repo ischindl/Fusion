@@ -18,6 +18,17 @@ import {
 } from "../../__test-utils__/pg-test-harness.js";
 import * as schema from "../../postgres/schema/index.js";
 import { appendTaskLifecycleEventInTransaction } from "../../task-store/lifecycle-outbox.js";
+import {
+  completeReviewerRunForTask,
+  findLiveReviewerRunForTask,
+  isEngineLossReviewerRun,
+  isNoUsableModelReviewerRun,
+  listReviewerRunsForTask,
+  NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL,
+  openReviewerRunForTask,
+  REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX,
+  witnessNoUsableModelReviewerRunFailure,
+} from "../../task-store/reviewer-run-ledger.js";
 
 const pgTest = pgDescribe;
 const REVIEW = "in-review";
@@ -166,3 +177,100 @@ pgTest("task:entered-review lifecycle write at the move chokepoint (PostgreSQL)"
 // Keep `describe` referenced so the import is not flagged as unused if the
 // pgDescribe.skip path is taken in CI (no PG available).
 void describe;
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-14:05 (RUFU-916):
+PostgreSQL-level proof for the no-usable-model ledger witness: the store-shaped guarantees this card
+inherits from `declineReviewerRunForLane` (keyed on card + this reviewer, closes only the live row this
+reviewer owns, refuses an unknown identity, one-way completion, no column write) answered against a real
+database — the pure classification side lives in the engine's review-lane-dispatch-sweep.test.ts.
+*/
+pgTest("reviewer-run no-usable-model witness (PostgreSQL)", () => {
+  let h: PgTestHarness | undefined;
+
+  afterEach(async () => {
+    await h?.teardown();
+    h = undefined;
+  });
+
+  const AT = "2026-01-01T00:00:00.000Z";
+  const LATER = "2026-01-02T00:00:00.000Z";
+
+  it("witnesses the outage on the live row the reviewer owns and refuses every other shape", async () => {
+    h = await createTaskStoreForTest({ prefix: "review_lane_witness", copyFromGolden: true, projectId: "proj-witness" });
+    const store = h.store;
+    const task = await store.createTask({ description: "witness fixture", column: "in-progress" });
+
+    // No live row: a legitimate absence, refused and silent — the sweep's never-dispatched path owns the card.
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: "agent-reviewer", at: LATER,
+    })).toBe(false);
+
+    await openReviewerRunForTask(store, {
+      taskId: task.id, boardId: "", reviewerAgentId: "agent-reviewer", reworkRound: 1, at: AT,
+    });
+
+    // Unknown reviewer identity (the graph seam can legitimately pass undefined): refuses instead of guessing.
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: null, at: LATER,
+    })).toBe(false);
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: undefined, at: LATER,
+    })).toBe(false);
+
+    // Another lane owns the live row: refuses, never settles someone else's attempt.
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: "agent-other-lane", at: LATER,
+    })).toBe(false);
+
+    // The owning reviewer witnesses: the live row closes failed with the prefixed reason.
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: "agent-reviewer", at: LATER,
+    })).toBe(true);
+
+    const rows = await listReviewerRunsForTask(store, task.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("failed");
+    expect(rows[0]!.completedAt).toBe(LATER);
+    expect(isNoUsableModelReviewerRun(rows[0]!)).toBe(true);
+    expect(rows[0]!.failureReasons![0]).toContain(REVIEWER_RUN_NO_USABLE_MODEL_REASON_PREFIX);
+    expect(rows[0]!.failureReasons![0]).toContain(NO_USABLE_MODEL_REVIEWER_WITNESS_DETAIL);
+    // The witness carries the CLASS, never the candidates: no model identifier enters the row.
+    const serialized = JSON.stringify(rows[0]!.failureReasons);
+    expect(serialized).not.toContain("oc/");
+    expect(serialized).not.toContain("Model is unavailable");
+
+    // One-way completion: the row has left the running state, so a second witness refuses.
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: "agent-reviewer", at: LATER,
+    })).toBe(false);
+  });
+
+  it("keeps the engine-loss witness family intact beside the new prefix", async () => {
+    h = await createTaskStoreForTest({ prefix: "review_lane_witness_family", copyFromGolden: true, projectId: "proj-witness-family" });
+    const store = h.store;
+    const task = await store.createTask({ description: "family fixture", column: "in-progress" });
+
+    await openReviewerRunForTask(store, {
+      taskId: task.id, boardId: "", reviewerAgentId: "agent-reviewer", reworkRound: 1, at: AT,
+    });
+    // The no-usable-model witness must not touch a row another cause already closed.
+    const liveId = (await findLiveReviewerRunForTask(store, task.id))!.id;
+    await completeReviewerRunForTask(store, {
+      taskId: task.id,
+      id: liveId,
+      status: "failed",
+      at: LATER,
+      failureReasons: ["engine-lost: no live session behind the attempt at reconcile"],
+    });
+
+    expect(await witnessNoUsableModelReviewerRunFailure(store, {
+      taskId: task.id, reviewerAgentId: "agent-reviewer", at: LATER,
+    })).toBe(false);
+
+    const rows = await listReviewerRunsForTask(store, task.id);
+    expect(rows).toHaveLength(1);
+    expect(isEngineLossReviewerRun(rows[0]!)).toBe(true);
+    expect(isNoUsableModelReviewerRun(rows[0]!)).toBe(false);
+    expect(rows[0]!.failureReasons).toEqual(["engine-lost: no live session behind the attempt at reconcile"]);
+  });
+});

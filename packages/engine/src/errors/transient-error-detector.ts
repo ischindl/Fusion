@@ -24,8 +24,8 @@ now live in the import-free leaf `transient-error-patterns.ts` so the merge clas
 one definition of "transient" without inheriting this module's logger chain (FN-8004).
 Re-exported here so every existing importer of this module keeps working unchanged.
 */
-import { isProviderThrottleEnvelopeError, isSessionContentionError, isTransientAuthCredentialError, isTransientError } from "./transient-error-patterns.js";
-export { TRANSIENT_ERROR_PATTERNS, SESSION_CONTENTION_PATTERNS, isSessionContentionError, isTransientAuthCredentialError, isTransientError, isProviderThrottleEnvelopeError } from "./transient-error-patterns.js";
+import { isNoUsableModelForLaneError, isProviderThrottleEnvelopeError, isSessionContentionError, isTransientAuthCredentialError, isTransientError } from "./transient-error-patterns.js";
+export { TRANSIENT_ERROR_PATTERNS, SESSION_CONTENTION_PATTERNS, isSessionContentionError, isTransientAuthCredentialError, isTransientError, isProviderThrottleEnvelopeError, isNoUsableModelForLaneError } from "./transient-error-patterns.js";
 
 
 /*
@@ -82,6 +82,14 @@ export function isNonPlanDefectPlanReviewFailure(input: {
       || isUsageLimitError(errorMessage)
       || isOperatorActionableAgentError(errorMessage)
       || MODEL_FALLBACK_EXHAUSTED_PATTERN.test(errorMessage)
+      /*
+      FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+      A no-usable-model lane outage is infrastructure (the third instance after RUFU-286's throttle and
+      RUFU-288's planning fence): a plan-review death on this cause must stay in place, never take the
+      replan route that treats it as a plan defect. Whitelist addition, not a negation — every existing
+      arm keeps its disposition byte-identical.
+      */
+      || isNoUsableModelForLaneError(errorMessage)
     )
   );
 }

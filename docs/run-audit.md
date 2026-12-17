@@ -1050,6 +1050,40 @@ retired, so it is not a "missing" arm waiting to be re-added. Like `task:review-
 `run-audit-catalogue.test.ts` locks table-for-table — that is why it is documented here as prose and not as a
 table row.
 
+## The reviewer lane with no usable model (RUFU-916)
+
+`task:review-no-usable-model` records the infrastructure cause the review lane previously could not name:
+every candidate model refused the reviewer's request with the provider's 400 `Model is unavailable`
+envelope (measured live on RUFU-540 across five consecutive reviewer attempts spanning 12 days). That
+sentence is not a review outcome — it is a provider outage that self-clears without operator action
+(measured: the models answered normally at the next dispatch 5 h 18 min later) — so the lane escalates it
+instead of spending the bad-review budget, and this row is the durable trace of the episode.
+
+Two sources write the same event name and the `source` key tells them apart:
+
+- `reviewer-escalation` — the reviewer lane classified the death as no-usable-model BEFORE the
+  bad-review fallback ladder. Metadata: `taskId`, `source`, `outcome: "escalated"`, and `witness`
+  (`recorded` when the core ledger witness landed on the terminal `task_reviewer_runs` row, `absent`
+  when the ledger write itself failed — the escalation is never contingent on telemetry). The optional
+  `reviewerAgentId` names which lane member saw the outage; no model identifiers, roster contents, or
+  provider error bodies are ever recorded.
+- `dispatch-sweep-deferral` — the review dispatch sweep found the terminal witness in
+  `task_reviewer_runs`, exempted it from `unfinishedAttempts`, and deferred the card for the durable
+  exponential re-probe (BASE 15 min, CEILING 4 h, derived from the ledger rows' own `completedAt`).
+  Metadata: `taskId`, `source`, `outcome: "deferred"`, `witnessedAttempts`, and `backoffMs`. The
+  announcement on the card is window-deduped per episode, so one sustained outage costs one History
+  line per window plus one row per deferral pass that re-announced.
+
+Both sites emit through the FN-9175 bounded seam, so an absent, throwing, or hanging sink cannot alter
+the escalation or the deferral it reports. The predicate that owns the classification is core's
+`isNoUsableModelForLaneError` (`transient-error-patterns.ts`), re-exported by the engine's transient
+error detector; the row's payload never carries the sentence it matched.
+
+This event is deliberately OUTSIDE the curated delivery-pipeline catalogue: like the
+`task:planning-admission-stalled` family it is a lane-state diagnostic rather than a delivery-pipeline
+step, and `run-audit-catalogue.test.ts` keeps the catalogue's table-for-table lock-step against the
+document's category event tables — a prose-documented event must not appear in those tables.
+
 ## The in-review Retry refusal that blamed merge authority (RUFU-1102)
 
 `task:merge-retry-admission-refused` records each refusal the chat `fn_task_retry` tool issues for a card that

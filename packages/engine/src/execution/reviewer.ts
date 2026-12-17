@@ -21,13 +21,15 @@ import {
   resolveValidatorFallbackModel,
   matchStepHeadings,
   buildOperatorLanguageDirective,
+  witnessNoUsableModelReviewerRunFailure,
 } from "@fusion/core";
+import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import { recordRetry } from "../errors/retry-burned-logger.js";
 import { createAssistantStreamCapture } from "./assistant-text-capture.js";
 import { mergeEffectiveSettings } from "../project/effective-settings.js";
 import { describeModel, formatModelMarkerDetails, promptWithFallback } from "../pi.js";
 import { isContextLimitError } from "../errors/context-limit-detector.js";
-import { classifyError } from "../errors/transient-error-detector.js";
+import { classifyError, isNoUsableModelForLaneError } from "../errors/transient-error-detector.js";
 import { withRetry } from "../errors/retry-with-backoff.js";
 import {
   createResolvedAgentSession,
@@ -66,11 +68,26 @@ Root cause this type exists to fix: the reviewer was the only AI lane that never
 /** Bounded local retry budget for transient network blips inside one review attempt. */
 const REVIEWER_TRANSIENT_MAX_RETRIES = 3;
 
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+The History window for the moment-of-death announcement. One sentence per episode window per card; the sweep's
+backoff arm carries its own (separately deduped) sentence naming the next eligible instant, so the two lines
+never collapse into each other and neither repeats inside its window.
+*/
+const REVIEWER_NO_USABLE_MODEL_HISTORY_WINDOW_MS = 6 * 60 * 60_000;
+
 export class ReviewerProviderError extends Error {
   constructor(
     message: string,
-    /** `usage-limit` → affected-task provider pause; `transient` → bounded recovery retry. Never `permanent`. */
-    public readonly classification: "usage-limit" | "transient",
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+    `no-usable-model` is the third named member: the provider answered EVERY candidate model with the same
+    availability refusal. Like the other two it is a provider failure that must never be laundered into
+    UNAVAILABLE, but its consumers treat it as infrastructure: no bad-review budget is spent, the ledger carries
+    the witness, and the dispatch sweep re-probes on a bounded announced backoff. Model identifiers must never
+    enter this field — it is a class name, not a candidate list.
+    */
+    public readonly classification: "usage-limit" | "transient" | "no-usable-model",
     options?: { cause?: unknown; provider?: string },
   ) {
     super(message, options);
@@ -860,6 +877,75 @@ export async function reviewStep(
     Neither burns `reviewerFallbackRetryCount` — that budget exists to bound BAD REVIEWS, and spending it on an outage would fail tasks that have nothing wrong with them.
     */
     const providerErrorMessage = err instanceof Error ? err.message : String(err);
+    /*
+    FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+    The no-usable-model lane outage is recognized BEFORE the fallback ladder and BEFORE the usage-limit/transient
+    arm, because it is a different fact from both: every candidate model answered the same availability refusal,
+    so there is no model left to fall back to and no review to retry in seconds (classifyError keeps returning
+    "permanent" for this cause, so the 2 s withRetry storm provably does not fire — asserted, not changed).
+    Spending `reviewerFallbackRetryCount` here would fail a card for something nobody was ever able to review;
+    the budget exists to bound BAD REVIEWS. The escalation writes three non-fatal traces and throws:
+      1. the ledger witness (budget-exempt cause carrier, RUFU-916),
+      2. one run-audit row through the bounded seam (ids/counts/fixed enums only, no model identifiers),
+      3. one History sentence per episode window naming the cause class — the wait's owner is the review dispatch
+         sweep, which re-probes on a durable backoff and announces the next eligible instant on its own arm.
+    A throwing or hanging store/sink cannot change the review outcome: each write is individually swallowed and
+    the audit emission is the FN-9175 bounded seam.
+    */
+    if (isNoUsableModelForLaneError(providerErrorMessage)) {
+      const reviewerAgentId = options.agentId ?? null;
+      let witnessed = false;
+      const escalationMessage = `${reviewType} review could not reach any model: the provider answered every candidate with an availability refusal (no usable model). This is infrastructure, not a review outcome - no review budget is spent, and the review dispatch sweep re-probes on a bounded backoff.`;
+      reviewerLog.warn(`${taskId}: ${escalationMessage}`);
+      if (options.store && options.taskId) {
+        try {
+          witnessed = await witnessNoUsableModelReviewerRunFailure(options.store, {
+            taskId: options.taskId,
+            reviewerAgentId,
+            at: new Date().toISOString(),
+          });
+        } catch {
+          /* The witness is telemetry for the budget exemption, never a precondition of the escalation. */
+        }
+        try {
+          if (typeof options.store.logEntryOnce === "function") {
+            await options.store.logEntryOnce(options.taskId, {
+              action: escalationMessage,
+              outcome: witnessed ? "witnessed" : "witness-absent",
+              dedupeKey: `review-no-usable-model:${options.taskId}`,
+              windowMs: REVIEWER_NO_USABLE_MODEL_HISTORY_WINDOW_MS,
+            });
+          } else if (typeof options.store.logEntry === "function") {
+            await options.store.logEntry(options.taskId, escalationMessage).catch(() => undefined);
+          }
+        } catch {
+          /* Announcing is never the point; the escalation itself must survive it. */
+        }
+      }
+      try {
+        await emitBoundedRunAudit(options.store ?? undefined, {
+          runId: generateSyntheticRunId("reviewer-no-usable-model", options.taskId ?? "review"),
+          agentId: options.agentId ?? "reviewer",
+          taskId: options.taskId,
+          domain: "database",
+          mutationType: "task:review-no-usable-model",
+          target: options.taskId,
+          metadata: {
+            taskId: options.taskId,
+            source: "reviewer-escalation",
+            outcome: "escalated",
+            witness: witnessed ? "recorded" : "absent",
+            ...(reviewerAgentId ? { reviewerAgentId } : {}),
+          },
+        });
+      } catch {
+        /* Bounded-seam telemetry can never alter the escalation. */
+      }
+      throw new ReviewerProviderError(providerErrorMessage, "no-usable-model", {
+        cause: err,
+        provider: validatorProvider,
+      });
+    }
     const classification = classifyError(providerErrorMessage);
     if (classification === "usage-limit" || classification === "transient") {
       const escalationMessage = `${reviewType} review could not reach the model (${classification}) — escalating to the engine retry path: ${providerErrorMessage}`;

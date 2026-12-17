@@ -943,6 +943,27 @@ export type DatabaseMutationType =
   curated delivery-pipeline catalogue — documented as prose in docs/run-audit.md, not as a table row.
   */
   | "task:review-gate-withheld"
+  /*
+  FNXC:ReviewLaneDispatch 2026-12-17-12:30 (RUFU-916):
+  One row per witnessed no-usable-model lane outage: the reviewer lane's escalation seam (source
+  "reviewer-escalation") and the dispatch sweep's deduped backoff deferral (source
+  "dispatch-sweep-deferral"). The cause is infrastructure — every candidate model answered the same 400
+  "Model is unavailable" — and this class exists so the class is COUNTABLE: one outage episode is one row,
+  not an unbounded log population.
+
+  Metadata is ids/counts/fixed enums ONLY: `taskId`, `source` (the two-value closed enum above), `outcome`
+  (`escalated` for the reviewer escalation, `deferred` for the sweep deferral), optional `reviewerAgentId`,
+  optional `witness` (`recorded` | `absent` — a missing ledger row is the honest absence the sweep's
+  never-dispatched path owns), `witnessedAttempts` (count of terminal witnessed rows at emit time), and
+  optional `backoffMs` (the sweep's current backoff horizon). Model identifiers, provider prose, the cause
+  sentence, and prompt text NEVER enter the row (FN-7998 / FN-9175 convention).
+
+  Emitted through `emitBoundedRunAudit` only: an absent, throwing, rejecting, or hanging sink cannot alter
+  the escalation, the exemption, the backoff, or the review outcome. Deliberately OUTSIDE the curated
+  delivery-pipeline catalogue — documented as prose in docs/run-audit.md, not as a table row, so
+  run-audit-catalogue.test.ts stays green table-for-table.
+  */
+  | "task:review-no-usable-model"
   /** Metadata: { taskId, blockerTaskIds, episodeCount, commonFileCount, decision, freshness } — paths and prose stay in the transactional receipt. */
   | "task:overlap-wait-released"
   /*

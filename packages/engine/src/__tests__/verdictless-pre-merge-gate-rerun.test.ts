@@ -21,6 +21,11 @@ import { SelfHealingManager } from "../self-healing.js";
 import { resolveDiffBaseRef } from "../executor/worktree-git-refs.js";
 import { probeReviewDiffFingerprint } from "../worktree/review-diff-fingerprint.js";
 import { applyStallObservationPatchFields } from "./_stall-observation-fence-fake.js";
+import {
+  isFailedNoVerdictPreMergeReviewResult,
+  MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS,
+} from "../merge/pre-merge-gate-reseed.js";
+import { DEFAULT_REVIEW_MAX_ATTEMPTS } from "../scheduling/review-dispatch-sweep.js";
 
 /*
 FNXC:WorkflowPassCacheFixture 2026-11-02-03:45 (RUFU-318):
@@ -516,5 +521,50 @@ describe("RUFU-217 verdict-less pre-merge gate re-run", () => {
     // unrun-pre-merge-gate-wedge.test.ts), never this sweep's.
     expect(recoverFailedPreMergeStep).toHaveBeenCalledTimes(1);
     expect((recoverFailedPreMergeStep.mock.calls[0] as unknown as [Task])[0].id).toBe("RUFU-217F");
+  });
+});
+/*
+FNXC:ReviewLaneDispatch 2026-12-17-14:12 (RUFU-916):
+The boundary pin for the no-usable-model class: the verdict-less gate re-seed envelope is deliberately
+STILL CHARGED for this cause. The outage produces exactly the gate shape below (`failed`, no authored
+verdict, required pre-merge step), and the re-seed lane must keep counting it — exempting it would let
+a multi-day outage re-seed a gate once per maintenance pass forever (Design Decision 2). The
+`rerun-budget-exhausted` refusal stays reachable for the outage shape, and both budget constants keep
+their current value 3.
+*/
+describe("RUFU-916 boundary: the verdict-less re-seed envelope stays charged for the no-usable-model cause", () => {
+  it("keeps both budget constants at their current value 3", () => {
+    expect(MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS).toBe(3);
+    expect(DEFAULT_REVIEW_MAX_ATTEMPTS).toBe(3);
+  });
+
+  it("still classifies the outage's gate row as a verdict-less failed candidate", () => {
+    // The exact gate shape the recorded outage produces (RUFU-540's first row): failed, no verdict,
+    // required pre-merge step. The re-seed lane's candidate predicate does not exclude it, so the
+    // marker-shaped budget (MAX_VERDICTLESS_GATE_RERUN_ATTEMPTS) and the row-shaped bound
+    // (hasExhaustedNoVerdictRecovery) both keep governing it — `rerun-budget-exhausted` stays reachable.
+    const outageGateRow = {
+      workflowStepId: "code-review",
+      workflowStepName: "Code Review",
+      status: "failed",
+      verdict: undefined,
+      reviewKind: "code",
+      output: "Code Review failed before producing a verdict: [400]: Upstream request failed: Model is unavailable.",
+    } as unknown as WorkflowStepResult;
+
+    expect(isFailedNoVerdictPreMergeReviewResult(outageGateRow, new Set(["code-review"]))).toBe(true);
+  });
+
+  it("does not let the reviewer-ledger exemption reach the gate row itself", () => {
+    /*
+    The dispatch sweep's `unfinishedAttempts` exemption is keyed on the REVIEWER-RUN ledger's failure
+    reasons. The gate row is a different record with a different budget owner: no change in this card
+    writes, skips, or clears a gate row for the outage cause, so the re-seed lane sees exactly what it
+    saw before. Asserted through the merge-door blocker vocabulary, which is what the card's merge
+    admission reads.
+    */
+    const blocker = buildPreMergeGateApprovalBlocker("code-review");
+    expect(blocker).toBeTruthy();
+    expect(isPreMergeGateFailedBlocker(blocker)).toBe(true);
   });
 });
