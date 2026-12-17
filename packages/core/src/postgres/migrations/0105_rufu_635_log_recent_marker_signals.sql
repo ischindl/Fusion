@@ -304,7 +304,19 @@ column drop: those are operator-only maintenance windows (docs/storage.md).
 
 DO $fn$
 DECLARE
-  v_batch int := 200;
+  /*
+  FNXC:MigrationBatchSizing 2026-12-17-09:20:
+  Batch SIZE is not what bounds this migration's wall clock, and an earlier version of
+  this comment claimed it was. That claim is retracted: with 4069 tasks and 3709 rollup
+  rows both under the cap, each pass already runs as a single iteration, so the batch
+  count was never the cost. What dominates is PASS 2's expansion volume - jsonb_array_
+  elements over each task's log plus the side-table rows against a 1 041 208-row
+  task_log_entries (709 MB), then row_number() over that candidate set. The cap stays at
+  5000 only because it exceeds both live row counts and therefore collapses each pass to
+  one statement; a smaller value would add full scans of an un-indexable jsonb predicate
+  without making PASS 2 cheaper.
+  */
+  v_batch int := 5000;
   v_cap   int := 1000; -- DEFAULT_TASK_ACTIVITY_LOG_ENTRY_LIMIT: the merged view's retention cap.
   v_found int;
   v_has_log boolean;
@@ -346,7 +358,16 @@ BEGIN
   */
   LOOP
     WITH picked AS (
-      SELECT t.project_id, t.id
+      /*
+      FNXC:MigrationBatchSizing 2026-12-17-09:20:
+      `picked` carries `t.log` through so the derivation runs ONCE per row in `projected`
+      below. It used to be invoked twice per row — once for `log_recent`, once for
+      `timing_total_ms` — justified by the function's IMMUTABLE flag, which guarantees the
+      two answers agree but does not make the second call free: it is PL/pgSQL, so every
+      invocation re-runs the body and re-decodes the row's log jsonb. The flag is a
+      correctness property, not a caching one.
+      */
+      SELECT t.project_id, t.id, t.log
         FROM project.tasks t
        WHERE t.deleted_at IS NULL
          AND t.log IS NOT NULL
@@ -354,18 +375,33 @@ BEGIN
          AND (t.log_recent ->> 'v') IS DISTINCT FROM '2'
        ORDER BY t.project_id, t.id
        LIMIT v_batch
+    ), projected AS (
+      /*
+      LATERAL is legal HERE and illegal in the UPDATE's own FROM clause: it may reference the
+      CTE's `p`, not the UPDATE target. Measured 2026-12-17 — a LATERAL sitting directly in
+      `UPDATE project.tasks t ... FROM picked p JOIN LATERAL f(t.log)` is refused with 42P01
+      "There is an entry for table t, but it cannot be referenced from this part of the query".
+      Projecting through a CTE first is what makes the single-invocation shape reachable.
+      */
+      SELECT p.project_id, p.id, f.log_recent, f.timing_total_ms
+        FROM picked p
+        CROSS JOIN LATERAL project.fusion_task_log_projections(p.log) f
     ), upgraded AS (
       /*
-      The derivation is a RETURNS TABLE function, so it cannot be field-accessed inside SET; each
-      scalar subquery invokes it once over one small jsonb value. The function is IMMUTABLE, so the
-      two invocations cannot disagree.
+      FNXC:MigrationBatchSizing 2026-12-17-09:12:
+      Two scalar subqueries, NOT a LATERAL join. LATERAL looks like the cheaper shape - one
+      invocation per row instead of two - but PostgreSQL refuses it here: the UPDATE target is
+      not referenceable from the FROM clause (measured 2026-12-17, 42P01 "There is an entry for
+      table t, but it cannot be referenced from this part of the query"). The duplicate
+      invocation is the price of that restriction, not an oversight, and the batch sizing
+      above is what actually bounds this migration's wall clock.
       */
       UPDATE project.tasks t
-         SET log_recent = (SELECT f.log_recent FROM project.fusion_task_log_projections(t.log) f),
-             timing_total_ms = (SELECT f.timing_total_ms FROM project.fusion_task_log_projections(t.log) f)
-        FROM picked p
-       WHERE t.project_id = p.project_id
-         AND t.id = p.id
+         SET log_recent = pr.log_recent,
+             timing_total_ms = pr.timing_total_ms
+        FROM projected pr
+       WHERE t.project_id = pr.project_id
+         AND t.id = pr.id
       RETURNING 1
     )
     SELECT count(*) INTO v_found FROM upgraded;
@@ -390,47 +426,71 @@ BEGIN
   */
   LOOP
     WITH picked AS (
-      SELECT r.project_id, r.task_id
+      /*
+      FNXC:MigrationPass2Cost 2026-12-17-09:30:
+      `picked` joins `project.tasks` once and carries `t.log`, so `cand` no longer re-joins
+      the same table it just proved exists. The soft-delete filter moves from EXISTS into the
+      join predicate; the rollup row is reachable only while its task row is, so the join is
+      1:1 and cannot multiply rows.
+      */
+      SELECT r.project_id, r.task_id, r.log_recent AS old_log_recent, t.log
         FROM project.task_log_rollup r
+        JOIN project.tasks t
+          ON t.project_id = r.project_id
+         AND t.id         = r.task_id
        WHERE r.log_recent IS NOT NULL
          AND (r.log_recent ->> 'v') IS DISTINCT FROM '2'
-         /* Soft-deleted tasks are skipped, matching pass 1's deleted_at filter: their envelopes are
-            never read, and the FK keeps the rollup row reachable only while the task row is. */
-         AND EXISTS (
-           SELECT 1 FROM project.tasks t
-            WHERE t.project_id = r.project_id AND t.id = r.task_id
-              AND t.deleted_at IS NULL
-         )
+         AND t.deleted_at IS NULL
        ORDER BY r.project_id, r.task_id
        LIMIT v_batch
     ),
     cand AS (
+      /*
+      FNXC:MigrationPass2Cost 2026-12-17-09:30:
+      `ts_ms` is computed HERE, once per candidate, instead of twice inside `ranked` (once in
+      the select list, once inside the window's ORDER BY) over the ~1M-row expansion. Both
+      columns stay: `ts` is the raw stamp text that `surf_best` and `done` surface as `at`,
+      and `ts_ms` is its parsed form used only for ranking. Dropping `ts` and keeping just the
+      parsed value would silently remove the timestamp those two CTEs report.
+      */
       SELECT p.project_id, p.task_id, 0 AS src, (x.ord)::bigint AS idx,
-             elem ->> 'action' AS action, elem ->> 'timestamp' AS ts
+             elem ->> 'action' AS action, elem ->> 'timestamp' AS ts,
+             project.fusion_task_log_ts_ms(elem ->> 'timestamp') AS ts_ms
         FROM picked p
-        JOIN project.tasks t ON t.project_id = p.project_id AND t.id = p.task_id
-        CROSS JOIN LATERAL jsonb_array_elements(t.log) WITH ORDINALITY AS x(elem, ord)
-       WHERE jsonb_typeof(t.log) = 'array'
+        CROSS JOIN LATERAL jsonb_array_elements(p.log) WITH ORDINALITY AS x(elem, ord)
+       WHERE p.log IS NOT NULL
+         AND jsonb_typeof(p.log) = 'array'
          AND jsonb_typeof(elem) = 'object'
       UNION ALL
-      SELECT p.project_id, p.task_id, 1, e.seq, e.action, e.timestamp
+      SELECT p.project_id, p.task_id, 1, e.seq, e.action, e.timestamp,
+             project.fusion_task_log_ts_ms(e.timestamp)
         FROM picked p
         JOIN project.task_log_entries e ON e.project_id = p.project_id AND e.task_id = p.task_id
     ),
     ranked AS (
-      SELECT c.project_id, c.task_id, c.src, c.idx, c.action, c.ts,
-             project.fusion_task_log_ts_ms(c.ts) AS ts_ms,
+      /*
+      FNXC:MigrationPass2Cost 2026-12-17-09:30:
+      The unparseable-stamp rows are dropped BEFORE the window instead of after it. This is
+      equivalent, not a behaviour change: the previous shape ranked every candidate with
+      `ts_ms DESC NULLS LAST` and then filtered `ts_ms IS NOT NULL` in `kept`. Because NULLS
+      LAST puts every unparseable row behind every parseable one, the parseable rows already
+      held ranks 1..N, so `rn <= v_cap AND ts_ms IS NOT NULL` selected exactly the first
+      min(N, v_cap) of them - which is what ranking only the parseable rows selects. The
+      header's contract ("parseable stamps before unparseable ones") is preserved; the
+      difference is that the window now sorts fewer rows.
+      */
+      SELECT c.project_id, c.task_id, c.src, c.idx, c.action, c.ts, c.ts_ms,
              row_number() OVER (
                PARTITION BY c.project_id, c.task_id
-               ORDER BY project.fusion_task_log_ts_ms(c.ts) DESC NULLS LAST, c.idx DESC
+               ORDER BY c.ts_ms DESC, c.idx DESC
              ) AS rn
         FROM cand c
+       WHERE c.ts_ms IS NOT NULL
     ),
     kept AS (
       SELECT project_id, task_id, src, idx, action, ts, ts_ms
         FROM ranked
        WHERE rn <= v_cap
-         AND ts_ms IS NOT NULL
     ),
     /* One candidate set for the three surfacing prefixes: the prefix parameter is a literal list, so
        the LIKE patterns below carry no user data and no LIKE metacharacters (verified against the
