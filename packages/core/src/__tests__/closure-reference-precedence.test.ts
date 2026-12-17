@@ -109,7 +109,9 @@ function buildStore(disposition: AgentPermissionPolicyDisposition | null = "requ
         },
       };
     },
-    async runGitCommand() {
+    // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the closure probes now ride the argv
+    // seam; this fake answers every probe with the same unreadable-repo refusal it always did.
+    async runGitArgvCommand() {
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };

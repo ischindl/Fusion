@@ -100,11 +100,12 @@ FNXC:FileScopeRecovery 2026-10-12-16:07:
 A retained checkout is not itself evidence of implementation work. Clear may release
 only after bounded status and base-to-HEAD inspection proves every checkout clean;
 any command failure, dirt, or task-attributed commit stays fail-closed.
-*/
-function quoteGitPath(path: string): string {
-  return `'${path.replaceAll("'", "'\\\"'\\\"'")}'`;
-}
 
+FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077):
+The inspections below run through the argv seam with no shell, so the POSIX-only
+single-quote wrapping helper that used to wrap these paths is deleted — with argv there
+is nothing to quote on either platform.
+*/
 /** @internal Extracted modules use this compatibility flag */
 import { type PluginGateVerdict } from "./plugins/plugin-gate-verdict.js";
 import type { PluginOnSchemaInit, PluginPostgresSchemaDefinition } from "./plugins/plugin-types.js";
@@ -186,7 +187,7 @@ import { applyLegacyWorkflowStepOverridesImpl, assertNoDependencyCycleImpl, atom
 /* FNXC:PullRequestReadiness 2026-10-05-08:52 (merge origin/main): upstream FN-9439 adds these three PR-readiness impls.
 FNXC:ForkedProductLine 2026-12-02-08:42 (RUFU-564): the note here claimed the archive impls sharing this import block "stay dropped — task archiving was retired by FN-9187". Both halves are wrong and are corrected rather than inherited: that block carries no archive surface on either line (verified against `origin/main`, `branch-and-pr-entities.ts` exports no archive symbol), and the premise was this fork reading upstream's archive HARDENING as an upstream removal. Archiving is a re-adopted upstream feature on this line; its impls live in `task-store/archive-lifecycle*.ts` and `task-store/task-artifacts-ops.ts`. */
 import { updatePrReadinessImpl, updatePrReadinessAndAwaitChecksIfBlockedImpl, releaseAwaitingPrChecksIfCurrentHeadImpl, claimNextToolFailureRetryImpl, createTaskVerificationRequestImpl, claimTaskVerificationRequestImpl, finishTaskVerificationRequestImpl, listTaskVerificationRequestsByStatusImpl, clearNearDuplicateReferencesToFailSoftImpl, clearWorkflowRunStepInstancesAsyncImpl, clearWorkflowRunStepInstancesImpl, computeMovedSettingsTargetWorkflowIdsImpl, ensureBranchGroupForSourceImpl, ensurePrEntityForSourceImpl, findRecentTasksByContentFingerprintImpl, getActiveMergingTaskImpl, getActivePrEntityBySourceImpl, getBranchGroupByBranchNameImpl, getBranchGroupBySourceImpl, getBranchGroupImpl, getBranchProgressByTaskImpl, getMutationsForRunImpl, getPrEntityByNumberImpl, getPrEntityImpl, getPrThreadStateImpl, getTasksByAssignedAgentImpl, getWorkflowPromptOverridesAsyncImpl, getWorkflowSettingValuesAsyncImpl, getWorkflowSettingValuesImpl, getWorkflowSettingsProjectIdImpl, getWorkflowWorkItemImpl, insertCompletionHandoffWorkflowWorkAuditImpl, listActivePrEntitiesImpl, listBranchGroupsImpl, listPrThreadStatesImpl, listTasksByBranchGroupImpl, listWorkflowSettingValuesForProjectImpl, loadWorkflowRunBranchesImpl, hasWorkflowRunStepInstancesForTaskImpl, loadWorkflowRunStepInstancesAsyncImpl, loadWorkflowRunStepInstancesImpl, markToolFailureRetryExhaustedAuditImpl, mergeCustomFieldPatchImpl, normalizeMergeRequestStateImpl, normalizeWorkflowWorkItemKindImpl, normalizeWorkflowWorkItemStateImpl, parseWorkflowPromptOverrideJsonImpl, recordPrThreadOutcomeImpl, resetAllStepsToPendingImpl, resetPromptCheckboxesImpl, resolveWorkflowMoveActorImpl, resolveWorkflowSettingDeclarationsImpl, saveWorkflowRunStepInstanceAsyncImpl, saveWorkflowRunStepInstanceImpl, transitionMergeRequestStateImpl, transitionWorkflowWorkItemSyncImpl, updateTaskImpl, updateWorkflowPromptOverridesImpl, upsertMergeRequestRecordImpl, workflowStateForMergeRequestStateImpl } from "./task-store/branch-and-pr-entities.js";
-import { addPrInfoImpl, addSteeringCommentImpl, archiveAllDoneImpl, type ArchiveAllDoneResult, resolveUnarchiveTargetColumnImpl, cleanupStaleMergeQueueRowsImpl, clearCompletionHandoffAcceptedMarkerImpl, clearDoneTransientFieldsImpl, clearStaleExecutionStartBranchReferencesImpl, deleteTaskCommentImpl, deleteTaskDocumentImpl, emitUsageEventImpl, enqueueMergeQueueImpl, getAgentLogCountImpl, getAgentLogsImpl, getArtifactImpl, getArtifactsImpl, getAttachmentImpl, getCompletionHandoffAcceptedMarkerImpl, getTaskDocumentImpl, getTaskDocumentRevisionsImpl, getTaskDocumentsImpl, insertArtifactRowImpl, retractArtifactImpl, linkGithubIssueImpl, listWorkflowWorkItemsForTaskSyncImpl, moveToDoneImpl, parseDependenciesFromPromptImpl, parseFileScopeFromPromptImpl, parseStepsFromPromptImpl, peekMergeQueueHeadImpl, peekMergeQueueImpl, recordPluginActivationImpl, recordRunAuditEventBackendImpl, removePrInfoByNumberImpl, resolvePrimaryPrInfoImpl, rewriteLineageChildrenForRemovalImpl, runGitCommandImpl, stopWatchingImpl, syncAgentTaskLinkOnReassignmentImpl, updateArtifactImpl, updateGithubTrackingImpl, updatePrInfoByNumberImpl, updateTaskCommentImpl, upsertPrInfoByNumberImpl, writeArtifactDataImpl } from "./task-store/task-artifacts-ops.js";
+import { addPrInfoImpl, addSteeringCommentImpl, archiveAllDoneImpl, type ArchiveAllDoneResult, resolveUnarchiveTargetColumnImpl, cleanupStaleMergeQueueRowsImpl, clearCompletionHandoffAcceptedMarkerImpl, clearDoneTransientFieldsImpl, clearStaleExecutionStartBranchReferencesImpl, deleteTaskCommentImpl, deleteTaskDocumentImpl, emitUsageEventImpl, enqueueMergeQueueImpl, getAgentLogCountImpl, getAgentLogsImpl, getArtifactImpl, getArtifactsImpl, getAttachmentImpl, getCompletionHandoffAcceptedMarkerImpl, getTaskDocumentImpl, getTaskDocumentRevisionsImpl, getTaskDocumentsImpl, insertArtifactRowImpl, retractArtifactImpl, linkGithubIssueImpl, listWorkflowWorkItemsForTaskSyncImpl, moveToDoneImpl, parseDependenciesFromPromptImpl, parseFileScopeFromPromptImpl, parseStepsFromPromptImpl, peekMergeQueueHeadImpl, peekMergeQueueImpl, recordPluginActivationImpl, recordRunAuditEventBackendImpl, removePrInfoByNumberImpl, resolvePrimaryPrInfoImpl, rewriteLineageChildrenForRemovalImpl, runGitArgvCommandImpl, runGitCommandImpl, stopWatchingImpl, syncAgentTaskLinkOnReassignmentImpl, updateArtifactImpl, updateGithubTrackingImpl, updatePrInfoByNumberImpl, updateTaskCommentImpl, upsertPrInfoByNumberImpl, writeArtifactDataImpl } from "./task-store/task-artifacts-ops.js";
 import { approveCliAutonomyImpl, approveWorkflowCliCommandImpl, cleanupOrphanedMaterializedStepsImpl, consumePluginGateVerdictsImpl, getAgentLogsByTimeRangeImpl, getDatabaseHealthImpl, getDistributedTaskIdAllocatorImpl, getExperimentSessionStoreImpl, getInReviewDurationEventsImpl, getMissionStoreImpl, getIdeationStoreImpl, getPluginStoreImpl, getSecretsStoreImpl, getSettingsSyncImpl, getTaskMergedTaskIdsImpl, getTaskWorkflowSelectionImpl, getImportTranslationImpl, recordImportTranslationImpl, pruneImportTranslationsImpl, type ImportTranslationCacheKey, type ImportTranslationCacheEntry, getVerificationCacheHitImpl, getWorkflowDefinitionImpl, healthCheckImpl, importLegacyAgentLogsOnceImpl, insertWorkflowDefinitionSyncImpl, isCliAutonomyApprovedImpl, isPluginInstalledImpl, isWorkflowCliCommandApprovedImpl, listWorkflowDefinitionsImpl, materializeExplicitWorkflowStepsImpl, materializeWorkflowStepsImpl, nextWorkflowDefinitionIdImpl, occupantsByColumnForWorkflowImpl, parseWorkflowLayoutImpl, pruneAgentLogFilesImpl, purgeTaskWorkflowSelectionRowsImpl, readAllWorkflowDefinitionsImpl, readRawProjectSettingsImpl, recordPluginGateVerdictImpl, recordVerificationCachePassImpl, removeMaterializedSelectionImpl, resolvePluginWorkflowStepImpl, resolveTaskWorkflowIrSyncImpl, revokeCliAutonomyImpl, selectTaskWorkflowAndReconcileImpl, writeTaskWorkflowSelectionImpl, getTaskWorkflowSelectionAsyncImpl, getTaskWorkflowSelectionsAsyncImpl,  } from "./task-store/workflow-definitions.js";
 import { getTaskCommitAssociationsByLineageIdImpl, replaceLegacyTaskCommitAssociationsImpl } from "./task-store/task-commit-associations.js";
 import { findRecentTasksBySourceParentTaskIdImpl } from "./task-store/branch-and-pr-entities.js";
@@ -4508,10 +4509,10 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
             }
           }
           const verdicts = await Promise.all(inspectionTargets.map(async (target): Promise<CheckoutEmptinessVerdict> => {
-            const status = await this.runGitCommand(`git -C ${quoteGitPath(target.path)} status --porcelain --untracked-files=all`, 5_000);
+            const status = await this.runGitArgvCommand(["-C", target.path, "status", "--porcelain", "--untracked-files=all"], 5_000);
             if (status.exitCode !== 0 || status.timedOut || status.bufferExceeded || status.stdout.trim()) return "occupied";
             if (!target.base) return "unknown";
-            const commits = await this.runGitCommand(`git -C ${quoteGitPath(target.path)} rev-list --count ${target.base}..HEAD`, 5_000);
+            const commits = await this.runGitArgvCommand(["-C", target.path, "rev-list", "--count", `${target.base}..HEAD`], 5_000);
             if (commits.exitCode !== 0 || commits.timedOut || commits.bufferExceeded) return "unknown";
             return commits.stdout.trim() === "0" ? "empty" : "occupied";
           }));
@@ -4930,8 +4931,23 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   public async syncAgentTaskLinkOnReassignment( taskId: string, previousAgentId: string | undefined, newAgentId: string | undefined, ): Promise<void> {
     return syncAgentTaskLinkOnReassignmentImpl(this, taskId, previousAgentId, newAgentId);
   }
+  /**
+   * Run a git command string through the shell path. Reserved for the four literal
+   * commands with no interpolated value (see Surface Enumeration in RUFU-1077); every
+   * call carrying a stored/configured value must use {@link runGitArgvCommand}.
+   */
   public async runGitCommand(command: string, timeoutMs = 10_000) {
     return runGitCommandImpl(this, command, timeoutMs);
+  }
+  /*
+  FNXC:GitArgvBoundary 2026-12-17-18:19:
+  The mutating git seam for values the calling function did not invent: each argument
+  is one inert argv element, no shell on POSIX or cmd.exe. Keeps the same
+  RunCommandResult contract (exit code, stdout, stderr, timeout, force-kill, spawn
+  error) as `runGitCommand`, so every caller's exit-code decision is unchanged.
+  */
+  public async runGitArgvCommand(args: readonly string[], timeoutMs = 10_000) {
+    return runGitArgvCommandImpl(this, args, timeoutMs);
   }
   public async cleanupBranchForTask(task: Task): Promise<string[]> {
     return cleanupBranchForTaskImpl(this, task);

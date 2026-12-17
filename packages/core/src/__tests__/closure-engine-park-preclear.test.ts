@@ -129,7 +129,11 @@ function buildStore(task: Task, script: GitScript, calls: GitCall) {
         },
       };
     },
-    async runGitCommand(command: string) {
+    // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the probe seam is now argv; the stub
+    // receives the args array and derives its recording/discriminator string from it, keeping
+    // every discriminated outcome identical to the former shell-string matching.
+    async runGitArgvCommand(args: readonly string[]) {
+      const command = args.join(" ");
       calls.commands.push(command);
       if (command.includes("rev-parse --verify")) {
         if (command.includes("refs/heads/main")) return ok(TRUNK_SHA);

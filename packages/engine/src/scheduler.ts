@@ -1029,11 +1029,13 @@ FNXC:FileScopeRecovery 2026-10-12-16:23:
 A clean-checkout receipt is only proof at the instant Clear inspected it. Scheduler and
 outer-dispatch admission must re-inspect every retained checkout after a restart so external
 edits or commits cannot continue waiving a holder whose durable epoch did not change.
-*/
-function quoteFileScopeLeaseGitPath(path: string): string {
-  return `'${path.replaceAll("'", "'\\\"'\\\"'")}'`;
-}
 
+FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077):
+The inspection runs through the store's argv seam with no shell, so the POSIX-only
+single-quote wrapping helper is deleted — with argv there is nothing to quote on
+either platform, and the engine consumes the store method rather than forking a second
+git executor. The dedupe, the dirt test, and the === "0" count test are unchanged.
+*/
 async function retainedCheckoutRemainsClean(store: TaskStore, task: Task): Promise<boolean> {
   if (!task.baseCommitSha) return false;
   const checkoutPaths = [
@@ -1042,13 +1044,13 @@ async function retainedCheckoutRemainsClean(store: TaskStore, task: Task): Promi
   ];
   if (checkoutPaths.length === 0) return false;
   return (await Promise.all([...new Set(checkoutPaths)].map(async (path) => {
-    const status = await store.runGitCommand(
-      `git -C ${quoteFileScopeLeaseGitPath(path)} status --porcelain --untracked-files=all`,
+    const status = await store.runGitArgvCommand(
+      ["-C", path, "status", "--porcelain", "--untracked-files=all"],
       5_000,
     );
     if (status.exitCode !== 0 || status.timedOut || status.bufferExceeded || status.stdout.trim()) return false;
-    const commits = await store.runGitCommand(
-      `git -C ${quoteFileScopeLeaseGitPath(path)} rev-list --count ${task.baseCommitSha}..HEAD`,
+    const commits = await store.runGitArgvCommand(
+      ["-C", path, "rev-list", "--count", `${task.baseCommitSha}..HEAD`],
       5_000,
     );
     return commits.exitCode === 0 && !commits.timedOut && !commits.bufferExceeded && commits.stdout.trim() === "0";

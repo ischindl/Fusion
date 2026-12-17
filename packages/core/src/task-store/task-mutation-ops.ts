@@ -1702,12 +1702,14 @@ export async function cleanupBranchForTaskImpl(store: TaskStore, task: Task): Pr
       if (!isFusionDeletableBranch(task, branch)) {
         continue;
       }
-      const verify = await store.runGitCommand(`git rev-parse --verify "${branch}"`);
+      // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): branch is stored data; argv keeps it
+      // one inert element. The skip-on-unsafe-name semantics above are unchanged.
+      const verify = await store.runGitArgvCommand(["rev-parse", "--verify", branch]);
       if (verify.exitCode !== 0) {
         continue;
       }
 
-      const remove = await store.runGitCommand(`git branch -D "${branch}"`);
+      const remove = await store.runGitArgvCommand(["branch", "-D", branch]);
       if (remove.exitCode === 0) {
         deleted.push(branch);
       }

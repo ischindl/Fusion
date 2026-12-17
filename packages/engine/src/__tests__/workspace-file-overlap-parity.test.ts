@@ -170,9 +170,14 @@ async function repairWorkspaceOverlap(
   /*
   FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118):
   The speculative-release proof inspects each retained checkout with bounded git calls OUTSIDE the
-  transaction, so the harness fakes `runGitCommand` per path (clean/dirty status + rev-list count) and
+  transaction, so the harness fakes the git seam per path (clean/dirty status + rev-list count) and
   resolves `updateTaskAtomic` against the task its id names — the release arm mutates the HOLDER, not
   the subject, and the old subject-only fake could never observe a committed receipt.
+
+  FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077):
+  The seam is now `runGitArgvCommand`; the per-path discriminator matches the RAW path as one args
+  element (the old matcher matched the single-quoted form the deleted quoting helper produced), and
+  every clean/dirty/ahead verdict and the release-arm holder mutation are unchanged.
   */
   gitByPath: Record<string, { status: string; revList: string }> = {},
 ): Promise<{ reason?: string; repaired?: boolean; releaseRefusalClause?: string; releaseReceiptCommitted?: boolean }> {
@@ -182,10 +187,10 @@ async function repairWorkspaceOverlap(
     listTasks: vi.fn(async () => tasks),
     getSettings: vi.fn(async () => ({ overlapIgnorePaths: [] })),
     parseFileScopeFromPrompt: vi.fn(async (taskId: string) => scopes[taskId] ?? []),
-    runGitCommand: vi.fn(async (command: string) => {
+    runGitArgvCommand: vi.fn(async (args: readonly string[]) => {
       for (const [path, verdict] of Object.entries(gitByPath)) {
-        if (command.includes(`'${path}'`)) {
-          const isRevList = command.includes("rev-list");
+        if (args.includes(path)) {
+          const isRevList = args.includes("rev-list");
           return {
             exitCode: 0, timedOut: false, bufferExceeded: false,
             stdout: isRevList ? verdict.revList : verdict.status, stderr: "", signal: null,

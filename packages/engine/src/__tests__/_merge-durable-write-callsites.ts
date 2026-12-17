@@ -1014,6 +1014,7 @@ const NON_WRITER_REASONS: Record<string, string> = Object.fromEntries([
   "rowToTaskDocument",
   "rowToTaskDocumentRevision",
   "rowToWorkflowWorkItem",
+  "runGitArgvCommand",
   "runGitCommand",
   "runPluginColumnTransitionHooks",
   "runPluginSchemaInits",

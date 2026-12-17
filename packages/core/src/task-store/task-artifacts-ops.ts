@@ -24,7 +24,8 @@ import { toJsonNullable } from "../db/db.js";
 import { DbTransaction, projectScopeFor, recordRunAuditEventWithinTransaction } from "../postgres/data-layer.js";
 import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import * as schema from "../postgres/schema/index.js";
-import { runCommandAsync } from "../process/run-command.js";
+import { runArgvCommandAsync, runCommandAsync } from "../process/run-command.js";
+import { invalidateGitBinaryCache, isSpawnGitEnoent, resolveGitBinary } from "../cli/git-binary.js";
 import { getStepParser } from "../tasks/step-parsers.js";
 import { assertStoredTextAllowed } from "../text-integrity/stored-text-charset.js";
 import { getTaskMergeBlocker } from "../merge/task-merge.js";
@@ -644,6 +645,35 @@ export async function runGitCommandImpl(store: TaskStore, command: string, timeo
       timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
     });
+}
+
+/*
+FNXC:GitArgvBoundary 2026-12-17-18:19:
+The MUTATING git partner of `createArgvGitLandingRunner` (read-only probe contract in
+merge/default-branch-landing-proof-probe.ts): full `RunCommandResult` with stderr,
+door-owned timeouts up to 120 s, binary resolved through `resolveGitBinary` with one
+cache-invalidation retry on ENOENT — matching packages/core/src/git/git-repository.ts.
+The two contracts stay separate on purpose: the probe runner exists so the pure landing
+decision can be exercised without a repository, this runner exists so every interpolated
+git value (branch, sha, path, commit message) reaches git as one inert argv element.
+Do not merge them and do not route the probes through here.
+*/
+export async function runGitArgvCommandImpl(store: TaskStore, gitArgs: readonly string[], timeoutMs = 10_000) {
+    const options = {
+      cwd: store.rootDir,
+      timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+    };
+    const binary = await resolveGitBinary();
+    let result = await runArgvCommandAsync(binary, gitArgs, options);
+    if (result.spawnError && isSpawnGitEnoent(result.spawnError)) {
+      invalidateGitBinaryCache();
+      const retryBinary = await resolveGitBinary();
+      if (retryBinary !== binary) {
+        result = await runArgvCommandAsync(retryBinary, gitArgs, options);
+      }
+    }
+    return result;
 }
 
 export async function clearStaleExecutionStartBranchReferencesImpl(store: TaskStore, deletedBranches: string[], ownerTaskId?: string): Promise<string[]> {

@@ -344,13 +344,15 @@ export async function backfillCommitAssociationDiffStatsImpl(store: TaskStore, o
         continue;
       }
 
-      const verify = await store.runGitCommand(`git cat-file -e ${commitSha}^{commit}`);
+      // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): commitSha is stored data; the
+      // `^{commit}` suffix stays INSIDE the single argv element, exactly as the shell form passed it.
+      const verify = await store.runGitArgvCommand(["cat-file", "-e", `${commitSha}^{commit}`]);
       if (verify.exitCode !== 0) {
         report.skippedUnavailableCommits += 1;
         continue;
       }
 
-      const statsResult = await store.runGitCommand(`git show --shortstat --format= ${commitSha}`);
+      const statsResult = await store.runGitArgvCommand(["show", "--shortstat", "--format=", commitSha]);
       if (statsResult.exitCode !== 0) {
         report.skippedUnavailableCommits += 1;
         continue;

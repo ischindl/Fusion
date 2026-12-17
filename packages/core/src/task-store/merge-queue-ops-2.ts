@@ -75,7 +75,9 @@ export async function collectMergeDetailsImpl(store: TaskStore, _id: string, _br
     }
 
     if (commitSha) {
-      const landedFilesResult = await store.runGitCommand(`git show --name-only --format= "${commitSha}"`);
+      // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): commitSha is stored data;
+      // argv keeps it one inert element (the value family RUFU-702's P0 named).
+      const landedFilesResult = await store.runGitArgvCommand(["show", "--name-only", "--format=", commitSha]);
       if (landedFilesResult.exitCode === 0) {
         const parsedLandedFiles = landedFilesResult.stdout
           .split(/\r?\n/)

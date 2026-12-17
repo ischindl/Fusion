@@ -123,10 +123,6 @@ function refuse(code: OutsideWorkflowClosureRefusalCode, taskId: string): { clos
   return { closed: false, code, sentence: describeOutsideWorkflowClosureRefusal(code, { taskId }) };
 }
 
-function quoteGitPath(path: string): string {
-  return `'${path.replaceAll("'", "'\\\"'\\\"'")}'`;
-}
-
 /*
 FNXC:OutsideWorkflowClosure 2026-11-30-08:12 (RUFU-1144):
 `git status --porcelain --untracked-files=all` never lists ignored paths, so an empty answer here means
@@ -204,7 +200,9 @@ async function resolveIntegrationBase(
   ].filter((candidate): candidate is string => typeof candidate === "string" && candidate.length > 0);
 
   for (const candidate of candidates) {
-    const resolved = await store.runGitCommand(`git -C ${quoteGitPath(path)} rev-parse --verify ${quoteGitPath(candidate)}^{commit}`, 5_000);
+    // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the `^{commit}` suffix stays INSIDE the
+    // single argv element; path and candidate are stored data, never shell-interpolated.
+    const resolved = await store.runGitArgvCommand(["-C", path, "rev-parse", "--verify", `${candidate}^{commit}`], 5_000);
     const sha = resolved.stdout.trim();
     if (resolved.exitCode === 0 && !resolved.timedOut && !resolved.bufferExceeded && RESOLVED_COMMIT_SHA.test(sha)) return { sha, basis: candidate };
   }
@@ -255,20 +253,20 @@ async function proveAbsentLegFromBranchRef(
   if (!integrationBase) return null;
 
   // 1. Containment in the integration ref.
-  const contained = await store.runGitCommand(`git -C ${quoteGitPath(root)} merge-base --is-ancestor ${quoteGitPath(branchRef)} ${quoteGitPath(integrationBase.sha)}`, 5_000);
+  const contained = await store.runGitArgvCommand(["-C", root, "merge-base", "--is-ancestor", branchRef, integrationBase.sha], 5_000);
   if (contained.exitCode === 0 && !contained.timedOut && !contained.bufferExceeded) {
     return { proof: "contained", basis: integrationBase.basis };
   }
   if (contained.exitCode !== 1 || contained.timedOut || contained.bufferExceeded) return null;
 
   // 2. Bounded patch-equivalence (the squash-landing proof).
-  const count = await store.runGitCommand(`git -C ${quoteGitPath(root)} rev-list --count ${quoteGitPath(integrationBase.sha)}..${quoteGitPath(branchRef)}`, 5_000);
+  const count = await store.runGitArgvCommand(["-C", root, "rev-list", "--count", `${integrationBase.sha}..${branchRef}`], 5_000);
   const countText = count.stdout.trim();
   if (count.exitCode !== 0 || count.timedOut || count.bufferExceeded || !/^\d+$/.test(countText)) return null;
   const ahead = Number.parseInt(countText, 10);
   // After a failed containment, a zero-distance count is a git anomaly, never a delivery proof.
   if (ahead < 1 || ahead > ABSENT_LEG_PROOF_COMMIT_BOUND) return null;
-  const cherry = await store.runGitCommand(`git -C ${quoteGitPath(root)} cherry ${quoteGitPath(integrationBase.sha)} ${quoteGitPath(branchRef)}`, 5_000);
+  const cherry = await store.runGitArgvCommand(["-C", root, "cherry", integrationBase.sha, branchRef], 5_000);
   if (cherry.exitCode !== 0 || cherry.timedOut || cherry.bufferExceeded) return null;
   const lines = cherry.stdout.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.length === 0) return null;
@@ -309,7 +307,7 @@ async function observeLeg(
 
   // Ownership first, always. A path that is not its own toplevel makes every later read a fact about
   // some OTHER repository, which is the false-green this ordering exists to make impossible.
-  const toplevel = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} rev-parse --show-toplevel`, 5_000);
+  const toplevel = await store.runGitArgvCommand(["-C", leg.path, "rev-parse", "--show-toplevel"], 5_000);
   const reported = toplevel.stdout.trim();
   if (toplevel.exitCode !== 0 || toplevel.timedOut || toplevel.bufferExceeded || reported.length === 0) {
     return { ...base, directoryPresent: true, ownership: "unknown" };
@@ -326,12 +324,12 @@ async function observeLeg(
 
   const integrationBase = await resolveIntegrationBase(store, leg.path, leg, task);
   if (!integrationBase) return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null };
-  const ahead = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} rev-list --count ${quoteGitPath(integrationBase.sha)}..HEAD`, 5_000);
+  const ahead = await store.runGitArgvCommand(["-C", leg.path, "rev-list", "--count", `${integrationBase.sha}..HEAD`], 5_000);
   const aheadText = ahead.stdout.trim();
   if (ahead.exitCode !== 0 || ahead.timedOut || ahead.bufferExceeded || !/^\d+$/.test(aheadText)) {
     return { ...base, directoryPresent: true, ownership: "own", commitsAhead: null, content: null, basis: integrationBase.basis };
   }
-  const status = await store.runGitCommand(`git -C ${quoteGitPath(leg.path)} status --porcelain --untracked-files=all`, 5_000);
+  const status = await store.runGitArgvCommand(["-C", leg.path, "status", "--porcelain", "--untracked-files=all"], 5_000);
   return {
     ...base,
     directoryPresent: true,
@@ -366,15 +364,16 @@ vacuously true, and that is the false green this seam has twice been written aga
 */
 async function probeTipOnLocalTrunk(store: TaskStore, path: string, task: Task): Promise<string | null> {
   const ownBranchRef = typeof task.branch === "string" && task.branch.length > 0 ? `refs/heads/${task.branch}` : null;
-  const commonDir = await store.runGitCommand(`git -C ${quoteGitPath(path)} rev-parse --git-common-dir`, 5_000);
+  const commonDir = await store.runGitArgvCommand(["-C", path, "rev-parse", "--git-common-dir"], 5_000);
   const rawCommon = commonDir.stdout.trim();
   if (commonDir.exitCode !== 0 || commonDir.timedOut || commonDir.bufferExceeded || !rawCommon) return null;
   const common = isAbsolute(rawCommon) ? rawCommon : resolvePath(join(path, rawCommon));
-  const trunk = await store.runGitCommand(`git --git-dir=${quoteGitPath(common)} symbolic-ref HEAD`, 5_000);
+  // `--git-dir=<common>` stays ONE argv element, exactly as the shell form passed it.
+  const trunk = await store.runGitArgvCommand([`--git-dir=${common}`, "symbolic-ref", "HEAD"], 5_000);
   const trunkRef = trunk.stdout.trim();
   if (trunk.exitCode !== 0 || trunk.timedOut || trunk.bufferExceeded || !/^refs\/heads\/\S+$/.test(trunkRef)) return null;
   if (ownBranchRef && trunkRef === ownBranchRef) return null;
-  const contained = await store.runGitCommand(`git -C ${quoteGitPath(path)} merge-base --is-ancestor HEAD ${quoteGitPath(trunkRef)}`, 5_000);
+  const contained = await store.runGitArgvCommand(["-C", path, "merge-base", "--is-ancestor", "HEAD", trunkRef], 5_000);
   if (contained.exitCode !== 0 || contained.timedOut || contained.bufferExceeded) return null;
   return trunkRef;
 }

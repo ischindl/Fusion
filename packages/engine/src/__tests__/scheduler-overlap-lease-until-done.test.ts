@@ -134,7 +134,9 @@ describe("classifyFileScopeLease", () => {
     });
     const updates: unknown[] = [];
     const store = {
-      runGitCommand: async () => ({ exitCode: 0, timedOut: false, bufferExceeded: false, stdout: " M docs/index.md" }),
+      // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the lease-revalidation inspection now
+      // rides the store's argv seam; the dirty-status verdict is unchanged.
+      runGitArgvCommand: async () => ({ exitCode: 0, timedOut: false, bufferExceeded: false, stdout: " M docs/index.md" }),
       updateTaskAtomic: async (_id: string, update: (current: Task) => Partial<Task> | null) => {
         const patch = update(holder);
         updates.push(patch);
@@ -149,6 +151,48 @@ describe("classifyFileScopeLease", () => {
     expect(classifyFileScopeLease(revalidated, [revalidated]).waivedForTaskIds).toEqual([]);
   });
 
+  /*
+  FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077, Surface Enumeration):
+  The engine lease-revalidation seam is the third door kind the data-boundary invariant
+  must cover: a metacharacter-bearing worktree path must reach git as exactly one argv
+  element, never as shell words. The fake captures every probe's args; the real-git
+  absence-of-side-effect proof lives at the shared runner seam
+  (packages/core/src/__tests__/merge-argv-git-data-boundary.pg.test.ts).
+  */
+  it("carries a metacharacter worktree path as exactly one argv element", async () => {
+    const holder = makeTask({
+      id: "FN-HOLDER", lineageId: "lineage-a", column: "in-progress", paused: true,
+      worktree: "/wt/$(touch PWNED)", baseCommitSha: "base",
+      fileScopeLeaseRelease: {
+        holderId: "FN-HOLDER", holderLineageId: "lineage-a", scopeFingerprint: fileScopeLeaseScopeFingerprint(["docs/shared.md"]),
+        releasedFollowerIds: ["FN-FOLLOWER"], checkoutIdentity: "clean-checkout", checkoutEpoch: 1,
+        inspectedAt: "2026-01-01T00:00:00.000Z", revision: 1,
+      },
+    });
+    const captured: string[][] = [];
+    const store = {
+      runGitArgvCommand: async (args: readonly string[]) => {
+        captured.push([...args]);
+        return { exitCode: 0, timedOut: false, bufferExceeded: false, stdout: args.includes("rev-list") ? "0" : "" };
+      },
+      updateTaskAtomic: async (_id: string, update: (current: Task) => Partial<Task> | null) => {
+        const patch = update(holder);
+        return patch ? { ...holder, ...patch } : undefined;
+      },
+    } as unknown as import("@fusion/core").TaskStore;
+
+    const [revalidated] = await revalidateFileScopeLeaseReleases(store, [holder]);
+
+    // A clean inspection keeps the waiver — the value changed no decision.
+    expect(revalidated.fileScopeLeaseRelease?.revision).toBe(1);
+    const statusCall = captured.find((args) => args.includes("status"));
+    expect(statusCall, "the retained-checkout inspection must have run").toBeDefined();
+    // The metacharacter path is EXACTLY ONE element, byte-equal, behind -C.
+    expect(statusCall![0]).toBe("-C");
+    expect(statusCall![1]).toBe("/wt/$(touch PWNED)");
+    expect(captured.filter((args) => args.some((element) => element.includes("PWNED")))).toHaveLength(2);
+  });
+
   it("keeps a clean-checkout waiver only after every workspace checkout is re-inspected", async () => {
     const holder = makeTask({
       id: "FN-HOLDER", lineageId: "lineage-a", column: "in-progress", paused: true, baseCommitSha: "base", checkoutLeaseEpoch: 1,
@@ -161,13 +205,15 @@ describe("classifyFileScopeLease", () => {
     });
     let inspectionCount = 0;
     const store = {
-      runGitCommand: async (command: string) => {
+      // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the discriminator moves from the
+      // command string to the args array; the per-inspection count assertion below is preserved.
+      runGitArgvCommand: async (args: readonly string[]) => {
         inspectionCount += 1;
         return {
           exitCode: 0,
           timedOut: false,
           bufferExceeded: false,
-          stdout: command.includes("rev-list") ? "0" : "",
+          stdout: args.includes("rev-list") ? "0" : "",
         };
       },
       updateTaskAtomic: async () => { throw new Error("clean receipt must not be invalidated"); },

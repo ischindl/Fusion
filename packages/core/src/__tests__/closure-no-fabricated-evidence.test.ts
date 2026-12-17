@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { closeTaskOutsideWorkflowImpl, type CloseTaskOutsideWorkflowInput } from "../task-store/closure-ops.js";
 import type { TaskStore, MoveTaskOptions } from "../store.js";
 import type { Task } from "../types.js";
@@ -27,6 +28,16 @@ const AGENT_COMMENT = { id: "cmt-agent-request", text: "closing this myself", au
 
 /** A real checkout, so ownership, ahead-count, and dirt are measured rather than asserted. */
 const REAL_CHECKOUT = realpathSync(process.cwd());
+
+/*
+FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077):
+Every closure probe's argv vector, captured at the fake-store seam. The fake never executes
+git, so "no side-effect file" is trivially true here; the assertion this capture carries is
+that a metacharacter-bearing value reaches the probe as EXACTLY ONE argv element — the
+real-git absence-of-side-effect proof lives at the shared runner seam
+(merge-argv-git-data-boundary.pg.test.ts), which every lane including this one now calls.
+*/
+const capturedArgvCalls: string[][] = [];
 
 interface StoreScript {
   /** Leg shape the git probe should report: how many commits ahead, and whether the tree is dirty. */
@@ -129,7 +140,14 @@ function buildStore(task: Task, script: StoreScript) {
         },
       };
     },
-    async runGitCommand(command: string) {
+    // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the probe seam is now argv; the stub
+    // receives the args array and derives its discriminator string from it, keeping every
+    // discriminated outcome identical to the former shell-string matching. The capture array
+    // records every probe's args so the metacharacter case below can prove the value arrived
+    // as exactly one element.
+    async runGitArgvCommand(args: readonly string[]) {
+      capturedArgvCalls.push([...args]);
+      const command = args.join(" ");
       if (command.includes("rev-parse --show-toplevel")) return { exitCode: 0, stdout: REAL_CHECKOUT, timedOut: false, bufferExceeded: false };
       if (command.includes("rev-parse --verify")) return { exitCode: 0, stdout: "1111111111111111111111111111111111111111", timedOut: false, bufferExceeded: false };
       if (command.includes("rev-list --count")) return { exitCode: 0, stdout: String(script.commitsAhead ?? 0), timedOut: false, bufferExceeded: false };
@@ -407,7 +425,8 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
 
   it("refuses when the checkout cannot be measured, because unknown is never empty", async () => {
     const { store, writes } = buildStore(buildTask({}), {});
-    (store as unknown as { runGitCommand: (c: string) => Promise<unknown> }).runGitCommand = async () => ({ exitCode: 128, stdout: "", timedOut: true, bufferExceeded: false });
+    // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the second stub site follows the seam to argv.
+    (store as unknown as { runGitArgvCommand: (a: readonly string[]) => Promise<unknown> }).runGitArgvCommand = async () => ({ exitCode: 128, stdout: "", timedOut: true, bufferExceeded: false });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -460,5 +479,33 @@ describe("closeTaskOutsideWorkflow — a dry run answers without writing", () =>
     expect(dry.code).toBe("checkout-dirty");
     expect(dryStore.writes.move).toBeUndefined();
     expect(dryStore.writes.history).toHaveLength(0);
+  });
+});
+
+/*
+FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077, Surface Enumeration):
+The closure-probe lane is one of the three door kinds the data-boundary invariant must
+cover. This case drives the real closure ladder over the fake store and asserts the
+metacharacter-bearing baseBranch value arrives at the probe seam as exactly one argv
+element — never as shell words to be expanded.
+*/
+describe("closeTaskOutsideWorkflow — argv data boundary (RUFU-1077)", () => {
+  it("carries a metacharacter baseBranch as exactly one argv element through the probes", async () => {
+    capturedArgvCalls.length = 0;
+    const task = buildTask({});
+    (task as unknown as { baseBranch?: string }).baseBranch = "$(touch PWNED)";
+    const { store } = buildStore(task, {});
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    // The same ladder verdict the base fixture answers: the value changed no decision.
+    expect(result.closed).toBe(true);
+    const verify = capturedArgvCalls.find((args) => args.includes("--verify"));
+    expect(verify, "the resolve-integration-base probe must have run").toBeDefined();
+    // The candidate with its ^{commit} suffix is ONE element, byte-equal.
+    expect(verify!.includes("refs/heads/$(touch PWNED)^{commit}")).toBe(true);
+    expect(verify!.filter((element) => element.includes("PWNED"))).toHaveLength(1);
+    // And no side effect exists anywhere the probes could have written.
+    expect(existsSync(join(process.cwd(), "PWNED"))).toBe(false);
   });
 });

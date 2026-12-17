@@ -525,18 +525,20 @@ export async function mergeTaskImpl(store: TaskStore, id: string): Promise<Merge
 
         if (worktreePath && existsSync(worktreePath)) {
           assertSafeAbsolutePath(worktreePath);
-          const removeWorktree = await store.runGitCommand(`git worktree remove "${worktreePath}" --force`, 120_000);
+          // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): worktree path is stored data;
+          // argv keeps it one inert element instead of a shell-interpolated string.
+          const removeWorktree = await store.runGitArgvCommand(["worktree", "remove", worktreePath, "--force"], 120_000);
           if (removeWorktree.exitCode === 0) {
             result.worktreeRemoved = true;
           }
         }
 
         if (isFusionDeletableBranch(task, branch)) {
-          const deleteBranch = await store.runGitCommand(`git branch -d "${branch}"`);
+          const deleteBranch = await store.runGitArgvCommand(["branch", "-d", branch]);
           if (deleteBranch.exitCode === 0) {
             result.branchDeleted = true;
           } else {
-            const forceDeleteBranch = await store.runGitCommand(`git branch -D "${branch}"`);
+            const forceDeleteBranch = await store.runGitArgvCommand(["branch", "-D", branch]);
             if (forceDeleteBranch.exitCode === 0) {
               result.branchDeleted = true;
             }
@@ -612,8 +614,20 @@ export async function mergeTaskImpl(store: TaskStore, id: string): Promise<Merge
         projectDefaultBranch: projectDefaultBranch || undefined,
       });
 
+      /*
+      FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077):
+      The merge TARGET is the one value at this door whose shape does not originate
+      inside this function — it comes from task.baseBranch / branch context / project
+      settings via resolveTaskMergeTarget. The card's own branch is name-checked above;
+      the target was not, so an operator-configured baseBranch with shell metacharacters
+      used to reach `git checkout` as shell code. Name-check it at the door (the resolver
+      stays pure): legitimate refnames (main, release/9.9, fusion/<id>) all pass, and a
+      configured value with metacharacters is now refused by name before any git runs.
+      */
+      assertSafeGitBranchName(mergeTarget.branch);
+
       // 1. Check the branch exists
-      const verifyBranch = await store.runGitCommand(`git rev-parse --verify "${branch}"`);
+      const verifyBranch = await store.runGitArgvCommand(["rev-parse", "--verify", branch]);
       if (verifyBranch.exitCode !== 0) {
         // No branch — might have been manually merged. Just move to done.
         result.error = `Branch '${branch}' not found — moving to done without merge`;
@@ -640,16 +654,17 @@ export async function mergeTaskImpl(store: TaskStore, id: string): Promise<Merge
         return result;
       }
 
-      const checkoutTarget = await store.runGitCommand(`git checkout "${mergeTarget.branch}"`, 120_000);
+      const checkoutTarget = await store.runGitArgvCommand(["checkout", mergeTarget.branch], 120_000);
       if (checkoutTarget.exitCode !== 0) {
         throw new Error(`Unable to checkout merge target branch '${mergeTarget.branch}' for ${id}`);
       }
 
       // 2. Merge the branch
       const mergeCommitMessage = `feat(${id}): merge ${branch}`;
-      const merge = await store.runGitCommand(`git merge --squash "${branch}"`, 120_000);
+      const merge = await store.runGitArgvCommand(["merge", "--squash", branch], 120_000);
+      // A single -m argv element also fixes the old shell form's inability to carry a `"` in the message.
       const commit = merge.exitCode === 0
-        ? await store.runGitCommand(`git commit --no-edit -m "${mergeCommitMessage}"`, 120_000)
+        ? await store.runGitArgvCommand(["commit", "--no-edit", "-m", mergeCommitMessage], 120_000)
         : merge;
 
       if (merge.exitCode === 0 && commit.exitCode === 0) {
@@ -746,7 +761,8 @@ export async function mergeTaskImpl(store: TaskStore, id: string): Promise<Merge
       // 3. Remove worktree
       if (worktreePath && existsSync(worktreePath)) {
         assertSafeAbsolutePath(worktreePath);
-        const removeWorktree = await store.runGitCommand(`git worktree remove "${worktreePath}" --force`, 120_000);
+        // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): argv seam, same decision contract as the shell form.
+        const removeWorktree = await store.runGitArgvCommand(["worktree", "remove", worktreePath, "--force"], 120_000);
         if (removeWorktree.exitCode === 0) {
           result.worktreeRemoved = true;
         }
@@ -754,12 +770,12 @@ export async function mergeTaskImpl(store: TaskStore, id: string): Promise<Merge
 
       // 4. Delete the branch
       if (isFusionDeletableBranch(task, branch)) {
-        const deleteBranch = await store.runGitCommand(`git branch -d "${branch}"`);
+        const deleteBranch = await store.runGitArgvCommand(["branch", "-d", branch]);
         if (deleteBranch.exitCode === 0) {
           result.branchDeleted = true;
         } else {
           // Branch might not be fully merged in some edge cases; try force.
-          const forceDeleteBranch = await store.runGitCommand(`git branch -D "${branch}"`);
+          const forceDeleteBranch = await store.runGitArgvCommand(["branch", "-D", branch]);
           if (forceDeleteBranch.exitCode === 0) {
             result.branchDeleted = true;
           }

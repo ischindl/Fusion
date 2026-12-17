@@ -97,9 +97,12 @@ function harness(
     listTasks: vi.fn(async () => tasks),
     getSettings: vi.fn(async () => ({ overlapIgnorePaths: [] })),
     parseFileScopeFromPrompt: vi.fn(async (taskId: string) => scopes[taskId] ?? ["src/shared.ts"]),
-    runGitCommand: vi.fn(async (command: string) => ({
+    // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the overlap-repair inspections now ride
+    // the argv seam; the discriminator moves from the command string to the args array and the
+    // discriminated outcome (rev-list answers "0", everything else empty) is unchanged.
+    runGitArgvCommand: vi.fn(async (args: readonly string[]) => ({
       exitCode: 0, timedOut: false, bufferExceeded: false,
-      stdout: command.includes("rev-list") ? "0\n" : "", stderr: "", signal: null,
+      stdout: args.includes("rev-list") ? "0\n" : "", stderr: "", signal: null,
     })),
     updateTaskAtomic: vi.fn(async (taskId: string, mutate: (t: Task) => unknown) => {
       beforeUpdate?.(taskId);
