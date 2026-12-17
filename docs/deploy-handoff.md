@@ -711,3 +711,11 @@ je vypnutá a jej výsledok sa overuje z výstupu, nie z exit kódu.
   `0.78.0-beta.9`
 - watchdog timer je zamierený na `RUFU-684` a jeho sľub je splnený (`DEPLOYED` zaznamenaný), takže nová
   automatická deploy request si vyžaduje preorientovanie timeru alebo explicitné spustenie skriptu
+
+## Zdrojový stamp bundle a deploy cesta (RUFU-1184)
+
+Redeploy skript `~/bin/fusion-prod-redeploy-on-landing.sh` žije mimo tohto repozitára a táto karta ho
+nemení. Nové varovanie launcheru (`stale-bundle-source-stamp` na stderr pri spustení CLI zo zdrojového
+checkoutu) hovorí oneskorenému **zdrojovému checkoutu**, nie nasadenej doske: deployovaný strom bol v Čase
+zakladania karty nameraný ako čistý, a published inštalácia (bez `.git` Fusion workspace) varovanie
+nikdy nevidí.

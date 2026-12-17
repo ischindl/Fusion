@@ -5,6 +5,14 @@ import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build as esbuildBuild } from "esbuild";
+/*
+FNXC:BuildSourceStamp 2026-12-17-12:52 (RUFU-1184):
+The CLI build composes its source-identity stamp from the SAME module the build planner and the
+launcher's tests consume, so composer, planner check, and read-side parser cannot drift into three
+opinions about what the stamp says. The import is build-time only: tsup.config.ts is never bundled
+into a published artifact.
+*/
+import { composeBuildStampLine, defaultReadHead } from "../../scripts/lib/build-source-stamp.mjs";
 import { ALL_STAGED_BUNDLED_IDS, RUNTIME_PLUGIN_IDS } from "./src/plugins/staged-bundled-plugin-ids";
 
 export { ALL_STAGED_BUNDLED_IDS };
@@ -492,8 +500,22 @@ const cliBuildConfig = {
   // dist/plugin-sdk without being wiped between config executions.
   clean: false,
   removeNodeProtocol: false,
+  /*
+  FNXC:BuildSourceStamp 2026-12-17-12:52 (RUFU-1184):
+  Every CLI entry (bin, skills-get-bin, extension, child-process-worker, knowledge-graph-worker)
+  carries the source-identity stamp because they all flow through this ONE banner site: the stamp
+  line leads, the createRequire shim follows, and esbuild keeps any hashbang on top. The stamp lives
+  INSIDE the bytes on purpose - a sidecar record can be fresh while the bundle is old (the RUFU-565
+  class). A git-less or failing HEAD read still stamps, with sourceCommit=null (D4): absence of a
+  commit is a recorded fact, and the build planner must never treat it as missing or a git-less host
+  would rebuild forever. The pluginSdkBuildConfig banner above is a different bundle family and is
+  deliberately NOT stamped by this card.
+  */
   banner: {
-    js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
+    js: [
+      composeBuildStampLine({ readHead: () => defaultReadHead(workspaceRoot) }),
+      'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
+    ].join("\n"),
   },
   onSuccess: async () => {
     // FNXC:RuntimeStartupWiring 2026-06-24-11:15:

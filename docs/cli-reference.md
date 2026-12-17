@@ -94,6 +94,36 @@ fn <command> <subcommand> [options]
 | `FUSION_DOTENV_BACKEND=1` | Opt in to letting the cwd `.env` choose the Fusion backend (`DATABASE_URL` / `DATABASE_MIGRATION_URL`). Set it in the shell or service environment, never in the `.env` itself. Without it, backend keys in a cwd `.env` are ignored with a stderr notice. |
 | `--help`, `-h` | Show help output. |
 
+### Bundle source stamp and the entry drift notice
+
+Every `packages/cli` bundle (`dist/bin.js`, `dist/skills-get-bin.js`, `dist/extension.js`,
+`dist/child-process-worker.js`, `dist/knowledge-graph-worker.js`) carries the source identity it was
+built from inside its own bytes, as the first comment line after any hashbang:
+
+```
+/* fusion-build-stamp sourceCommit=<40-hex-commit-or-null> builtAt=<ISO instant> */
+```
+
+On every entry, the launcher shim (`packages/cli/bin.mjs`, via the published
+`packages/cli/launcher-build-stamp.mjs`) re-proves that identity against the checkout's live `HEAD`
+with exactly one bounded, time-boxed `git rev-parse HEAD` read. When the two disagree, it prints one
+**stderr** line carrying the class token `stale-bundle-source-stamp`, both full commit shas, and the
+remedy:
+
+```
+[stale-bundle-source-stamp] Fusion CLI bundle was built from source commit <a> but this checkout is at <b> - run pnpm build to rebuild the CLI bundle.
+```
+
+The notice is **advisory**: the command still runs, stdout and exit codes are untouched, and nothing
+is cached or memoized, so a fixed checkout answers on the next invocation. It never appears in a
+published install: a package under `node_modules` has no Fusion `HEAD` to compare against, and the
+probe requires both Fusion workspace markers, a `.git` at the proven workspace root, a stamped
+bundle, and a readable `HEAD` before it says anything - any unknown is silence. `--version`, `-v`,
+`--help`, and `-h` skip the probe entirely. This claim is distinct from the boot-time build
+provenance line (artifact mtime vs `HEAD`, documented under `fn dashboard` / `fn daemon`) and from
+`verify:build-output` (artifact existence, named marker, mtime-newer-than-build); see
+[testing.md](./testing.md) for the split.
+
 ### Quiet mode
 
 `fn --quiet <command>` (or `FUSION_QUIET=1 fn <command>`) suppresses console chatter and raw stdout progress writers without changing exit codes. Stderr, every interactive prompt, and command output whose stdout is the machine-consumable result (such as IDs, paths, and exported payloads) always remain visible. An explicit `--quiet` flag wins over the environment.

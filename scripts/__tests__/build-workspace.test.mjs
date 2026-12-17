@@ -954,3 +954,91 @@ test("an mtime-only touch costs one rebuild, then the recorded build settles it"
     [ownSource],
   );
 });
+
+/*
+FNXC:BuildSourceStamp 2026-12-17-12:52 (RUFU-1184):
+The `stamp-missing` reason exists so the launcher's remedy sentence ("run pnpm build") cannot lie
+on the tree it was filed for: fast mode may skip @runfusion/fusion on a matching content hash, and
+a hash cannot see whether the bundle it is skipping CARRIES a source-identity stamp. The check is
+strictly a stricter skip decision on the would-be-skip path, scoped to the CLI package's real
+required .js outputs; a git-less host's sourceCommit=null stamp is a recorded fact and stays a
+skip, so no build host can loop forever.
+*/
+const STAMP_SHA = "c".repeat(40);
+
+function writeCliFixturePackage(root) {
+  writePackage(root, "packages/cli", {
+    name: "@runfusion/fusion",
+    scripts: { build: "tsup" },
+  });
+  mkdirSync(path.join(root, "packages", "cli", "src"), { recursive: true });
+  writeFileSync(path.join(root, "packages", "cli", "src", "bin.ts"), "export {};\n");
+}
+
+function writeCliFixtureDist(root, stampCommit) {
+  mkdirSync(path.join(root, "packages", "cli", "dist"), { recursive: true });
+  const stamp =
+    stampCommit === undefined
+      ? ""
+      : `/* fusion-build-stamp sourceCommit=${stampCommit} builtAt=2026-12-17T00:00:00.000Z */\n`;
+  for (const entry of ["bin.js", "extension.js"]) {
+    writeFileSync(path.join(root, "packages", "cli", "dist", entry), `${stamp}export {};\n`);
+  }
+}
+
+function cliFixtureCache(root) {
+  const packages = discoverWorkspacePackages(root);
+  const cli = packageByName(packages, "@runfusion/fusion");
+  return {
+    packages,
+    cli,
+    cache: { version: BUILD_CACHE_VERSION, entries: { [cli.name]: { sourceHash: computePluginSourceHash(cli, root) } } },
+  };
+}
+
+test("a matching cache hash over an un-stamped CLI bundle plans stamp-missing", () => {
+  withWorkspace((root) => {
+    writeCliFixturePackage(root);
+    writeCliFixtureDist(root, undefined);
+    initGit(root);
+    const { packages, cache } = cliFixtureCache(root);
+
+    const plan = planWorkspaceBuild({ rootDir: root, packages, cache });
+
+    const plannedCli = packageByName(plan.plannedPackages, "@runfusion/fusion");
+    assert.ok(plannedCli, "the un-stamped CLI must be planned even when the source hash matches");
+    assert.equal(plannedCli.buildReason, "stamp-missing");
+  });
+});
+
+test("a stamped CLI bundle with a matching cache hash skips as unchanged", () => {
+  withWorkspace((root) => {
+    writeCliFixturePackage(root);
+    writeCliFixtureDist(root, STAMP_SHA);
+    initGit(root);
+    const { packages, cache } = cliFixtureCache(root);
+
+    const plan = planWorkspaceBuild({ rootDir: root, packages, cache });
+
+    assert.ok(!packageByName(plan.plannedPackages, "@runfusion/fusion"));
+    const skippedCli = packageByName(plan.skippedPackages, "@runfusion/fusion");
+    assert.ok(skippedCli);
+    assert.equal(skippedCli.buildReason, "unchanged");
+  });
+});
+
+test("a sourceCommit=null stamp is NOT missing: a git-less host never rebuilds in a loop", () => {
+  withWorkspace((root) => {
+    writeCliFixturePackage(root);
+    writeCliFixtureDist(root, "null");
+    initGit(root);
+    const { packages, cache } = cliFixtureCache(root);
+
+    const plan = planWorkspaceBuild({ rootDir: root, packages, cache });
+
+    assert.ok(!packageByName(plan.plannedPackages, "@runfusion/fusion"), "D4: null commit is recorded, not missing");
+    const skippedCli = packageByName(plan.skippedPackages, "@runfusion/fusion");
+    assert.ok(skippedCli);
+    assert.equal(skippedCli.buildReason, "unchanged");
+  });
+});

@@ -32,6 +32,7 @@
     "agent-browser.mjs",
     "agent-browser-lifecycle.mjs",
     "bin.mjs",
+    "launcher-build-stamp.mjs",
     "dist/**/*.js",
     "dist/**/*.d.ts",
     "dist/**/*.d.ts.map",

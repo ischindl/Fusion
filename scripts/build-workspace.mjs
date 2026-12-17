@@ -28,6 +28,13 @@ import {
   verifyBuildArtifacts,
   writeBuildManifest,
 } from "./lib/build-artifact-guard.mjs";
+/*
+FNXC:BuildSourceStamp 2026-12-17-12:52 (RUFU-1184):
+The build planner's new `stamp-missing` reason consumes the SAME composer/parser family the tsup
+banner and the launcher write and read, so the planner can never demand a stamp shape the build
+never emits or the launcher never accepts.
+*/
+import { defaultReadHeadWindow, evaluateBundleStamp } from "./lib/build-source-stamp.mjs";
 
 /*
 FNXC:WorkspaceBuild 2026-07-15-03:20:
@@ -571,9 +578,10 @@ export function staleInputsAgainstOutputs(pkg, rootDir, own, { statFn = defaultS
  * @param {(absPath: string) => number|null} [options.statFn]  mtime seam for the stale-output cross-check.
  * @param {Map<string, number|null>} [options.statMemo]  One shared mtime memo per run.
  * @param {boolean} [options.skipMtimeCheck]  Opt out of the mtime cross-check only (FUSION_BUILD_SKIP_MTIME_CHECK).
+ * @param {(absPath: string, maxBytes: number) => string|null} [options.readStampHeadWindow]  Stamp head-read seam (RUFU-1184).
  * @returns {{ shouldBuild: boolean, reason: string, sourceHash: string|null, missingOutputs: string[], staleOutputs?: string[] }}
  */
-export function evaluatePackageBuild(pkg, { rootDir, cache, existsFn = existsSync, gitFn = defaultGitRunner, snapshot, force = false, statFn = defaultStatMtimeMs, statMemo, skipMtimeCheck = false } = {}) {
+export function evaluatePackageBuild(pkg, { rootDir, cache, existsFn = existsSync, gitFn = defaultGitRunner, snapshot, force = false, statFn = defaultStatMtimeMs, statMemo, skipMtimeCheck = false, readStampHeadWindow = defaultReadHeadWindow } = {}) {
   const measuredStat = memoizedStat(statFn, statMemo);
   const missingOutputs = pkg.requiredOutputs.filter((output) => !existsFn(path.join(rootDir, output)));
   const sourceHash = computePackageSourceHash(pkg, rootDir, { gitFn, snapshot });
@@ -666,6 +674,27 @@ export function evaluatePackageBuild(pkg, { rootDir, cache, existsFn = existsSyn
     : staleInputsAgainstOutputs(pkg, rootDir, own, { statFn: measuredStat, builtSinceMs: recordedBuildTimeMs(cache, pkg.name) });
   if (staleOutputs.length > 0) {
     return { shouldBuild: true, reason: "stale-output", sourceHash, missingOutputs, staleOutputs };
+  }
+  /*
+  FNXC:BuildSourceStamp 2026-12-17-12:52 (RUFU-1184):
+  A matching content hash proves the SOURCES have not moved since the build that recorded them;
+  it cannot prove that recorded build wrote a source-identity stamp into the bundle. The CLI is the
+  one package whose launcher re-proves that stamp against the live HEAD at every entry, so a CLI
+  output set with no stamp would make the launcher's remedy sentence ("run pnpm build") lie on
+  exactly the tree the card was filed for: fast mode may skip @runfusion/fusion, the un-stamped
+  bundle stays un-stamped, and the drift notice never fires because there is nothing to compare.
+  `stamp-missing` is therefore a STRICTER skip decision, never an opt-in: it applies only to the
+  CLI package, only to its real required `.js` outputs, and only on the would-be-skip path. A
+  stamp with `sourceCommit=null` (a git-less build host) is a recorded fact and stays a skip (D4);
+  every non-CLI package's decision is byte-identical to before.
+  */
+  if (pkg.name === "@runfusion/fusion") {
+    const unstamped = pkg.requiredOutputs
+      .filter((output) => output.endsWith(".js"))
+      .find((output) => evaluateBundleStamp({ absPath: path.join(rootDir, output), readHeadWindow: readStampHeadWindow }).missing);
+    if (unstamped) {
+      return { shouldBuild: true, reason: "stamp-missing", sourceHash, missingOutputs };
+    }
   }
   return { shouldBuild: false, reason: "unchanged", sourceHash, missingOutputs };
 }
