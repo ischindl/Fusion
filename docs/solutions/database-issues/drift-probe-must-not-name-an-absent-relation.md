@@ -176,6 +176,37 @@ reason: a marker is a claim that the DDL ran. This instance is the one the Scan 
 the SQL fragment never names the relation as a range table entry, lint and typecheck and the merge gate all
 stay green, and the only thing in the way of a clean boot is a boolean in TypeScript.
 
+## The Same Shape Again: 0098, and the Five Unrepaired Siblings (RUFU-1227)
+
+The 0098 board list-read step (`idxTasksProjectLiveCreatedId`, slot owner RUFU-585) carried the identical
+shape one block later: its probe folded "anchor absent" and "shape satisfied" into one `present` boolean and
+its gate `if (!tasksListReadIndexAlreadyApplied || !tasksListReadIndexExists)` let the marker half reach
+`CREATE INDEX ... ON project.tasks`, so an anchorless database answered "nothing to drift" and then died with
+42P01 inside `applySchemaBaseline` anyway. RUFU-1227 repaired it with the same two-answer
+`tasksListReadIndexProbe` shape and added the blocking pg canary
+`packages/core/src/__tests__/postgres/tasks-list-read-index-anchor.pg.test.ts` — the wide
+`schema-applier.test.ts` file is deliberately NOT wired into the blocking `test:pg-gate` lane (it is a broad
+applier matrix, not a narrow real-backend canary; see docs/testing.md, PostgreSQL and unit gate policy), so
+without a dedicated canary the 0098 invariant would again be protected by nothing that blocks a merge.
+
+A census at the same HEAD (`grep -n "AlreadyApplied || !"` over `schema-applier.ts`) found FIVE more blocks
+carrying the defeated marker-half gate — each folds an absent-relation clause into one boolean feeding an
+`!alreadyApplied || !exists` gate, and each block's own comment claims to carry the absent-relation guard
+while the gate defeats it. They are follow-up work, one card naming all five, and none is repaired by 0097 or
+RUFU-1227:
+
+| Slot | Symbol | Anchor |
+|------|--------|--------|
+| 0089 | `fileScopeLeaseReleaseExists` | `project.tasks` |
+| 0095 | `workflowDeferredSinceExists` | `project.workflow_work_items` |
+| 0099 | `replanCapColumnDrop` | `project.tasks` |
+| 0100 | `reviewerRunAttributionExists` | `project.task_reviewer_runs` |
+| 0101 | `agentBuiltinOwnershipExists` | `project.agents` |
+
+Each sibling is its own behavior change owning its own marker-deferral tests; a marker-only gate
+(`if (!xAlreadyApplied)`) is an accepted different shape because its `.sql` is idempotent and creates its own
+object — what disqualifies these five is the marker half of an `!alreadyApplied || !exists` gate.
+
 ## Prevention
 
 - **The anchor gates execution, not just the answer.** A probe that correctly replies "nothing to drift" to an
@@ -183,7 +214,9 @@ stay green, and the only thing in the way of a clean boot is a boolean in TypeSc
   "anchor exists" fact in its own column and `&&` it in front of the block that reads the `.sql`; never fold it
   into the same boolean as "the shape is satisfied". `if (probe.anchor && (!alreadyApplied || !probe.shape))`
   is the shape; `if (!alreadyApplied || !present)` is the boot crash. The ratchets below cannot catch this
-  one — the SQL is clean, so it is pinned by the pg cases in `schema-applier.test.ts` instead.
+  one — the SQL is clean, so it is pinned by pg coverage instead: the wide cases in `schema-applier.test.ts`
+  (non-blocking) plus, for 0098, the dedicated `tasks-list-read-index-anchor.pg.test.ts` canary on the
+  blocking `test:pg-gate` lane.
 - **A `SELECT` that can return zero rows is not answering the question.** A drift probe must return exactly
   one row carrying its verdict: no `FROM` over a catalog view, or an aggregate guaranteeing one row. `rows[0]`
   reading "no rows" as "the object is missing" is how a probe forces migration SQL onto a database that has no

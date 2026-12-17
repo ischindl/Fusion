@@ -2653,17 +2653,32 @@ export async function applySchemaBaseline(
     `pg_indexes` and failed "ensures schemas before hooks when all migration markers are already
     recorded" plus both absent-relation drift-probe cases. The 0095/0097 neighbours carry the clause
     for the identical reason.
+
+    FNXC:MigrationProbeAbsentRelation 2026-12-17-16:20 (RUFU-1227):
+    The absent-relation clause above kept the ANSWER honest but the gate stayed defeated, and that is
+    the same class RUFU-1015 repaired for the 0097 neighbour: the single boolean folded "anchor
+    absent" into "nothing to drift", and `!tasksListReadIndexAlreadyApplied || !present` still let
+    the marker half reach `readFile` + `CREATE INDEX ... ON project.tasks` on a database with no
+    `project.tasks`, which answers 42P01 (RangeVarGetRelidExtended) at ANALYSIS time and makes the
+    project unable to boot. Per the solutions doc ("the anchor has to gate execution, not only the
+    answer") the probe now returns `anchor` and `shape` as two answers and the gate requires the
+    anchor before reading the .sql. An absent anchor defers with the marker UNRECORDED: stamping it
+    would report a migration that never ran, the forbidden fix. The next boot holding the relation
+    applies the index normally.
     */
-    const tasksListReadIndexExists = ((await tx.execute(sql`
+    const tasksListReadIndexProbe = ((await tx.execute(sql`
       SELECT (
-        to_regclass('project.tasks') IS NULL
-        OR EXISTS (
+        to_regclass('project.tasks') IS NOT NULL
+      ) AS "anchor",
+      (
+        to_regclass('project.tasks') IS NOT NULL
+        AND EXISTS (
           SELECT 1 FROM pg_indexes
            WHERE schemaname = 'project' AND tablename = 'tasks' AND indexname = 'idxTasksProjectLiveCreatedId'
         )
-      ) AS present
-    `)) as unknown as Array<{ present: boolean }>)[0]?.present === true;
-    if (!tasksListReadIndexAlreadyApplied || !tasksListReadIndexExists) {
+      ) AS "shape"
+    `)) as unknown as Array<{ anchor: boolean; shape: boolean }>)[0] ?? { anchor: false, shape: false };
+    if (tasksListReadIndexProbe.anchor && (!tasksListReadIndexAlreadyApplied || !tasksListReadIndexProbe.shape)) {
       const migrationSql = await readFile(TASKS_LIST_READ_INDEX_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${TASKS_LIST_READ_INDEX_VERSION}) ON CONFLICT (version) DO NOTHING`);

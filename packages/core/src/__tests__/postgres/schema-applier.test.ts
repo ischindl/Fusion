@@ -913,14 +913,33 @@ pgDescribe("schema-applier: VAL-SCHEMA-008 three-database topology", () => {
   so the run also reaches the deliberate defer-the-migration path, and asserts the skipped version stays
   UNRECORDED — recording it would be the forbidden way to make this case pass, because it would silently
   cancel the drain on the real database that still needs it.
+
+  FNXC:MigrationProbeAbsentRelation 2026-12-17-16:40 (RUFU-1227):
+  The third variant also omits TASKS_LIST_READ_INDEX_VERSION (0098), the worst-case surface: with the
+  0098 marker missing AND every product relation absent, the single-boolean gate measured here before
+  the repair let `!alreadyApplied` reach `CREATE INDEX ... ON project.tasks` and die with 42P01
+  before any other probe could answer. The saturated-ledger variants above never exercised the
+  marker half of that gate (the fixture recorded every marker), which is exactly why the defect
+  survived review. The omitted versions must stay UNRECORDED for the same reason the drain
+  variant asserts it: stamping a deferred migration reports work that never ran.
   */
   it.each([
-    { variant: "every version through the baseline ceiling", omitDrainVersion: false },
-    { variant: "every version except the overlap-revalidation drain", omitDrainVersion: true },
+    { variant: "every version through the baseline ceiling", omitVersions: [] as string[] },
+    {
+      variant: "every version except the overlap-revalidation drain",
+      omitVersions: [OVERLAP_REVALIDATION_DRAIN_VERSION],
+    },
+    {
+      variant: "every version except the drain and the tasks list read index",
+      omitVersions: [OVERLAP_REVALIDATION_DRAIN_VERSION, TASKS_LIST_READ_INDEX_VERSION],
+    },
   ])(
     "runs every drift probe against an absent-relation database: $variant",
-    async ({ omitDrainVersion }) => {
+    async ({ omitVersions }) => {
       ctx = await setupFreshDb();
+      const omittedPredicate = omitVersions.length > 0
+        ? omitVersions.map((version) => `'${version}'`).join(", ")
+        : "'__none__'";
       await ctx.db.execute(sql.raw(`
         CREATE TABLE public.fusion_schema_migrations (
           version text PRIMARY KEY,
@@ -929,7 +948,7 @@ pgDescribe("schema-applier: VAL-SCHEMA-008 three-database topology", () => {
         INSERT INTO public.fusion_schema_migrations (version)
         SELECT lpad(n::text, 4, '0')
         FROM generate_series(0, ${Number(SCHEMA_BASELINE_VERSION)}) AS migration(n)
-        WHERE lpad(n::text, 4, '0') <> '${omitDrainVersion ? OVERLAP_REVALIDATION_DRAIN_VERSION : "__none__"}';
+        WHERE lpad(n::text, 4, '0') NOT IN (${omittedPredicate});
         INSERT INTO public.fusion_schema_migrations (version) VALUES ('${MIXED_0065_REPAIR_VERSION}');
       `));
       const relationsBefore = (await ctx.db.execute(sql`
@@ -949,7 +968,12 @@ pgDescribe("schema-applier: VAL-SCHEMA-008 three-database topology", () => {
 
       const versions = await getAppliedMigrations(ctx.db);
       expect(versions).toContain(MIXED_0065_REPAIR_VERSION);
-      expect(versions.includes(OVERLAP_REVALIDATION_DRAIN_VERSION)).toBe(!omitDrainVersion);
+      expect(versions.includes(OVERLAP_REVALIDATION_DRAIN_VERSION)).toBe(
+        !omitVersions.includes(OVERLAP_REVALIDATION_DRAIN_VERSION),
+      );
+      expect(versions.includes(TASKS_LIST_READ_INDEX_VERSION)).toBe(
+        !omitVersions.includes(TASKS_LIST_READ_INDEX_VERSION),
+      );
     },
   );
 });
