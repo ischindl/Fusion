@@ -194,11 +194,15 @@ pgDescribe("store-open provenance row (RUFU-344)", () => {
 
   describe("retention for otherwise immortal taskless rows", () => {
     /*
-    FNXC:StoreOpenProvenance 2026-10-31-22:15 (RUFU-344):
-    The pre-existing run-audit retention branch deletes only rows reachable through an owning task, so
-    a taskless `store:open` row could never be collected — one immortal row per store open, i.e. per CLI
-    invocation. These cases pin the project-bound exception and its boundaries: a fresh row, another
-    project's equally old row, and another taskless mutation_type all survive the same pass.
+    FNXC:StoreOpenProvenance 2026-10-31-22:15 (RUFU-344), widened by RUFU-576 2026-12-13-00:25:
+    The pre-existing run-audit retention branch deleted only rows reachable through an owning task, so
+    a taskless `store:open` row could never be collected - one immortal row per store open, i.e. per CLI
+    invocation. RUFU-344 added the narrow project-bound exception for that one mutation_type. RUFU-576
+    measured the general leak (910 137 aged taskless rows unreachable by the task-membership rule) and
+    widened retention to the whole project partition by timestamp, which SUBSUMES the store:open
+    exception: these cases now pin the general rule and its boundaries - a fresh row, another project's
+    equally old row, and any other taskless mutation_type all survive; every aged row of the bound
+    project, store:open or not, is collected.
     */
     const old = () => new Date(Date.now() - 10 * 86_400_000).toISOString();
     const recent = () => new Date().toISOString();
@@ -220,13 +224,16 @@ pgDescribe("store-open provenance row (RUFU-344)", () => {
       return (rows as Array<{ id: string }>).map((row) => row.id).sort();
     }
 
-    it("deletes only this project's aged store:open rows", async () => {
+    it("deletes only this project's aged rows, any taskless mutation_type included", async () => {
       await seedAuditRows();
 
       const result = await pruneOperationalLogsAsync({ ...h.layer(), projectId: "project-a" }, 86_400_000);
 
-      expect(result.deletedByTable.storeOpenAuditEvents).toBe(1);
-      expect(await survivingIds()).toEqual(["open-new-a", "open-old-b", "taskless-other-a"]);
+      // RUFU-576: the widened rule collects BOTH aged taskless rows of project-a - the store:open row
+      // and the other taskless mutation_type - through the single batched runAuditEvents counter.
+      expect(result.deletedByTable.runAuditEvents).toBe(2);
+      expect(result.deletedByTable).not.toHaveProperty("storeOpenAuditEvents");
+      expect(await survivingIds()).toEqual(["open-new-a", "open-old-b"]);
     });
 
     it("prunes the legacy unscoped partition only for an unbound pass", async () => {
@@ -238,7 +245,7 @@ pgDescribe("store-open provenance row (RUFU-344)", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
       try {
         const result = await pruneOperationalLogsAsync({ ...h.layer(), projectId: undefined }, 86_400_000);
-        expect(result.deletedByTable.storeOpenAuditEvents).toBe(1);
+        expect(result.deletedByTable.runAuditEvents).toBe(1);
       } finally {
         warn.mockRestore();
       }
@@ -260,7 +267,7 @@ pgDescribe("store-open provenance row (RUFU-344)", () => {
       const partition = h.layer().projectId?.trim() || "__legacy_unscoped__";
       const result = await pruneOperationalLogsAsync({ ...h.layer(), projectId: partition }, 86_400_000);
 
-      expect(result.deletedByTable.storeOpenAuditEvents).toBe(1);
+      expect(result.deletedByTable.runAuditEvents).toBe(1);
       expect(await storeOpenRows()).toHaveLength(0);
     });
   });

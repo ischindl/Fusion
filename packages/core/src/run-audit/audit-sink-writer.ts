@@ -5,7 +5,8 @@
  * Measured 2026-09-30 21:35Z: 1332 `[run-audit] timed out recording` lines in the last 20 MB of the
  * production redeploy log. Every one of those was a fire-and-forget emit that gave up after the 2000 ms
  * seam bound while the database was merely busy. The audit insert travels the runtime pool, whose
- * default ceiling is `DEFAULT_POOL_MAX = 3` (`postgres/connection.ts`), so any three concurrent
+ * default ceiling was `DEFAULT_POOL_MAX = 3` when this was measured (RUFU-483 later raised the default to 10;
+ * read the live value from `resolvePoolMax()`, never from this comment), so any three concurrent
  * lifecycle writes put an audit INSERT in a queue it cannot predict — and a best-effort row that
  * loses a race against live task traffic is a row nobody can find afterwards.
  *
@@ -24,6 +25,7 @@ import { randomUUID } from "node:crypto";
 
 import type { RunAuditEventInput } from "../types.js";
 import { applyRunAuditRunIdCap } from "./run-id-cap.js";
+import { recordSinkHealthDegradation } from "./sink-health-window.js";
 
 /** Rows buffered before the newest one is spilled to the dead letter. Bounded memory, never unbounded. */
 export const RUN_AUDIT_SINK_QUEUE_MAX = 1000;
@@ -282,7 +284,15 @@ export function createRunAuditSinkWriter(deps: {
   deadLetter?: RunAuditSinkDeadLetter;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
-  log?: { warn: (message: string) => void };
+  /*
+  FNXC:RunAuditSinkHealth 2026-12-12-23:48 (RUFU-576):
+  `debug` is OPTIONAL and is the demotion target for the writer's per-event degradation notices (write
+  bound exceeded, slow write, spill without a dead-letter target). Those notices now COUNT in the shared
+  windowed `audit sink degraded` aggregator instead of printing their own warn; the periodic
+  `[run-audit] sink accepted=` accounting summary and the terminal exit line are NOT degradations and
+  stay on `warn` exactly as before. A logger without `debug` simply does not carry the per-event detail.
+  */
+  log?: { warn: (message: string) => void; debug?: (message: string) => void };
 }): RunAuditSinkWriter {
   const env = deps.env ?? process.env;
   const now = deps.now ?? Date.now;
@@ -325,6 +335,21 @@ export function createRunAuditSinkWriter(deps: {
     if (at - lastLogAtMs < RUN_AUDIT_SINK_LOG_INTERVAL_MS) return;
     lastLogAtMs = at;
     deps.log?.warn(message);
+  }
+
+  /*
+  FNXC:RunAuditSinkHealth 2026-12-12-23:48 (RUFU-576):
+  The writer's per-event degradation notices feed the SAME windowed aggregator the seams feed, instead of
+  running a parallel warn channel of their own. The per-event sentence (which carries batch size and
+  queue depth) is demoted to debug; the aggregate `audit sink degraded` summary is the only warn, and it
+  is emitted by the window module, never here - so a degraded minute produces one line family-wide.
+  `stalled` also carries the writer's slow-but-landed writes: the window's job is latency aggregation
+  (worstLatencyMs), and the writer's own slowWrites counter stays the exact per-bucket accounting.
+  */
+  function noteDegradation(signal: "stalled" | "failed", message: string, latencyMs?: number): void {
+    if (!deps.log) return;
+    recordSinkHealthDegradation(signal, { log: deps.log, nowMs: now(), ...(latencyMs === undefined ? {} : { latencyMs }) });
+    deps.log.debug?.(message);
   }
 
   /** Periodic accounting, but only when counters actually moved — an idle process stays silent. */
@@ -370,9 +395,12 @@ export function createRunAuditSinkWriter(deps: {
 
   async function spill(rows: RunAuditSinkRow[], reason: string): Promise<void> {
     if (!deps.deadLetter) {
-      // No spill target means the only honest accounting left is the counter plus one log line.
+      // No spill target means the only honest accounting left is the counter plus the windowed signal.
+      // RUFU-576: the per-event sentence is demoted to debug; rows lost without a dead-letter target are
+      // counted as `failed` in the shared window and remain fully accounted by deadLetterSuppressed and
+      // the terminal exit line.
       stats.deadLetterSuppressed += rows.length;
-      logThrottled(`[run-audit] sink ${reason}: ${rows.length} row(s) had no dead-letter target`);
+      noteDegradation("failed", `[run-audit] sink ${reason}: ${rows.length} row(s) had no dead-letter target`);
       return;
     }
     for (const row of rows) {
@@ -411,10 +439,13 @@ export function createRunAuditSinkWriter(deps: {
       // The write is still in flight. Do NOT abandon the rows and do NOT issue a second insert — a
       // duplicate write into the server that is already slow is what made the original loss. Keep
       // awaiting the SAME promise; if it lands, the row was recorded after all.
+      // RUFU-576: counted as `stalled` in the shared window (the write outlived its bound but may still
+      // land); the per-event sentence is demoted to debug.
       stats.timedOut += 1;
-      logThrottled(
+      noteDegradation(
+        "stalled",
         `[run-audit] sink write exceeded ${writeBoundMs}ms (batch=${batch.length}`
-          + ` queued=${queue.length}) — still in flight, not counted as lost`,
+          + ` queued=${queue.length}) - still in flight, not counted as lost`,
       );
       await attempt.then(
         () => undefined,
@@ -426,7 +457,13 @@ export function createRunAuditSinkWriter(deps: {
     stats.maxLatencyMs = Math.max(stats.maxLatencyMs, latencyMs);
     if (latencyMs >= RUN_AUDIT_SINK_SLOW_WRITE_MS) {
       stats.slowWrites += 1;
-      logThrottled(`[run-audit] sink slow write ${latencyMs}ms batch=${batch.length} queued=${queue.length}`);
+      // RUFU-576: a settled-but-slow write is the latency evidence the window's worstLatencyMs exists
+      // to aggregate; counted as `stalled` and demoted to debug, per noteDegradation's contract.
+      noteDegradation(
+        "stalled",
+        `[run-audit] sink slow write ${latencyMs}ms batch=${batch.length} queued=${queue.length}`,
+        latencyMs,
+      );
     }
 
     let landed = false;

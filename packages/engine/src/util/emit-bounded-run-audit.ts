@@ -5,7 +5,7 @@ One hand-off implementation, not two. The engine and core seams stay mirrored wh
 point (logger resolution, mock shape), but the queue is a single writer under the store — so the engine
 asks core's seam whether that writer took the row rather than re-deriving the same accept/throw rules.
 */
-import { submitRunAuditToSinkWriter } from "@fusion/core";
+import { submitRunAuditToSinkWriter, recordSinkHealthDegradation } from "@fusion/core";
 import * as logger from "../logger.js";
 
 export const RUN_AUDIT_EMIT_TIMEOUT_MS = 2_000;
@@ -17,8 +17,15 @@ export type RunAuditSinkHost = {
   getRunAuditSinkStats?: () => { queueDepth?: number; batches?: number } | null;
 } | null | undefined;
 
+/*
+FNXC:RunAuditSinkHealth 2026-12-12-23:29:
+`debug` is OPTIONAL and is the demotion target for the per-event detail RUFU-576 removed from warn, mirroring
+core's seam. The aggregate `audit sink degraded` line (emitted by the shared windowed aggregator) is the only
+warn; the per-event sentence moves to `debug` so it can never return at warn.
+*/
 export type RunAuditLogger = {
   warn: (message: string) => void;
+  debug?: (message: string) => void;
 };
 
 export type BoundedRunAuditResult =
@@ -138,7 +145,9 @@ export async function emitBoundedRunAuditWithOutcome(
   try {
     sinkPromise = Promise.resolve(sink.call(host, event as RunAuditEventInput));
   } catch (error) {
-    log.warn(`[run-audit] failed to record ${event.mutationType}`);
+    // RUFU-576: counted in the windowed `audit sink degraded` aggregate; the per-event sentence is demoted to debug.
+    recordSinkHealthDegradation("failed", { log });
+    log.debug?.(`[run-audit] failed to record ${event.mutationType}`);
     return { outcome: "failed", error };
   }
 
@@ -160,7 +169,14 @@ export async function emitBoundedRunAuditWithOutcome(
           return undefined;
         }
       })();
-      log.warn(
+      /*
+      FNXC:RunAuditSinkHealth 2026-12-12-23:29 (RUFU-576):
+      Engine mirror of core's awaited-lane timeout demotion. Counted as `stalled` in the shared window;
+      the per-event sentence is demoted to debug so the warn stream stays one aggregate line per window.
+      The `timed-out` outcome is unchanged and the row may still land.
+      */
+      recordSinkHealthDegradation("stalled", { log });
+      log.debug?.(
         `[run-audit] timed out recording ${event.mutationType}`
         + (typeof depth === "number" ? ` (sink queued=${depth}; the write itself may still land)` : ""),
       );
@@ -174,7 +190,9 @@ export async function emitBoundedRunAuditWithOutcome(
       },
       (error) => {
         clearTimeout(timer);
-        log.warn(`[run-audit] failed to record ${event.mutationType}`);
+        // RUFU-576: counted in the window; the per-event sentence is demoted to debug.
+        recordSinkHealthDegradation("failed", { log });
+        log.debug?.(`[run-audit] failed to record ${event.mutationType}`);
         resolve({ outcome: "failed", error });
       },
     );

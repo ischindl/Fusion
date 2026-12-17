@@ -19,6 +19,34 @@ export interface OperationalLogPruneResult {
   deletedTotal: number;
 }
 
+/*
+FNXC:RunAuditRetention 2026-12-13-00:12 (RUFU-576):
+Retention of `project.run_audit_events` is now keyed on the project partition plus the timestamp, and
+it is batched. The census that drove this (docs/solutions/reliability/run-audit-sink-timeout-and-bloat.md)
+measured 910 137 aged taskless rows - 31% of a 2.9M-row table - that the old task-membership rule could
+never collect, because a row with `task_id IS NULL` (chat, agent, memory, mission, comment-delivery,
+self-healing sweeps) or a hard-purged task matches `task_id IN (SELECT id FROM project.tasks ...)`
+forever. The table grew without bound, and every INSERT paid to maintain four large indexes on the
+growing heap - which is what pushed drain batch writes past the 2 000 ms bound.
+
+`project_id` is trustworthy without task membership: the 0006 partition trigger stamps it on every row,
+which is exactly what the retired RUFU-344 `store:open` exception already proved for its one mutation
+type. The widened rule is that proof generalized; the `storeOpenAuditEvents` branch is retired because
+the general rule subsumes it, and keeping two overlapping deletes would leave an interaction nobody can
+reason about.
+
+The batch bound exists because the delete runs beside hot-path INSERTs: one sweep must not hold an
+unbounded row lock. Each pass deletes at most RUN_AUDIT_RETENTION_BATCH_MAX rows (a `LIMIT` inside the
+ctid subquery lets the scan stop early), and at most RUN_AUDIT_RETENTION_MAX_PASSES passes run per
+invocation, so a sweep is bounded in both directions. A pass that collects fewer than a full batch means
+the backlog is drained and the loop stops. The per-pass count uses the same `WITH deleted AS (...) SELECT
+count(*)` shape as every other table here - postgres.js does not expose the command-tag row count - but
+the batch bound is what keeps it from materializing EVERY deleted row: each statement materializes at
+most one batch, and the reported total is the exact sum across passes.
+*/
+export const RUN_AUDIT_RETENTION_BATCH_MAX = 5_000;
+export const RUN_AUDIT_RETENTION_MAX_PASSES = 20;
+
 /**
  * Prune per-task agent-log JSONL files for tasks that are no longer active,
  * against the PostgreSQL backend.
@@ -61,6 +89,44 @@ export async function pruneAgentLogFilesAsync(
 }
 
 /**
+ * One bounded batched pass-set over `project.run_audit_events` retention.
+ *
+ * FNXC:RunAuditRetention 2026-12-13-00:12 (RUFU-576):
+ * Each statement deletes at most `RUN_AUDIT_RETENTION_BATCH_MAX` rows of the bound project partition:
+ * the inner `SELECT ctid ... LIMIT` lets the scan stop early once a full batch is found, and the
+ * `WITH deleted AS (...) SELECT count(*)` wrapper keeps the per-pass count to one row without ever
+ * materializing every deleted row in application memory. At most `RUN_AUDIT_RETENTION_MAX_PASSES`
+ * passes run per invocation; a short pass (fewer rows than a full batch) proves the backlog is drained
+ * and ends the loop early. Rows are never selected across projects: every statement carries the
+ * `project_id` bound, so another project's equally aged rows are untouched.
+ */
+async function pruneRunAuditEventsBatched(
+  layer: AsyncDataLayer,
+  projectId: string,
+  cutoff: string,
+): Promise<number> {
+  let total = 0;
+  for (let pass = 0; pass < RUN_AUDIT_RETENTION_MAX_PASSES; pass += 1) {
+    const rows = await layer.db.execute(sql`
+      WITH deleted AS (
+        DELETE FROM project.run_audit_events AS events
+        WHERE events.ctid IN (
+          SELECT ctid FROM project.run_audit_events
+          WHERE project_id = ${projectId} AND timestamp < ${cutoff}
+          LIMIT ${RUN_AUDIT_RETENTION_BATCH_MAX}
+        )
+        RETURNING 1
+      )
+      SELECT count(*)::int AS count FROM deleted
+    `) as unknown as Array<{ count: number | string }>;
+    const deleted = Number(rows[0]?.count ?? 0);
+    total += deleted;
+    if (deleted < RUN_AUDIT_RETENTION_BATCH_MAX) break;
+  }
+  return total;
+}
+
+/**
  * Delete project-scoped operational history older than the retention cutoff.
  *
  * FNXC:PostgresRetention 2026-07-14-17:16:
@@ -98,35 +164,13 @@ export async function pruneOperationalLogsAsync(
   */
   await count("activityLog", sql`DELETE FROM project.activity_log WHERE project_id = ${projectId} AND timestamp < ${cutoff} RETURNING 1`);
   /*
-  FNXC:PostgresRetention 2026-07-14-18:12:
-  Legacy run-audit and heartbeat rows do not carry project_id. Scope deletion through their owning task/agent instead; taskless audit rows remain retained because their project cannot be proven, which is safer than cross-project deletion.
-
-  FNXC:StoreOpenProvenance 2026-10-31-22:15 (RUFU-344):
-  `store:open` is the deliberate exception to that taskless rule, and the exception is bounded to that
-  one mutation_type. The rule above exists because a taskless row's project is unprovable; a store-open
-  row is different — it is written by the project-bound data layer, so `project_id` is assigned by the
-  0006 partition trigger and the row IS project-attributable without a task. Without this branch the
-  row would be immortal: one row per store open means one per `fn` CLI invocation and per PG test
-  harness boot, so a durable forensic record would grow without bound in direct proportion to how much
-  the tool is used. Deleting it by project is provably safe in a way the general taskless case is not:
-  the row describes the opening process, not a task's history, so no owning task can lose its evidence.
-  Every other taskless audit row keeps the old rule and is collected only through its owning task.
+  FNXC:RunAuditRetention 2026-12-13-00:12 (RUFU-576):
+  The run-audit branch is batched and project-partitioned (see the constants' note above). It replaces
+  BOTH the old task-membership delete AND the narrow RUFU-344 `store:open` exception: the widened rule
+  subsumes the exception, and the retired branch's counter no longer exists. Every other table keeps the
+  single-statement `count()` shape below - the census measured the leak, not them.
   */
-  await count("runAuditEvents", sql`
-    DELETE FROM project.run_audit_events AS events
-    WHERE events.timestamp < ${cutoff}
-      AND events.task_id IN (
-        SELECT id FROM project.tasks WHERE project_id = ${projectId}
-      )
-    RETURNING 1
-  `);
-  await count("storeOpenAuditEvents", sql`
-    DELETE FROM project.run_audit_events AS events
-    WHERE events.mutation_type = 'store:open'
-      AND events.project_id = ${projectId}
-      AND events.timestamp < ${cutoff}
-    RETURNING 1
-  `);
+  deletedByTable.runAuditEvents = await pruneRunAuditEventsBatched(layer, projectId, cutoff);
   await count("agentHeartbeats", sql`
     DELETE FROM project.agent_heartbeats AS heartbeats
     WHERE heartbeats.timestamp < ${cutoff}

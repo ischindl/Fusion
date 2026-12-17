@@ -1,6 +1,6 @@
 import { recordRunAuditEvent, type AsyncDataLayer } from "../postgres/data-layer.js";
 import type { Logger } from "../process/logger.js";
-import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
+import { emitBoundedRunAuditWithOutcome } from "../run-audit/emit-bounded-run-audit.js";
 import type { RunAuditEventInput } from "../types.js";
 import { appendRecall } from "./recall/recall-store.js";
 import type { RecallAppendInput, RecallAppendResult, RecallKind, RecallOrigin } from "./recall/recall-types.js";
@@ -141,16 +141,27 @@ export function createRecallCaptureWriter(
   const pending = new Set<Promise<void>>();
   const append = deps.append ?? ((input: RecallAppendInput) => appendRecall(deps.layer, input));
   const recordAudit = async (type: "memory:capture-recorded" | "memory:capture-failed", input: RecallCaptureInput, metadata: Record<string, string>) => {
-    const log = { warn: () => deps.logger.warn(`Automatic recall capture audit failed for ${input.origin}`) };
+    /*
+    FNXC:RunAudit 2026-12-12-23:35 (RUFU-576):
+    The bounded seam's per-event warn is demoted to debug and aggregated per window, so a consumer can
+    no longer hook its own diagnostic through the seam's `log` (the demotion calls `log.debug?.(...)`,
+    and a custom `{ warn }` log has no `debug`). This writer's "audit failed" diagnostic is a meaningful
+    subsystem signal, not run-audit per-event detail, so it is logged from the emit OUTCOME directly.
+    Bounding is unchanged: the void seam is the outcome seam plus `.then(() => undefined)`, and the
+    outcome still resolves on the same 2s bound, so the class-A characterization (the capture settles and
+    the stalled sink is reported once) is preserved exactly.
+    */
+    const reportAuditFailure = () => deps.logger.warn(`Automatic recall capture audit failed for ${input.origin}`);
     if (deps.audit) {
-      await emitBoundedRunAudit({
+      const result = await emitBoundedRunAuditWithOutcome({
         recordRunAuditEvent: (event) => deps.audit?.({
           type: event.mutationType as "memory:capture-recorded" | "memory:capture-failed",
           metadata,
         }),
-      }, { mutationType: type }, { log });
+      }, { mutationType: type }, {});
+      if (result.outcome === "failed" || result.outcome === "timed-out") reportAuditFailure();
     } else if (!deps.append) {
-      await emitBoundedRunAudit({
+      const result = await emitBoundedRunAuditWithOutcome({
         recordRunAuditEvent: (event) => recordRunAuditEvent(deps.layer, event as RunAuditEventInput),
       }, {
         agentId: input.agentId ?? "memory-capture",
@@ -160,7 +171,8 @@ export function createRecallCaptureWriter(
         mutationType: type,
         target: input.insightId ?? input.findingId ?? input.researchRunId ?? input.taskId ?? input.origin,
         metadata: { origin: input.origin, ...metadata },
-      }, { log });
+      }, {});
+      if (result.outcome === "failed" || result.outcome === "timed-out") reportAuditFailure();
     }
   };
 

@@ -229,11 +229,14 @@ One withheld id is ONE report per engine process, not one per collection.
 `filterResolvableAssignedTasks` runs on every population collection — the wake gate, the ack writer's
 `collectBoardSignal`, the inventory read, and the idle pre-flight — so a sustained phantom would otherwise
 write 2-3 identical rows per heartbeat tick with the same `runId`, `mutationType`, and metadata, which an
-operator cannot tell apart from 2-3 withhold episodes. Volume is the smaller reason. The binding one is
-retention: `pruneOperationalLogsAsync` deletes run-audit rows only through `task_id IN (SELECT id FROM
-project.tasks ...)`, and a withheld id by definition has no `tasks` row, so every row of this type is
-immortal — the same trap RUFU-344 documented and won a bounded exception for on `store:open`. A row that
-can never be pruned must be a row that is written once.
+operator cannot tell apart from 2-3 withhold episodes. Volume is the smaller reason. The binding one was
+retention: `pruneOperationalLogsAsync` used to delete run-audit rows only through `task_id IN (SELECT id
+FROM project.tasks ...)`, and a withheld id by definition has no `tasks` row, so every row of this type
+was immortal - the same trap RUFU-344 documented and won a bounded exception for on `store:open`. A row
+that can never be pruned must be a row that is written once. RUFU-576 (2026-12-13) widened retention to
+the project partition by timestamp, so withheld-id rows ARE now collectable once aged; the cap stays
+anyway because the volume reason above is unchanged, and a row written once per episode remains the
+cheaper accounting.
 
 The bound is process-local, so the worst-case rate is one row per (agentId, taskId, outcome) per engine
 lifetime; a phantom that survives restarts stays countable without re-announcing on every tick. The

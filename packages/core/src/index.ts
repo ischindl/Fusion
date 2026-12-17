@@ -2374,6 +2374,16 @@ export type { LaneCapabilityDeclineDescriptor } from "./tasks/lane-capability-de
 export { emitBoundedRunAudit, submitRunAuditToSinkWriter } from "./run-audit/emit-bounded-run-audit.js";
 export type { RunAuditSinkHost } from "./run-audit/emit-bounded-run-audit.js";
 export type { RunAuditBufferedSubmitResult } from "./run-audit/emit-bounded-run-audit.js";
+/*
+FNXC:RunAuditSinkHealth 2026-12-12-23:12 (RUFU-576):
+The windowed `audit sink degraded` aggregator. The engine seam imports `recordSinkHealthDegradation` from
+`@fusion/core` by name, and the `engine-core` merge-gate project resolves that to `index.gate.ts`, so this
+export is mirrored there too (gate-barrel-run-audit-parity.test.ts pins the family). The window's first
+event reports immediately (RUFU-576 review fix); `flushSinkHealthWindow` is an explicit force-report
+boundary that no production path calls today.
+*/
+export { recordSinkHealthDegradation, flushSinkHealthWindow, resetSinkHealthWindow, peekSinkHealthWindow } from "./run-audit/sink-health-window.js";
+export type { SinkHealthLogger, SinkHealthSignal } from "./run-audit/sink-health-window.js";
 export {
   createRunAuditSinkWriter,
   RUN_AUDIT_SINK_BATCH_MAX,

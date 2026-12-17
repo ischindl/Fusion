@@ -41,13 +41,18 @@ import {
   emitBoundedRunAudit,
   emitBoundedRunAuditWithOutcome,
 } from "../../run-audit/emit-bounded-run-audit.js";
+import {
+  peekSinkHealthWindow,
+  resetSinkHealthWindow,
+} from "../../run-audit/sink-health-window.js";
 
 /*
-Two slots instead of production's `DEFAULT_POOL_MAX = 3` (`resolvePoolMax()` in
-`postgres/connection.ts` returns 3 unconfigured): the saturation SHAPE — every slot held, so an audit
-insert must queue — is identical at 2, and 2 holders is a smaller share of the cluster connection
-budget that `docs/solutions/test-failures/pg-harness-connection-budget.md` measures as the harness
-failure mode under fan-out.
+Two slots instead of production's `DEFAULT_POOL_MAX = 10` (`resolvePoolMax()` in
+`postgres/connection.ts`; RUFU-483 raised the runtime default from the 3 this file originally quoted) —
+the saturation SHAPE — every slot held, so an audit insert must queue — is identical at 2, and 2 holders
+is a smaller share of the cluster connection budget that
+`docs/solutions/test-failures/pg-harness-connection-budget.md` measures as the harness failure mode
+under fan-out.
 */
 const RUNTIME_POOL_MAX = 2;
 /** Long enough that the 2000 ms emit bound demonstrably loses the race, short enough to stay cheap. */
@@ -85,7 +90,21 @@ function strandedRow(workItemId: string) {
 
 function logSpy() {
   const lines: string[] = [];
-  return { lines, log: { warn: (message: string) => { lines.push(message); } } };
+  /*
+  FNXC:RunAuditSinkHealth 2026-12-12-23:52 (RUFU-576):
+  The per-event degradation sentences are demoted out of warn into debug, so the spy captures both
+  channels: `lines` stays the warn stream (the aggregate `audit sink degraded` summary and the writer's
+  accounting lines), `debugLines` carries the byte-stable per-event detail.
+  */
+  const debugLines: string[] = [];
+  return {
+    lines,
+    debugLines,
+    log: {
+      warn: (message: string) => { lines.push(message); },
+      debug: (message: string) => { debugLines.push(message); },
+    },
+  };
 }
 
 /**
@@ -111,7 +130,12 @@ async function runtimePoolBarrier(): Promise<void> {
 
 pgDescribe("run-audit sink saturation (PostgreSQL)", () => {
   beforeAll(pgHarness.beforeAll);
-  beforeEach(pgHarness.beforeEach);
+  // RUFU-576: the degraded-sink window is a process-wide singleton; isolate every case so one test's
+  // counts never leak into the next assertion.
+  beforeEach(async () => {
+    await pgHarness.beforeEach();
+    resetSinkHealthWindow();
+  });
   afterAll(pgHarness.afterAll);
 
   /** Occupy every runtime-pool slot; the returned function awaits the holders home. */
@@ -171,7 +195,15 @@ pgDescribe("run-audit sink saturation (PostgreSQL)", () => {
 
     try {
       expect(result.outcome).toBe("timed-out");
-      expect(spy.lines.join("\n")).toContain("timed out recording");
+      /*
+      FNXC:RunAuditSinkHealth 2026-12-12-23:52 (RUFU-576):
+      The per-event `timed out recording` sentence is byte-stable but demoted: it now appears at DEBUG,
+      never at warn. The warn stream carries no per-event flood; the degradation is counted in the shared
+      window instead, which is the one line an operator reads per minute.
+      */
+      expect(spy.debugLines.join("\n")).toContain("timed out recording");
+      expect(spy.lines.join("\n")).not.toContain("timed out recording");
+      expect(peekSinkHealthWindow()?.stalled).toBe(1);
       // The caller gave up long before the queued insert could reach a connection.
       expect(elapsedMs).toBeLessThan(SATURATION_SECONDS * 1000);
       expect(await rowsFor(workItemId)).toHaveLength(0);
@@ -186,7 +218,19 @@ pgDescribe("run-audit sink saturation (PostgreSQL)", () => {
     the table says otherwise. That divergence — not the timeout — is the defect, and it is why the fix
     must ACCOUNT for rows instead of trading one unobserved outcome for another.
     */
-    expect(await rowsFor(workItemId)).toHaveLength(1);
+    /*
+    FNXC:RunAuditSinkHealth 2026-12-12-23:46 (RUFU-576):
+    Bounded observation, not a sleep. The abandoned write lands asynchronously once the pool frees, and a
+    single FIFO barrier can resolve a moment before that late insert is durable, so this polls the table
+    until the row is present. The characterization is unchanged - the row still lands - only the
+    synchronization stops racing the landing.
+    */
+    await vi.waitFor(
+      async () => {
+        expect(await rowsFor(workItemId)).toHaveLength(1);
+      },
+      { timeout: 10_000, interval: 100 },
+    );
   });
 
   it("keeps the fire-and-forget emit accepted on a saturated sink and lands the row", async () => {

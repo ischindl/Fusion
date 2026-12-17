@@ -1947,6 +1947,15 @@ mirrored here so both barrels agree. One type-only line, no behavior change.
 export type { RunAuditSinkHost } from "./run-audit/emit-bounded-run-audit.js";
 export type { RunAuditBufferedSubmitResult } from "./run-audit/emit-bounded-run-audit.js";
 /*
+FNXC:RunAuditSinkHealth 2026-12-12-23:12 (RUFU-576):
+Mirrored from index.ts. The engine seam imports `recordSinkHealthDegradation` from `@fusion/core` at module
+scope, and this barrel is what the `engine-core` merge-gate project resolves; a one-sided addition would bind
+that import to `undefined` inside the gate while tsc/lint/build stayed green (the RUFU-453 shape). Pinned by
+gate-barrel-run-audit-parity.test.ts.
+*/
+export { recordSinkHealthDegradation, flushSinkHealthWindow, resetSinkHealthWindow, peekSinkHealthWindow } from "./run-audit/sink-health-window.js";
+export type { SinkHealthLogger, SinkHealthSignal } from "./run-audit/sink-health-window.js";
+/*
 FNXC:RunAuditSink 2026-11-03-05:55 (RUFU-453):
 The sink writer and its spill file are mirrored here because they are already inside the gate's import closure —
 `store.ts` reaches both through `run-audit/sink-host.ts`, and every gate file touches `TaskStore` — so the export

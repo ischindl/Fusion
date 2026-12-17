@@ -1,10 +1,13 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { peekSinkHealthWindow, resetSinkHealthWindow } from "@fusion/core";
 import { EXECUTOR_RUN_AUDIT_EMIT_TIMEOUT_MS, emitBoundedRunAudit } from "../executor/emit-bounded-run-audit.js";
 import { RUN_AUDIT_EMIT_TIMEOUT_MS } from "../util/emit-bounded-run-audit.js";
 
 const event = { taskId: "FN-9172", agentId: "executor", runId: "run", domain: "database", mutationType: "task:execution-blocked-parked", target: "FN-9172", metadata: { taskId: "FN-9172", outcome: "parked" } } as any;
 
 describe("emitBoundedRunAudit", () => {
+  // RUFU-576: the degraded-sink window is a process-wide singleton shared with core's seam; isolate each case.
+  beforeEach(() => resetSinkHealthWindow());
   it.each([undefined, null, {}])("ignores an absent or non-function sink", async (store) => {
     await expect(emitBoundedRunAudit(store as any, event)).resolves.toBeUndefined();
   });
@@ -15,16 +18,35 @@ describe("emitBoundedRunAudit", () => {
     expect(recordRunAuditEvent).toHaveBeenCalledOnce();
     expect(recordRunAuditEvent).toHaveBeenCalledWith(event);
     expect(EXECUTOR_RUN_AUDIT_EMIT_TIMEOUT_MS).toBe(RUN_AUDIT_EMIT_TIMEOUT_MS);
+    /*
+    FNXC:RunAuditSinkHealth 2026-12-17-12:40 (RUFU-576):
+    The operator ruled raising or lowering any emit/write bound out of contract (RUFU-576 Do-NOT list);
+    pin the literal value here so a silent bounds change fails a test, not just a diff. The core-side
+    constants are pinned in packages/core/src/__tests__/sink-health-window.test.ts.
+    */
+    expect(RUN_AUDIT_EMIT_TIMEOUT_MS).toBe(2_000);
   });
 
-  it("routes rejection warnings to an injected logger", async () => {
+  it("counts a rejecting sink in the degraded window instead of warning per event", async () => {
     const log = { warn: vi.fn() };
     await emitBoundedRunAudit(
       { recordRunAuditEvent: vi.fn().mockRejectedValue(new Error("boom")) },
       event,
       { log },
     );
-    expect(log.warn).toHaveBeenCalledWith(`[run-audit] failed to record ${event.mutationType}`);
+    /*
+    FNXC:RunAuditSinkHealth 2026-12-12-23:29 (RUFU-576):
+    The per-event `failed to record` line is demoted out of warn into the windowed `audit sink degraded`
+    aggregate, so it can never return at warn, and the rejection is counted in the shared window.
+
+    FNXC:RunAuditSinkHealth 2026-12-17-12:32 (RUFU-576):
+    Review remediation: the window reports at its FIRST event, so the single aggregate warn line is
+    emitted immediately with the counts known at onset - an isolated degradation is never left invisible
+    waiting for a roll-over or a flush that production never calls.
+    */
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn.mock.calls[0]?.[0]).toBe("[run-audit] audit sink degraded stalled=0 failed=1 queued=0 worstLatencyMs=0");
+    expect(peekSinkHealthWindow()?.failed).toBe(1);
   });
 
   it("uses the default run-audit logger when no logger is injected", async () => {
@@ -34,7 +56,20 @@ describe("emitBoundedRunAudit", () => {
         { recordRunAuditEvent: vi.fn(() => { throw new Error("boom"); }) },
         event,
       );
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`[run-audit] failed to record ${event.mutationType}`));
+      /*
+      FNXC:RunAuditSinkHealth 2026-12-12-23:29 (RUFU-576):
+      The default logger path still runs. The per-event sentence is demoted to debug (off by default), so
+      only the aggregate `audit sink degraded` line reaches console.warn through the logger, and the
+      synchronous throw is counted in the degraded window.
+
+      FNXC:RunAuditSinkHealth 2026-12-17-12:32 (RUFU-576):
+      Review remediation: with the onset report, the aggregate line is now observable through the default
+      logger - which is the point. The per-event sentence must still never reach console.warn.
+      */
+      const calls = warn.mock.calls.map((args) => args.join(" ")).join("\n");
+      expect(calls).toContain("audit sink degraded");
+      expect(calls).not.toContain("failed to record");
+      expect(peekSinkHealthWindow()?.failed).toBe(1);
     } finally {
       warn.mockRestore();
     }

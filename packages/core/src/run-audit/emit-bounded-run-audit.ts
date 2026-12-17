@@ -1,6 +1,7 @@
 import type { RunAuditEventInput } from "../types.js";
 import { createLogger } from "../process/logger.js";
 import { RUN_AUDIT_SINK_QUEUE_MAX } from "./audit-sink-writer.js";
+import { recordSinkHealthDegradation } from "./sink-health-window.js";
 
 export const CORE_RUN_AUDIT_EMIT_TIMEOUT_MS = 2_000;
 
@@ -29,7 +30,14 @@ export type RunAuditSinkHost = {
   getRunAuditSinkStats?: () => { queueDepth?: number; batches?: number } | null;
 } | null | undefined;
 
-export type RunAuditLogger = { warn: (message: string) => void };
+/*
+FNXC:RunAuditSinkHealth 2026-12-12-23:12:
+`debug` is OPTIONAL and is the demotion target for the per-event detail RUFU-576 removed from warn. The
+aggregate `audit sink degraded` line is the only warn; the per-event sentence (which carries the mutation
+type) moves to `debug` so it can never return at warn, and a logger without `debug` simply does not carry
+the detail - the event is still counted in the window. Callers that pass `{ warn }` stay valid.
+*/
+export type RunAuditLogger = { warn: (message: string) => void; debug?: (message: string) => void };
 
 export type BoundedRunAuditResult =
   | { outcome: "recorded" }
@@ -42,24 +50,14 @@ type RunAuditEvent = RunAuditEventInput | { mutationType: string; [key: string]:
 const defaultLog = createLogger("run-audit");
 
 /*
-FNXC:RunAuditSink 2026-09-30 (RUFU-453):
-Hand-off and fallback lines are rate-limited per source module because the incident this responds to was
-1332 copies of one sentence. A queue that is merely working is not a log line per row; a queue that is
-full, or a writer that refused a row, is worth one line per interval.
+FNXC:RunAuditSinkHealth 2026-12-12-23:12 (RUFU-576):
+The per-mutation-type hand-off throttle that used to live here (`sinkNoticeDue`, keyed
+`queued:<mutationType>` / `submit-failed:<mutationType>`) is REMOVED. Per-key throttling was exactly why
+the operator's incident spread across seven event types: seven keys meant seven warn allowances per
+minute. Both hand-off notices now feed the single windowed `audit sink degraded` aggregator instead, which
+emits one line per window for the WHOLE degraded family rather than one per event type. The per-event
+sentence is demoted to `debug`.
 */
-const SINK_NOTICE_INTERVAL_MS = 60_000;
-const SINK_NOTICE_KEYS_MAX = 200;
-const lastSinkNoticeAtBySource = new Map<string, number>();
-
-function sinkNoticeDue(source: string): boolean {
-  const nowMs = Date.now();
-  if ((lastSinkNoticeAtBySource.get(source) ?? 0) + SINK_NOTICE_INTERVAL_MS > nowMs) return false;
-  // The key space is mutation-type shaped, but a `string & {}` escape hatch in the vocabulary means it
-  // is not literally closed, so the throttle bounds itself rather than trusting the enum.
-  if (lastSinkNoticeAtBySource.size >= SINK_NOTICE_KEYS_MAX) lastSinkNoticeAtBySource.clear();
-  lastSinkNoticeAtBySource.set(source, nowMs);
-  return true;
-}
 
 /**
  * Hands one fire-and-forget row to the drain writer when the host has one.
@@ -80,15 +78,18 @@ export function submitRunAuditToSinkWriter(
     const result = submit.call(host, event as RunAuditEventInput);
     if (!result?.accepted) return "absent";
     // Backpressure is the only interesting hand-off: a queue at half its ceiling is a sink falling
-    // behind, and that is the one moment the operator wants to have already seen.
-    if ((result.queueDepth ?? 0) >= RUN_AUDIT_SINK_QUEUE_MAX / 2 && sinkNoticeDue(`queued:${event.mutationType}`)) {
-      log.warn(`[run-audit] sink queued ${event.mutationType} behind ${result.queueDepth} row(s)`);
+    // behind, and that is the one moment the operator wants to have already seen. RUFU-576 counts it in
+    // the window instead of emitting a per-mutation-type warn; the detail is demoted to debug.
+    if ((result.queueDepth ?? 0) >= RUN_AUDIT_SINK_QUEUE_MAX / 2) {
+      recordSinkHealthDegradation("queued", { log });
+      log.debug?.(`[run-audit] sink queued ${event.mutationType} behind ${result.queueDepth} row(s)`);
     }
     return "accepted";
   } catch {
-    if (sinkNoticeDue(`submit-failed:${event.mutationType}`)) {
-      log.warn(`[run-audit] sink refused ${event.mutationType} — wrote it directly instead`);
-    }
+    // A refused hand-off falls through to the direct bounded write below, so the row is still attempted;
+    // this counts the drain writer's refusal in the window and demotes the per-event detail to debug.
+    recordSinkHealthDegradation("failed", { log });
+    log.debug?.(`[run-audit] sink refused ${event.mutationType} - wrote it directly instead`);
     return "absent";
   }
 }
@@ -136,7 +137,9 @@ export async function emitBoundedRunAuditWithOutcome(
     // Invoke before the first await: synchronous timeline consumers observe every audit attempt.
     sinkPromise = Promise.resolve(sink.call(host, event as RunAuditEventInput));
   } catch (error) {
-    log.warn(`[run-audit] failed to record ${event.mutationType}`);
+    // RUFU-576: counted in the window; the per-event sentence is demoted to debug so it cannot return at warn.
+    recordSinkHealthDegradation("failed", { log });
+    log.debug?.(`[run-audit] failed to record ${event.mutationType}`);
     return { outcome: "failed", error };
   }
 
@@ -157,7 +160,16 @@ export async function emitBoundedRunAuditWithOutcome(
           return undefined;
         }
       })();
-      log.warn(
+      /*
+      FNXC:RunAuditSinkHealth 2026-12-12-23:12 (RUFU-576):
+      The awaited lane's timeout is the operator's 2677-line flood. It is now counted as a `stalled`
+      degradation in the window and the per-event sentence is demoted to debug. The outcome is unchanged:
+      `timed-out` is still returned, and the row may still land (that is what the window's `lateRecorded`
+      and the drain account for). No latency is passed here because the awaited lane does not measure the
+      abandoned write's real duration; the drain writer's measured latencies populate worstLatencyMs.
+      */
+      recordSinkHealthDegradation("stalled", { log });
+      log.debug?.(
         `[run-audit] timed out recording ${event.mutationType}`
         + (typeof depth === "number" ? ` (sink queued=${depth}; the write itself may still land)` : ""),
       );
@@ -168,7 +180,9 @@ export async function emitBoundedRunAuditWithOutcome(
       () => { clearTimeout(timer); resolve({ outcome: "recorded" }); },
       (error) => {
         clearTimeout(timer);
-        log.warn(`[run-audit] failed to record ${event.mutationType}`);
+        // RUFU-576: counted in the window; the per-event sentence is demoted to debug.
+        recordSinkHealthDegradation("failed", { log });
+        log.debug?.(`[run-audit] failed to record ${event.mutationType}`);
         resolve({ outcome: "failed", error });
       },
     );

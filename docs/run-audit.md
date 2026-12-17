@@ -1681,15 +1681,18 @@ Measured 2026-09-30 21:35Z on production: 1332 `[run-audit] timed out recording`
 redeploy log, and RUFU-451's `task:reconcile-workspace-partial-land-no-action` proof row had never been written even
 though the sweep demonstrably ran. The seam kept its contract exactly — nothing blocked, nothing failed — and the
 evidence disappeared with no counter and no surface. The cause was never query time: a standalone audit insert costs
-about 1.3 ms (measured p50 on an idle pool, p95 1.68 ms), but it has to check out one of `DEFAULT_POOL_MAX = 3`
-runtime-pool connections, and under ordinary engine load the wait for a slot beats the 2 s emit bound. One test
+about 1.3 ms (measured p50 on an idle pool, p95 1.68 ms), but it has to check out one of the runtime-pool
+connections (the ceiling is `DEFAULT_POOL_MAX = 10` today — read the live value from `resolvePoolMax()` in
+`packages/core/src/postgres/connection.ts` or the `fusion_postgres_pool_max` gauge, never from this sentence; it
+was 3 when this incident was measured and RUFU-483 raised the default), and under ordinary engine load the wait for
+a slot beats the 2 s emit bound. One test
 measured that wait directly: with every slot held by a 2 s `pg_sleep`, an audit insert took 1993 ms — the timer was
 never racing a slow write, it was racing a queue for a connection.
 
 The fix sits **below** the sink, so the seam's rule ("no retry, backoff, or queueing") stays literally true at the
 seam: `emitBoundedRunAudit` hands the row to a per-store drain and returns. `packages/core/src/run-audit/audit-sink-writer.ts`
 coalesces a 25 ms window into one batched insert of up to 50 rows (measured 8.1x the throughput of single-row writes
-and 50x fewer pool check-outs per row — the second number is what relieves a pool of 3), keeps at most 1000 rows in
+and 50x fewer pool check-outs per row — the second number is what relieves a small pool), keeps at most 1000 rows in
 memory, runs one drain at a time, and reports a write that passes 2 s without ever abandoning it. Queue overflow
 spills the **newest** row rather than growing without bound. The row's primary key is assigned at submit, so a
 spilled-then-replayed row collides with `(project_id, id)` instead of duplicating. The pool size is deliberately
@@ -1789,6 +1792,66 @@ spill-plus-replay into the real table, and `packages/core/src/__tests__/postgres
 which closes a real store over both CLI comment-delivery shapes and proves the drain WRITES them to `run_audit_events`
 rather than spilling them. The end-to-end exit path is covered at the CLI layer in
 `packages/cli/src/commands/__tests__/task.test.ts` for both `fn task comment` and `fn task steer`.
+
+### One aggregated `audit sink degraded` signal per window (RUFU-576)
+
+The drain fixed the write path, but the **log** still flooded: the operator's report was 2 677
+`[run-audit] timed out recording` lines in one window spread across seven event types, plus separate `failed to
+record` lines. Three shapes produced that: the awaited lane (`emitBoundedRunAuditWithOutcome`) printed one warn per
+event with no throttle at all (both the core and engine mirrors, three sites each); the seam's two hand-off notices
+were throttled *per mutation type*, so seven event types meant seven allowances per minute; and only the drain writer
+owned a single shared throttle. No signal answered "how bad was the last minute?" in one line.
+
+`packages/core/src/run-audit/sink-health-window.ts` is now that line. It is a process-wide windowed aggregator: the
+six awaited-lane warn sites (core and engine mirrors), the seam's two hand-off notices, and the writer's own
+notice channel all fold into ONE window of `SINK_HEALTH_WINDOW_MS` (60 s, matching the two intervals it replaced),
+and each window emits at most one line, reported at the window's FIRST degradation event:
+
+```
+[run-audit] audit sink degraded stalled=<n> failed=<n> queued=<n> worstLatencyMs=<n>
+```
+
+The counts in a summary are the counts known at its onset: the line fires the instant the window's first
+degradation arrives, so an isolated degradation - the awaited lane's one-shot `store:open` stamp in a
+short-lived `fn` CLI, for example - is reported without waiting out the window and without depending on a
+shutdown flush. Sustained volume is read from the writer's own cumulative accounting lines (`sink
+accepted=...`, the exit line, `/api/diagnostics/run-audit-sink`); the aggregate is the degraded-family
+signal, not the volume census.
+
+Three contracts, all load-bearing:
+
+- **LOG-ONLY.** The aggregate is never written as a `run_audit_events` row. A degraded sink reporting its own
+  failure through the same sink would be a second write path through the thing that is slow, and would make the
+  signal a source of the load it reports.
+- **COUNTS AND LATENCY ONLY.** No mutation type, no target, no error text, no payload — the FN-9175 metadata
+  discipline applied to the log line itself. The per-event detail (which names the mutation type) is demoted to
+  debug below the aggregate and may never return at warn: the original `timed out recording` / `failed to record`
+  sentences are byte-stable on their first emission but travel at debug, and the saturation fixture pins that they
+  are absent from the warn channel.
+- **ONE SUMMARY PER WINDOW, REPORTED AT THE WINDOW'S FIRST EVENT, AND SILENCE IS THE RECOVERY.** A window opens on
+  its first degradation event and emits its single summary immediately; every later event in the same window
+  counts silently, and an elapsed window is dropped at the next event's roll-over WITHOUT a second summary
+  because it already reported. A quiet period emits nothing and the absence of the line IS the recovery
+  signal. There is deliberately no separate "clean window" note — a health claim from traffic this module
+  never observes would be noise. The counts fold into what the writer already accounts: `stalled` is a write that
+  gave up before settling but may still land (the 2 s bounds), `failed` is a refusal or rejection, `queued` is the
+  backpressure moment (hand-off found the drain queue at or past half its ceiling). Nothing is silently dropped:
+  every counted degradation is a row the writer already accounts as accepted, written, timed out, late-recorded, or
+  spilled.
+
+The window lives in core and is consumed by the engine exactly the way `submitRunAuditToSinkWriter` is — exported
+from both `packages/core/src/index.ts` and `index.gate.ts` (barrel parity is mandatory and pinned by
+`gate-barrel-run-audit-parity.test.ts`). It exposes `record()`, an explicit force-report `flush()` that no
+production path calls today (the onset report is what keeps an isolated degradation from going unreported),
+and a test-only `reset()` so no test inherits another's window.
+
+**The emit, write, and batch budgets are unchanged.** `RUN_AUDIT_EMIT_TIMEOUT_MS`,
+`CORE_RUN_AUDIT_EMIT_TIMEOUT_MS`, and `RUN_AUDIT_SINK_WRITE_BOUND_MS` all remain 2 000 ms, and
+`RUN_AUDIT_SINK_BATCH_MAX` / `RUN_AUDIT_SINK_FLUSH_WINDOW_MS` are untouched; the operator ruled raising or
+lowering any of them out of contract, and the aggregate exists precisely so nobody reaches for that knob. The
+measured cause of the residual stall, the decision table, and the rejected remedies (batch self-cancel, new index)
+are recorded in
+[docs/solutions/reliability/run-audit-sink-timeout-and-bloat.md](solutions/reliability/run-audit-sink-timeout-and-bloat.md).
 
 ## The run-id length cap: what a read may return, what a write may store (RUFU-881)
 
@@ -4891,7 +4954,9 @@ the engine's to begin with".
 `transactionImmediate` that holds `pg_advisory_xact_lock(...)` has settled, never inside it. Provisioning runs
 on the lock-holding connection (FN-8764); `recordRunAuditEvent(layer, …)` opens its **own**
 `transactionImmediate` on a second pooled connection, so emitting inside the lock reproduces the exact pool
-exhaustion that fix removed (`DEFAULT_POOL_MAX = 3`: the lock holder can never finish and every DB-backed route
+exhaustion that fix removed (the ceiling was then `DEFAULT_POOL_MAX = 3`, raised to 10 by RUFU-483 - see
+[The sink drain](#the-sink-drain-how-a-best-effort-row-is-queued-counted-and-spilled-rufu-453) for how to read the
+live value: the lock holder can never finish and every DB-backed route
 queues forever behind it). The alternative inside-the-transaction writer,
 `recordRunAuditEventWithinTransaction(tx, …)`, is the other wrong answer — a refused audit insert would roll
 back the provisioning writes, making telemetry a lifecycle dependency in the opposite direction. Outcomes are

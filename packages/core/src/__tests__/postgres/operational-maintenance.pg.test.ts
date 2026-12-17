@@ -2,10 +2,14 @@
  * FNXC:PostgresRetention 2026-07-14-18:15:
  * Operational retention must delete only rows older than the cutoff in the bound project. Newer rows and equally old rows owned by another project must survive the same maintenance pass.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 import * as schema from "../../postgres/schema/index.js";
-import { pruneOperationalLogsAsync } from "../../task-store/async/async-maintenance.js";
+import {
+  pruneOperationalLogsAsync,
+  RUN_AUDIT_RETENTION_BATCH_MAX,
+  RUN_AUDIT_RETENTION_MAX_PASSES,
+} from "../../task-store/async/async-maintenance.js";
 import {
   createSharedPgTaskStoreTestHarness,
   pgDescribe,
@@ -141,5 +145,118 @@ pgDescribe("PostgreSQL operational maintenance", () => {
       deletedTotal: 0,
     });
     expect(await h.adminDb().select().from(schema.project.activityLog).where(eq(schema.project.activityLog.id, id))).toHaveLength(1);
+  });
+
+  /*
+  FNXC:RunAuditRetention 2026-12-13-00:20 (RUFU-576):
+  The retention leak the census measured: taskless aged audit rows (task_id IS NULL - chat, agent,
+  memory, mission, comment-delivery, self-healing sweeps - and rows of hard-purged tasks) were
+  unreachable by the old task-membership rule and accumulated forever. Retention is now keyed on the
+  project partition plus the timestamp, in bounded batches. These cases pin the widened rule and its
+  three boundaries: freshness, project isolation, and the disabled-retention no-op.
+  */
+  describe("run_audit_events retention (project partition, batched)", () => {
+    const old = () => new Date(Date.now() - 10 * 86_400_000).toISOString();
+    const recent = () => new Date().toISOString();
+
+    async function seedAuditRow(id: string, projectId: string, timestamp: string, mutationType = "task:audit-fixture"): Promise<void> {
+      await h.adminDb().insert(schema.project.runAuditEvents).values({
+        id,
+        projectId,
+        timestamp,
+        taskId: null,
+        agentId: "fixture",
+        runId: `run-${id}`,
+        domain: "database",
+        mutationType,
+        target: "unscoped",
+      });
+    }
+
+    async function auditRowIds(ids: string[]): Promise<string[]> {
+      const rows = await h.adminDb()
+        .select({ id: schema.project.runAuditEvents.id })
+        .from(schema.project.runAuditEvents)
+        .where(inArray(schema.project.runAuditEvents.id, ids));
+      return rows.map((row) => row.id).sort();
+    }
+
+    it("prunes a taskless aged row the old task-membership rule could never collect", async () => {
+      await seedAuditRow("audit-taskless-old", "project-a", old());
+      await seedAuditRow("audit-taskless-fresh", "project-a", recent());
+      await seedAuditRow("audit-other-project-old", "project-b", old());
+
+      const result = await pruneOperationalLogsAsync({ ...h.layer(), projectId: "project-a" }, 86_400_000);
+
+      expect(result.deletedByTable.runAuditEvents).toBe(1);
+      // Fresh row and the OTHER project's aged row both survive; only the bound project's aged row goes.
+      expect(await auditRowIds(["audit-taskless-old", "audit-taskless-fresh", "audit-other-project-old"]))
+        .toEqual(["audit-other-project-old", "audit-taskless-fresh"]);
+    });
+
+    it("collects aged store:open rows through the widened general rule", async () => {
+      /*
+      The retired RUFU-344 `store:open` exception is subsumed: a store:open row is project-stamped and
+      aged, so the general rule collects it and the separate counter no longer exists.
+      */
+      await seedAuditRow("audit-store-open-old", "project-a", old(), "store:open");
+
+      const result = await pruneOperationalLogsAsync({ ...h.layer(), projectId: "project-a" }, 86_400_000);
+
+      expect(result.deletedByTable.runAuditEvents).toBe(1);
+      expect(result.deletedByTable).not.toHaveProperty("storeOpenAuditEvents");
+      expect(await auditRowIds(["audit-store-open-old"])).toEqual([]);
+    });
+
+    it("prunes nothing for a taskless aged row when retention is disabled", async () => {
+      await seedAuditRow("audit-disabled-old", "project-a", old());
+
+      expect(await pruneOperationalLogsAsync({ ...h.layer(), projectId: "project-a" }, 0)).toEqual({
+        deletedByTable: {},
+        deletedTotal: 0,
+      });
+      expect(await auditRowIds(["audit-disabled-old"])).toEqual(["audit-disabled-old"]);
+    });
+
+    it("drains a backlog larger than one batch across passes and asserts the batch cap", async () => {
+      /*
+      A backlog of BATCH_MAX + 10 aged rows cannot be deleted by one statement: the batch bound forces
+      at least two passes, and the exact total proves every pass landed. The pass cap is asserted as a
+      declared bound, not assumed: it is the finite per-invocation ceiling the loop enforces.
+      */
+      const total = RUN_AUDIT_RETENTION_BATCH_MAX + 10;
+      expect(Number.isInteger(RUN_AUDIT_RETENTION_BATCH_MAX)).toBe(true);
+      expect(RUN_AUDIT_RETENTION_BATCH_MAX).toBeGreaterThan(0);
+      expect(Number.isInteger(RUN_AUDIT_RETENTION_MAX_PASSES)).toBe(true);
+      expect(RUN_AUDIT_RETENTION_MAX_PASSES).toBeGreaterThan(0);
+      // The per-invocation ceiling is batch x passes; the backlog here is one batch plus a remainder.
+      expect(total).toBeGreaterThan(RUN_AUDIT_RETENTION_BATCH_MAX);
+      expect(total).toBeLessThanOrEqual(RUN_AUDIT_RETENTION_BATCH_MAX * RUN_AUDIT_RETENTION_MAX_PASSES);
+
+      const aged = old();
+      for (let chunk = 0; chunk < total; chunk += 1_000) {
+        const values = Array.from({ length: Math.min(1_000, total - chunk) }, (_, index) => ({
+          id: `audit-backlog-${chunk + index}`,
+          projectId: "project-a",
+          timestamp: aged,
+          taskId: null,
+          agentId: "fixture",
+          runId: "run-backlog",
+          domain: "database" as const,
+          mutationType: "task:audit-backlog-fixture",
+          target: "unscoped",
+        }));
+        await h.adminDb().insert(schema.project.runAuditEvents).values(values);
+      }
+
+      const result = await pruneOperationalLogsAsync({ ...h.layer(), projectId: "project-a" }, 86_400_000);
+
+      expect(result.deletedByTable.runAuditEvents).toBe(total);
+      const remaining = await h.adminSql()`
+        SELECT count(*)::int AS count FROM project.run_audit_events
+        WHERE mutation_type = 'task:audit-backlog-fixture'
+      `;
+      expect(Number((remaining as Array<{ count: number }>)[0]?.count ?? -1)).toBe(0);
+    });
   });
 });

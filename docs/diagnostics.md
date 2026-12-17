@@ -134,6 +134,15 @@ dashboard, a CLI, and a child worker each report their own numbers, and none of 
 The drain, the byte-capped JSONL backup outside the PostgreSQL failure domain, and the replay contract are documented
 in [run-audit.md → The sink drain](run-audit.md#the-sink-drain-how-a-best-effort-row-is-queued-counted-and-spilled-rufu-453).
 
+**The log-side companion (RUFU-576).** The counters above answer "how bad is it right now" for one process; the log
+side answers "how bad was the last minute" in one line. Since RUFU-576 a degraded sink produces at most ONE
+`[run-audit] audit sink degraded stalled=… failed=… queued=… worstLatencyMs=…` warn per 60 s window per process,
+folded from the awaited seam, the hand-off notices, and the drain writer's notices; the per-event `timed out
+recording` / `failed to record` sentences are demoted to debug and never return at warn. The window is log-only -
+it is never a `run_audit_events` row - and silence after a degraded window is the recovery signal. Read the
+aggregated warn to know WHETHER the sink degraded, and `GET /api/diagnostics/run-audit-sink` to know WHAT the
+drain's accounting says about it; neither surface replaces the other.
+
 ## Goal injection diagnostics (`[goal-injection]`)
 
 Executor, heartbeat, and planning runs emit one goal-injection diagnostic with outcome `applied`, `no-goals`, or `disabled-or-failed`.
