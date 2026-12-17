@@ -75,8 +75,9 @@
  * convoy was the repair half, which is why the module and its test are deleted rather than reconciled.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { redactConnectionString } from "./credential-redact.js";
+import type { ResolvedBackend } from "./backend-resolver.js";
 
 /** What one exclusive verification pass reports; mirrors `applySchemaBaseline`'s result. */
 export interface BootSchemaVerificationOutcome {
@@ -207,6 +208,28 @@ export function deriveBootSchemaEndpointKey(connectionString: string): string {
 
 function digestEndpointIdentity(identity: string): string {
   return `pg-sha256:${createHash("sha256").update(identity).digest("hex")}`;
+}
+
+/*
+FNXC:BootSchemaVerification 2026-12-17-19:25 (RUFU-1251):
+The boot call site used to hold this choice in a local expression plus a regex-over-source-text
+guard, so inverting the precedence kept the suite green. The rule now lives here, in the module
+that already owns endpoint identity, as one named function the tests exercise directly:
+- The MIGRATION endpoint wins (`migrationUrl ?? runtimeUrl`), mirroring the pool construction in
+  `connection.ts` (`const migrationUrl = backend.migrationUrl ?? runtimeUrl;`), because the key
+  must name the database that the verification pass's `verify` closure actually walks.
+- An endpoint that cannot be named gets a FRESH key per boot and verifies unshared rather than
+  folding onto a default key: two such boots must never join each other's pass.
+The key stays credential-free: it is `deriveBootSchemaEndpointKey`'s own contract, and this
+function adds no new identity shape. Behavior is identical to the inlined expression it replaces.
+*/
+export function deriveBootSchemaEndpointKeyForBackend(
+  backend: Pick<ResolvedBackend, "runtimeUrl" | "migrationUrl">,
+): string {
+  const endpointUrl = backend.migrationUrl ?? backend.runtimeUrl;
+  return endpointUrl
+    ? deriveBootSchemaEndpointKey(endpointUrl)
+    : `unresolved-endpoint:${randomUUID()}`;
 }
 
 /** Counts-only view of the seam, for boot diagnostics and tests. */

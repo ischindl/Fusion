@@ -38,7 +38,7 @@
 
 import { join, resolve } from "node:path";
 import { existsSync, rmSync } from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { isValidSqliteDatabaseFile } from "../db/sqlite-validation.js";
 import { createLogger } from "../process/logger.js";
@@ -58,7 +58,7 @@ import {
 } from "./connection.js";
 import { applySchemaBaseline, MIGRATION_BOOKKEEPING_TABLE } from "./schema-applier.js";
 import {
-  deriveBootSchemaEndpointKey,
+  deriveBootSchemaEndpointKeyForBackend,
   ensureBootSchemaVerification,
 } from "./boot-schema-verification.js";
 import type { RunAuditSinkHost } from "../run-audit/emit-bounded-run-audit.js";
@@ -835,6 +835,14 @@ async function bootSchemaBackendOnce(
     runs it unshared. An endpoint we cannot name is verified unshared rather than folded onto a
     default key.
 
+    FNXC:BootSchemaVerification 2026-12-17-19:25 (RUFU-1251):
+    The endpoint-key choice below is one named function, `deriveBootSchemaEndpointKeyForBackend`
+    in the seam module: the migration endpoint wins (mirroring the pool construction in
+    `connection.ts`), and an unnameable endpoint gets a fresh key per boot. It used to be a local
+    expression here pinned only by a source-text regex; the rule is now exercised directly by
+    `__tests__/boot-schema-verification.test.ts` and the wiring assertion still proves this call
+    site consumes it.
+
     FNXC:BootSchemaVerification 2026-11-28-09:58 (RUFU-1235 code review P0):
     The sharing is bounded to the burst and NOTHING WIDER. A completed verification is not cached, so
     a boot that arrives when no verification is running performs its own exclusive pass: the applier's
@@ -854,14 +862,11 @@ async function bootSchemaBackendOnce(
     `backend.applySchema FAILED after <n>ms` with the full cause chain, because a joined boot sees the
     winner's throw unchanged.
     */
-    const schemaEndpointUrl = resolvedBackend.migrationUrl ?? resolvedBackend.runtimeUrl;
     // Captured for the closure: `connections` is a re-assigned `let` in this scope, so the deferred
     // verify must name the pool it was handed rather than re-read the binding later.
     const migrationPool = connections.migration;
     await ensureBootSchemaVerification({
-      endpointKey: schemaEndpointUrl
-        ? deriveBootSchemaEndpointKey(schemaEndpointUrl)
-        : `unresolved-endpoint:${randomUUID()}`,
+      endpointKey: deriveBootSchemaEndpointKeyForBackend(resolvedBackend),
       verify: () => applySchemaBaseline(migrationPool),
     });
     log.log(`startup phase backend.applySchema: ${Date.now() - applyT0}ms`);

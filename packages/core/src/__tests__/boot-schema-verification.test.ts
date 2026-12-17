@@ -5,6 +5,21 @@ names exactly three files in `test:pg-gate`, so the companion `postgres/boot-sch
 runs only in the non-blocking full-suite shards. Everything the pg file proves against a real
 advisory lock is proven here against a fake `verify`, plus the call-site guard that stops the
 invariant from being satisfied by an unused helper.
+
+FNXC:BootSchemaVerification 2026-12-17-20:30 (RUFU-1251):
+Deliberate disposition of the source-text guards in the last describe block:
+- DELETED: the two regexes on the former key-expression local (the key derivation and the
+  `migrationUrl ?? runtimeUrl` assignment). They named a local variable, which is not
+  behavior, and they could not tell a correct precedence from an inverted one. The precedence
+  rule and the unnameable-endpoint fallback are now pinned by the two behavioral describe blocks
+  above (real calls, real inputs, observable keys and pass counts).
+- KEPT: the wiring assertion that the call site passes `deriveBootSchemaEndpointKeyForBackend`
+  applied to the resolved backend as `endpointKey`, and that the `endpointKey` expression names
+  no project identity. This is a structural call-site ratchet, not prose: it is the only thing
+  that can catch the seam being satisfied by an unused helper or a per-project key creeping
+  back into the call site, which no behavioral case of a pure function can reach. The other
+  three guard cases (migration-pool verify, phase timing, non-boot callers unshared) stay
+  byte-identical because they pin wiring facts no behavioral test can observe.
 */
 import { afterEach, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
@@ -13,6 +28,7 @@ import { SCHEMA_MUTATION_LOCK_TIMEOUT_MS } from "../postgres/advisory-locks.js";
 import {
   __resetBootSchemaVerificationForTests,
   deriveBootSchemaEndpointKey,
+  deriveBootSchemaEndpointKeyForBackend,
   ensureBootSchemaVerification,
   getBootSchemaVerificationStats,
 } from "../postgres/boot-schema-verification.js";
@@ -229,6 +245,148 @@ describe("boot schema endpoint identity is credential-free", () => {
   });
 });
 
+describe("boot endpoint key selection follows the migration endpoint and never names a project", () => {
+  /*
+  FNXC:BootSchemaVerification 2026-12-17-20:00 (RUFU-1251):
+  These cases are the behavioral replacement for the deleted source-text regexes on the old
+  former key-expression local. The rule they pin is the one `connection.ts` encodes for pool
+  construction (`migrationUrl ?? runtimeUrl`): the key must name the database that the boot's
+  `verify` closure actually walks, so a split-endpoint host is verified against its schema
+  database, not its runtime database.
+  */
+  it("keys a split-endpoint backend onto the migration endpoint, not the runtime one", () => {
+    const key = deriveBootSchemaEndpointKeyForBackend({
+      migrationUrl: "postgresql://schema_owner:pw1@schema-host:5432/fusion_schema",
+      runtimeUrl: "postgresql://runtime_owner:pw2@runtime-host:5432/fusion_runtime",
+    });
+
+    expect(key).toBe(
+      deriveBootSchemaEndpointKey("postgresql://schema-host:5432/fusion_schema"),
+    );
+    // The runtime database is a DIFFERENT identity, so this boot cannot join a runtime-only
+    // project's shared pass.
+    expect(key).not.toBe(
+      deriveBootSchemaEndpointKey("postgresql://runtime-host:5432/fusion_runtime"),
+    );
+    expect(key).not.toContain("schema_owner");
+    expect(key).not.toContain("pw1");
+    expect(key).not.toContain("pw2");
+  });
+
+  it("keys a runtime-only backend onto the runtime endpoint, exactly as today", () => {
+    const key = deriveBootSchemaEndpointKeyForBackend({
+      migrationUrl: null,
+      runtimeUrl: "postgresql://127.0.0.1:54321/fusion",
+    });
+
+    expect(key).toBe(deriveBootSchemaEndpointKey("postgresql://127.0.0.1:54321/fusion"));
+  });
+
+  it("keys a migration-only backend onto the migration endpoint", () => {
+    const key = deriveBootSchemaEndpointKeyForBackend({
+      migrationUrl: "postgresql://127.0.0.1:54322/fusion",
+      runtimeUrl: null,
+    });
+
+    expect(key).toBe(deriveBootSchemaEndpointKey("postgresql://127.0.0.1:54322/fusion"));
+  });
+
+  it("keys two sibling backends naming one endpoint identically across roles and passwords", () => {
+    /*
+    The RUFU-1235 win: multi-project hosts on one shared cluster all derive ONE key and share a
+    single verification pass. A credential variant must not fragment that pass.
+    */
+    const [first, second] = [
+      deriveBootSchemaEndpointKeyForBackend({
+        migrationUrl: "postgresql://role_a:pa@127.0.0.1:54321/fusion",
+        runtimeUrl: "postgresql://role_a:pa@127.0.0.1:54321/fusion",
+      }),
+      deriveBootSchemaEndpointKeyForBackend({
+        migrationUrl: "postgresql://role_b:pb@127.0.0.1:54321/fusion",
+        runtimeUrl: "postgresql://role_b:pb@127.0.0.1:54321/fusion",
+      }),
+    ];
+
+    expect(first).toBe(second);
+    expect(first).toBe(deriveBootSchemaEndpointKey("postgresql://127.0.0.1:54321/fusion"));
+  });
+
+  it("never keys a split-endpoint backend onto its runtime database", () => {
+    const split = deriveBootSchemaEndpointKeyForBackend({
+      migrationUrl: "postgresql://schema-host:5432/fusion_schema",
+      runtimeUrl: "postgresql://runtime-host:5432/fusion_runtime",
+    });
+    const runtimeOnly = deriveBootSchemaEndpointKeyForBackend({
+      migrationUrl: null,
+      runtimeUrl: "postgresql://runtime-host:5432/fusion_runtime",
+    });
+
+    expect(split).not.toBe(runtimeOnly);
+  });
+});
+
+describe("an unnameable endpoint gets a fresh key per boot and verifies unshared", () => {
+  /*
+  FNXC:BootSchemaVerification 2026-12-17-20:15 (RUFU-1251):
+  Before this card the `unresolved-endpoint:` fallback existed as exactly one production line
+  with no test at all. A boot whose endpoint cannot be named must NOT fold onto a default key:
+  folding would let it join (or be joined by) another boot's pass, so two unnameable boots would
+  silently share one verification. Each gets a unique key, which the seam's own keying then
+  proves unshared: every boot runs its own `verify`.
+  */
+  const UNNAMEABLE = { migrationUrl: null, runtimeUrl: null } as const;
+
+  it("returns different unresolved-prefixed keys for successive unnameable backends", () => {
+    const first = deriveBootSchemaEndpointKeyForBackend(UNNAMEABLE);
+    const second = deriveBootSchemaEndpointKeyForBackend(UNNAMEABLE);
+
+    expect(first).not.toBe(second);
+    for (const key of [first, second]) {
+      expect(key.startsWith("unresolved-endpoint:")).toBe(true);
+      // An unnameable boot can never join a nameable endpoint's shared pass.
+      expect(key).not.toBe(deriveBootSchemaEndpointKey("postgresql://127.0.0.1:54321/fusion"));
+      expect(key).not.toBe(deriveBootSchemaEndpointKey(""));
+    }
+  });
+
+  it("treats empty URLs the same as null: unnameable, fresh key", () => {
+    const key = deriveBootSchemaEndpointKeyForBackend({ migrationUrl: "", runtimeUrl: "" });
+
+    expect(key.startsWith("unresolved-endpoint:")).toBe(true);
+    expect(key).not.toBe(deriveBootSchemaEndpointKeyForBackend({ migrationUrl: "", runtimeUrl: "" }));
+  });
+
+  it("runs each unnameable boot's own verification sequentially and concurrently", async () => {
+    let verifyCalls = 0;
+    const verify = async () => {
+      verifyCalls += 1;
+      await deferred();
+      return OUTCOME;
+    };
+
+    // Sequential schedule: each boot arrives after the previous one settled.
+    const keyA = deriveBootSchemaEndpointKeyForBackend(UNNAMEABLE);
+    const keyB = deriveBootSchemaEndpointKeyForBackend(UNNAMEABLE);
+    await ensureBootSchemaVerification({ endpointKey: keyA, verify });
+    await ensureBootSchemaVerification({ endpointKey: keyB, verify });
+    expect(verifyCalls).toBe(2);
+    expect(getBootSchemaVerificationStats()).toMatchObject({ passes: 2, hits: 0 });
+
+    // Concurrent schedule: both boots arrive while the other is in flight.
+    verifyCalls = 0;
+    const keyC = deriveBootSchemaEndpointKeyForBackend(UNNAMEABLE);
+    const keyD = deriveBootSchemaEndpointKeyForBackend(UNNAMEABLE);
+    await Promise.all([
+      ensureBootSchemaVerification({ endpointKey: keyC, verify }),
+      ensureBootSchemaVerification({ endpointKey: keyD, verify }),
+    ]);
+    expect(verifyCalls).toBe(2);
+    // "Unshared" means unshared in BOTH schedules: a unique key cannot be hit, so hits stays 0
+    // and every boot paid its own pass.
+    expect(getBootSchemaVerificationStats()).toMatchObject({ passes: 4, hits: 0 });
+  });
+});
+
 describe("startup-factory routes its boot schema work through the shared seam", () => {
   const source = readFileSync(
     fileURLToPath(new URL("../postgres/startup-factory.ts", import.meta.url)),
@@ -241,11 +399,22 @@ describe("startup-factory routes its boot schema work through the shared seam", 
     expect(source).toMatch(/verify:\s*\(\)\s*=>\s*applySchemaBaseline\(\s*migrationPool\s*\)/);
   });
 
-  it("derives its key from the resolved endpoint rather than the project", () => {
-    expect(source).toMatch(/deriveBootSchemaEndpointKey\(\s*schemaEndpointUrl\s*\)/);
+  it("routes its endpoint key through the selection function, not through the project", () => {
+    /*
+    FNXC:BootSchemaVerification 2026-12-17-20:30 (RUFU-1251):
+    Structural call-site ratchet (legitimate per AGENTS.md's code-construct boundary), NOT a
+    prose assertion: it proves the seam consumes the named selection function at its only call
+    site, which is the fact no behavioral case of a pure function can reach. The deleted
+    source-text regexes on the former key-expression local are replaced by the two behavioral describe
+    blocks above; what remains here is the wiring itself.
+    */
     expect(source).toMatch(
-      /const\s+schemaEndpointUrl\s*=\s*resolvedBackend\.migrationUrl\s*\?\?\s*resolvedBackend\.runtimeUrl/,
+      /endpointKey:\s*deriveBootSchemaEndpointKeyForBackend\(\s*resolvedBackend\s*\)/,
     );
+    // The key must never name a project: a per-project key reproduces the fan-out this seam exists
+    // to remove, so the endpointKey expression is refused here if it ever mentions one.
+    expect(source).not.toMatch(/endpointKey:[^,\n]*\bproject/i);
+    expect(source).not.toMatch(/endpointKey:[^,\n]*rootDir/i);
   });
 
   it("keeps the boot phase timing and stage callback around the seam", () => {

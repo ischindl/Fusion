@@ -170,3 +170,32 @@ been dropped, and would thus skip the very self-heal the applier exists to perfo
 verification therefore stays an exclusive pass; only its concurrent repetition is removed, and the
 self-heal a boot outside the burst performs is the reason the repetition is bounded to the burst rather
 than eliminated for the life of the process.
+
+# How the boot picks its endpoint key (RUFU-1251)
+
+The boot call site does not choose its endpoint identity inline anymore. `deriveBootSchemaEndpointKeyForBackend`
+(`packages/core/src/postgres/boot-schema-verification.ts`, the module that already owns endpoint identity)
+encodes two rules the boot consumes as one expression:
+
+- **The migration endpoint wins** (`migrationUrl ?? runtimeUrl`). This mirrors the pool construction in
+  `connection.ts` (`const migrationUrl = backend.migrationUrl ?? runtimeUrl;`), and that coupling is the
+  reason: the key must name the database the verification pass's `verify` closure actually walks. A host
+  that points its migration and runtime connections at different databases is therefore verified against
+  its schema database and never joins a runtime-only project's shared pass.
+- **An endpoint that cannot be named gets a fresh key per boot** (`unresolved-endpoint:<uuid>`), so it
+  verifies unshared instead of folding onto a default key. Two unnameable boots can never join each
+  other's pass. Measured on the current tree the branch is defensive-only - the embedded lifecycle always
+  supplies a `runtimeUrl` and external mode requires `DATABASE_URL` - and it is kept deliberately: the
+  cost of folding would be a silently shared pass between boots whose endpoints are unknown to be equal.
+
+What pins the rule is behavior, not source text. `boot-schema-verification.test.ts` exercises the function
+directly - split-endpoint, runtime-only, migration-only, credential-variant siblings collapsing to one
+key, and unnameable backends producing fresh keys that run their own `verify` with `hits` staying 0 under
+both sequential and concurrent schedules - and a structural call-site ratchet still proves the boot
+consumes the function (and that the `endpointKey` expression names no project or `rootDir` identity).
+The two source-text regexes that used to match the old `schemaEndpointUrl` local were deleted on purpose:
+they matched text, not behavior - a rename that changed nothing turned them red, and the precedence rule
+they happened to pin was observable only as a literal match, never as a test outcome about which database
+the boot verifies. Mutation proof
+(RUFU-1251): flipping the precedence inside the function reddens exactly the two split-endpoint cases, and
+replacing the unique fallback with a constant reddens exactly the three fallback cases.
