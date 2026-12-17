@@ -1462,6 +1462,16 @@ the same rows. Neither module adds weight to this barrel's import closure: both 
 through `reads.ts`.
 */
 export {
+  /* FNXC:TaskLogProjections 2026-12-16-20:20 (RUFU-635): mirrored from index.ts per this barrel's
+  maintenance rule — the marker constants must bind in the engine-core gate lane too. */
+  SURFACING_PAUSED_TODO_MARKER,
+  SURFACING_PAUSED_REVIEW_MARKER,
+  SURFACING_IN_REVIEW_STALLED_MARKER,
+  DONE_MARKER_ACTION,
+  VERIFICATION_TEST_EXIT0_MARKER,
+  VERIFICATION_BUILD_EXIT0_MARKER,
+  VERIFICATION_BUFFER_OVERFLOW_MARKER,
+  SURFACING_CODE_MAX_CHARS,
   parseTaskLogRecent,
   taskLogEnvelopeProves,
   withheldReasonsFor,
@@ -1474,6 +1484,7 @@ export {
 } from "./task-store/task-log-projections.js";
 export type {
   TaskLogRecentEnvelope,
+  VerificationBufferFailureKind,
   TaskLogEnvelopeInsufficiency,
   TaskLogEnvelopeSufficiency,
   TaskLogSufficiencyWithholdReason,
@@ -1482,10 +1493,15 @@ export type {
 export {
   pickTaskLogEnvelope,
   readTaskLogEntriesBatch,
+  readTaskLogMarkerSignals,
   readTaskLogRollups,
   taskLogProjectId,
 } from "./task-store/task-log-entries.js";
-export type { TaskLogRollupRow } from "./task-store/task-log-entries.js";
+export type {
+  TaskLogMarkerSignalStatus,
+  TaskLogMarkerSignals,
+  TaskLogRollupRow,
+} from "./task-store/task-log-entries.js";
 export {
   findSameAgentDuplicates,
   computeParentIntentClaimId,

@@ -96,6 +96,15 @@ import {
   collectLaneReferencedProviderIds,
   isProviderLaneReferenced,
   resolveTaskMergeTarget,
+  /* FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635): the auto-heal predicate's verification signal —
+     the kind type plus the three marker literals the projection derives it from, so the retained
+     single-row helper and the projected reader share ONE vocabulary. */
+  type VerificationBufferFailureKind,
+  VERIFICATION_TEST_EXIT0_MARKER,
+  VERIFICATION_BUILD_EXIT0_MARKER,
+  VERIFICATION_BUFFER_OVERFLOW_MARKER,
+  readTaskLogMarkerSignals,
+  taskLogProjectId,
 } from "@fusion/core";
 import type { WorkflowGateReadFailure } from "@fusion/core";
 import { assemblePlannerOverseerRuntimeSnapshot } from "./overseer/planner-overseer-runtime-snapshot.js";
@@ -3819,16 +3828,70 @@ export class ProjectEngine {
 
   // ── Merge eligibility helpers (richer logic from dashboard.ts) ──
 
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  RETAINED single-row log-content read — the ONLY place this file still greps log entries for the
+  auto-heal predicate, and it runs exclusively on a task hydrated by a single-row fetch (the merge-queue
+  drain), never on a board read. It answers the same truth table the predicate's removed log clause
+  answered: ANY entry carrying ANY of the three literals. The literals are the projection module's own
+  constants (imported, never re-spelled), and the kind priority matches the projection's: one entry
+  carrying several literals reports the first (test, then build, then buffer).
+  */
+  private verificationFailureKindOfLog(log: ReadonlyArray<{ action?: string }> | undefined | null): VerificationBufferFailureKind | null {
+    for (const entry of log ?? []) {
+      if (typeof entry.action !== "string") continue;
+      if (entry.action.includes(VERIFICATION_TEST_EXIT0_MARKER)) return "test";
+      if (entry.action.includes(VERIFICATION_BUILD_EXIT0_MARKER)) return "build";
+      if (entry.action.includes(VERIFICATION_BUFFER_OVERFLOW_MARKER)) return "buffer";
+    }
+    return null;
+  }
+
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  Batched projected verification kinds for the ids a caller names. Cost rule: the merge-enqueue path
+  passes ONLY its retry-exhausted subset (usually zero ids → zero statements); the drain path never
+  calls this (its rows are hydrated and answer through `verificationFailureKindOfLog`). Never throws:
+  an in-memory project has no async layer, and a failed projection read must not take the merge sweep
+  down — an absent kind answers null, which is the conservative "do not auto-heal" direction the
+  retry-cooldown arm already covers.
+  */
+  private async readVerificationFailureKinds(taskIds: readonly string[]): Promise<Map<string, VerificationBufferFailureKind>> {
+    const kinds = new Map<string, VerificationBufferFailureKind>();
+    if (taskIds.length === 0) return kinds;
+    const store = this.runtime.getTaskStore();
+    const layer = store.asyncLayer;
+    if (!layer) return kinds;
+    try {
+      const signals = await readTaskLogMarkerSignals(layer.db, taskLogProjectId(layer), taskIds);
+      for (const [taskId, signal] of signals) {
+        if (signal.status === "known" && signal.signals?.verificationBufferFailure) {
+          kinds.set(taskId, signal.signals.verificationBufferFailure);
+        }
+      }
+    } catch {
+      return new Map();
+    }
+    return kinds;
+  }
+
   /**
    * True when a retry-exhausted task in "in-review" has a verification buffer
    * failure that can be auto-healed by resetting mergeRetries and re-running.
+   *
+   * FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+   * The verification clause no longer greps `task.log`. It answers from the projected
+   * verification signal (`verificationFailure`, REQUIRED): the merge-enqueue path passes the kind from
+   * `readTaskLogMarkerSignals` (its rows carry no log column), and the merge-queue drain passes the kind
+   * its single-row helper computed from the hydrated log. The error-side substrings, the retry budget,
+   * and the resolved-lane parameter are untouched, so the predicate's truth table is byte-identical for
+   * any caller that feeds it the same evidence the log scan used to see.
    */
   private hasAutoHealableVerificationBufferFailure(task: {
     mergeRetries?: number | null;
     column: string;
     error?: string | null;
-    log?: Array<{ action?: string }>;
-  }, maxAutoMergeRetries: number, isReviewColumn?: boolean): boolean {
+  }, maxAutoMergeRetries: number, isReviewColumn?: boolean, verificationFailure: VerificationBufferFailureKind | null = null): boolean {
     /*
     FNXC:WorkflowLifecycleColumns 2026-07-30-21:40:
     The review-lane question is a parameter with a documented literal default, the shape
@@ -3854,14 +3917,14 @@ export class ProjectEngine {
       err.includes("Test verification failed");
     if (!matchesVerificationError) return false;
 
-    return (
-      task.log?.some(
-        (entry) =>
-          entry.action?.includes("[verification] test command failed (exit 0)") ||
-          entry.action?.includes("[verification] build command failed (exit 0)") ||
-          entry.action?.includes("output exceeded buffer"),
-      ) ?? false
-    );
+    /*
+    FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+    The projected signal replaces the log scan. `null` means "no verification failure" — the same answer
+    the scan gave a log without any of the three literals, and the answer an `unknown`/`absent` envelope
+    must give: an unprovable signal is never treated as a healable failure. Truncation caps the surfacing
+    CODE slots only, never this kind, so a truncated envelope still answers from its stored kind.
+    */
+    return verificationFailure !== null;
   }
 
   /**
@@ -3891,7 +3954,7 @@ export class ProjectEngine {
     log?: Array<{ action?: string }>;
     updatedAt?: string | null;
     mergeDetails?: { mergeConfirmed?: boolean } | null;
-  }, maxAutoMergeRetries: number, reviewColumns?: ReadonlySet<string>, enforcePrRetryBackoff = false, resolvedMergeBlocker?: string | null): boolean {
+  }, maxAutoMergeRetries: number, reviewColumns?: ReadonlySet<string>, enforcePrRetryBackoff = false, resolvedMergeBlocker?: string | null, verificationFailure?: VerificationBufferFailureKind | null): boolean {
     /*
     FNXC:PostMergeEvidenceHold 2026-10-03-23:32:
     Landing proof bypasses pre-merge checks, not the resolved post-merge evidence hold. Re-admitting
@@ -3947,6 +4010,14 @@ export class ProjectEngine {
         task,
         maxAutoMergeRetries,
         reviewColumns === undefined ? undefined : reviewColumns.has(task.column),
+        /*
+        FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+        The caller that has the verification evidence passes it: the enqueue sweep passes the projected
+        kind (its rows carry no log column), the drain passes the kind it computed from the hydrated log.
+        An absent argument answers null — the same "no verification failure" the log scan answered for a
+        log without the three literals.
+        */
+        verificationFailure ?? null,
       ) ||
       this.isRetryCooldownElapsed(task)
     );
@@ -4553,6 +4624,25 @@ export class ProjectEngine {
     for (const task of unpaused) {
       mergeBlockerByTaskId.set(task.id, await this.resolveMergeGateBlocker(this.runtime.getTaskStore(), task, settings as Settings));
     }
+    /*
+    FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+    These rows come from `listTasksInLaneRoles`, whose read is ALREADY log-free — so the auto-heal
+    clause's old log scan answered `false` on every row here (the measured dead clause; the retry
+    cooldown arm rescued the cards). The verification evidence now arrives as the projected signal, read
+    ONCE per pass for the retry-exhausted subset only (the predicate's auto-heal arm is unreachable
+    below the retry cap, so the subset is usually empty → zero statements). A row that DOES carry log
+    content (a caller that supplied hydrated tasks) keeps answering from its log through the retained
+    single-row helper, so a directly-supplied task is byte-identical to the pre-flip behaviour. A
+    log-free row arrives as `log: []`, never `undefined` — the discriminator is emptiness, not
+    `Array.isArray`.
+    */
+    const carriesLogContent = (t: Task): boolean => Array.isArray(t.log) && t.log.length > 0;
+    const projectedVerificationIds = unpaused
+      .filter((t) => (t.mergeRetries ?? 0) >= maxAutoMergeRetries && !carriesLogContent(t))
+      .map((t) => t.id);
+    const projectedVerificationKinds = projectedVerificationIds.length > 0
+      ? await this.readVerificationFailureKinds(projectedVerificationIds)
+      : new Map<string, VerificationBufferFailureKind>();
     const candidates = unpaused.filter((t) => {
       const reviewLane = reviewLaneByTaskId.get(t.id);
       return this.canMergeTask(
@@ -4561,6 +4651,9 @@ export class ProjectEngine {
         reviewLane === undefined ? undefined : new Set([reviewLane]),
         enforcePrRetryBackoff,
         mergeBlockerByTaskId.get(t.id),
+        carriesLogContent(t)
+          ? this.verificationFailureKindOfLog(t.log)
+          : projectedVerificationKinds.get(t.id) ?? null,
       );
     }) as Task[];
     const allowFlags = await Promise.all(candidates.map((t) => this.allowInReviewMergeProcessing(t, settings, this.runtime.getTaskStore())));
@@ -5400,6 +5493,13 @@ export class ProjectEngine {
               mergeLoopReviewLane === undefined ? undefined : new Set([mergeLoopReviewLane]),
               pullRequestMerge,
               mergeBlocker,
+              /*
+              FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+              RETAINED single-row verification read: this task was hydrated by the per-task
+              `store.getTask(taskId)` fetch above, so its log is the card's own full log — the same
+              evidence the predicate's removed log clause scanned. One row, never a board read.
+              */
+              this.verificationFailureKindOfLog(task.log),
             )) {
               /*
               FNXC:MergeWindowPhase 2026-12-09-10:25 (RUFU-1392):
@@ -5807,7 +5907,14 @@ export class ProjectEngine {
 
             // Auto-heal verification buffer failures by resetting retry counter
 
-            if (this.hasAutoHealableVerificationBufferFailure(task as any, maxAutoMergeRetries)) {
+            /*
+            FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+            RETAINED single-row verification read: the drain's hydrated task carries its own full log.
+            The review-lane answer stays the unconverted literal default (this site has always resolved
+            no lane); the verification evidence now arrives as the projected kind computed from that log
+            through the retained helper — the same truth table the predicate's removed log clause had.
+            */
+            if (this.hasAutoHealableVerificationBufferFailure(task as any, maxAutoMergeRetries, undefined, this.verificationFailureKindOfLog(task.log))) {
               await store.logEntry(
                 taskId,
                 "Auto-healing stale deterministic verification buffer failure; retrying merge verification",
@@ -8153,15 +8260,27 @@ export class ProjectEngine {
   than the review roles; the merge-enqueue feeds go
   through `enqueueEligibleInReviewTasks`, which reads id, paused, column, status, error, steps,
   workflowStepResults, enabledWorkflowSteps, mergeRetries, mergeDetails, updatedAt, repositoryScope,
-  branchContext, autoMerge, autoMergeProvenance and log. Review/WIP lanes are always resolved by id
+  branchContext, autoMerge, autoMergeProvenance. (It no longer reads `log`: RUFU-635 moved the
+  verification-failure evidence behind `hasAutoHealableVerificationBufferFailure` into the projected
+  marker signal.) Review/WIP lanes are always resolved by id
   through `resolveTaskLifecycleColumns`, never taken off a row field, and greps for the derived badge
   fields over this file return nothing — so `derive: false` cannot lose a signal here.
 
-  Stays NON-SLIM deliberately: `enqueueEligibleInReviewTasks` → `canMergeTask` →
-  `hasAutoHealableVerificationBufferFailure` inspects `task.log` (:2783), and the slim projection sets
-  `log: []`, which would silently stop auto-healing retry-exhausted verification failures. slim also
-  re-syncs `steps` from PROMPT.md, and a card with empty persisted steps would gain parsed steps and
-  could newly trip the "task has incomplete steps" merge blocker.
+  FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+  The two retention reasons that used to sit here are both retired, and neither was ever true of the
+  code below it after RUFU-584 inverted the default:
+  - "stays NON-SLIM because the auto-heal predicate inspects `task.log`": the predicate answers from
+    the projected verification signal now. The single-row merge-queue DRAIN still hydrates per task and
+    computes the kind through the retained `verificationFailureKindOfLog` helper over its hydrated log,
+    but that is a single-row fetch, not this lane read, and its verdicts are byte-identical.
+  - "deliberately does NOT take `excludeLog: true`": this read HAS taken it since RUFU-584
+    (`const excludeLog = opts.includeLog !== true;` — log-free by default, zero callers opt back in,
+    pinned by `lane-role-read-log-projection.test.ts`). The RUFU-615/RUFU-756 blocks below are kept as
+    the measurement record they are, with the stale present-tense claims corrected in place.
+
+  Stays NON-SLIM (the shape claim, which IS still true): slim would re-sync `steps` from PROMPT.md, and
+  a card with empty persisted steps would gain parsed steps and could newly trip the "task has
+  incomplete steps" merge blocker. The log column is what the read drops, not the steps.
 
   FNXC:TaskLogProjections 2026-10-10-20:15 (RUFU-615): and it deliberately does NOT take
   `excludeLog: true`. That option is now cheap and correct for every consumer that only needs the five
@@ -8170,6 +8289,12 @@ export class ProjectEngine {
   entries), which no bounded envelope carries. Dropping the column here would trade a milliseconds
   saving for an auto-heal that silently stops happening, which is the failure mode this task exists to
   remove. Consumers like this one are why `excludeLog` stays opt-in per call site.
+
+  FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6) — SUPERSEDED IN PLACE:
+  every sentence above this line was false of the code it describes ever since RUFU-584 inverted the
+  default (this read has been log-free since; zero callers opt back in), and the last true content —
+  the log-CONTENT consumer — moved to the projected marker signal in RUFU-635. Kept as the record of
+  what RUFU-615 believed at the time; the operative shape is `excludeLog = opts.includeLog !== true`.
   */
   /*
   FNXC:LaneRoleReadLogProjection 2026-11-05-16:50 (RUFU-756, measured on the deployed board):
@@ -8188,6 +8313,14 @@ export class ProjectEngine {
   consumer pattern-matches log CONTENT, so narrowing it here would silently break it. A consumer that
   provably never reads the column is what opts in, and the proof for the overseer sweep is that no
   file under `engine/src/overseer`, `engine/src/planner`, or `core/src/planner` touches `task.log`.
+
+  FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6) — SUPERSEDED IN PLACE:
+  the "opt-IN rather than a default" sentence describes RUFU-756's design, and RUFU-584 inverted it two
+  days later (this read is log-free by default). The "merge-buffer lane-role consumer pattern-matches
+  log CONTENT" claim was already false of the enqueue consumers when it was written (the RUFU-584
+  block below enumerates them with zero log reads), and the one predicate that did match log content
+  moved to the projected marker signal in RUFU-635. Kept as the measurement record; the operative
+  shape is `excludeLog = opts.includeLog !== true`.
   */
     /*
     FNXC:LaneRoleReadLogProjection 2026-11-06-01:34 (RUFU-584):
@@ -8353,9 +8486,10 @@ export class ProjectEngine {
 
     Read shape follows every other startup read (see `FNXC:EngineStartupReadBudget`): `derive: false` +
     `excludeLog: true`, because this consumer reads `id` and `status` only. It therefore no longer goes
-    through `listTasksInLaneRoles`, whose default shape is still log-bearing for the merge-buffer
-    lane-role consumer that pattern-matches log CONTENT — callers that provably never read the column
-    opt out per call (see `FNXC:LaneRoleReadLogProjection` at the helper).
+    through `listTasksInLaneRoles`, whose default shape was log-bearing when this note was written and
+    is log-free since RUFU-584 (`excludeLog = opts.includeLog !== true`; the merge-buffer consumer that
+    pattern-matched log CONTENT moved to the projected marker signal in RUFU-635) — callers that
+    provably never read the column opt out per call (see `FNXC:LaneRoleReadLogProjection` at the helper).
     */
     const staleRows = await store.listTasks({ derive: false, excludeLog: true });
     const cleared: Task[] = [];

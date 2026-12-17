@@ -32,7 +32,12 @@ import * as schema from "../postgres/schema/index.js";
 import type { AsyncDataLayer, DbTransaction, DrizzleDb } from "../postgres/data-layer.js";
 import type { RunMutationContext, TaskLogEntry } from "../types.js";
 import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments.js";
-import { deriveTaskLogProjections, type TaskLogRecentEnvelope } from "./task-log-projections.js";
+import {
+  deriveTaskLogProjections,
+  taskLogEnvelopeProves,
+  type TaskLogRecentEnvelope,
+  type VerificationBufferFailureKind,
+} from "./task-log-projections.js";
 
 /**
  * Both write surfaces: a normal `layer.db` statement or the transaction handle a caller already holds.
@@ -301,6 +306,124 @@ export function pickTaskLogEnvelope(input: {
     return { timingTotalMs: rollup.timingTotalMs, logRecent: rollup.logRecent };
   }
   return { timingTotalMs: legacyTimingTotalMs ?? null, logRecent: legacyLogRecent };
+}
+
+/*
+FNXC:TaskLogProjections 2026-12-16-20:07 (RUFU-635):
+ONE batched way for log-free consumers (the surfacing dedup, the done-marker recovery scans, the
+verification-buffer auto-heal predicate) to read the v2 marker signals: a set of task ids in, the picked
+author's signals out. It exists because those consumers used to grep markers out of list-loaded rows and
+were the last reason the shared board reads could not exclude the log column.
+
+The pick rule is NOT re-decided here: `pickTaskLogEnvelope` compares the two authors' own witness stamps
+and its winner is the only envelope the signals come from — preferring one author unconditionally is how
+a signal silently regresses after an unrelated status change re-stamped the other. Both authors are read
+in TWO key-range statements for the whole id set (the rollup table, then the tasks row pair), never one
+statement per id, and an empty id set issues ZERO statements.
+
+The status answer reuses RUFU-636's sufficiency authority rather than restating it: a picked envelope
+whose `taskLogEnvelopeProves` verdict does not prove (an unknown `v`, unparseable entries, an unparseable
+stored stamp) answers `unknown`, never `absent` and never a marker — a mid-backfill or malformed board
+must not read as "no marker ever existed". `windowStartMs: null` is the honest question here: marker
+signals are MAX stamps and a newest-code pick, never a windowed match, so the dropped-match-in-window
+reason is not asked of them.
+*/
+export type TaskLogMarkerSignalStatus = "known" | "unknown" | "absent";
+
+export interface TaskLogMarkerSignals {
+  /**
+   * `known` — the picked author is a v2 envelope whose signals prove; `unknown` — an envelope exists but
+   * its sufficiency verdict does not prove (never answer "no marker" from it); `absent` — neither author
+   * has an envelope for this id.
+   */
+  status: TaskLogMarkerSignalStatus;
+  /**
+   * The picked author's envelope, verbatim (any version the storage can hold), or `null` when neither
+   * author has one. The v1-signal consumers (the in-review-stalled signal's `latestAt` /
+   * `stallSurfacedAt` reads) ask it through `projectionOverride` under `logLoaded: false`; marker
+   * consumers use `signals` below and only when `status === "known"`.
+   */
+  envelope: TaskLogRecentEnvelope | null;
+  /** The picked author's marker signals; `null` unless `status === "known"`. */
+  signals: {
+    surfacingPausedTodoCode: string | null;
+    surfacingPausedTodoAt: string | null;
+    surfacingPausedReviewCode: string | null;
+    surfacingPausedReviewAt: string | null;
+    surfacingInReviewStalledCode: string | null;
+    surfacingInReviewStalledAt: string | null;
+    /** True when a stored code exceeded `SURFACING_CODE_MAX_CHARS` and was capped — the code is not comparable verbatim. */
+    surfacingCodeTruncated: boolean;
+    doneMarkerAt: string | null;
+    verificationBufferFailure: VerificationBufferFailureKind | null;
+  } | null;
+}
+
+function toMarkerSignals(envelope: TaskLogRecentEnvelope | null): TaskLogMarkerSignals {
+  if (!envelope) return { status: "absent", envelope: null, signals: null };
+  const verdict = taskLogEnvelopeProves(envelope, { windowStartMs: null });
+  if (!verdict.proves) return { status: "unknown", envelope, signals: null };
+  return {
+    status: "known",
+    envelope,
+    signals: {
+      surfacingPausedTodoCode: envelope.surfacingPausedTodoCode ?? null,
+      surfacingPausedTodoAt: envelope.surfacingPausedTodoAt ?? null,
+      surfacingPausedReviewCode: envelope.surfacingPausedReviewCode ?? null,
+      surfacingPausedReviewAt: envelope.surfacingPausedReviewAt ?? null,
+      surfacingInReviewStalledCode: envelope.surfacingInReviewStalledCode ?? null,
+      surfacingInReviewStalledAt: envelope.surfacingInReviewStalledAt ?? null,
+      surfacingCodeTruncated: envelope.surfacingCodeTruncated === true,
+      doneMarkerAt: envelope.doneMarkerAt ?? null,
+      verificationBufferFailure: envelope.verificationBufferFailure ?? null,
+    },
+  };
+}
+
+/**
+ * Batched marker-signal read for log-free consumers. Cost contract (audited by the pg test): exactly two
+ * key-range statements for a non-empty id set (rollup rows, then tasks row pairs), zero for an empty set.
+ * The caller decides WHICH ids to pass — the merge-enqueue path passes only its retry-exhausted subset,
+ * the surfacing and recovery passes their candidate ids — so this reader never sees a whole board by
+ * accident.
+ */
+export async function readTaskLogMarkerSignals(
+  client: TaskLogClient,
+  projectId: string,
+  taskIds: readonly string[],
+): Promise<Map<string, TaskLogMarkerSignals>> {
+  const byTask = new Map<string, TaskLogMarkerSignals>();
+  const ids = [...new Set(taskIds)];
+  if (ids.length === 0) return byTask;
+  const rollups = await readTaskLogRollups(client, projectId, ids);
+  const rows = await client
+    .select({
+      taskId: schema.project.tasks.id,
+      logRecent: schema.project.tasks.logRecent,
+      logProjectionAt: schema.project.tasks.logProjectionAt,
+      timingTotalMs: schema.project.tasks.timingTotalMs,
+    })
+    .from(schema.project.tasks)
+    .where(and(
+      eq(schema.project.tasks.projectId, projectId),
+      inArray(schema.project.tasks.id, ids),
+    ));
+  for (const row of rows) {
+    const id = String(row.taskId);
+    const picked = pickTaskLogEnvelope({
+      rollup: rollups.get(id),
+      legacyProjectionAt: row.logProjectionAt,
+      legacyTimingTotalMs: typeof row.timingTotalMs === "number" ? row.timingTotalMs : null,
+      /*
+      The legacy author is typed with the ANY-numeric-`v` rule (`parseRollupEnvelope`), not with
+      `parseTaskLogRecent`'s version-refusing rule, so a pre-0105 v1 envelope reaches the status rule as
+      `unknown` instead of collapsing into `absent` — the distinction this reader exists to keep.
+      */
+      legacyLogRecent: parseRollupEnvelope(row.logRecent),
+    });
+    byTask.set(id, toMarkerSignals(picked.logRecent));
+  }
+  return byTask;
 }
 
 export interface AppendTaskLogEntriesInput {

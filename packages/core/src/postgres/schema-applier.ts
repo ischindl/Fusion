@@ -184,7 +184,12 @@ not "highest upstream number", and a number naming two migrations remains the on
  * reused — the later arrival re-issues at the next free slot. Both ceiling-equality assertions move
  * with it in this same change (postgres/schema-applier.test.ts, artifact-retraction.test.ts);
  * rufu-585-list-page-plan.test.ts asserts a floor, so it needed no edit. */
-export const SCHEMA_BASELINE_VERSION = "0104";
+/* FNXC:TaskLogProjections 2026-12-16-20:10 (RUFU-635): the ceiling follows the highest bundled file
+ * again (0105, the envelope v2 marker-signal backfill over both authors). Slot 0105 was free: `main`'s
+ * head was 0104 (RUFU-847) when this was authored, and slot numbers are never reused. Both ceiling-equality
+ * assertions move with it in this same change (postgres/schema-applier.test.ts, artifact-retraction.test.ts);
+ * rufu-585-list-page-plan.test.ts asserts a floor, so it needed no edit. */
+export const SCHEMA_BASELINE_VERSION = "0105";
 /* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the ceiling follows the highest bundled file
  * again (0101, the `agents.builtin_role` ownership column plus its partial unique index). Slot 0101 was
  * free: `main`'s head was 0100 (RUFU-1222) when this was authored, and slot numbers are never reused.
@@ -577,6 +582,18 @@ reused).
 */
 export const TARGET_REPOSITORY_VERSION = "0104";
 
+/*
+FNXC:TaskLogProjections 2026-12-16-20:10 (RUFU-635):
+The envelope v2 marker-signal backfill (three surfacing prefix slots, the done-marker timestamp, and
+the verification-buffer-failure kind on BOTH envelope authors). Slot 0105 was free: `main`'s head was
+0104 (RUFU-847) when this was authored, and slot numbers are never reused. Data-only migration — no
+DDL — so its registration probe is the bookkeeping marker itself, and the backfill is idempotent
+(`v <> '2'` filter + batched loops), making a re-run after a partial apply a no-op. Both ceiling
+equality assertions move with the baseline bump in this same change (postgres/schema-applier.test.ts,
+artifact-retraction.test.ts).
+*/
+export const LOG_RECENT_MARKER_SIGNALS_VERSION = "0105";
+
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
 /** FNXC:MemoryFocus 2026-08-21-06:10: explicit registration prevents the per-conversation memory-focus migration from being skipped. Renumbered to 0060, then 0061, then 0065: the upstream FN-066..FN-101 batch (2026-08-21) owns 0061-0064 (activity-log index, splitting removal, AI-merge review, repository scope). */
@@ -915,8 +932,10 @@ than bundled-unwired, because the wiring-integrity guard exists precisely to mak
 */
 /* FNXC:TaskLogProjections 2026-10-10-19:13 (RUFU-615): explicit registration; see TASK_LOG_PROJECTIONS_VERSION. */
 const TASK_LOG_PROJECTIONS_MIGRATION_PATH = join(MIGRATIONS_DIR, "0092_rufu_615_task_log_projections.sql");
-/* FNXC:TaskLogSideTable 2026-11-01-17:28 (RUFU-312): explicit registration; see TASK_LOG_ENTRIES_VERSION. */
+/* FNXC:TaskLogEntries 2026-11-01-17:28 (RUFU-312): explicit registration; see TASK_LOG_ENTRIES_VERSION. */
 const TASK_LOG_ENTRIES_MIGRATION_PATH = join(MIGRATIONS_DIR, "0093_rufu_312_task_log_entries.sql");
+/* FNXC:TaskLogProjections 2026-12-16-20:10 (RUFU-635): explicit registration; see LOG_RECENT_MARKER_SIGNALS_VERSION. */
+const LOG_RECENT_MARKER_SIGNALS_MIGRATION_PATH = join(MIGRATIONS_DIR, "0105_rufu_635_log_recent_marker_signals.sql");
 /* FNXC:TaskSearchVectorScope 2026-11-01-22:32 (RUFU-312): explicit registration; see TASK_SEARCH_VECTOR_SCOPE_VERSION. */
 const TASK_SEARCH_VECTOR_SCOPE_MIGRATION_PATH = join(MIGRATIONS_DIR, "0094_rufu_312_search_vector_scope.sql");
 /* FNXC:StrandedContinuationDeferralHorizon 2026-11-02-12:27 (RUFU-299): explicit registration; see WORKFLOW_DEFERRED_SINCE_VERSION. */
@@ -1102,6 +1121,7 @@ export async function applySchemaBaseline(
     const fileScopeLeaseReleaseAlreadyApplied = applied.includes(FILE_SCOPE_LEASE_RELEASE_VERSION);
     const taskLogProjectionsAlreadyApplied = applied.includes(TASK_LOG_PROJECTIONS_VERSION);
     const taskLogEntriesAlreadyApplied = applied.includes(TASK_LOG_ENTRIES_VERSION);
+    const logRecentMarkerSignalsAlreadyApplied = applied.includes(LOG_RECENT_MARKER_SIGNALS_VERSION);
     const searchVectorScopeAlreadyApplied = applied.includes(TASK_SEARCH_VECTOR_SCOPE_VERSION);
     const workflowDeferredSinceAlreadyApplied = applied.includes(WORKFLOW_DEFERRED_SINCE_VERSION);
     const globalTaskIdClaimAlreadyApplied = applied.includes(GLOBAL_TASK_ID_CLAIM_VERSION);
@@ -2457,6 +2477,20 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(TASK_LOG_ENTRIES_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${TASK_LOG_ENTRIES_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+    /*
+    FNXC:TaskLogProjections 2026-12-16-20:10 (RUFU-635):
+    The envelope v2 backfill is data-only — there is no column, index or function for a live-table probe
+    to ask about — so the bookkeeping marker is the probe, and the backfill's own `v <> '2'` filter plus
+    batched loops make a re-run after a partial apply a no-op. It runs right after the 0092/0093 pair it
+    upgrades: a database that has never run those has nothing for this migration to recompute, and the
+    write seams' own derivation keeps every NEW envelope v2 from this point on.
+    */
+    if (!logRecentMarkerSignalsAlreadyApplied) {
+      const migrationSql = await readFile(LOG_RECENT_MARKER_SIGNALS_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${LOG_RECENT_MARKER_SIGNALS_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     /*

@@ -551,7 +551,14 @@ async function computeGateFactsProgressive(
   if (typeof store?.listTasks === "function") {
     scratch.phase = "store-read";
     try {
-      tasks = await store.listTasks();
+      /*
+      FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+      The capacity walk reads column membership, pause state, and ids (`columnOccupants`, the live-gate
+      walk) — zero references to the log column anywhere in this file. The bare read was charged by the
+      full-hydration ratchet; `excludeLog: true` drops the heaviest column from the process's admission
+      path without touching any verdict. Behaviour-preserving by enumeration, not by assumption.
+      */
+      tasks = await store.listTasks({ excludeLog: true });
       scratch.storeOutcome = "ok";
     } catch {
       scratch.storeOutcome = "failed";

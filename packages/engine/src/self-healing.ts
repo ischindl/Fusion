@@ -183,6 +183,13 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   type PlanningLifecycleHolder,
   RUN_AUDIT_RUN_ID_PROBE_INTERVAL_MS,
   RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS,
+  /* FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635): the surfacing family's batched marker-signal
+     read + the done-marker action constant, so the log-marker sweeps consume the projected signals and
+     one marker vocabulary instead of grepping the raw log inline. */
+  readTaskLogMarkerSignals,
+  taskLogProjectId,
+  type TaskLogMarkerSignals,
+  DONE_MARKER_ACTION,
 } from "@fusion/core";
 
 /*
@@ -25432,6 +25439,22 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
   private async openSurfacingCycle(): Promise<SurfacingCycle | null> {
     const settings = await this.store.getSettings();
     if (settings.globalPause || settings.enginePaused) return null;
+    /*
+    FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+    FLIPPED log-free. The at-most-once dedup (`alreadySurfaced`) and the in-review-stalled helper now
+    answer from the projected marker signals read once per cycle below, so this board read no longer
+    carries the raw log column. The raw reverse scans remain as the fallback for an `unknown`/`absent`
+    envelope, where they can only see log-free rows and answer "not surfaced" — the honest direction.
+    */
+    const tasks = await this.store.listTasks({ slim: false, excludeLog: true });
+    /*
+    FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+    One batched marker-signal read for the whole candidate set, so the at-most-once dedup
+    (`alreadySurfaced`) and the in-review-stalled helper can answer from the projected envelope once the
+    board read below is flipped log-free. The read is best-effort: without an async layer (an in-memory
+    project) or on any failure the map stays empty and every consumer falls back to its raw path.
+    */
+    const markerSignals = await this.readMarkerSignals(tasks.map((task) => task.id));
     return {
       settings,
       /*
@@ -25446,11 +25469,37 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       that fires per poll is the failure mode the guard exists to prevent. The bounded fix is to widen
       the envelope (TS writer + `project.fusion_task_log_projections()` in migration 0092, held equal
       by `task-log-projections.pg.test.ts`), not to strip the read.
+
+      FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6) — RESOLVED AS THE NOTE PREDICTED:
+      the envelope WAS widened (migration 0105 adds the three surfacing code+stamp slots per prefix),
+      and this cycle reads the batched marker signals above. `alreadySurfaced` answers from the
+      projected slot first and keeps the raw reverse scan only as the fallback for an
+      `unknown`/`absent` envelope, so the read above is now log-free and the note's failure mode
+      (re-reporting every stale card per poll) cannot occur: a card whose signal was surfaced inside
+      the window carries the slot, and an unprovable signal re-surfaces — the honest direction —
+      never suppresses.
       */
-      tasks: await this.store.listTasks({ slim: false }),
+      tasks,
       irCache: new Map(),
       cycleStartMs: Date.now(),
+      markerSignals,
     };
+  }
+
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  One batched marker-signal read for a sweep's candidate ids. Never throws: an in-memory project has no
+  async layer, and a failed projection read must not take the sweep down with it — an empty map sends
+  every consumer to its raw path, which is exactly the pre-flip behavior.
+  */
+  private async readMarkerSignals(taskIds: readonly string[]): Promise<Map<string, TaskLogMarkerSignals>> {
+    const layer = this.store.asyncLayer;
+    if (!layer || taskIds.length === 0) return new Map();
+    try {
+      return await readTaskLogMarkerSignals(layer.db, taskLogProjectId(layer), taskIds);
+    } catch {
+      return new Map();
+    }
   }
 
   private async runSurfacing(
@@ -25464,7 +25513,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
          standalone call (tests, a single registry entry) opens its own. */
       const active = cycle !== undefined ? await cycle : await this.openSurfacingCycle();
       if (!active) return 0;
-      const { settings, tasks, irCache, cycleStartMs } = active;
+      const { settings, tasks, irCache, cycleStartMs, markerSignals } = active;
       const inheritedThresholdMs = Number(settings[thresholdKey] ?? 0);
       return await runSurfacingSweep(spec, {
         store: this.store,
@@ -25473,6 +25522,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         settings,
         cycleStartMs,
         irCache,
+        markerSignals,
         activation: {
           engineActiveSinceMs: settings.engineActiveSinceMs,
           engineActivationGraceMs: settings.engineActivationGraceMs,
@@ -25542,7 +25592,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
           task.id !== activeMergeTaskId &&
           !executingTaskIds.has(task.id),
         isEligibleAsync: async (task) => !(await this.isMergeLaneOwned(task.id)),
-        evaluate: (task, thresholdMs, now, activation, roleColumns) => {
+        evaluate: (task, thresholdMs, now, activation, roleColumns, projection) => {
           const signal = getInReviewStalledSignal(task, {
             now,
             thresholdMs,
@@ -25550,6 +25600,19 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
             activeMergeTaskId,
             executingTaskIds,
             reviewColumns: roleColumns,
+            /*
+            FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+            When the row carries NO log content (the flipped surfacing-cycle read; a log-free row
+            arrives as `log: []`, never `undefined`) the helper's two log reads answer from the projected
+            envelope under `logLoaded: false` — the ONLY shape the core helper accepts for the
+            projection path. A log-bearing row (pre-flip board, a standalone caller) keeps the raw
+            arithmetic byte-identical by omitting both. An empty log with an `unknown`/`absent` envelope
+            still answers from the raw arithmetic over the empty array, which is the same answer the
+            envelope gives: no proved stall entry, no last activity from History.
+            */
+            ...(task.log === undefined || task.log.length === 0
+              ? { logLoaded: false as const, projection: projection ?? null }
+              : {}),
             ...activation,
           });
           return signal ? { ...signal, code: signal.code, ageMs: signal.quietMs } : undefined;
@@ -30516,11 +30579,24 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       premise is a `Task marked done by agent` entry in the card's own log, and
       `hasDoneMarkerInLastActivityBurst` walks the raw entries below; `log_recent` carries no such
       marker. Same reasoning at `recoverCompletionHandoffLimbo`.
+
+      FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6) — RESOLVED:
+      the done-marker gate now answers from the projected `doneMarkerAt` signal (one batched read per
+      candidate set, `wedgeMarkerSignals` below), the raw reverse scan is only the fallback for an
+      `unknown`/`absent` envelope, and the log-content evidence check re-hydrates THIS card with a
+      single-row fetch when its row carries no log content. The read below is therefore log-free;
+      the named helper no longer exists — the gate is the inline reverse scan this note replaces.
       */
       for (const column of wedgeReviewColumns) {
-        for (const task of await this.store.listTasks({ column, slim: false })) wedgeById.set(task.id, task);
+        for (const task of await this.store.listTasks({ column, slim: false, excludeLog: true })) wedgeById.set(task.id, task);
       }
       const tasks = [...wedgeById.values()];
+      /*
+      FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635): one batched marker-signal read for the whole
+      wedge candidate set, so the done-marker gate answers from the projected done signal once the board
+      read below is flipped log-free. Best-effort: an empty map sends the gate to its raw scan.
+      */
+      const wedgeMarkerSignals = await this.readMarkerSignals(tasks.map((task) => task.id));
       /* Per-card review lanes; also fed to the hard-blocker below so it judges the card's own vocabulary. */
       const wedgeLanesByTask = new Map<string, Set<string>>();
       const unresolvedWedgeCards: string[] = [];
@@ -30557,12 +30633,35 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         if (task.status !== "failed") continue;
         if (this.options.isTaskActive?.(task.id)) continue;
         if (!(task.steps ?? []).every((step) => step.status === "done" || step.status === "skipped")) continue;
-        const doneMarker = [...(task.log ?? [])].reverse().find((entry) => entry.action === "Task marked done by agent");
-        if (!doneMarker) continue;
+        /*
+        FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+        The done-marker gate answers from the projected done signal when it is `known`; the raw reverse
+        scan remains the fallback for `unknown`/`absent` envelopes and for the pre-flip board. The gate
+        is existence-only here (the limbo sibling below is the one that reads the timestamp).
+        */
+        const wedgeDoneSignal = wedgeMarkerSignals.get(task.id);
+        const doneMarkerAt = wedgeDoneSignal?.status === "known"
+          ? wedgeDoneSignal.signals!.doneMarkerAt
+          : ([...(task.log ?? [])].reverse().find((entry) => entry.action === DONE_MARKER_ACTION)?.timestamp ?? null);
+        if (!doneMarkerAt) continue;
         /* Wired in the SAME change as the read: widening the query without this makes the sweep find renamed-board cards and decline every one. */
         if (getTaskHardMergeBlocker({ ...task, status: undefined, error: undefined, steps: task.steps ?? [], workflowStepResults: task.workflowStepResults }, { reviewColumns: wedgeLanes })) continue;
 
-        const evidence = this.getPostDoneNonContinuableEvidence(task);
+        /*
+        FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+        Single-row re-fetch for the log-content evidence check. The evidence scan reads the card's own
+        log entries, so when the row carries NO log content it re-hydrates THIS card once — a
+        single-row fetch, never a board read — and only for cards that already passed the done-marker
+        gate and the hard-blocker. The discriminator is EMPTINESS, not `Array.isArray`: a log-free row
+        arrives as `log: []`, and a pre-flip row whose merged view is genuinely empty re-fetches the
+        same row it already has (a harmless no-op), so the condition is safe in both read states. A
+        re-fetch failure degrades to the row in hand (empty log → no evidence → skip), which is the
+        conservative direction.
+        */
+        const evidenceTask = task.log === undefined || task.log.length === 0
+          ? (await this.store.getTask(task.id).catch(() => null)) ?? task
+          : task;
+        const evidence = this.getPostDoneNonContinuableEvidence(evidenceTask);
         if (!evidence) continue;
 
         const currentCount = task.completionHandoffLimboRecoveryCount ?? 0;
@@ -30858,11 +30957,23 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     const limboById = new Map<string, Task>();
     /* FNXC:BoardReadExcludeLog 2026-10-12-22:48 (RUFU-615 tranche 7): DELIBERATELY FULL — the
        completion-handoff premise is a `Task marked done by agent` log entry; see the matching note in
-       `recoverPostDoneNonContinuableWedge`. */
+       `recoverPostDoneNonContinuableWedge`.
+
+       FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6) — RESOLVED:
+       the done-marker gate answers from the projected `doneMarkerAt` signal (`limboMarkerSignals`
+       below), the raw reverse scan is only the fallback for an `unknown`/`absent` envelope, and the
+       stranded-AI-merge recovery re-hydrates THIS card with a single-row fetch when its row carries no
+       log content. The read below is therefore log-free. */
     for (const column of limboReviewColumns) {
-      for (const task of await this.store.listTasks({ column, slim: false })) limboById.set(task.id, task);
+      for (const task of await this.store.listTasks({ column, slim: false, excludeLog: true })) limboById.set(task.id, task);
     }
     const tasks = [...limboById.values()];
+    /*
+    FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635): one batched marker-signal read for the whole
+    limbo candidate set — the done-marker gate answers from the projected done signal once the board
+    read below is flipped log-free. Best-effort: an empty map sends the gate to its raw scan.
+    */
+    const limboMarkerSignals = await this.readMarkerSignals(tasks.map((task) => task.id));
     const limboIrCache = this.batchWorkflowIrCache();
     const limboSelectionCache = await this.newSelectionCache([...limboById.keys()]);
     const unresolvedLimboCards: string[] = [];
@@ -30901,15 +31012,38 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       /* Wired: unwired, this would skip every card the widened read now finds. */
       if (getTaskMergeBlocker(task, { reviewColumns: limboReviewLanes }) !== undefined) continue;
 
-      const doneMarker = [...(task.log ?? [])].reverse().find((entry) => entry.action === "Task marked done by agent");
-      if (!doneMarker?.timestamp) continue;
-      const markerTs = Date.parse(doneMarker.timestamp);
+      /*
+      FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+      The done-marker gate answers from the projected done signal when it is `known`; the raw reverse
+      scan remains the fallback for `unknown`/`absent` envelopes and for the pre-flip board. Unlike the
+      wedge sibling, this gate READS the timestamp: a non-finite stamp still skips the card, and the
+      grace window is measured from the same value the raw scan would have produced.
+      */
+      const limboDoneSignal = limboMarkerSignals.get(task.id);
+      const doneMarkerAt = limboDoneSignal?.status === "known"
+        ? limboDoneSignal.signals!.doneMarkerAt
+        : ([...(task.log ?? [])].reverse().find((entry) => entry.action === DONE_MARKER_ACTION)?.timestamp ?? null);
+      if (!doneMarkerAt) continue;
+      const markerTs = Date.parse(doneMarkerAt);
       if (!Number.isFinite(markerTs)) continue;
       const ageMs = now - markerTs;
       if (ageMs < COMPLETION_HANDOFF_LIMBO_GRACE_MS) continue;
 
       const currentCount = task.completionHandoffLimboRecoveryCount ?? 0;
-      if (await this.recoverApprovedStrandedAiMergeCommit(task, settings)) {
+      /*
+      FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+      Single-row re-fetch for the log-content checks inside the stranded-AI-merge recovery
+      (`hasApprovedAiMergeReview` / `getApprovedAiMergeReviewShas`). When the row carries NO log content
+      this re-hydrates THIS card once — a single-row fetch, never a board read — and only for cards that
+      already passed every gate above. The discriminator is EMPTINESS, not `Array.isArray`: a log-free
+      row arrives as `log: []`. A re-fetch failure degrades to the row in hand, whose empty log makes
+      the recovery answer false: the conservative direction (the recovery is optional, the card falls
+      through to the ordinary limbo recovery below).
+      */
+      const strandedCheckTask = task.log === undefined || task.log.length === 0
+        ? (await this.store.getTask(task.id).catch(() => null)) ?? task
+        : task;
+      if (await this.recoverApprovedStrandedAiMergeCommit(strandedCheckTask, settings)) {
         continue;
       }
       if (currentCount >= MAX_COMPLETION_HANDOFF_LIMBO_RECOVERIES) {

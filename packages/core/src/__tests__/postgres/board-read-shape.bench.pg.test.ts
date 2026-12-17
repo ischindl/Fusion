@@ -27,6 +27,7 @@ import {
 } from "../../__test-utils__/pg-test-harness.js";
 import { tasks as tasksTable } from "../../postgres/schema/project.js";
 import { deriveTaskLogProjections, LOG_RECENT_INLINE_BYTE_BUDGET } from "../../task-store/task-log-projections.js";
+import { readTaskLogMarkerSignals } from "../../task-store/task-log-entries.js";
 
 const RUN = process.env.FUSION_BOARD_BENCH === "1";
 const benchIt = RUN ? it : it.skip;
@@ -81,6 +82,16 @@ const pgTest = pgDescribe;
 /** The shipped migration file, so the bench backfills with the statement an upgrade actually runs. */
 const TASK_LOG_PROJECTIONS_MIGRATION = fileURLToPath(new URL(
   "../../postgres/migrations/0092_rufu_615_task_log_projections.sql", import.meta.url,
+));
+
+/*
+FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+the v2 envelope upgrade the flipped engine reads depend on. The bench measures the shape the engine now
+actually runs — log-free board reads PLUS one batched marker-signal read over the same board — so the
+signal read must run against v2 envelopes, which only migration 0105 produces for pre-upgrade rows.
+*/
+const MARKER_SIGNALS_MIGRATION = fileURLToPath(new URL(
+  "../../postgres/migrations/0105_rufu_635_log_recent_marker_signals.sql", import.meta.url,
 ));
 
 pgTest("benchmarks every read shape the callers can ask for", () => {
@@ -143,6 +154,19 @@ pgTest("benchmarks every read shape the callers can ask for", () => {
     `) as unknown as Array<{ with_envelope: string; all_rows: string }>;
     expect(Number(projected[0]!.with_envelope)).toBe(Number(projected[0]!.all_rows));
 
+    /*
+    FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6): upgrade the seeded envelopes to v2 with
+    the shipped 0105 statement, and prove the upgrade landed — a bench that measured v1 envelopes would
+    time the one shape the flipped reads never run.
+    */
+    const signalsMigrationSql = await readFile(MARKER_SIGNALS_MIGRATION, "utf8");
+    await h.adminSql().unsafe(signalsMigrationSql);
+    const v2 = (await h.adminSql()`
+      SELECT count(*) FILTER (WHERE log_recent ->> 'v' = '2') AS v2_rows, count(*) AS all_rows
+        FROM project.tasks
+    `) as unknown as Array<{ v2_rows: string; all_rows: string }>;
+    expect(Number(v2[0]!.v2_rows), "every seeded envelope must be v2 after the 0105 upgrade").toBe(Number(v2[0]!.all_rows));
+
     const shapes: Array<[string, Record<string, unknown>]> = [
       ["today's board (default derive, full row)", {}],
       ["derive:false", { derive: false }],
@@ -150,6 +174,11 @@ pgTest("benchmarks every read shape the callers can ask for", () => {
       ["slim + excludeLog (board page, no PROMPT.md parse)", { slim: true, excludeLog: true, startupMemo: false }],
       ["slim alone (PROMPT.md parse included)", { slim: true, startupMemo: false }],
       ["derive:true + excludeLog (projections answer)", { excludeLog: true }],
+      /*
+      FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6): the exact shape the three flipped
+      engine reads run — column-scoped, non-slim, log-free.
+      */
+      ["RUFU-635 flipped sweep read (column, slim:false, excludeLog)", { column: "todo", slim: false, excludeLog: true }],
     ];
 
     const report: string[] = [];
@@ -237,6 +266,37 @@ pgTest("benchmarks every read shape the callers can ask for", () => {
     );
 
     console.log("\n=== RUFU-615 board read shapes ===\n" + report.join("\n") + "\n");
+
+    /*
+    FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+    the batched marker-signal read the flipped consumers run beside the board read — one key-range
+    statement pair over the whole board's ids, answering the three marker families without the log
+    column. This is the cost the projections replaced: the sweeps used to carry the log column (or the
+    whole board's raw log) to answer the same questions.
+    */
+    const signalIds = (await store.listTasks({ excludeLog: true })).map((task) => task.id);
+    const signalSamples: number[] = [];
+    {
+      /*
+      The bench seeds every row with an explicit empty `projectId`; the signal read filters by project
+      scope, so the scope is read back from the seeded rows rather than assumed from the harness layer.
+      */
+      const [projRow] = await h.adminSql()`SELECT project_id FROM project.tasks LIMIT 1`;
+      const benchProjectId = String(projRow!.project_id);
+      const warm = await readTaskLogMarkerSignals(h.adminDb(), benchProjectId, signalIds);
+      expect(warm.size).toBe(signalIds.length);
+      for (let run = 0; run < 3; run += 1) {
+        const t0 = process.hrtime.bigint();
+        await readTaskLogMarkerSignals(h.adminDb(), benchProjectId, signalIds);
+        signalSamples.push(Number(process.hrtime.bigint() - t0) / 1e6);
+      }
+      signalSamples.sort((a, b) => a - b);
+      report.push(
+        `marker-signal read over ${signalIds.length} ids: median ${signalSamples[1]!.toFixed(1)} ms ` +
+        `(min ${signalSamples[0]!.toFixed(1)}, max ${signalSamples[2]!.toFixed(1)})`,
+      );
+    }
+    console.log("\n=== RUFU-635 marker-signal read ===\n" + report.slice(-1).join("\n") + "\n");
 
     // A benchmark that cannot differ is not measuring anything.
     expect((await store.listTasks({})).length).toBe(BOARD_ROWS);

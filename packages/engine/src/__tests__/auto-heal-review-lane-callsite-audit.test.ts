@@ -80,13 +80,25 @@ describe("auto-heal review-lane call sites", () => {
 
   it("has exactly one call site that does NOT pass the resolved review lane", () => {
     /*
-    ARITY is the property asserted, deliberately. A first version of this file filtered on whether the
-    argument TEXT mentioned `isReviewColumn` / `ReviewLane`; converting the unconverted site to pass a
-    plain `true` then left the count at one and the suite stayed green, so the "alarm in both
-    directions" claimed above did not exist. Argument count cannot be spelled around, and parsing
-    means a reflowed call cannot be miscounted either.
+    ARITY was the original property asserted, deliberately. A first version of this file filtered on
+    whether the argument TEXT mentioned `isReviewColumn` / `ReviewLane`; converting the unconverted site
+    to pass a plain `true` then left the count at one and the suite stayed green, so the "alarm in both
+    directions" claimed above did not exist.
+
+    FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+    The arity heuristic broke for a reason unrelated to this guard: RUFU-635 added a REQUIRED fourth
+    parameter (the projected verification kind) to the predicate, so the unconverted merge-loop site
+    grew to four arguments by passing `undefined` for the review lane — the count went to zero while
+    the fact it guards (the healing site resolves no lane) stayed true. The detection therefore moved
+    from argument COUNT to argument POSITION: a site is unconverted when its third argument (the
+    review-lane slot) is absent or is the literal `undefined`. Position cannot be spelled around — a
+    renamed variable in the third slot is still a resolution, and `undefined` there is still the
+    documented literal default. Parsing means a reflowed call cannot be miscounted either.
     */
-    const unconverted = callSites().filter((args) => args.length < 3);
+    const unconverted = callSites().filter((args) => {
+      const laneArg = args[2];
+      return !laneArg || (ts.isIdentifier(laneArg) && laneArg.text === "undefined");
+    });
 
     expect(unconverted).toHaveLength(1);
   });

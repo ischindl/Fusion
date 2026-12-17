@@ -1903,6 +1903,19 @@ would be a second authority over the same rows, which is the drift this card exi
 module adds weight to either barrel's import closure: both are already reached through `reads.ts`.
 */
 export {
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:20 (RUFU-635): the marker-text constants live in the projection
+  module and are exported from BOTH barrels so the writer, the projection and every reader (engine sweeps,
+  tests) cite ONE source. A re-spelled prefix in a sweep is a dedup key that silently diverges.
+  */
+  SURFACING_PAUSED_TODO_MARKER,
+  SURFACING_PAUSED_REVIEW_MARKER,
+  SURFACING_IN_REVIEW_STALLED_MARKER,
+  DONE_MARKER_ACTION,
+  VERIFICATION_TEST_EXIT0_MARKER,
+  VERIFICATION_BUILD_EXIT0_MARKER,
+  VERIFICATION_BUFFER_OVERFLOW_MARKER,
+  SURFACING_CODE_MAX_CHARS,
   parseTaskLogRecent,
   taskLogEnvelopeProves,
   withheldReasonsFor,
@@ -1915,6 +1928,7 @@ export {
 } from "./task-store/task-log-projections.js";
 export type {
   TaskLogRecentEnvelope,
+  VerificationBufferFailureKind,
   TaskLogEnvelopeInsufficiency,
   TaskLogEnvelopeSufficiency,
   TaskLogSufficiencyWithholdReason,
@@ -1923,10 +1937,15 @@ export type {
 export {
   pickTaskLogEnvelope,
   readTaskLogEntriesBatch,
+  readTaskLogMarkerSignals,
   readTaskLogRollups,
   taskLogProjectId,
 } from "./task-store/task-log-entries.js";
-export type { TaskLogRollupRow } from "./task-store/task-log-entries.js";
+export type {
+  TaskLogMarkerSignalStatus,
+  TaskLogMarkerSignals,
+  TaskLogRollupRow,
+} from "./task-store/task-log-entries.js";
 export {
   findSameAgentDuplicates,
   computeParentIntentClaimId,

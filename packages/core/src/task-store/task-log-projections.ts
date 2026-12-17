@@ -47,6 +47,19 @@ today's answer and tallies its fixed reason (`side-history-absent`, `side-window
 single `storeLog.warn`. `timedExecutionMs` is never served from the fallback: it sums the whole History and
 reads no timestamp, so a horizon-bounded fetch can only undercount a figure both authors store exactly.
 Contract prose: docs/storage.md → "Derived task-log projection columns".
+
+FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+WHAT v2 ADDS, AND WHY IT RIDES IN THE SAME ENVELOPE. Three engine board reads stayed full-row because
+sweeps pattern-match log CONTENT that v1 did not project: the surfacing dedup (`alreadySurfaced` keys on
+three engine prefix strings), the two done-marker recovery scans (exact action `Task marked done by agent`),
+and the auto-heal predicate's log clause (three verification-buffer literals). v2 adds exactly those three
+signals — newest code+timestamp per surfacing prefix, a newest done-marker timestamp, and a bounded
+verification-buffer-failure kind — as pure max-style aggregates over the whole entry array, derived by the
+SAME one function at the SAME write seams, so the envelope keeps one author pair and one sufficiency
+vocabulary. A third durable column was rejected by the card: it would create a third author with its own
+staleness rule and backfill. The schema version bumps to 2; every resolver treats an unrecognized version
+as "signal unknown", never as "no marker" (the refusal lives in `taskLogEnvelopeProves`, as for v1). The
+SQL twin in migration 0092 carries the identical rules and migration 0105 recomputes both authors.
 */
 
 import type { TaskLogEntry } from "../types.js";
@@ -78,11 +91,14 @@ import {
  * alone, reported as `unknown-envelope-version`. Duplicating the comparison into a parser would put the
  * rule in two places again, which is the defect RUFU-636 exists to remove.
  *
- * Consequence to keep honest until a bump actually lands: while this stays 1 only a hand-authored or
- * future-shaped rollup can trip the refusal, so the branch is exercised by unit fixtures rather than by
- * production rows — and a reader must still refuse rather than derive, never "assume it is close enough".
+ * FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635): the bump this comment warned about has landed —
+ * the constant is now 2 (the three marker signals). The asymmetry is unchanged: `parseTaskLogRecent` refuses
+ * a `v` it does not name (a v1 legacy row parses as absent), `parseRollupEnvelope` still types ANY numeric
+ * `v`, and the refusal that protects readers against a mid-backfill v1 rollup lives in
+ * `taskLogEnvelopeProves` as `unknown-envelope-version` — "signal unknown", never "no marker". Migration
+ * 0105 recomputes both authors to v2, so the unknown-version window is the backfill itself.
  */
-export const LOG_RECENT_SCHEMA_VERSION = 1;
+export const LOG_RECENT_SCHEMA_VERSION = 2;
 
 /**
  * The byte ceiling the envelope must respect. PostgreSQL diverts a value out of line once the tuple
@@ -117,6 +133,44 @@ export const LOG_RECENT_TAIL_ARRAY_CAP = 16;
 /** Ceiling on the stored trailing-run reason; a longer reason is marked truncated, never silently clipped. */
 export const LOG_RECENT_TAIL_REASON_MAX_CHARS = 200;
 
+/*
+FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+THE MARKER LITERALS, IN ONE PLACE. The card requires marker text to live in shared constants imported by
+the writers, the projection and the readers — these are the engine's surfacing prefix strings (NOT the core
+`IN_REVIEW_STALL_LOG_PREFIX`, which is a different string consumed by the fenced single-row observer), the
+exact done-marker action string, and the three verification-buffer literals the auto-heal predicate's log
+clause matches. The projection derives the v2 signals from these constants; the engine readers and the
+in-scope writers import the same values. Changing a literal here without the writer changes what the
+sweep matches — the parity and signal tests pin both sides.
+*/
+
+/** Surfacing prefix written by the stale-paused-todo sweep (`${prefix} [${code}]: …`). */
+export const SURFACING_PAUSED_TODO_MARKER = "Stale paused todo surfaced";
+/** Surfacing prefix written by the stale-paused-review sweep. */
+export const SURFACING_PAUSED_REVIEW_MARKER = "Stale paused review surfaced";
+/** Surfacing prefix written by the in-review-stalled sweep — NOT the core stall-surfaced prefix. */
+export const SURFACING_IN_REVIEW_STALLED_MARKER = "In-review stalled surfaced";
+/** The exact action string the two done-marker recovery scans match by equality. */
+export const DONE_MARKER_ACTION = "Task marked done by agent";
+/** Verification literal: a test command whose exit code lied (failed, but exited 0). */
+export const VERIFICATION_TEST_EXIT0_MARKER = "[verification] test command failed (exit 0)";
+/** Verification literal: a build command whose exit code lied (failed, but exited 0). */
+export const VERIFICATION_BUILD_EXIT0_MARKER = "[verification] build command failed (exit 0)";
+/** Verification literal: the output-size-shaped failure the auto-heal exists to clear. */
+export const VERIFICATION_BUFFER_OVERFLOW_MARKER = "output exceeded buffer";
+
+/** Which of the three verification literals the representative (newest) matching entry carried. */
+export type VerificationBufferFailureKind = "test" | "build" | "buffer";
+
+/**
+ * Cap on a stored surfacing code. Codes are fixed engine enums far below this cap; the cap exists so a
+ * pathological log entry cannot push the envelope out of the inline byte budget. A code over the cap is
+ * stored capped AND flagged (`surfacingCodeTruncated`) — truncation is never silent. A capped code can
+ * never equal a consumer-side signal code, so the flag can only ever cost a re-surface, never a wrong
+ * suppression.
+ */
+export const SURFACING_CODE_MAX_CHARS = 64;
+
 /** Column names, exported so the descriptor, the migration and the guard test cite one source. */
 export const TASK_TIMING_TOTAL_MS_COLUMN = "timingTotalMs";
 export const TASK_LOG_RECENT_COLUMN = "logRecent";
@@ -149,6 +203,36 @@ export interface TaskLogRecentEnvelope {
   /** Trailing-run timestamps in WALK order (newest first), which is what the reader consumes. */
   tailAt: string[];
   tailTruncated: boolean;
+  /*
+  FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+  THE THREE MARKER SIGNALS. Each is a pure max-style aggregate over the WHOLE entry array (never a tail
+  slice — same non-monotonic-timestamp reason as `latestAt`), computed from the shared marker constants
+  above, and each skips entries whose timestamp fails the shared strict parse rule (those are counted in
+  `unparseableCount`, which is the envelope's own "I cannot prove this" signal).
+
+  - Surfacing triple: for each of the three engine prefixes, the newest entry whose action starts with
+    `${prefix} [` and carries a parseable `[code]` bracket — its code (capped) and verbatim stamp. The
+    surfacing dedup consumer compares the stored code against the live signal code and the stamp against
+    the surfacing window; a stored code of `null` means "no candidate ever existed", which the consumer
+    reads exactly as today's "no matching entry" (re-surface).
+  - `doneMarkerAt`: verbatim stamp of the newest exact-action `Task marked done by agent` entry. The
+    wedge sweep's gate is existence (`!== null`); the limbo sweep parses it and keeps its
+    non-finite-means-skip rule.
+  - `verificationBufferFailure`: the kind of the newest entry whose action contains any of the three
+    verification literals (first matching literal in predicate order wins within one entry). `null` = no
+    entry matched. The auto-heal predicate's log clause is this existence check; the kind carries what
+    distinguishes output-size-shaped failures (`buffer`) from the two exit-0 failures (`test`/`build`).
+  */
+  surfacingPausedTodoCode: string | null;
+  surfacingPausedTodoAt: string | null;
+  surfacingPausedReviewCode: string | null;
+  surfacingPausedReviewAt: string | null;
+  surfacingInReviewStalledCode: string | null;
+  surfacingInReviewStalledAt: string | null;
+  /** True when any stored surfacing code exceeded {@link SURFACING_CODE_MAX_CHARS} and was capped. */
+  surfacingCodeTruncated: boolean;
+  doneMarkerAt: string | null;
+  verificationBufferFailure: VerificationBufferFailureKind | null;
 }
 
 export interface TaskLogProjections {
@@ -247,6 +331,15 @@ export function emptyTaskLogRecent(): TaskLogRecentEnvelope {
     tailCount: 0,
     tailAt: [],
     tailTruncated: false,
+    surfacingPausedTodoCode: null,
+    surfacingPausedTodoAt: null,
+    surfacingPausedReviewCode: null,
+    surfacingPausedReviewAt: null,
+    surfacingInReviewStalledCode: null,
+    surfacingInReviewStalledAt: null,
+    surfacingCodeTruncated: false,
+    doneMarkerAt: null,
+    verificationBufferFailure: null,
   };
 }
 
@@ -330,6 +423,64 @@ function stallCodeOfEntry(action: string): string | null {
   return rest.slice(0, close);
 }
 
+/*
+FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+THE SURFACING-CODE EXTRACTION, mirrored rather than invented. `alreadySurfaced` finds entries whose action
+starts with `${prefix} [` and parses the code out of the bracket with `^prefix \[([^\]]+)\]`. The same
+predicate is reproduced here WITHOUT a regex (the prefix is a plain constant; the code is the text between
+the opening bracket and the first closing one), and the three-way result is the consumer's contract:
+`undefined` = not a candidate for this prefix at all, `null` = candidate whose bracket is malformed (the
+surfacing consumer reads a stored null exactly as today's "no matching entry" — re-surface), otherwise the
+code. A code over the cap is stored capped AND flagged: truncation is never silent.
+*/
+function surfacingCodeOf(action: string, prefix: string): string | null | undefined {
+  const start = `${prefix} [`;
+  if (!action.startsWith(start)) return undefined;
+  // FNXC:TaskLogProjections 2026-12-16-19:30 (RUFU-635):
+  // The code starts AT the index after the opening bracket (0-based), and a one-character code ("[x]") is
+  // a valid non-empty code — the first draft sliced from open + 1 and silently dropped the first character
+  // of every code (and read "[x]" as empty). `close <= open` is the empty-bracket ("[]") refusal.
+  const open = start.length;
+  const close = action.indexOf("]", open);
+  if (close <= open) return null;
+  return action.slice(open, close);
+}
+
+/** One prefix's newest candidate. `ms` is the shared strict-parse instant used for the max-style pick. */
+interface SurfacingSlot {
+  code: string | null;
+  at: string | null;
+  ms: number;
+}
+
+/**
+ * Record a surfacing candidate into its slot when it is the newest (max parseable timestamp; ties keep the
+ * first, matching the strict `>` convention of `latestAt`). Returns true when this update truncated a
+ * code, so the caller can raise the envelope's explicit truncation marker.
+ */
+function noteSurfacingCandidate(
+  slot: SurfacingSlot,
+  action: string,
+  prefix: string,
+  timestamp: string,
+  tsMs: number,
+): boolean {
+  const code = surfacingCodeOf(action, prefix);
+  if (code === undefined || tsMs <= slot.ms) return false;
+  slot.ms = tsMs;
+  slot.at = timestamp;
+  if (code === null) {
+    slot.code = null;
+    return false;
+  }
+  if (code.length > SURFACING_CODE_MAX_CHARS) {
+    slot.code = code.slice(0, SURFACING_CODE_MAX_CHARS);
+    return true;
+  }
+  slot.code = code;
+  return false;
+}
+
 function stallReasonOfEntry(action: string): string | null {
   const code = stallCodeOfEntry(action);
   if (code === null) return null;
@@ -349,6 +500,15 @@ export function deriveTaskLogProjections(log: unknown): TaskLogProjections {
   let unparseableCount = 0;
   const reenqueue: MatchCandidate[] = [];
   const invalidTransition: MatchCandidate[] = [];
+  /* FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635): the three marker signals' running state. */
+  const surfacingTodo: SurfacingSlot = { code: null, at: null, ms: Number.NEGATIVE_INFINITY };
+  const surfacingReview: SurfacingSlot = { code: null, at: null, ms: Number.NEGATIVE_INFINITY };
+  const surfacingStalled: SurfacingSlot = { code: null, at: null, ms: Number.NEGATIVE_INFINITY };
+  let surfacingCodeTruncated = false;
+  let doneMarkerAt: string | null = null;
+  let doneMarkerMs = Number.NEGATIVE_INFINITY;
+  let verificationBufferFailure: VerificationBufferFailureKind | null = null;
+  let verificationMs = Number.NEGATIVE_INFINITY;
 
   for (let ord = 0; ord < entries.length; ord += 1) {
     const entry = entries[ord]!;
@@ -375,6 +535,33 @@ export function deriveTaskLogProjections(log: unknown): TaskLogProjections {
       stallSurfacedMs = tsMs;
       stallSurfacedAt = entry.timestamp;
     }
+    /*
+    FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+    THE THREE MARKER SIGNALS, behind the SAME parse gate as every other derived stamp. Entries whose
+    timestamp fails the shared strict rule are invisible here and counted in `unparseableCount` — which
+    is the envelope's own "I cannot prove this" signal, so a corrupted entry can never silently erase a
+    marker: the sufficiency vocabulary (RUFU-636) refuses the answer instead. Each signal is max-style
+    over the WHOLE array, never a tail slice.
+    */
+    if (noteSurfacingCandidate(surfacingTodo, entry.action, SURFACING_PAUSED_TODO_MARKER, entry.timestamp, tsMs)) surfacingCodeTruncated = true;
+    if (noteSurfacingCandidate(surfacingReview, entry.action, SURFACING_PAUSED_REVIEW_MARKER, entry.timestamp, tsMs)) surfacingCodeTruncated = true;
+    if (noteSurfacingCandidate(surfacingStalled, entry.action, SURFACING_IN_REVIEW_STALLED_MARKER, entry.timestamp, tsMs)) surfacingCodeTruncated = true;
+    if (entry.action === DONE_MARKER_ACTION && tsMs > doneMarkerMs) {
+      doneMarkerMs = tsMs;
+      doneMarkerAt = entry.timestamp;
+    }
+    /* Predicate order is the kind priority: one entry carrying several literals reports the first. */
+    const verificationKind: VerificationBufferFailureKind | null = entry.action.includes(VERIFICATION_TEST_EXIT0_MARKER)
+      ? "test"
+      : entry.action.includes(VERIFICATION_BUILD_EXIT0_MARKER)
+        ? "build"
+        : entry.action.includes(VERIFICATION_BUFFER_OVERFLOW_MARKER)
+          ? "buffer"
+          : null;
+    if (verificationKind !== null && tsMs > verificationMs) {
+      verificationMs = tsMs;
+      verificationBufferFailure = verificationKind;
+    }
   }
 
   const reenqueueRetained = retainNewestInArrayOrder(reenqueue, LOG_RECENT_MATCH_ARRAY_CAP);
@@ -391,6 +578,15 @@ export function deriveTaskLogProjections(log: unknown): TaskLogProjections {
       reenqueueNewestDroppedAt: reenqueueRetained.newestDroppedAt,
       invalidTransitionAt: invalidRetained.kept.map((c) => c.timestamp),
       invalidTransitionNewestDroppedAt: invalidRetained.newestDroppedAt,
+      surfacingPausedTodoCode: surfacingTodo.code,
+      surfacingPausedTodoAt: surfacingTodo.at,
+      surfacingPausedReviewCode: surfacingReview.code,
+      surfacingPausedReviewAt: surfacingReview.at,
+      surfacingInReviewStalledCode: surfacingStalled.code,
+      surfacingInReviewStalledAt: surfacingStalled.at,
+      surfacingCodeTruncated,
+      doneMarkerAt,
+      verificationBufferFailure,
       ...deriveStallTail(entries),
     },
   };
@@ -434,6 +630,19 @@ export function parseTaskLogRecent(value: unknown): TaskLogRecentEnvelope | null
     tailCount: typeof raw.tailCount === "number" ? raw.tailCount : 0,
     tailAt: strArray(raw.tailAt),
     tailTruncated: raw.tailTruncated === true,
+    surfacingPausedTodoCode: typeof raw.surfacingPausedTodoCode === "string" ? raw.surfacingPausedTodoCode : null,
+    surfacingPausedTodoAt: typeof raw.surfacingPausedTodoAt === "string" ? raw.surfacingPausedTodoAt : null,
+    surfacingPausedReviewCode: typeof raw.surfacingPausedReviewCode === "string" ? raw.surfacingPausedReviewCode : null,
+    surfacingPausedReviewAt: typeof raw.surfacingPausedReviewAt === "string" ? raw.surfacingPausedReviewAt : null,
+    surfacingInReviewStalledCode: typeof raw.surfacingInReviewStalledCode === "string" ? raw.surfacingInReviewStalledCode : null,
+    surfacingInReviewStalledAt: typeof raw.surfacingInReviewStalledAt === "string" ? raw.surfacingInReviewStalledAt : null,
+    surfacingCodeTruncated: raw.surfacingCodeTruncated === true,
+    doneMarkerAt: typeof raw.doneMarkerAt === "string" ? raw.doneMarkerAt : null,
+    verificationBufferFailure: raw.verificationBufferFailure === "test"
+      || raw.verificationBufferFailure === "build"
+      || raw.verificationBufferFailure === "buffer"
+      ? raw.verificationBufferFailure
+      : null,
   };
 }
 

@@ -61,14 +61,24 @@ function healableTask(column: string, id = "FN-1"): Task {
   } as unknown as Task;
 }
 
+/*
+FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+RUFU-635 moved the verification evidence out of `task.log` and into a projected-signal parameter, so
+the fixture's log alone no longer answers the predicate. These helpers thread the kind the fixture's
+log entry carries (`test` — the test literal is the first priority the projection reports) through the
+new parameter, which is exactly what the production callers now do: the drain computes it from the
+hydrated log, the enqueue sweep reads it from the projected signal.
+*/
+const FIXTURE_VERIFICATION_KIND = "test" as const;
+
 const autoHeal = (task: Task, max: number, isReviewColumn?: boolean): boolean =>
   (ProjectEngine.prototype as unknown as {
-    hasAutoHealableVerificationBufferFailure: (this: unknown, t: unknown, m: number, r?: boolean) => boolean;
-  }).hasAutoHealableVerificationBufferFailure.call({}, task, max, isReviewColumn);
+    hasAutoHealableVerificationBufferFailure: (this: unknown, t: unknown, m: number, r?: boolean, v?: string | null) => boolean;
+  }).hasAutoHealableVerificationBufferFailure.call({}, task, max, isReviewColumn, FIXTURE_VERIFICATION_KIND);
 
 const canMerge = (task: Task, max: number, isReviewColumn?: boolean): boolean =>
   (ProjectEngine.prototype as unknown as {
-    canMergeTask: (this: unknown, t: unknown, m: number, r?: ReadonlySet<string>) => boolean;
+    canMergeTask: (this: unknown, t: unknown, m: number, r?: ReadonlySet<string>, b?: string | null, v?: string | null) => boolean;
   }).canMergeTask.call(
     {
       options: {},
@@ -80,6 +90,9 @@ const canMerge = (task: Task, max: number, isReviewColumn?: boolean): boolean =>
     task,
     max,
     isReviewColumn === undefined ? undefined : isReviewColumn ? new Set([task.column]) : new Set(),
+    undefined,
+    undefined,
+    FIXTURE_VERIFICATION_KIND,
   );
 
 describe("auto-heal recognises the board's own review lane", () => {
@@ -143,6 +156,16 @@ describe("the in-review enqueue sweep resolves each card's own review lane", () 
       mergeSweepHoldReasons: new Map<string, string>(),
       hasAutoHealableVerificationBufferFailure:
         ProjectEngine.prototype["hasAutoHealableVerificationBufferFailure" as keyof ProjectEngine],
+      /*
+      FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635): the sweep now computes the verification
+      evidence before it calls the predicate — the retained single-row helper for log-bearing rows and
+      the batched projected read for log-free ones. Both are the REAL prototype methods here, so the
+      harness asserts the production wiring rather than a stub's signature. These fixtures carry log
+      content, so the projected read is never reached (the retry-exhausted subset is empty).
+      */
+      verificationFailureKindOfLog:
+        ProjectEngine.prototype["verificationFailureKindOfLog" as keyof ProjectEngine],
+      readVerificationFailureKinds: async () => new Map(),
       isRetryCooldownElapsed: () => false,
       options: {},
     };

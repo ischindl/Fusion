@@ -38,9 +38,14 @@ import {
   resolveReviewColumns,
   resolveWorkflowIrForTask,
   prefetchWorkflowSelections,
+  SURFACING_PAUSED_TODO_MARKER,
+  SURFACING_PAUSED_REVIEW_MARKER,
+  SURFACING_IN_REVIEW_STALLED_MARKER,
   type WorkflowSelectionCache,
   type Settings,
   type Task,
+  type TaskLogMarkerSignals,
+  type TaskLogRecentEnvelope,
   type TaskStore,
   type WorkflowIr,
 } from "@fusion/core";
@@ -83,6 +88,12 @@ export interface SurfacingSpec {
   makes a sweep report cards as stale purely because the engine was restarted —
   wall-clock the engine was not running for is not quiet time. That regression is
   silent in a diff and was caught here only by the pre-existing suite.
+
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  `projection` is the picked author's envelope for THIS task, or null. The in-review-stalled spec feeds
+  it to `getInReviewStalledSignal` under `logLoaded: false` when the row carries no `log` column (the
+  flipped surfacing-cycle read), so the two log reads that helper performs answer from the envelope's
+  `stallSurfacedAt` / `latestAt` instead. Specs that never read log content ignore the parameter.
   */
   evaluate(
     task: Task,
@@ -94,6 +105,7 @@ export interface SurfacingSpec {
        quietly delete it. A SET rather than one id because a role is a trait many
        columns may carry; see `resolveRoleColumns`. */
     roleColumns: ReadonlySet<string>,
+    projection?: TaskLogRecentEnvelope | null,
   ): SurfacingSignal | undefined;
   /** The operator-facing sentence following `logPrefix [code]: `. */
   describe(task: Task, signal: SurfacingSignal, thresholdMs: number): string;
@@ -110,6 +122,14 @@ export interface SurfacingCycle {
   tasks: Task[];
   irCache: Map<string, WorkflowIr>;
   cycleStartMs: number;
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  Per-task projected marker signals + picked envelope, read ONCE per cycle for the whole candidate set
+  (`readTaskLogMarkerSignals`, two key-range statements). The at-most-once dedup and the stalled-signal
+  helper answer from here once the cycle's board read is log-free; an absent map means the projections
+  were unavailable and the consumers fall back to their raw paths.
+  */
+  markerSignals?: Map<string, TaskLogMarkerSignals>;
 }
 
 export interface SurfacingRunnerDeps {
@@ -131,6 +151,12 @@ export interface SurfacingRunnerDeps {
   one plural read for the sweep — is what makes the sweep's read count a property of the sweep.
   */
   selectionCache?: WorkflowSelectionCache;
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  The cycle's batched marker-signal read (see `SurfacingCycle.markerSignals`). Optional so a standalone
+  caller (tests, a single registry entry) keeps the raw dedup path byte-identical.
+  */
+  markerSignals?: Map<string, TaskLogMarkerSignals>;
 }
 
 /**
@@ -208,7 +234,32 @@ async function resolveTaskThreshold(
  * diagnostic worthless. Keyed on prefix AND code, so a card whose signal CHANGES
  * is reported again rather than suppressed by the previous one.
  */
-function alreadySurfaced(task: Task, spec: SurfacingSpec, signal: SurfacingSignal, cycleStartMs: number, thresholdMs: number): boolean {
+function alreadySurfaced(
+  task: Task,
+  spec: SurfacingSpec,
+  signal: SurfacingSignal,
+  cycleStartMs: number,
+  thresholdMs: number,
+  projected?: TaskLogMarkerSignals,
+): boolean {
+  /*
+  FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+  The projected signal answers FIRST: the envelope stores the newest parseable-stamp code per surfacing
+  prefix, and the window arithmetic is identical to the raw scan's (`previousAt >= cycleStartMs -
+  thresholdMs` + code equality). The raw reverse scan remains as the fallback for a task whose projected
+  signal is `unknown` (an envelope that cannot prove) or absent — and for the pre-flip board, whose rows
+  still carry the log. After the flip the fallback can only see log-free rows, where an unknown envelope
+  answers false: re-surfacing is the honest direction for a signal this reader cannot prove.
+  */
+  if (projected && projected.status === "known" && projected.signals) {
+    const slot = projectedSlotForPrefix(spec.logPrefix, projected.signals);
+    if (slot) {
+      const previousAt = Date.parse(slot.at ?? "");
+      return Number.isFinite(previousAt)
+        && previousAt >= cycleStartMs - thresholdMs
+        && slot.code === signal.code;
+    }
+  }
   const previous = [...(task.log ?? [])]
     .reverse()
     .find((entry) => entry.action.startsWith(`${spec.logPrefix} [`));
@@ -216,6 +267,28 @@ function alreadySurfaced(task: Task, spec: SurfacingSpec, signal: SurfacingSigna
   const parsed = new RegExp(`^${spec.logPrefix} \\[([^\\]]+)\\]`).exec(previous.action);
   const previousAt = Date.parse(previous.timestamp);
   return Number.isFinite(previousAt) && previousAt >= cycleStartMs - thresholdMs && parsed?.[1] === signal.code;
+}
+
+/*
+FNXC:TaskLogProjections 2026-12-16-20:30 (RUFU-635):
+Map a spec's prefix onto its envelope slot. The three engine prefixes are the projection module's own
+constants (imported, never re-spelled); a spec carrying any OTHER prefix has no slot and keeps the raw
+path, which is why this returns null instead of guessing.
+*/
+function projectedSlotForPrefix(
+  prefix: string,
+  signals: NonNullable<TaskLogMarkerSignals["signals"]>,
+): { code: string | null; at: string | null } | null {
+  if (prefix === SURFACING_PAUSED_TODO_MARKER) {
+    return { code: signals.surfacingPausedTodoCode, at: signals.surfacingPausedTodoAt };
+  }
+  if (prefix === SURFACING_PAUSED_REVIEW_MARKER) {
+    return { code: signals.surfacingPausedReviewCode, at: signals.surfacingPausedReviewAt };
+  }
+  if (prefix === SURFACING_IN_REVIEW_STALLED_MARKER) {
+    return { code: signals.surfacingInReviewStalledCode, at: signals.surfacingInReviewStalledAt };
+  }
+  return null;
 }
 
 /**
@@ -256,14 +329,21 @@ export async function runSurfacingSweep(spec: SurfacingSpec, deps: SurfacingRunn
 
       if (spec.isEligibleAsync && !(await spec.isEligibleAsync(task))) continue;
 
-      const signal = spec.evaluate(task, thresholdMs, deps.cycleStartMs, deps.activation, resolved.roleColumns);
+      const signal = spec.evaluate(
+        task,
+        thresholdMs,
+        deps.cycleStartMs,
+        deps.activation,
+        resolved.roleColumns,
+        deps.markerSignals?.get(task.id)?.envelope ?? null,
+      );
       if (!signal) continue;
 
       /* A row written during this cycle is re-read next pass, so reporting it
          now would race the writer and could describe stale state. */
       if (Date.parse(task.updatedAt) >= deps.cycleStartMs) continue;
 
-      if (alreadySurfaced(task, spec, signal, deps.cycleStartMs, thresholdMs)) continue;
+      if (alreadySurfaced(task, spec, signal, deps.cycleStartMs, thresholdMs, deps.markerSignals?.get(task.id))) continue;
 
       await deps.store.logEntry(
         task.id,

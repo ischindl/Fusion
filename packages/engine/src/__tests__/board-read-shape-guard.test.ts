@@ -93,25 +93,16 @@ describe("board-shaped engine reads carry the read shape their consumer audit ju
   }
 
   /*
-  Deliberate RETENTIONS. These keep `log` because a downstream consumer reads its CONTENT, not the five
-  projected figures. Recorded as an assertion so the retention is a named decision rather than an
-  omission someone can "tidy away" — adding `excludeLog` here would trade milliseconds for an auto-heal
-  that quietly stops happening.
+  FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+  The one RETENTION this file carried — the project-engine lane-role read "keeping the log because a
+  consumer pattern-matches its content" — is RETIRED, and its guard row goes with it. The retention was
+  already false of the code it read ever since RUFU-584 inverted the default (the lane-role read has
+  been log-free since, `const excludeLog = opts.includeLog !== true;`, pinned by the dedicated
+  `lane-role-read-log-projection.test.ts`), and RUFU-635 moved the one log-CONTENT consumer (the
+  verification-buffer predicate) onto the projected marker signal. The replacement invariant is
+  asserted below as hard as the retention ever was: no list-loaded read in project-engine.ts greps log
+  content, and the single retained log reader is a named single-row helper.
   */
-  const retained: Array<{ file: string; marker: string; label: string }> = [
-    {
-      file: SRC("project-engine.ts"),
-      label: "lane-role read feeding merge eligibility",
-      marker: "Stays NON-SLIM deliberately",
-    },
-  ];
-
-  for (const { file, marker, label } of retained) {
-    it(`${label} keeps the log column, by decision`, () => {
-      const options = listTasksOptionsAt(file, marker);
-      expect(options, `${label} must NOT drop the log — a consumer pattern-matches its content`).not.toContain("excludeLog");
-    });
-  }
 
   /*
   FNXC:TaskLogProjections 2026-12-01-23:12 (RUFU-1207 merge):
@@ -198,11 +189,47 @@ describe("board-shaped engine reads carry the read shape their consumer audit ju
     }
   });
 
-  it("the retention reason for merge eligibility really is a log-content read", () => {
-    // Guarding the guard: the reason project-engine keeps `log` is `hasAutoHealableVerificationBufferFailure`
-    // inspecting task.log. If that inspection is ever replaced by a projection, this assertion is the
-    // prompt to revisit the retention rather than leave a stale comment behind.
+  /*
+  FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6) — FLIPPED IN BOTH DIRECTIONS:
+  This REPLACES the RUFU-615 "guarding the guard" assertion, which demanded that
+  `hasAutoHealableVerificationBufferFailure` grep `task.log` within 400 characters — the prompt the
+  old comment told future editors to answer when the inspection was replaced by a projection. RUFU-635
+  replaced it, so the retention is retired and the invariant inverts:
+
+  1. the predicate answers from the projected verification signal and its body references no log;
+  2. the only log-content reader left in the file is the RETAINED single-row helper
+     `verificationFailureKindOfLog` (the merge-queue drain hydrates per task and feeds it the hydrated
+     log; verdicts byte-identical). It is a single-row fetch, never a board read, and the ratchet
+     ledger (`list-tasks-full-hydration-ratchet.test.ts`) is what keeps board reads log-free.
+  */
+  it("no list-loaded read in project-engine greps log content; the drain's single-row helper is the only log reader", () => {
     const src = readFileSync(SRC("project-engine.ts"), "utf8");
-    expect(src).toMatch(/hasAutoHealableVerificationBufferFailure[\s\S]{0,400}task\.log|task\.log[\s\S]{0,400}hasAutoHealableVerificationBufferFailure/);
+    const code = src
+      .replace(/\/\*[\s\S]*?\*\//g, " ")
+      .replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+
+    // Direction 1: the predicate body references no log at all — it answers from the projected kind.
+    const predicateStart = code.indexOf("private hasAutoHealableVerificationBufferFailure");
+    expect(predicateStart, "the predicate must exist").toBeGreaterThan(-1);
+    const predicateBody = code.slice(predicateStart, code.indexOf("\n  }\n", predicateStart));
+    expect(predicateBody, "the predicate must answer from the projected signal, not the log column").not.toMatch(/\.log\b/);
+    expect(predicateBody, "the predicate takes the projected verification kind as a parameter").toContain("verificationFailure");
+
+    // Direction 2: the retained helper exists and reads the projection's own marker constants
+    // (imported, never re-spelled) — the drain's single-row log reader, named and bounded.
+    const helperStart = code.indexOf("private verificationFailureKindOfLog");
+    expect(helperStart, "the retained single-row helper must exist").toBeGreaterThan(-1);
+    const helperBody = code.slice(helperStart, code.indexOf("\n  }\n", helperStart));
+    expect(helperBody, "the helper must read the projection's own marker constants").toContain("VERIFICATION_TEST_EXIT0_MARKER");
+
+    /*
+    The net against a NEW log reader creeping into a list-loaded decision path: `.log` PROPERTY
+    references (never method calls — the logger's `.log(` is not a column read) stay the small audited
+    set — the emptiness discriminator, the helper's three call sites feeding hydrated rows, and the
+    helper's own body. The count is bounded, not exact: unrelated edits may move a call site, but a
+    new consumer must not smuggle a board-read log grep past this door.
+    */
+    const logRefs = [...code.matchAll(/\b[A-Za-z_$][\w$]*\.log\b(?!\s*\()/g)].map((m) => m[0]);
+    expect(logRefs.length, "the file's log property references must stay the small audited set").toBeLessThanOrEqual(8);
   });
 });

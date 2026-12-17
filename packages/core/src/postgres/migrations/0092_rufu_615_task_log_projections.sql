@@ -153,6 +153,30 @@ DECLARE
   v_re_drop    double precision;
   v_in_json    jsonb;
   v_in_drop    double precision;
+  /*
+  FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+  THE v2 MARKER SIGNALS' RUNNING STATE. The three surfacing slots are parallel arrays keyed by prefix
+  index (1 = stale-paused-todo, 2 = stale-paused-review, 3 = in-review-stalled) so the identical
+  newest-candidate rule runs once per prefix; `v_mk_ms` starts at -infinity exactly like the TypeScript
+  side's NEGATIVE_INFINITY slots. The done marker and the verification buffer failure are single slots.
+  Every one of them is updated ONLY behind the shared parse gate below — an entry whose timestamp fails
+  `fusion_task_log_ts_ms` is invisible to them and counted in `v_unparse`, which is the envelope's own
+  "I cannot prove this" signal (RUFU-636 vocabulary), so a corrupted entry can never silently erase a
+  marker.
+  */
+  v_mk_prefixes text[] := ARRAY['Stale paused todo surfaced', 'Stale paused review surfaced', 'In-review stalled surfaced'];
+  v_mk_p        int;
+  v_mk_code     text[] := ARRAY[NULL, NULL, NULL];
+  v_mk_at       text[] := ARRAY[NULL, NULL, NULL];
+  v_mk_ms       double precision[] := ARRAY['-infinity', '-infinity', '-infinity'];
+  v_mk_trunc    boolean := false;
+  v_mk_code_txt text;
+  v_mk_close    int;
+  v_done_at     text;
+  v_done_ms     double precision := '-infinity';
+  v_ver_kind    text;
+  v_ver_best    text;
+  v_ver_ms      double precision := '-infinity';
   v_tail_code  text;
   v_tail_first text;
   v_tail_reason text;
@@ -220,6 +244,54 @@ BEGIN
       v_surf_ms := v_ts;
     END IF;
 
+    /*
+    FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+    THE v2 MARKER SIGNALS, identical rules to the TypeScript derivation. Surfacing: for each of the three
+    engine prefixes, the newest entry starting with `${prefix} [` wins (max parseable timestamp, ties keep
+    the first — the strict `>` of the TypeScript side); its bracketed code is the text between the opening
+    bracket and the first closing one, NULL when the bracket is malformed or empty, and a code over 64
+    chars is stored capped AND raises the explicit truncation marker (never silent). Done marker: the newest
+    entry whose action is EXACTLY `Task marked done by agent`. Verification buffer failure: the newest
+    entry whose action contains any of the three literals, the kind being the first literal in predicate
+    order (test, build, buffer) — the kind carries what distinguishes output-size-shaped failures from
+    the two exit-0 failures.
+    */
+    FOR v_mk_p IN 1..3 LOOP
+      IF starts_with(v_a, v_mk_prefixes[v_mk_p] || ' [') THEN
+        v_mk_code_txt := substr(v_a, length(v_mk_prefixes[v_mk_p]) + 3);
+        v_mk_close := position(']' in v_mk_code_txt);
+        IF v_mk_close > 1 THEN
+          v_mk_code_txt := left(v_mk_code_txt, v_mk_close - 1);
+        ELSE
+          v_mk_code_txt := NULL;
+        END IF;
+        IF v_ts > v_mk_ms[v_mk_p] THEN
+          v_mk_ms[v_mk_p] := v_ts;
+          v_mk_at[v_mk_p] := v_t;
+          IF v_mk_code_txt IS NOT NULL AND length(v_mk_code_txt) > 64 THEN
+            v_mk_code[v_mk_p] := left(v_mk_code_txt, 64);
+            v_mk_trunc := true;
+          ELSE
+            v_mk_code[v_mk_p] := v_mk_code_txt;
+          END IF;
+        END IF;
+      END IF;
+    END LOOP;
+    IF v_a = 'Task marked done by agent' AND v_ts > v_done_ms THEN
+      v_done_ms := v_ts;
+      v_done_at := v_t;
+    END IF;
+    v_ver_kind := CASE
+      WHEN strpos(v_a, '[verification] test command failed (exit 0)') > 0 THEN 'test'
+      WHEN strpos(v_a, '[verification] build command failed (exit 0)') > 0 THEN 'build'
+      WHEN strpos(v_a, 'output exceeded buffer') > 0 THEN 'buffer'
+      ELSE NULL
+    END;
+    IF v_ver_kind IS NOT NULL AND v_ts > v_ver_ms THEN
+      v_ver_ms := v_ts;
+      v_ver_best := v_ver_kind;
+    END IF;
+
     v_ord := v_ord + 1;
     v_i   := v_i + 1;
   END LOOP;
@@ -279,7 +351,7 @@ BEGIN
   RETURN QUERY SELECT
     v_timing,
     jsonb_build_object(
-      'v', 1,
+      'v', 2,
       'latestAt', v_latest,
       'stallSurfacedAt', v_surf,
       'unparseableCount', v_unparse,
@@ -292,7 +364,16 @@ BEGIN
       'tailReasonTruncated', coalesce(length(v_tail_reason) > 200, false),
       'tailCount', v_tail_count,
       'tailAt', to_jsonb(v_tail_at),
-      'tailTruncated', v_tail_count > 16
+      'tailTruncated', v_tail_count > 16,
+      'surfacingPausedTodoCode', v_mk_code[1],
+      'surfacingPausedTodoAt', v_mk_at[1],
+      'surfacingPausedReviewCode', v_mk_code[2],
+      'surfacingPausedReviewAt', v_mk_at[2],
+      'surfacingInReviewStalledCode', v_mk_code[3],
+      'surfacingInReviewStalledAt', v_mk_at[3],
+      'surfacingCodeTruncated', v_mk_trunc,
+      'doneMarkerAt', v_done_at,
+      'verificationBufferFailure', v_ver_best
     );
 END
 $fn$;
@@ -300,13 +381,18 @@ $fn$;
 /*
 FNXC:TaskLogProjections 2026-10-10-19:13 (RUFU-615):
 The empty envelope, shared by the NULL/non-array branch and by the TypeScript `emptyTaskLogRecent()`.
+
+FNXC:TaskLogProjections 2026-12-16-19:04 (RUFU-635):
+Version 2 carries the three marker signals; their "no candidate" values are the same null/false the
+TypeScript empty envelope carries, so a row with no usable log entries derives an identical value from
+both implementations.
 */
 CREATE OR REPLACE FUNCTION project.fusion_task_log_recent_empty()
 RETURNS jsonb
 LANGUAGE sql IMMUTABLE
 AS $fn$
   SELECT jsonb_build_object(
-    'v', 1,
+    'v', 2,
     'latestAt', NULL,
     'stallSurfacedAt', NULL,
     'unparseableCount', 0,
@@ -319,7 +405,16 @@ AS $fn$
     'tailReasonTruncated', false,
     'tailCount', 0,
     'tailAt', '[]'::jsonb,
-    'tailTruncated', false
+    'tailTruncated', false,
+    'surfacingPausedTodoCode', NULL,
+    'surfacingPausedTodoAt', NULL,
+    'surfacingPausedReviewCode', NULL,
+    'surfacingPausedReviewAt', NULL,
+    'surfacingInReviewStalledCode', NULL,
+    'surfacingInReviewStalledAt', NULL,
+    'surfacingCodeTruncated', false,
+    'doneMarkerAt', NULL,
+    'verificationBufferFailure', NULL
   )
 $fn$;
 

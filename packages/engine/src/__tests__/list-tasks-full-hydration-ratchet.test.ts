@@ -48,23 +48,33 @@ const ZERO_TOLERANCE_FILES = [
 ];
 
 /**
- * Measured full-hydration call sites per file, last lowered 2026-10-12 (tranche 7).
+ * Measured full-hydration call sites per file, last reconciled 2026-12-16 (RUFU-635 Step 6).
  * Each entry is a decision that was read, not a count that was accepted blindly:
- * - `self-healing.ts` holds 3, all of them marker consumers: `openSurfacingCycle` feeds
- *   `alreadySurfaced()` in `surfacing-sweeps.ts` (newest entry matching the spec's own `logPrefix`),
- *   and `recoverPostDoneNonContinuableWedge` / `recoverCompletionHandoffLimbo` both key their premise on
- *   a `Task marked done by agent` entry. The `log_recent` envelope answers neither: it carries the
- *   in-review-stall trailing run and the two stalled-review match arrays, not surfacing or done markers.
- *   Tranche 7 dropped the other five (the hold/wip/review blockedBy union, three paged planning-lane
- *   scans, and the review-stall candidate read) — each carries a site comment naming its proof.
+ * - `self-healing.ts` holds 1: `reconcileUnreportedPostMergeGates` pattern-matches its own
+ *   post-merge-gate marker out of the raw entries, so the column is load-bearing (a fourth family,
+ *   outside RUFU-635's marker registry). The three marker-consumer reads it used to hold
+ *   (`openSurfacingCycle`, the post-done wedge, the completion-handoff limbo) flipped to
+ *   `excludeLog: true` in RUFU-635 Step 6: the surfacing dedup, both done-marker gates, and the
+ *   verification-buffer evidence all answer from the projected marker signals, with single-row
+ *   re-hydration where a log-content check survives.
  * - `stale-task-reporter.ts` reads `[...(task.log ?? [])].reverse().find(STALE_LOG_RE)`, so the column is load-bearing.
- * - `project-engine.ts` is a `derive: false` consumer reviewed at tranche 6 and still short of a proof.
  * - the `register-*` route files are request-scoped handlers, several already bounded by a column or limit.
+ *
+ * RUFU-635 Step 6 reconciliation of the drift that landed after tranche 7 (all measured red on the
+ * branch head BEFORE this card's edits, verified via git stash):
+ * - `scheduler.ts`'s two RUFU-1311 terminal-lane reads spread `schedulerBoardRead()`, whose literal
+ *   carries `excludeLog: true`; the scan now resolves spread members of same-file factories, so the
+ *   bounded reads stop being charged and the zero-tolerance list stays intact.
+ * - `project-engine.ts`'s recorded site no longer exists (the lane-role read has been log-free since
+ *   RUFU-584); the entry is lowered.
+ * - `capacity-gate-facts.ts` (zero log references) and `complete-lane-evidence-detection.ts` (zero log
+ *   references; the classifier reads steps/step-results/executionMode/approval/workspace fields) were
+ *   CONVERTED to `excludeLog: true` rather than recorded: the ledger is for consumers that read the
+ *   log, and recording a consumer that does not would contradict the guard's own philosophy.
  */
 const RECORDED_FULL_SITES: Record<string, number> = {
-  "packages/engine/src/self-healing.ts": 3,
+  "packages/engine/src/self-healing.ts": 1,
   "packages/engine/src/healing/stale-task-reporter.ts": 1,
-  "packages/engine/src/project-engine.ts": 1,
   "packages/dashboard/src/routes/register-git-github.ts": 2,
   "packages/dashboard/src/routes/register-planning-subtask-routes.ts": 2,
   "packages/dashboard/src/routes/register-branch-groups-routes.ts": 1,
@@ -101,11 +111,16 @@ function listFiles(dir: string): string[] {
  * level up, and a scan that cannot follow it charges a bounded read to the full-hydration ledger.
  * Resolve a bare `name()` argument to the literal that function returns in the SAME file. Anything this
  * cannot resolve stays counted: a read the scan cannot bound is charged, never waved through.
+ *
+ * FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+ * A SPREAD of the same factory (`{ ...schedulerBoardRead(), excludeColumns: lanes }`, RUFU-1311's
+ * terminal-lane reads) hides the bound one level up exactly like the bare argument did, and the scan
+ * charged two genuinely bounded reads to the zero-tolerance ledger. Resolve each spread member to its
+ * factory literal the same way: a spread argument is bounded when ANY resolved member literal carries
+ * the bound. Unresolvable spread members stay charged — the fail-closed direction is unchanged.
  */
-function resolveReadFactory(code: string, args: string): string | null {
-  const call = /^([A-Za-z_$][\w$]*)\(\)$/.exec(args);
-  if (!call) return null;
-  const decl = new RegExp(`function ${call[1]}\\s*\\(`).exec(code);
+function factoryReturnLiteral(code: string, name: string): string | null {
+  const decl = new RegExp(`function ${name}\\s*\\(`).exec(code);
   if (!decl) return null;
   const returned = code.indexOf("return", decl.index + decl[0].length);
   const open = returned === -1 ? -1 : code.indexOf("{", returned);
@@ -119,6 +134,26 @@ function resolveReadFactory(code: string, args: string): string | null {
     }
   }
   return null;
+}
+
+function resolveReadFactory(code: string, args: string): string | null {
+  const call = /^([A-Za-z_$][\w$]*)\(\)$/.exec(args);
+  if (!call) return null;
+  return factoryReturnLiteral(code, call[1]);
+}
+
+/** Spread members of the same-file factory(s) named in the argument expression. */
+function resolveSpreadFactories(code: string, args: string): string[] {
+  const literals: string[] = [];
+  const re = /\.\.\.([A-Za-z_$][\w$]*)\(\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(args)) !== null) {
+    const name = match[1];
+    if (!name) continue;
+    const literal = factoryReturnLiteral(code, name);
+    if (literal !== null) literals.push(literal);
+  }
+  return literals;
 }
 
 /**
@@ -140,8 +175,17 @@ export function fullHydrationSites(source: string): Array<{ line: number; args: 
       end++;
     }
     const args = code.slice(i, end - 1);
-    const effectiveArgs = resolveReadFactory(code, args.trim()) ?? args;
-    if (effectiveArgs.includes("slim: true") || effectiveArgs.includes("excludeLog")) continue;
+    const bare = resolveReadFactory(code, args.trim());
+    if (bare !== null && (bare.includes("slim: true") || bare.includes("excludeLog"))) continue;
+    /*
+    FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6):
+    A spread argument is bounded when the raw expression OR ANY resolved same-file factory member
+    carries the bound; an unresolvable member keeps the read charged (the fail-closed direction is
+    unchanged). The raw-expression check must stay: it is what the inline-option reads pass on.
+    */
+    if (args.includes("slim: true") || args.includes("excludeLog")) continue;
+    const spreadLiterals = resolveSpreadFactories(code, args);
+    if (spreadLiterals.some((literal) => literal.includes("slim: true") || literal.includes("excludeLog"))) continue;
     sites.push({ line: code.slice(0, match.index).split("\n").length, args: args.trim().slice(0, 60) });
   }
   return sites;
@@ -189,16 +233,21 @@ describe("listTasks full-hydration ratchet", () => {
 
   it("is not vacuously clean: a full read is detected and a bounded one is not", () => {
     const sample = [
+      "function boardRead() { return { derive: false, excludeLog: true }; }",
       "const a = await store.listTasks({ slim: false, includeArchived: false });",
       "const b = await store.listTasks({ slim: true });",
       "const c = await store.listTasks({ slim: false, includeArchived: false, excludeLog: true });",
       "// store.listTasks({ slim: false }) inside prose",
       "const d = await store.listTasks();",
+      // Bounded through a spread of a same-file factory (RUFU-1311's scheduler shape).
+      "const e = await store.listTasks({ ...boardRead(), excludeColumns: lanes });",
+      // Charged: the spread names no resolvable same-file factory.
+      "const f = await store.listTasks({ ...otherBoard(), columns: lanes });",
     ].join("\n");
     const sites = fullHydrationSites(sample);
-    expect(sites.length).toBe(2); // a (unbounded full) + d (no options at all)
+    expect(sites.length).toBe(3); // a (unbounded full) + d (no options at all) + f (unresolvable spread)
     expect(sites.some((s) => s.args.includes("slim: false"))).toBe(true);
-    // Non-vacuity for the comment strip: without it, the prose line would read as a third call site.
+    // Non-vacuity for the comment strip: without it, the prose line would read as a fourth call site.
     expect(/store\.listTasks\(\{ slim: false \}\)/.test(codeWithoutComments(sample))).toBe(false);
   });
 });

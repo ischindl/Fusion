@@ -226,6 +226,13 @@ Two rejections worth repeating:
   `listTasksInLaneRoles` is deliberately non-slim *and* `derive: false` because `canMergeTask` →
   `hasAutoHealableVerificationBufferFailure` reads `task.log`. The drop must stay per-call-site and
   explicit.
+  <!-- FNXC:TaskLogProjections 2026-12-16-22:28 (RUFU-635): the stated reason is a stale claim — corrected in place, not rewritten. -->
+  *Correction (RUFU-635, measured):* the reason quoted above has been false ever since RUFU-584 inverted
+  the lane-role read's default — `const excludeLog = opts.includeLog !== true;` — and no caller ever
+  opted back in, so the predicate already received `log: []` on the merge-enqueue path. RUFU-635 moved
+  the predicate's log clause onto the projected verification signal (read once per pass for the
+  retry-exhausted subset only), so the clause no longer names `task.log` at all. The per-call-site rule
+  itself stands: it is the only door that keeps a retention auditable.
 
 The startup memo needs no key extension for `excludeLog` on its own: it is gated on `slim`, and `slim`
 implies the drop, so within the memo's gate the effective decision is constant. It did need the
@@ -243,7 +250,7 @@ The rule for accepting a conversion: no field any consumer reads may be one of t
 | `triage.ts` poll/discovery read | id, column, status, paused, dependencies | `discoverReadyPlanningTasks` |
 | `scheduler.ts` both tick reads | id, column, status, paused, priority, dependencies | `startupMemo: false` retained: the graduation gate will not inherit the cross-process ceiling described above |
 | `healing/gridlock-detector.ts` sweep | id, column, paused, nextRecoveryAt, sliceId, worktree, workspaceWorktrees, dependencies, deletedAt, noCommitsExpected, sourceMetadata, priority, createdAt | settings come from the sweep's own `getSettings()` call, so the derivation block's internal fast read is not needed |
-| `project-engine.ts` `listTasksInLaneRoles` | id, column, status, paused, prInfo, reviewState, steps, workflowStepResults, enabledWorkflowSteps, mergeRetries, mergeDetails, log, autoMerge(+provenance), branchContext, repositoryScope, updatedAt | stays **non-slim**: `canMergeTask` → `hasAutoHealableVerificationBufferFailure` reads `task.log`, and slim sets `log: []`. Keeps the log, so **no** `excludeLog` either |
+| `project-engine.ts` `listTasksInLaneRoles` | id, column, status, paused, prInfo, reviewState, steps, workflowStepResults, enabledWorkflowSteps, mergeRetries, mergeDetails, log, autoMerge(+provenance), branchContext, repositoryScope, updatedAt | stays **non-slim** (the shape claim, still true: steps re-sync). Log column: log-free since RUFU-584's default inversion (`excludeLog` defaults true, zero opt-ins) — the original "keeps the log" claim was false and is corrected by RUFU-635; the predicate's log clause now answers from the projected verification signal |
 | `execution/hold-release.ts` full-board sweep (RUFU-202) | column, status, paused/userPaused/pausedReason, nextRecoveryAt, columnMovedAt, dependencies, enabledWorkflowSteps, workflowStepResults, approvedPlanFingerprint, prompt, title, description, timestamps | `derive: false` **+** `excludeLog: true`. Reads neither `log` nor `steps`, and none of the 14 `@fusion/core` helpers it calls with a task touches `task.log`, so the log column is pure transfer cost here |
 
 The gridlock sweep additionally resolved every card's lifecycle **twice per pass** (once per
@@ -522,3 +529,92 @@ not exist on this tree; the field-parity contract it is described as carrying li
 - The per-card byte ceilings and the parity contract live in
   `packages/core/src/__tests__/postgres/lane-read-projection-parity.pg.test.ts`; see
   `idle-board-read-cost-and-poll-discipline.md`.
+
+## Extended by RUFU-635 (log-marker consumers and the board-read registry)
+
+<!--
+FNXC:BoardReadRegistry 2026-12-16-18:52 (RUFU-635):
+RUFU-615 made `log` excludable from a list read and RUFU-636 made a deriving read prove sufficiency,
+but three engine marker consumers still forced whole-board reads because the marker they gate on was
+only visible inside the raw `log` array. This registry is the classification that lets those reads flip:
+every engine list-shaped read is named with its decision (flip / migrate predicate / retain-with-reason /
+already-log-free), every log-content consumer of a list-loaded row is named with its destination
+(projected signal / single-row re-fetch / retained full read), and the marker literals themselves are
+recorded so the projection, the SQL twin, and the consumers cannot drift. Two premise corrections are
+recorded below because the card's Original Description stated them and grep proved otherwise.
+-->
+
+### Premise corrections (measured on this tree)
+
+- **There is no `MAX_LIST_READ_TASKS`.** The Original Description describes an off-SQL N-read cliff at a
+  fixed task-count cap; grep finds zero matches for that symbol repo-wide. The real cost is the per-card
+  `log` payload the three flip-target reads carry, not a page ceiling.
+- **`slim: true` already implies log exclusion** (`reads.ts`: `const effectiveExcludeLog = options?.excludeLog === true || slim;`).
+  The reads the card names are full (`slim: false`) reads, so the flip is `excludeLog: true` on a
+  non-slim read — not "add excludeLog to an already-slim read".
+
+### Engine board-shaped reads — the registry
+
+`FLIP` = the read flips to `excludeLog: true` in this card (Step 6). Every field the consumers read on
+the row was audited before the flip.
+
+<!-- FNXC:TaskLogProjections 2026-12-16-22:28 (RUFU-635): the registry's decisions, recorded as landed. -->
+
+**Status after Step 6 (commit `1b87ac6d6c`): all three FLIP rows landed**, signal-first with a raw-scan
+fallback, each backed by the behavioral tests in
+`packages/engine/src/__tests__/log-marker-signal-consumers.test.ts` and the pg parity proof in
+`packages/core/src/__tests__/postgres/board-read-shape.pg.test.ts`. The bench measured the replaced
+shape: batched marker-signal read ~42 ms median over a 2 417-row board; the flipped column-scoped read
+239 ms median for 403 rows.
+
+| Site | Shape today | Consumers' field needs | Log-content consumers | Decision |
+| --- | --- | --- | --- | --- |
+| `self-healing.ts` `openSurfacingCycle` | `listTasks({ slim: false })` | row scalars; `steps` not read by the three surfacing specs; badges derived by the store | `alreadySurfaced` (per-prefix code match, `surfacing-sweeps.ts`); `getInReviewStalledSignal` log reads (suppression window + latest-log timestamp) | **FLIP** — both consumers move onto the projected surfacing signal and the projected envelope (the stalled-signal helper already has a `logLoaded: false` + projection path) |
+| `self-healing.ts` post-done non-continuable wedge sweep | per-column `listTasks({ column, slim: false })` | row scalars incl. `status`, `error`, `mergeRetries`, `steps`, `workflowStepResults`, `mergeDetails`, `completionHandoffLimboRecoveryCount`, `column`, `createdAt` | done-marker reverse scan (wedge); `getPostDoneNonContinuableEvidence` (arbitrary outcome/action match — NOT one of the three signals) | **FLIP** — done-marker gate answers from the projected done signal; the evidence scan re-fetches the single row for cards that pass the gate (rare subset), so its verdict is byte-identical |
+| `self-healing.ts` completion-handoff limbo sweep | per-column `listTasks({ column, slim: false })` | same scalar set as the wedge sweep | done-marker reverse scan (limbo); `recoverApprovedStrandedAiMergeCommit` → `hasApprovedAiMergeReview` / `getApprovedAiMergeReviewShas` (matches `AI merge review (pass N): approved` — NOT one of the three signals) | **FLIP** — done-marker gate answers from the projected done signal; the stranded-recovery check re-fetches the single row for cards that pass the gate |
+| `project-engine.ts` `listTasksInLaneRoles` (merge enqueue) | per-column `listTasks({ column, derive: false, excludeLog, fields })`, `excludeLog` defaults true, zero call sites opt in | row scalars (`error`, `mergeRetries`, `status`, `column`, `paused`, `autoMerge`, `updatedAt`, `workflowStepResults`, `mergeDetails`, `steps`) | `hasAutoHealableVerificationBufferFailure` log clause — answers `false` on this path today because the rows carry `log: []` | **NOT a read flip** (already log-free) — the predicate's log clause migrates onto the projected verification signal, read once per pass for the retry-exhausted subset only (usually zero ids → zero statements) |
+| `healing/stale-task-reporter.ts` `collectAllStaleTasks` | per-column `listTasks({ column, slim: false })` | row scalars; `STALE_LOG_RE` dedup scans the log for `Stale task age threshold crossed [warning\|critical]` | yes — the stale-marker dedup family | **RETAIN with reason** — that marker family is deliberately NOT one of this card's three signals; the same file already records a REJECTED `excludeLog` attempt (`FNXC:AdmissionClaimReadLogFree` sibling note) because the dedup needs the log. Follow-up candidate, out of scope here |
+| `notification/complete-lane-evidence-detection.ts` | `listTasks({ column })` | `enabledWorkflowSteps`, `workflowStepResults`, `executionMode`, `humanPlanApproval`, `workspaceWorktrees` | none — the classifier never inspects the log (the site's own comment says so) | **CONVERTED in Step 6** — the full-hydration ratchet charged this zero-log-reference read; `excludeLog: true` added (verified behavior-preserving: the classifier reads no log field, only writes log entries) |
+| `execution/hold-release.ts`, `scheduler.ts` (`schedulerBoardRead`), `triage.ts`, `executor/*` reads, `project-engine.ts` (`:1799`, `:6024`), `self-healing.ts` (`:17998` stranded-hold scan, `:27711` deleted-task forensic), `scheduling/review-dispatch-sweep.ts`, `scheduling/auto-claim-snapshot.ts`, `scheduling/backlog-pressure-reporter.ts`, `execution/list-wip-lane-tasks.ts`, `execution/unpause-resume.ts`, `execution/file-scope-lease-dispatch-gate.ts` | `slim: true` / `derive: false` / `excludeLog: true` with declared field sets | none of them read log content | none | **ALREADY LOG-FREE — retention proofs.** The RUFU-615 tranches converted these; the pg read-shape test must keep asserting their statements stay log-free |
+
+### Log-content consumers of list-loaded rows — classification
+
+Every `.log` array read in the engine was re-grepped and classified (the card's list was NOT trusted):
+
+- **Migrates to a projected signal:** `alreadySurfaced` (surfacing prefixes), the two done-marker reverse
+  scans (done marker), `hasAutoHealableVerificationBufferFailure`'s log clause (verification buffer).
+- **Migrates to an existing projection path:** `getInReviewStalledSignal`'s two log reads — the helper
+  already accepts `logLoaded: false` + `projection` and reads `stallSurfacedAt` / `latestAt` from the
+  envelope; the surfacing runner must thread the batched envelope into the stalled spec's evaluate.
+- **Single-row re-fetch (hidden consumers on flip-target rows):** `getPostDoneNonContinuableEvidence`
+  (wedge) and `hasApprovedAiMergeReview` / `getApprovedAiMergeReviewShas` (limbo) match arbitrary log
+  patterns that no signal expresses; they run only on cards that passed the done-marker gate, so a
+  per-candidate `getTask` re-fetch keeps their verdicts byte-identical while the board read stays log-free.
+- **Single-row readers — RETAIN (their rows come from `getTask`/single-row fetches, never a board read):**
+  `self-healing.ts` fenced in-review-stall observer (row from `readTaskRowInTransaction`),
+  `logMergeConfirmedReconcileRefusal` (prefers the durable `getTask` row), the merge-queue drain's
+  auto-heal write site (hydrated per task), `evaluateCompletedPromotionFailureProvenance` (documented
+  full fetch), `notification/notification-service.ts`, `agents/agent-reflection.ts`,
+  `eval/evaluator-evidence.ts`, `missions/mission-execution-loop.ts`,
+  `missions/mission-validation-evidence.ts`, `workflows/workflow-graph-executor.ts`, and the `executor/*`
+  + `merge/*` readers (`reconcile-steps-from-git-history`, `recover-approved-steps-on-resume`,
+  `optional-step-revision`, `reopen-last-step-for-revision`, `prompt-derived-eligibility`,
+  `append-review-remediation-steps`, `workflow-step-satisfaction`, `handle-graph-failure`,
+  `claim-review-remediation-attempt`, `pending-review-block`, `graph-resume-predicates`,
+  `self-healing-optional-step-revision`, `pre-merge-gate-reseed`, `post-merge-gate-reseed`,
+  `gate-reseed-budget-park`, `merger-ai`).
+- **Dashboard/CLI — RETAIN:** task detail/search feed (`routes.ts`), `findInReviewStallLogEntry.ts`,
+  `github-tracking-comments.ts`, `register-task-workflow-routes.ts`, `task-planner-chat-metrics.ts`,
+  CLI `extension.ts` / `dashboard.ts` — these read from feeds that still select the log by design.
+
+### Marker literals (one source of truth each)
+
+| Marker | Literal | Writer | Readers |
+| --- | --- | --- | --- |
+| Surfacing prefixes | `Stale paused todo surfaced`, `Stale paused review surfaced`, `In-review stalled surfaced` (engine surfacing specs) | the surfacing sweep runner itself (`surfacing-sweeps.ts` writes `"${logPrefix} [${code}]: …"`) | `alreadySurfaced` → projected per-prefix code+timestamp signal |
+| Done marker | exact action `Task marked done by agent` | `plan-review-no-op.ts`, `create-task-done-tool.ts` | wedge + limbo done-marker gates → projected done-marker timestamp signal |
+| Verification buffer | log-side `[verification] test command failed (exit 0)`, `[verification] build command failed (exit 0)`, `output exceeded buffer` | `verification-utils.ts` / `run-implementation.ts` | `hasAutoHealableVerificationBufferFailure` log clause → projected bounded marker; the error-side substrings (`Deterministic test verification failed`, `Deterministic build verification failed`, `Build verification failed`, `Test verification failed`) stay on row scalars |
+
+The core `IN_REVIEW_STALL_LOG_PREFIX = "In-review stall surfaced ["` is a DIFFERENT string from the
+surfacing spec's `In-review stalled surfaced` and is consumed only by the fenced single-row observer —
+it is not a flip-target marker and must not be conflated with the surfacing prefix.

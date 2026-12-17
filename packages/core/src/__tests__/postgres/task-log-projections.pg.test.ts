@@ -105,16 +105,59 @@ const FIXTURES: Record<string, TaskLogEntry[]> = {
   "outcome at the 4 000-character retention cap": [
     { timestamp: iso(15 * MINUTE), action: "Self-healing pass", outcome: `${INVALID_TRANSITION} ${"x".repeat(4_000)}` },
   ],
+  // FNXC:TaskLogProjections 2026-12-16-19:35 (RUFU-635): v2 marker-signal parity fixtures — every signal
+  // in a shape the SQL twin and the TypeScript derivation must agree on, including the malformed ones.
+  "v2 surfacing triple with codes across all three prefixes": [
+    { timestamp: iso(40 * MINUTE), action: "Stale paused todo surfaced [todo-stale]: a" },
+    { timestamp: iso(30 * MINUTE), action: "Stale paused review surfaced [review-stale]: b" },
+    { timestamp: iso(20 * MINUTE), action: "In-review stalled surfaced [stall-code]: c" },
+    { timestamp: iso(10 * MINUTE), action: "Stale paused todo surfaced [todo-stale-2]: newer wins" },
+  ],
+  "v2 surfacing tie keeps the first entry": [
+    { timestamp: iso(10 * MINUTE), action: "Stale paused review surfaced [first]: tie" },
+    { timestamp: iso(10 * MINUTE), action: "Stale paused review surfaced [second]: tie" },
+  ],
+  "v2 malformed and empty code brackets": [
+    { timestamp: iso(20 * MINUTE), action: "Stale paused todo surfaced []: empty" },
+    { timestamp: iso(15 * MINUTE), action: "Stale paused todo surfaced [unclosed: no close" },
+    { timestamp: iso(10 * MINUTE), action: "Stale paused todo surfaced without brackets" },
+  ],
+  "v2 surfacing code over the 64-character cap": [
+    { timestamp: iso(10 * MINUTE), action: `Stale paused review surfaced [${"c".repeat(84)}]: capped` },
+  ],
+  "v2 done marker exact-equality with a near miss": [
+    { timestamp: iso(30 * MINUTE), action: "Task marked done by agent (earlier)" },
+    { timestamp: iso(20 * MINUTE), action: "Task marked done by agent" },
+    { timestamp: iso(10 * MINUTE), action: "Task marked done by agent again" },
+  ],
+  "v2 verification kinds, one entry carrying all three literals": [
+    { timestamp: iso(50 * MINUTE), action: "output exceeded buffer" },
+    { timestamp: iso(10 * MINUTE), action: "[verification] test command failed (exit 0) [verification] build command failed (exit 0)" },
+  ],
+  "v2 marker with an unparseable timestamp alongside parseable ones": [
+    { timestamp: "2026-10-10 19:13", action: "In-review stalled surfaced [ghost]: legacy clock" },
+    { timestamp: iso(10 * MINUTE), action: "In-review stalled surfaced [real]: modern" },
+  ],
 };
 
 /** A worst-case row: the entry-retention cap, each outcome at its cap, both match arrays near their caps. */
 function worstCaseLog(): TaskLogEntry[] {
   const entries: TaskLogEntry[] = [];
   for (let i = 0; i < 1_000; i += 1) {
+    // FNXC:TaskLogProjections 2026-12-16-19:35 (RUFU-635): every fourth entry also carries a v2 marker
+    // (cycling through the three surfacing prefixes, the done marker, and the verification literals), so
+    // the byte-budget proof below measures the envelope WITH its new signal fields live, not nulls.
+    const marker = i % 4 === 0
+      ? "Stale paused todo surfaced [merge-blocker]: worst-case surfacing entry"
+      : i % 4 === 1
+        ? "Task marked done by agent"
+        : i % 4 === 2
+          ? "[verification] test command failed (exit 0); output exceeded buffer"
+          : null;
     entries.push({
       timestamp: iso(i * MINUTE),
       action: i % 2 === 0
-        ? REENQUEUE
+        ? (marker ?? REENQUEUE)
         : `${STALL_PREFIX}A long merge blocker sentence repeated across every entry up to the retention cap`,
       outcome: i % 3 === 0 ? INVALID_TRANSITION : "y".repeat(4_000),
     });

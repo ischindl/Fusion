@@ -293,7 +293,10 @@ export async function reconcileCompleteLaneGateEvidence(
     try {
       // NOT slim: the classifier reads `enabledWorkflowSteps`, `workflowStepResults`, `executionMode`,
       // `humanPlanApproval`, and `workspaceWorktrees`, and a slim row silently reads as "no evidence".
-      cards = await store.listTasks({ column });
+      // FNXC:TaskLogProjections 2026-12-16-21:30 (RUFU-635 Step 6): the log column is dropped — this
+      // classifier has zero references to `task.log` (it writes log entries, never reads them), and the
+      // full-hydration ratchet charges this read until the column opt-out is declared.
+      cards = await store.listTasks({ column, excludeLog: true });
     } catch {
       continue;
     }
