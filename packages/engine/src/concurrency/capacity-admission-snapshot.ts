@@ -99,18 +99,58 @@ export async function openCapacityAdmissionPass(
   FNXC:CapacityModel 2026-09-01-14:49 (mechanism copied from scheduler.ts `selectionCachedStore`):
   Without this view, a resolver reached through the enrichment path would add one selection query per
   card after the batch — which is exactly issue #3364's three-connection-pool saturation.
+
+  FNXC:ReadAttribution 2026-12-17-17:32 (RUFU-889):
+  The cache handoffs are NAMED, non-`async` functions: a hit returns an already-settled promise and a
+  miss forwards the receiver call directly on the caller's synchronous turn, so a sampled attribution
+  stack names the function that asked instead of an anonymous closure. The optional-reader fallback
+  (a store without the async reader) and the `this` binding are preserved.
   */
+  function serveSelectionRead(
+    taskId: string,
+  ): Promise<{ workflowId: string; stepIds: string[] } | undefined> {
+    if (selectionCache.has(taskId)) return Promise.resolve(selectionCache.get(taskId));
+    /*
+    FNXC:CapacityPassSelectionReadShape 2026-12-17-17:40 (RUFU-889 Step 4):
+    A miss that reaches the live reader is recorded on fulfillment — including the
+    absent-selection answer, which is the N+1 shape the batch prefill deliberately never seeds
+    (RUFU-312: a batch may not infer absence for an id it did not read). A throwing read settles
+    its rejection and records nothing, so a failed read stays retryable exactly as before. The
+    fill is pass-scoped: this cache lives and dies with the evaluation, so a write committed after
+    the pass opened is never shadowed by it, and the shipped 500 ms memo keeps its own bound.
+    */
+    const read = store.getTaskWorkflowSelectionAsync;
+    const live = typeof read === "function"
+      ? read.call(store, taskId)
+      : Promise.resolve(store.getTaskWorkflowSelection?.(taskId));
+    return live.then((selection) => {
+      selectionCache.set(taskId, selection);
+      return selection;
+    });
+  }
+  function serveSelectionReadSync(taskId: string): { workflowId: string; stepIds: string[] } | undefined {
+    if (selectionCache.has(taskId)) return selectionCache.get(taskId);
+    /*
+    FNXC:CapacityPassSelectionReadShape 2026-12-17-19:06 (RUFU-889 code review P2):
+    The sync leg mirrors the async leg's miss-fill: a fulfilled sync read (including an
+    absent-selection answer) is recorded into the pass cache, so "one read per id per pass" holds on
+    BOTH legs for stores that expose only the sync reader (mock/test-mode shapes). A throwing read
+    propagates before the fill and records nothing, staying retryable. A store WITHOUT the sync
+    reader records nothing — undefined from a missing reader is never an absence answer.
+    */
+    const read = store.getTaskWorkflowSelection;
+    if (typeof read !== "function") return undefined;
+    const selection = read.call(store, taskId);
+    selectionCache.set(taskId, selection);
+    return selection;
+  }
   const cachedStore = new Proxy(store as WorkflowIrResolverStore, {
     get: (target, property, receiver) => {
       if (property === "getTaskWorkflowSelectionAsync") {
-        return async (taskId: string) => selectionCache.has(taskId)
-          ? selectionCache.get(taskId)
-          : await target.getTaskWorkflowSelectionAsync?.(taskId);
+        return serveSelectionRead;
       }
       if (property === "getTaskWorkflowSelection") {
-        return (taskId: string) => selectionCache.has(taskId)
-          ? selectionCache.get(taskId)
-          : target.getTaskWorkflowSelection?.(taskId);
+        return serveSelectionReadSync;
       }
       const value = Reflect.get(target, property, receiver);
       return typeof value === "function" ? value.bind(target) : value;

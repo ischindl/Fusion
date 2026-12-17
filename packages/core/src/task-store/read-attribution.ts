@@ -91,6 +91,42 @@ function readAttributionDepth(): number {
 export const READ_ATTRIBUTION_STACK_DEPTH = readAttributionDepth();
 
 /*
+FNXC:ReadAttribution 2026-12-17-17:32 (RUFU-889):
+The CAPTURE ceiling is a different lever from the keep depth above, and confusing the two is the
+recorded null result: `READ_ATTRIBUTION_STACK_DEPTH` chooses how many ALREADY-CAPTURED frames survive
+the identity filters, but `captureCallerSignature` reads `new Error().stack`, which V8 truncates at
+`Error.stackTraceLimit` (default 10, and Step 0 of RUFU-889 measured that no production site in
+packages/, scripts/, or plugins/ raises it). A frame the engine never captured cannot be kept by any
+depth constant.
+
+Frame arithmetic on the reproduction stack (seam impl, store wrapper, the named coalescer frame, both
+resolver variants, then the real caller) needs 8 captured lines to name the caller: 2 own frames
+(captureCallerSignature, recordReadCall), the seam's two frames, the coalescer, both resolver frames,
+and the caller. 16 gives that arithmetic headroom for interleaved node-internal frames the identity
+filters consume without counting toward the keep depth, while staying far under any allocation that
+matters at the 1/32 sample rate. The raise is applied ONLY inside `captureCallerSignature`, around the
+single `new Error()` construction, and restored in a `finally` — a raised limit that escaped this
+function would be a process-wide side effect on every other `Error` in the daemon.
+
+FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+This module's standing rule is that more attribution depth needs a measured delta, not a hoped-for
+caller name. Measured on this host (20 000 iterations of `new Error().stack` capture per ceiling):
+0.0052 ms/sample at ceiling 10 vs 0.0089 ms/sample at ceiling 16 (~1.7x per sample); at the 1/32
+sample rate and the RUFU-889 worst window of 567 reads/s that is ~18 samples/s, i.e. ~0.16 ms/s of
+capture overhead. The lever only pays off where the synchronous slot fast path in
+`readSelectionWithCoalescing` keeps the caller's frames on the stack in the first place — raising
+either ceiling alone reproduced the depth-12 null result.
+*/
+function readAttributionCaptureLimit(): number {
+  const raw = process.env.FUSION_READ_ATTRIBUTION_CAPTURE_LIMIT;
+  if (raw === undefined || raw.trim() === "") return 16;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 16;
+}
+
+export const READ_ATTRIBUTION_CAPTURE_LIMIT = readAttributionCaptureLimit();
+
+/*
 FNXC:ReadAttribution 2026-10-21-14:45 (RUFU-756):
 Depth 3 was not deep enough to name a caller, measured rather than guessed. Production windows report
 `workflowSelection` at 426-432 reads/s with the chain ending at the coalescer's own inner async frame:
@@ -123,6 +159,16 @@ interface SeamTally {
   calls: number;
   stackSamples: number;
   overflowCalls: number;
+  /*
+  FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+  The cost axis: wall-clock duration of the reads that reached the seam, aggregated as three numbers.
+  Two clock reads per call is the whole budget — no per-call log line, no histogram array that grows,
+  no new Map keyed by anything. A memo-served answer never reaches the seam (the resolver's memo is
+  checked before the store read), so these durations measure real database round trips only.
+  */
+  durationSamples: number;
+  durationTotalMs: number;
+  durationMaxMs: number;
 }
 
 const callerCounts = new Map<string, number>();
@@ -188,9 +234,23 @@ function normalizeFrame(line: string): string | null {
  * erased the stack too.
  */
 function captureCallerSignature(): string {
-  const stack = new Error().stack?.split("\n") ?? [];
+  /*
+  FNXC:ReadAttribution 2026-12-17-17:32 (RUFU-889):
+  Raise the capture ceiling for THIS construction only and restore it unconditionally: the saved
+  value goes back in `finally`, so a throwing or reentrant path cannot leave a raised
+  `Error.stackTraceLimit` behind, and no other `Error` in the process ever sees it. `Math.max` keeps
+  an operator-raised global limit working rather than lowering it.
+  */
+  const previousLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = Math.max(previousLimit, READ_ATTRIBUTION_CAPTURE_LIMIT);
+  let stackLines: string[];
+  try {
+    stackLines = new Error().stack?.split("\n") ?? [];
+  } finally {
+    Error.stackTraceLimit = previousLimit;
+  }
   const frames: string[] = [];
-  for (const line of stack.slice(1)) {
+  for (const line of stackLines.slice(1)) {
     if (INTERNAL_FRAME.test(line) || OWN_FRAME.test(line) || RUNNER_FRAME.test(line)) continue;
     const frame = normalizeFrame(line);
     if (!frame) continue;
@@ -203,7 +263,7 @@ function captureCallerSignature(): string {
 function tallyFor(seam: ReadAttributionSeam): SeamTally {
   let tally = seamTally.get(seam);
   if (!tally) {
-    tally = { calls: 0, stackSamples: 0, overflowCalls: 0 };
+    tally = { calls: 0, stackSamples: 0, overflowCalls: 0, durationSamples: 0, durationTotalMs: 0, durationMaxMs: 0 };
     seamTally.set(seam, tally);
   }
   return tally;
@@ -237,6 +297,26 @@ export function recordReadCall(store: TaskStore, seam: ReadAttributionSeam): voi
   }
 }
 
+/*
+FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+Settle-side sibling of `recordReadCall`. The entry-time count stays at entry — that is what makes the
+sampled signature honest — and the seam calls THIS from its return and throw paths with the measured
+wall-clock duration. The aggregate answers "how much of this window did the seam consume" from one
+row, which is what converts the operator's freeze-watchdog correlation into a join on window time
+instead of an impression. Like every entry point here, it swallows its own failure.
+*/
+export function recordReadDurationMs(seam: ReadAttributionSeam, durationMs: number): void {
+  try {
+    if (!Number.isFinite(durationMs) || durationMs < 0) return;
+    const tally = tallyFor(seam);
+    tally.durationSamples += 1;
+    tally.durationTotalMs += durationMs;
+    if (durationMs > tally.durationMaxMs) tally.durationMaxMs = durationMs;
+  } catch {
+    /* attribution must never fail the read it is watching */
+  }
+}
+
 function armFlushTimer(store: TaskStore): void {
   if (flushTimer) return;
   windowOpenedAt = Date.now();
@@ -258,12 +338,15 @@ export function snapshotReadAttribution(): Record<ReadAttributionSeam, {
   calls: number;
   stackSamples: number;
   overflowCalls: number;
+  durationSamples: number;
+  durationTotalMs: number;
+  durationMaxMs: number;
   distinctCallers: number;
   top: CallerWindow[];
 }> {
   const out = {} as ReturnType<typeof snapshotReadAttribution>;
   for (const seam of ["listTasks", "workflowSelection"] as const) {
-    const tally = seamTally.get(seam) ?? { calls: 0, stackSamples: 0, overflowCalls: 0 };
+    const tally = seamTally.get(seam) ?? { calls: 0, stackSamples: 0, overflowCalls: 0, durationSamples: 0, durationTotalMs: 0, durationMaxMs: 0 };
     const rows: CallerWindow[] = [];
     for (const [key, count] of callerCounts) {
       if (!key.startsWith(`${seam}\u0000`)) continue;
@@ -274,6 +357,9 @@ export function snapshotReadAttribution(): Record<ReadAttributionSeam, {
       calls: tally.calls,
       stackSamples: tally.stackSamples,
       overflowCalls: tally.overflowCalls,
+      durationSamples: tally.durationSamples,
+      durationTotalMs: tally.durationTotalMs,
+      durationMaxMs: tally.durationMaxMs,
       distinctCallers: rows.length,
       top: rows.slice(0, 5),
     };
@@ -323,6 +409,9 @@ export async function flushReadAttribution(store: TaskStore): Promise<void> {
       stackSamples: window.stackSamples,
       distinctCallers: window.distinctCallers,
       overflowCalls: window.overflowCalls,
+      durationSamples: window.durationSamples,
+      durationTotalMs: window.durationTotalMs,
+      durationMaxMs: window.durationMaxMs,
       top: window.top.map((row) => `${row.count}/${window.stackSamples} ${row.signature}`),
     });
     try {
@@ -339,6 +428,15 @@ export async function flushReadAttribution(store: TaskStore): Promise<void> {
           stackSamples: window.stackSamples,
           distinctCallers: window.distinctCallers,
           overflowCalls: window.overflowCalls,
+          /*
+          FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+          The cost axis rides the same row as the counts: sample count, wall-clock sum, and worst
+          single read, all numbers. ids/counts-only contract holds — no duration ever arrives as a
+          string, and the row still carries no path, stack, or caller name.
+          */
+          durationSamples: window.durationSamples,
+          durationTotalMs: window.durationTotalMs,
+          durationMaxMs: window.durationMaxMs,
           topCallerHash: top ? hashSignature(top.signature) : "none",
           topCallerCount: top?.count ?? 0,
           topSharePct,

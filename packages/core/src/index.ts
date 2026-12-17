@@ -1133,6 +1133,16 @@ export {
 export {
   resolveWorkflowIrForTask,
   resolveWorkflowIrForTaskWithProvenance,
+  /*
+  FNXC:WorkflowSelectionMemo 2026-12-17-17:40 (RUFU-889):
+  The memo's test seam and its published counters ride the barrel so an engine-lane read-shape test
+  can pin the memo off and prove the pass-view bound independently, instead of crediting a result to
+  whichever bound happened to answer. Both are observability/test surfaces; production lanes never
+  call the setter.
+  */
+  setSelectionMemoTtlMsForTests,
+  selectionMemoStats,
+  selectionMemoTtlMs,
   type ResolvedWorkflowIr,
   type WorkflowIrResolutionSource,
   resolveWorkflowIrById,

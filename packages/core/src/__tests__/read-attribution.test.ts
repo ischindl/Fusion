@@ -89,9 +89,16 @@ describe("read attribution", () => {
     expect(events[0].mutationType).toBe("store:read-attribution-window");
     expect(events[0].target).toBe("listTasks");
     expect(Object.keys(events[0].metadata).sort()).toEqual([
-      "distinctCallers", "overflowCalls", "seam", "stackSamples",
+      "distinctCallers", "durationMaxMs", "durationSamples", "durationTotalMs", "overflowCalls", "seam", "stackSamples",
       "topCallerCount", "topCallerHash", "topCallers", "topSharePct", "windowCalls", "windowMs",
     ]);
+    /*
+    FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+    The cost keys are numbers only — the contract that stops the row from rotting into prose.
+    */
+    expect(typeof events[0].metadata.durationSamples).toBe("number");
+    expect(typeof events[0].metadata.durationTotalMs).toBe("number");
+    expect(typeof events[0].metadata.durationMaxMs).toBe("number");
     expect(events[0].metadata.topCallerHash).toMatch(/^[0-9a-f]{8}$/);
     /*
     FNXC:ReadAttributionWindowTruth 2026-12-16-20:57 (RUFU-1396):
@@ -112,6 +119,32 @@ describe("read attribution", () => {
     const serialized = JSON.stringify(events[0].metadata);
     expect(serialized).not.toContain("read-attribution.test.ts");
     expect(serialized).not.toContain("hotSweepCallSite");
+  });
+
+  /*
+  FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+  The ids/counts-only contract walked value by value: every string in the serialized metadata is the
+  seam name or an 8-hex caller hash. A path, a stack line, or a caller name appearing anywhere in the
+  row fails here, not just in the two substring checks above.
+  */
+  it("carries no string in the window metadata other than the seam and caller hashes", async () => {
+    const { store, events } = fakeStore();
+    for (let i = 0; i < READ_ATTRIBUTION_SAMPLE_EVERY * 2; i += 1) recordReadCall(store, "workflowSelection");
+
+    await flushReadAttribution(store);
+
+    expect(events).toHaveLength(1);
+    const walk = (value: unknown, out: string[] = []): string[] => {
+      if (typeof value === "string") out.push(value);
+      else if (Array.isArray(value)) for (const item of value) walk(item, out);
+      else if (value && typeof value === "object") for (const inner of Object.values(value as Record<string, unknown>)) walk(inner, out);
+      return out;
+    };
+    const strings = walk(events[0].metadata);
+    expect(strings.length).toBeGreaterThan(0);
+    for (const value of strings) {
+      expect(value === "workflowSelection" || /^[0-9a-f]{8}$/.test(value)).toBe(true);
+    }
   });
 
   it("stays silent for a seam that did no reads", async () => {

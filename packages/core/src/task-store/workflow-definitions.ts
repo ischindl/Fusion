@@ -10,7 +10,7 @@
  */
 
 import { TaskStore } from "../store.js";
-import { recordReadCall } from "./read-attribution.js";
+import { recordReadCall, recordReadDurationMs } from "./read-attribution.js";
 import {resolveEntryColumnId, WorkflowSwitchRehomeFailedError, buildSwitchReconciliation} from "../workflows/workflow-reconciliation.js";
 import { pruneAgentLogFiles as pruneAgentLogFileEntries, readAgentLogEntriesByTimeRange } from "../agents/agent-log-file-store.js";
 import { BUILTIN_WORKFLOWS, DEFAULT_WORKFLOW_ID, resolveDefaultWorkflowIr, getBuiltinWorkflow, getRequiredPluginIdForBuiltinWorkflow, isBuiltinWorkflowDeprecated, isBuiltinWorkflowEnabled, isBuiltinWorkflowId, isBuiltinWorkflowPluginGated } from "../workflows/builtin-workflows.js";
@@ -562,6 +562,32 @@ export async function getTaskWorkflowSelectionAsyncImpl(store: TaskStore, taskId
     passes through, because the async boundary above erases the stack that a profiler would need.
     */
     recordReadCall(store, "workflowSelection");
+    /*
+    FNXC:ReadAttributionCost 2026-12-17-17:32 (RUFU-889):
+    The cost axis. The entry-time `recordReadCall` above stays exactly where it is — counting
+    synchronously at entry is what makes the sampled signature honest — and this settle-side sibling
+    measures the wall-clock duration of the REAL read from a `finally`, so a returned read and a
+    throwing read are both cost this window paid for. Two clock reads per call is the whole budget:
+    no per-call log line, no histogram array that grows, no new Map keyed by anything. A memo-served
+    answer never reaches this seam, so the aggregate measures database round trips only.
+    */
+    const startedAt = Date.now();
+    try {
+      return await readTaskWorkflowSelectionAtSeam(store, taskId);
+    } finally {
+      recordReadDurationMs("workflowSelection", Date.now() - startedAt);
+    }
+}
+
+/**
+ * The query body of the selection seam, split out so the timing wrapper above can measure the real
+ * read on its return AND throw paths. The frame sits exactly where the old inline body did, so the
+ * entry-time attribution stack of every caller is unchanged.
+ */
+async function readTaskWorkflowSelectionAtSeam(
+  store: TaskStore,
+  taskId: string,
+): Promise<{ workflowId: string; stepIds: string[] } | undefined> {
     /* FNXC:SqliteDualPathCleanup 2026-07-26-14:15: always PostgreSQL path below. */
     const layer = store.asyncLayer!;
     /*

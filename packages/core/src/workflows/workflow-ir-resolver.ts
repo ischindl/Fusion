@@ -316,6 +316,44 @@ function releaseSelectionReadSlot(store: WorkflowIrResolverStore): void {
 }
 
 /*
+FNXC:ReadAttribution 2026-12-17-17:32 (RUFU-889):
+Synchronous slot probe for the coalescer's fast path. `acquireSelectionReadSlot` answers with a
+promise, so awaiting it — even the already-resolved one — defers the store read by a microtask, and a
+read issued in a resumed continuation loses the caller's frames to `new Error().stack`. This probe
+takes a free slot on the CALLER's synchronous turn (or reports none free, leaving the caller on the
+bounded queue path); the bounding mechanism, the FIFO waiter order, and `SELECTION_READ_CONCURRENCY`
+are unchanged — only WHEN a slot is taken moved. Every synchronously taken slot is released exactly
+once through `releaseSelectionReadSlot` on the read's settle path, success or failure.
+*/
+function takeFreeSelectionReadSlot(store: WorkflowIrResolverStore): boolean {
+  let queue = selectionReadSlots.get(store);
+  if (!queue) {
+    queue = { free: SELECTION_READ_CONCURRENCY, waiters: [] };
+    selectionReadSlots.set(store, queue);
+  }
+  if (queue.free <= 0) return false;
+  queue.free -= 1;
+  return true;
+}
+
+/*
+FNXC:ReadAttribution 2026-12-17-19:06 (RUFU-889 code review P0):
+Test seam for the semaphore's accounting. An over-release is invisible in a max-in-flight assertion
+(instantly-resolving fakes land the extra wakeups in discrete microtask batches), so the regression
+witness asserts the invariant this card must keep: after a saturation episode with real deferred
+reads, `free` returns to exactly SELECTION_READ_CONCURRENCY and no waiter is left stranded. A store
+that never touched the seam reports the pristine shape (all slots free, nobody waiting).
+*/
+export function selectionReadSlotsForTests(
+  store: WorkflowIrResolverStore,
+): { free: number; waiters: number } {
+  const queue = selectionReadSlots.get(store);
+  return queue
+    ? { free: queue.free, waiters: queue.waiters.length }
+    : { free: SELECTION_READ_CONCURRENCY, waiters: 0 };
+}
+
+/*
 FNXC:WorkflowSelectionMemo 2026-11-06-18:35 (RUFU-871):
 The no-cache selection read was the hottest store read in the process by a wide margin. The read-attribution
 seam counter recorded 86,307 `workflowSelection` reads in ONE 5-minute production window (288 per second)
@@ -444,8 +482,19 @@ export function selectionMemoRegistryRefused(): boolean {
 /**
  * Read one task's workflow selection for callers that own no per-pass cache, collapsing concurrent
  * duplicate reads onto one query and bounding how many distinct queries may be in flight at once.
+ *
+ * FNXC:ReadAttribution 2026-12-17-17:32 (RUFU-889):
+ * The store read is issued on the CALLER's synchronous turn whenever a semaphore slot is free, so the
+ * sampled attribution stack still contains the function that asked. The previous shape awaited
+ * `acquireSelectionReadSlot` before every read, which moved the read into a resumed continuation whose
+ * only surviving frames were this module's own anonymous IIFE — the `(anon)@bin.js` frame that carried
+ * 40 % of production samples. The fast path therefore keeps the read deferred only when the bound is
+ * actually full; the bound itself, the FIFO waiter order, and the coalescer's non-retention are
+ * unchanged. The frame that survives above the store wrapper must always be a NAME (this function),
+ * never an anonymous closure, and the inflight bookkeeping is installed before the read is issued so
+ * the coalescer cannot stop coalescing when the read stops being deferred.
  */
-async function readSelectionWithCoalescing(
+function readSelectionWithCoalescing(
   store: WorkflowIrResolverStore,
   taskId: string,
 ): Promise<WorkflowSelection | undefined> {
@@ -456,7 +505,7 @@ async function readSelectionWithCoalescing(
       const staleEpoch = epoch >= 0 && hit.epoch !== epoch;
       if (!staleEpoch && Date.now() - hit.at < uncachedSelectionMemoTtlMs) {
         selectionMemoCounters.hits += 1;
-        return hit.selection;
+        return Promise.resolve(hit.selection);
       }
       if (staleEpoch) selectionMemoCounters.staleEpoch += 1;
       selectionMemo.get(store)!.delete(taskId);
@@ -470,26 +519,84 @@ async function readSelectionWithCoalescing(
   }
   const existing = pending.get(taskId);
   if (existing) return existing;
-  const inFlight = (async (): Promise<WorkflowSelection | undefined> => {
+
+  /*
+  FNXC:ReadAttribution 2026-12-17-17:32 (RUFU-889):
+  Bookkeeping is installed BEFORE the read is issued, on the same synchronous turn, so no caller or
+  microtask can observe a window in which the read exists but the coalescer does not know about it.
+  The settle path removes the entry and releases the slot on BOTH success and failure, so the next
+  pass is a real read (the coalescer's documented non-retention).
+  */
+  let settleRead!: (selection: WorkflowSelection | undefined) => void;
+  let failRead!: (error: unknown) => void;
+  const inFlight = new Promise<WorkflowSelection | undefined>((resolve, reject) => {
+    settleRead = resolve;
+    failRead = reject;
+  });
+  const tracked = inFlight.finally(() => {
+    pending!.delete(taskId);
+    releaseSelectionReadSlot(store);
+  });
+  pending.set(taskId, tracked);
+
+  const remember = (selection: WorkflowSelection | undefined): void => {
+    // Only a read that actually reached the store is remembered, and an absent selection is remembered
+    // too: an absent selection is the N+1 this memo exists for.
+    if (uncachedSelectionMemoTtlMs > 0) {
+      rememberSelection(store, taskId, { selection, epoch, at: Date.now() });
+    }
+  };
+
+  if (takeFreeSelectionReadSlot(store)) {
+    /*
+    Fast path: a slot is free, so the store read is issued on this synchronous turn. The call site is
+    inline (no helper frame) because the frame arithmetic this module documents counts every frame
+    between the seam and the caller, and a helper would push the real caller past the keep depth.
+    */
+    try {
+      const read = store.getTaskWorkflowSelectionAsync
+        ? store.getTaskWorkflowSelectionAsync(taskId)
+        : Promise.resolve(store.getTaskWorkflowSelection(taskId));
+      read.then(
+        (selection) => {
+          remember(selection);
+          settleRead(selection);
+        },
+        (error) => failRead(error),
+      );
+    } catch (error) {
+      failRead(error);
+    }
+    return tracked;
+  }
+
+  /*
+  Bounded path: every slot is busy, so the read waits for the semaphore and runs in a resumed
+  continuation. This path is rare (it requires SELECTION_READ_CONCURRENCY concurrent distinct reads)
+  and its attribution can only name this frame; the fast path above is the dominant population.
+
+  FNXC:ReadAttribution 2026-12-17-19:06 (RUFU-889 code review P0):
+  This path has NO release of its own. `tracked.finally` above is the single owner of the release on
+  BOTH paths: an earlier shape also released here in a `finally`, and because `settleRead`/`failRead`
+  settle the same `inFlight` promise that `tracked.finally` observes, every bounded read released its
+  acquired slot TWICE. `releaseSelectionReadSlot` has no over-release guard, so each bounded settle
+  woke an extra waiter or inflated `free` — concurrent reads could exceed SELECTION_READ_CONCURRENCY
+  and, after repeated saturation, the bound itself eroded. One acquisition, one release, on every
+  path (synchronous take, bounded take, success, failure).
+  */
+  void (async () => {
     await acquireSelectionReadSlot(store);
     try {
       const selection = store.getTaskWorkflowSelectionAsync
         ? await store.getTaskWorkflowSelectionAsync(taskId)
         : store.getTaskWorkflowSelection(taskId);
-      // Only a read that actually reached the store is remembered, and an absent selection is remembered
-      // too: an absent selection is the N+1 this memo exists for.
-      if (uncachedSelectionMemoTtlMs > 0) {
-        rememberSelection(store, taskId, { selection, epoch, at: Date.now() });
-      }
-      return selection;
-    } finally {
-      releaseSelectionReadSlot(store);
-      // Bookkeeping is released with the query on BOTH paths, so the next pass is a real read.
-      pending!.delete(taskId);
+      remember(selection);
+      settleRead(selection);
+    } catch (error) {
+      failRead(error);
     }
   })();
-  pending.set(taskId, inFlight);
-  return inFlight;
+  return tracked;
 }
 
 /*

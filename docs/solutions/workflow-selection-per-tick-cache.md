@@ -10,6 +10,7 @@ applies_when:
   - "Adding any caller-owned per-pass cache to a hot engine loop"
   - "A dashboard or engine process grows its heap while latency stays fine, and the growth follows board size"
   - "A read-only board consumer re-resolving the project lane vocabulary (or any epoch-invalidatable project answer) on every call"
+  - "A hot store read seam with no caller-owned cache, where sampled attribution must name the caller and the window row must carry the seam's cost"
 component: scheduler
 tags:
   - performance
@@ -194,6 +195,54 @@ batch from N singles — both leave the same entries behind.
 - Some loops must stay sequential for ordering (triage dispatch, auto-claim). Those got a batch pass and
   kept their sequential decision loop — batching the reads and racing the decisions are separate changes,
   and only the first is a read-shape fix.
+
+## Uncached reads: the 500 ms memo and the pass-view miss-fill (RUFU-871, RUFU-889)
+
+Everything above bounds reads **inside a pass that owns a cache**. The RUFU-889 census measured the
+population the census found uncovered: 790,346,822 reads of the `workflowSelection` seam over 14.8 days
+(worst window 170,100 reads in 5 minutes, ~567 reads/s), of which 77 resolver call sites thread a
+selection cache, ~50 sequential sweep/sweep-adjacent sites thread nothing, and a short tail of
+single-card dispatch/move paths read the store directly.
+
+Two shipped bounds cover the uncached population, and they guard different shapes:
+
+- **The uncached-selection memo** (`readSelectionMemoTtlMs` in
+  `packages/core/src/workflows/workflow-ir-resolver.ts`): a process-scoped, per-store `WeakMap` keyed by
+  `(taskId)`, holding each selection — **including an absent selection**, the N+1 the memo exists for —
+  under a 500 ms TTL (`FUSION_WORKFLOW_SELECTION_MEMO_MS`, `0` disables) plus a named entry cap with
+  oldest-eviction. Per-entry epoch invalidation: a selection write made **through this process** drops
+  the affected entries immediately; a write made by **another process** against the shared central
+  PostgreSQL is observed within the TTL, because the epoch is process-local. Hit/miss counters are
+  published as retention sources (`fusion_retention_source_entries{source="selection_memo_*"}`) so the
+  bound is falsifiable from `/metrics`, not just from code. This is a TTL-bounded process memo, not a
+cache that escapes the invariant below: it holds no pass's identity, is evicted by cap, and never
+  outlives the shapes it serves by more than the TTL.
+- **The pass-view miss-fill** (RUFU-889): the scheduler's `selectionCachedStore` and the capacity
+  prefill ladder's `cachedStore` (`packages/engine/src/concurrency/capacity-admission-snapshot.ts`)
+  answer a cache miss from the live reader **and record the fulfilled answer into the pass's own
+  selection cache — including a successful "no selection row" answer**. The batch prefill deliberately
+  never seeds absence (RUFU-312: a batch may not infer absence for an id it did not read), so before
+  this fill every sequential read of an absent-selection id re-issued a singles query forever,
+  bypassing coalescing and the memo alike. A throwing read records nothing and stays retryable, the
+  fill lives in the pass's own `Map`, and a second pass re-reads, so the pinned per-pass invariant and
+  the observation of between-pass writes are unchanged. The bound is now the **pass lifetime**, not a
+  TTL window owned by a different mechanism.
+
+### Which bound covers which caller shape (RUFU-889 census)
+
+| Caller shape | Bound |
+|---|---|
+| Resolver call threading `selectionCache` (77 sites) | pass cache + resolver cache fill + in-flight coalescing |
+| Multi-row hydration passes | `prefetchWorkflowSelections` batch (RUFU-312): one batched read per id set, absent rows cached as `undefined` |
+| Capacity/scheduler pass store views | pass prefill + **pass-view miss-fill** (RUFU-889) |
+| Sequential no-cache resolver calls (sweeps, heartbeat, merger) | 500 ms memo (epoch-invalidated on in-process writes) + coalescer for concurrent duplicates |
+| Direct single-card readers (move seams, dispatch paths, dashboard routes) | none by design — distinct and sequential, one read each; converting them would add machinery a single card does not need |
+
+The census also refuted the card's per-node hypothesis: `WorkflowGraphTaskRunner.run` resolves the
+selection once per run and interprets every node against the validated IR, and `WorkflowTaskRuntime`
+thheads the resolved IR into `WorkflowGraphExecutor`. The confirmed per-dispatch duplication (three
+selection reads per executor graph dispatch) lives in `execute-workflow-graph.ts`, outside the census
+fix; see the RUFU-889 census task document.
 
 ## The lane-vocabulary memo: the same shape, one axis out (RUFU-1359)
 

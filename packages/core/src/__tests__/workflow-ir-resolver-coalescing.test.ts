@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   resolveWorkflowIrById,
   resolveWorkflowIrForTaskWithProvenance,
   SELECTION_READ_CONCURRENCY,
+  selectionReadSlotsForTests,
   setSelectionMemoTtlMsForTests,
   type WorkflowDefinitionReadTally,
 } from "../workflows/workflow-ir-resolver.js";
@@ -117,6 +118,46 @@ describe("uncached selection-read coalescing (RUFU-588)", () => {
     await resolveWorkflowIrForTaskWithProvenance(store, "RUFU-1", undefined, sharedPassCache);
     expect(store.getTaskWorkflowSelectionAsync).toHaveBeenCalledOnce();
   });
+
+  /*
+  FNXC:ReadAttribution 2026-12-17-19:06 (RUFU-889 code review P0):
+  The single-owner release invariant. A bounded-path read used to release its acquired slot twice
+  (once in the IIFE's own `finally`, once through the shared settle path), and `releaseSelectionReadSlot`
+  has no over-release guard, so `free` inflated past the bound after every saturated episode. A
+  max-in-flight assertion cannot see this: with instantly-resolving fakes the extra wakeups land in
+  discrete microtask batches. This case saturates the semaphore with REAL deferred reads (16 fast-path
+  reads hold the slots, 4 distinct reads queue as waiters), settles everything, and asserts the
+  accounting returns to exactly the bound with nobody stranded. An over-release reads as free > bound.
+  */
+  it("restores the semaphore's free count to the bound after a saturated bounded episode", async () => {
+    setSelectionMemoTtlMsForTests(0);
+    const total = SELECTION_READ_CONCURRENCY + 4;
+    const gates = Array.from({ length: total }, () => deferred<{ workflowId: string; stepIds: string[] }>());
+    let nextGate = 0;
+    const { store, state } = selectionStore(
+      async () => gates[nextGate++ % gates.length].promise.then(() => codingSelection),
+    );
+    const pending = Promise.all(
+      Array.from({ length: total }, (_unused, i) => resolveWorkflowIrForTaskWithProvenance(store, `RUFU-${i}`)),
+    );
+    // Synchronous turn: the first 16 distinct reads took free slots and issued their store read;
+    // the following 4 wait in the bounded queue. The memo is off, so no served hit hides a read.
+    expect(state.calls).toBe(SELECTION_READ_CONCURRENCY);
+    expect(selectionReadSlotsForTests(store)).toEqual({ free: 0, waiters: 4 });
+    // Resolve every gate up front: each fast-path settle releases one slot and wakes one waiter,
+    // and each woken bounded read then finds its own gate already resolved.
+    for (const gate of gates) gate.resolve();
+    await pending;
+    // One acquisition, one release on every path: every taken slot came back.
+    expect(selectionReadSlotsForTests(store)).toEqual({ free: SELECTION_READ_CONCURRENCY, waiters: 0 });
+    expect(state.calls).toBe(total);
+  });
+});
+
+afterEach(() => {
+  // Memo hygiene: this file pins the memo off where it matters; restore the shipped default so a
+  // later test never silently inherits a disabled memo from an earlier one.
+  setSelectionMemoTtlMsForTests(500);
 });
 
 describe("workflow IR resolver coalescing", () => {
