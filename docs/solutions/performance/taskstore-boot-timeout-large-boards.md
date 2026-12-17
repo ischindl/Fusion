@@ -102,3 +102,30 @@ before comparing field numbers against trunk source:
 
 The `## Boundaries` rules above govern this section unchanged: absolute ceilings plus wire-shape
 assertions only; timing ratios remain forbidden.
+
+## Repeat waiters share one budget (RUFU-1099)
+
+Two measured windows produced the same misleading pair of answers, and both are cited here because
+this is where operators land for the symptom:
+
+- **2026-11-20 (reviewer tick, two surfaces ~43 s apart).** `fn_agent_show` and `fn_task_logs_read`
+  both answered `fn extension TaskStore boot timed out after 30000ms` with IDENTICAL stage timings
+  (`connect=1ms applySchema=4482ms schemaBackend=4483ms`) but `elapsed 30038ms` and `elapsed 73786ms`.
+  One boot, two full budgets, one indistinguishable answer: the second caller joined a boot whose
+  deadline the first caller had already reported and paid a second budget against it.
+- **2026-12-03 (production, 13:00-13:52Z, one project root).** Eleven `deadline` outcomes in one
+  hour (16 of 17 rows on that root), `durationMs` reaching 135542 - over four times the 30 000 ms
+  constant this family names - with the waiting caller receiving nothing but the cooldown notice. A
+  claimed planning card was stranded until the abandoned-planning sweep's 45 min claim / 40 min
+  silence thresholds elapsed; that day the sweep wrote 352 `-no-action` lines and zero repairs.
+
+The contract now: **the budget belongs to the boot, not to the waiter who happens to arrive.** A
+caller that would join an attempt whose deadline was already reported is refused at once - no second
+race, no new boot, no deadline re-arm - with an answer that names the boot (`boot#N`), its age, its
+budget, and the caller's own zero wait, and says only that the boot "had not finished" at a named
+age. No completion claim is ever made about an abandoned boot: no surface measured a terminal
+state, and a later call is documented to have been served. The refusal window ends the moment the
+boot settles in either direction (late-success serves from the cache, late-failure serves its named
+cause), a cache hit outranks it, and host injection clears it. Pinned by
+`packages/cli/src/__tests__/extension-boot-waiter-attribution.test.ts` (fake timers only; no
+boot-time ratio is asserted, per the Boundaries rules above).

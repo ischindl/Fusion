@@ -295,9 +295,25 @@ Rows without it cannot be placed on that timeline, which is why the account arit
 */
 export type ObservedBootStage = BootStage & { readonly observedAtMs: number };
 
+/*
+FNXC:TaskStoreBootWaiterBudget 2026-12-17-21:45:
+The budget belongs to the BOOT, not to whoever happens to arrive: a waiter must be able to say
+which boot it waited on and how long that boot had already been going, so an attempt carries a
+process-unique identity (never a path, URL, or connection fragment), its own clocks, and the
+flag/budget of the deadline once one waiter has reported it. That is what lets a caller joining
+an already-abandoned attempt be refused without paying a second full budget for the same boot.
+*/
 interface StoreBootAttempt {
   readonly promise: Promise<TaskStore>;
   readonly startedAtMs: number;
+  /** Process-unique identity of this attempt (`boot#N`); never derived from projectRoot or any connection material. */
+  readonly bootId: string;
+  /** The budget the reported deadline fired with; 0 until a deadline is reported. */
+  deadlineBudgetMs(): number;
+  /** True once any waiter has reported this attempt's deadline (the boot is abandoned). */
+  deadlineReportedFlag(): boolean;
+  /** How long this attempt has been running, in ms. */
+  ageMs(): number;
   /** Records the abandoned deadline, arms the shared backoff, and relabels the orphan's own outcome as late-*. */
   reportDeadline(budgetMs: number): void;
   /** The stages measured so far, so an abandoned waiter can report where the boot actually stood. */
@@ -315,6 +331,14 @@ type StoreBootCooldownEntry = {
   fromDeadline?: boolean;
   stages?: readonly ObservedBootStage[];
   elapsedMs?: number;
+  /*
+  FNXC:TaskStoreBootWaiterBudget 2026-12-17-21:45:
+  The cooldown answer must name the abandoned boot and its REAL budget, not the module constant:
+  the 2026-12-03 production line (`recently failed (cooldown 5000ms): abandoned after 30082ms`)
+  was produced by a boot whose budget another caller had chosen.
+  */
+  bootId?: string;
+  budgetMs?: number;
 };
 
 interface ExtensionStoreState {
@@ -322,6 +346,12 @@ interface ExtensionStoreState {
   readonly bootInflight: Map<string, StoreBootAttempt>;
   readonly bootFailureCooldown: Map<string, StoreBootCooldownEntry>;
   readonly knownProjectRoots: Set<string>;
+  /*
+  FNXC:TaskStoreBootWaiterBudget 2026-12-17-21:45:
+  The boot-id counter lives on the process-global state (the same symbol the maps ride on) so two
+  evaluations of the extension module cannot mint the same boot#N against one shared in-flight map.
+  */
+  bootSeq: number;
 }
 
 const extensionStoreStateKey = Symbol.for("@runfusion/fusion/extension-store-state");
@@ -331,6 +361,7 @@ const extensionStoreState = extensionStoreGlobal[extensionStoreStateKey] ?? {
   bootInflight: new Map<string, StoreBootAttempt>(),
   bootFailureCooldown: new Map<string, StoreBootCooldownEntry>(),
   knownProjectRoots: new Set<string>(),
+  bootSeq: 0,
 };
 extensionStoreGlobal[extensionStoreStateKey] = extensionStoreState;
 
@@ -380,6 +411,28 @@ stays a real failure.
 */
 const BOOT_DEADLINE_CLASS = /timed out after \d+ms/;
 
+/*
+FNXC:TaskStoreBootWaiterBudget 2026-12-17-21:45:
+One optional provenance object answers "which boot did this caller wait on, and did it pay a
+second budget for it?". It is trailing and optional so both shipped constructor shapes
+`(msg, 20)` and `(msg, 20, stages, elapsedMs)` keep compiling and rendering byte-identically.
+Every field is an id or an integer: no path, URL, or connection fragment can enter here.
+*/
+export interface BootWaiterProvenance {
+  /** The identity of the boot this caller waited on (`boot#N`). */
+  readonly bootId: string;
+  /** How long that boot had been running when the caller's answer was produced. */
+  readonly bootAgeMs: number;
+  /** The budget the boot's deadline fired with (the boot's own, not this caller's). */
+  readonly bootBudgetMs: number;
+  /** How long THIS caller waited; 0 for an immediately-refused repeat waiter. */
+  readonly callerWaitMs: number;
+  /** True when the caller attached to a boot another caller had already started. */
+  readonly joinedExistingBoot: boolean;
+  /** True when the boot's deadline had already been reported before this caller arrived. */
+  readonly bootDeadlineReported: boolean;
+}
+
 export class TaskStoreBootTransientError extends Error {
   readonly transient = true as const;
   readonly bootTimeoutMs: number;
@@ -387,12 +440,21 @@ export class TaskStoreBootTransientError extends Error {
   readonly stages: readonly ObservedBootStage[];
   /** How long the attempt had actually been running when the deadline fired. */
   readonly elapsedMs: number;
-  constructor(message: string, bootTimeoutMs: number, stages: readonly ObservedBootStage[] = [], elapsedMs = 0) {
+  /** Which boot this caller waited on and whether it paid a second budget; absent on synthesized errors. */
+  readonly bootProvenance?: BootWaiterProvenance;
+  constructor(
+    message: string,
+    bootTimeoutMs: number,
+    stages: readonly ObservedBootStage[] = [],
+    elapsedMs = 0,
+    bootProvenance?: BootWaiterProvenance,
+  ) {
     super(message);
     this.name = "TaskStoreBootTransientError";
     this.bootTimeoutMs = bootTimeoutMs;
     this.stages = stages;
     this.elapsedMs = elapsedMs;
+    this.bootProvenance = bootProvenance;
   }
 }
 
@@ -581,6 +643,18 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
     inFlightPhase: string | null;
     /** Credential-safe account-closed attribution: the same string the agent reads in content. */
     attribution: string;
+    /*
+    FNXC:TaskStoreBootWaiterBudget 2026-12-17-22:05:
+    Additive, optional provenance keys: which boot this caller waited on, how old it was, what
+    budget its deadline fired with, how long THIS caller waited, and whether the caller joined an
+    already-reported boot. Absent on synthesized errors and on every shape without a measured join.
+    */
+    bootId?: string;
+    bootAgeMs?: number;
+    bootBudgetMs?: number;
+    callerWaitMs?: number;
+    joinedExistingBoot?: boolean;
+    bootDeadlineReported?: boolean;
   };
   isError: true;
 } {
@@ -599,9 +673,25 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
   */
   const account = summarizeBootStageAccount(stages, elapsedMs);
   const attributionLine = formatBootStages(stages, elapsedMs);
+  /*
+  FNXC:TaskStoreBootWaiterBudget 2026-12-17-22:05:
+  The retry contract is honest about which boot was waited on. A synthesized error with no
+  provenance renders the shipped sentence byte-identically. A caller that joined an ALREADY-REPORTED
+  boot (the repeat-waiter refusal) gets the single-clock budget parenthetical removed — its elapsed
+  belongs to the boot, not to a budget this caller spent — the middle promise that the next call is
+  served while the boot runs is replaced by a retry qualified by waiting for that boot, and the boot
+  clause names the identity, the clocks, and the "had not finished" boundary. No completion claim:
+  nothing here says the boot never finishes.
+  */
+  const provenance = error instanceof TaskStoreBootTransientError ? error.bootProvenance : undefined;
+  const repeatWaiterRefusal = provenance !== undefined && provenance.joinedExistingBoot && provenance.bootDeadlineReported;
+  const budgetParenthetical = provenance !== undefined && provenance.bootDeadlineReported
+    ? ""
+    : ` (elapsed ${elapsedMs}ms of the ${budgetMs}ms budget)`;
   const attribution = stages.length > 0 || elapsedMs > 0
-    ? `\nBoot attribution: ${attributionLine} (elapsed ${elapsedMs}ms of the ${budgetMs}ms budget).`
+    ? `\nBoot attribution: ${attributionLine}${budgetParenthetical}.`
     : "";
+  const bootClause = provenance !== undefined ? renderBootWaiterClause(provenance) : "";
   return {
     content: [
       {
@@ -610,9 +700,14 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
            and the retry instruction rides below it instead of replacing it. */
         type: "text" as const,
         text: `${toolName} failed: ${message}\n` +
-          `Retry this same call — the boot is still running in the background and the next call is served ` +
-          `from it. Nothing was denied on policy grounds and nothing was lost; do not ask the operator.` +
-          attribution,
+          (repeatWaiterRefusal
+            ? "Retry this same call once the named boot finishes — calling again while it is still running is " +
+              "refused immediately and spends no budget. Nothing was denied on policy grounds and nothing was lost; " +
+              "do not ask the operator."
+            : "Retry this same call — the boot is still running in the background and the next call is served " +
+              "from it. Nothing was denied on policy grounds and nothing was lost; do not ask the operator.") +
+          attribution +
+          bootClause,
       },
     ],
     details: {
@@ -627,9 +722,34 @@ export function buildStoreBootStallResult(toolName: string, error: unknown): {
       unattributedMs: account.unattributedMs,
       inFlightPhase: account.inFlightPhase,
       attribution: attributionLine,
+      ...(provenance !== undefined
+        ? {
+            bootId: provenance.bootId,
+            bootAgeMs: provenance.bootAgeMs,
+            bootBudgetMs: provenance.bootBudgetMs,
+            callerWaitMs: provenance.callerWaitMs,
+            joinedExistingBoot: provenance.joinedExistingBoot,
+            bootDeadlineReported: provenance.bootDeadlineReported,
+          }
+        : {}),
     },
     isError: true as const,
   };
+}
+
+/*
+FNXC:TaskStoreBootWaiterBudget 2026-12-17-22:05:
+The boot clause is ids and integers only: the boot's identity, its age, its budget, this caller's
+own wait, and whether the deadline had already been reported. No phase names (the stage account
+belongs to the attribution line), no paths, no connection material, and no claim about the boot's
+terminal state — only that it had not finished when this caller arrived.
+*/
+function renderBootWaiterClause(provenance: BootWaiterProvenance): string {
+  const joinWord = provenance.joinedExistingBoot ? "joined" : "started";
+  const deadlineTerm = provenance.bootDeadlineReported
+    ? "; its deadline had already been reported when this caller arrived, so no second budget was spent"
+    : "";
+  return `\nBoot ${provenance.bootId}: this caller ${joinWord} it; age ${provenance.bootAgeMs}ms of its ${provenance.bootBudgetMs}ms budget, this call waited ${provenance.callerWaitMs}ms${deadlineTerm}.`;
 }
 /*
 FNXC:MergeQueue 2026-07-15-11:15:
@@ -878,7 +998,7 @@ of this invariant is the "`[taskstore-boot]` is process-local console output, no
  */
 function reportStoreBoot(
   projectRoot: string,
-  outcome: "ok" | "failed" | "deadline" | "late-success" | "late-failure" | "aborted",
+  outcome: "ok" | "failed" | "deadline" | "late-success" | "late-failure" | "aborted" | "repeat-refused",
   durationMs: number,
   detail?: string,
   stages?: readonly ObservedBootStage[],
@@ -903,8 +1023,12 @@ function reportStoreBoot(
  */
 function startStoreBoot(projectRoot: string): StoreBootAttempt {
   const startedAtMs = Date.now();
+  /* FNXC:TaskStoreBootWaiterBudget 2026-12-17-21:45: identity from the process-global counter, never from the root. */
+  const bootId = `boot#${++extensionStoreState.bootSeq}`;
   /* Set when a waiter reports the deadline; the orphan then labels itself late-* instead of ok. */
   let deadlineReported = false;
+  /* The budget the reported deadline fired with; 0 until then. */
+  let deadlineBudgetMsRecorded = 0;
   /* STAS-335: the factory reports each stage as it lands, so an abandoned waiter can say how far it got. */
   const stages: ObservedBootStage[] = [];
 
@@ -966,16 +1090,28 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
   return {
     promise,
     startedAtMs,
+    bootId,
+    deadlineBudgetMs: () => deadlineBudgetMsRecorded,
+    deadlineReportedFlag: () => deadlineReported,
+    ageMs: () => Date.now() - startedAtMs,
     // Snapshot: a stage landing after the deadline can never pair with an earlier frozen elapsedMs.
     stages: () => stages.slice(),
     reportDeadline(budgetMs: number): void {
       deadlineReported = true;
+      deadlineBudgetMsRecorded = budgetMs;
       const elapsedMs = Date.now() - startedAtMs;
       const detail = `abandoned after ${elapsedMs}ms (budget ${budgetMs}ms); orphan boot continues and may still populate the cache`;
       storeBootFailureCooldown.set(projectRoot, {
         untilMs: Date.now() + BOOT_FAILURE_COOLDOWN_MS,
         error: detail,
         fromDeadline: true,
+        /*
+        FNXC:TaskStoreBootWaiterBudget 2026-12-17-21:45:
+        The cooldown entry names the abandoned boot and its real budget, so a cooldown-window
+        caller stops being told the module constant is the budget of someone else's boot.
+        */
+        bootId,
+        budgetMs,
         stages: stages.slice(),
         elapsedMs,
       });
@@ -1000,11 +1136,29 @@ async function getStore(
        next caller, so this is the same stall, not a new failure. The abandoned attempt's stage record
        rides along, so the caller sees where that attempt stalled rather than only that it stalled. */
     if (cooldown.fromDeadline) {
+      /*
+      FNXC:TaskStoreBootWaiterBudget 2026-12-17-22:05:
+      The cooldown answer names the abandoned boot and its REAL budget, not the module constant:
+      the 2026-12-03 production line (`recently failed (cooldown 5000ms): abandoned after 30082ms`)
+      was produced by a boot whose budget another caller had chosen. The provenance says this caller
+      was refused by the cooldown, not that it joined the boot, and that it paid no budget.
+      */
+      const bootBudgetMs = cooldown.budgetMs ?? EXTENSION_STORE_BOOT_TIMEOUT_MS;
       throw new TaskStoreBootTransientError(
         cooldownMessage,
-        EXTENSION_STORE_BOOT_TIMEOUT_MS,
+        bootBudgetMs,
         cooldown.stages ?? [],
         cooldown.elapsedMs ?? 0,
+        cooldown.bootId
+          ? {
+              bootId: cooldown.bootId,
+              bootAgeMs: cooldown.elapsedMs ?? 0,
+              bootBudgetMs,
+              callerWaitMs: 0,
+              joinedExistingBoot: false,
+              bootDeadlineReported: true,
+            }
+          : undefined,
       );
     }
     throw new Error(cooldownMessage);
@@ -1020,9 +1174,49 @@ async function getStore(
   First extension tool call without a host-injected store boots a TaskStore (CLI path).
   Coalesce concurrent callers so a wedged boot cannot park every fn_* tool forever.
   */
-  const attempt = storeBootInflight.get(projectRoot) ?? startStoreBoot(projectRoot);
+  const preexistingAttempt = storeBootInflight.get(projectRoot);
+  const attempt = preexistingAttempt ?? startStoreBoot(projectRoot);
   storeBootInflight.set(projectRoot, attempt);
 
+  /*
+  FNXC:TaskStoreBootWaiterBudget 2026-12-17-22:05:
+  The budget belongs to the boot, not to whoever happens to arrive. A caller that would join an
+  attempt whose deadline another caller already reported is refused at once — no second race, no new
+  boot, no deadline re-arm — with an answer that names the boot, its age, its budget, and this
+  caller's own (zero) wait. The refusal is the THIRD fingerprint: it never matches
+  BOOT_DEADLINE_CLASS, never says "denied:"/"failing closed", and never claims the boot never
+  completes (no surface measured a terminal state; a third call is documented to have been served).
+  The window is self-limiting: `finally { storeBootInflight.delete }` ends it the moment the attempt
+  settles in either direction, a cache hit outranks it, and setHostTaskStore clears it.
+  */
+  if (preexistingAttempt && preexistingAttempt.deadlineReportedFlag()) {
+    const bootAgeMs = preexistingAttempt.ageMs();
+    const bootBudgetMs = preexistingAttempt.deadlineBudgetMs();
+    reportStoreBoot(
+      projectRoot,
+      "repeat-refused",
+      bootAgeMs,
+      `caller joined ${preexistingAttempt.bootId} after its deadline was reported; no second budget charged`,
+      preexistingAttempt.stages(),
+    );
+    throw new TaskStoreBootTransientError(
+      `fn extension TaskStore boot ${preexistingAttempt.bootId} had not finished when you joined it ` +
+        `(age ${bootAgeMs}ms of its ${bootBudgetMs}ms budget; the earlier deadline was already reported and no second budget was charged)`,
+      bootBudgetMs,
+      preexistingAttempt.stages(),
+      bootAgeMs,
+      {
+        bootId: preexistingAttempt.bootId,
+        bootAgeMs,
+        bootBudgetMs,
+        callerWaitMs: 0,
+        joinedExistingBoot: true,
+        bootDeadlineReported: true,
+      },
+    );
+  }
+
+  const waitStartedAtMs = Date.now();
   try {
     return await raceWithTimeoutAndAbort(
       attempt.promise,
@@ -1037,11 +1231,25 @@ async function getStore(
       reportStoreBoot(projectRoot, "aborted", Date.now() - attempt.startedAtMs);
     } else if (BOOT_DEADLINE_CLASS.test(message)) {
       attempt.reportDeadline(bootTimeoutMs);
+      const bootAgeMs = Date.now() - attempt.startedAtMs;
       throw new TaskStoreBootTransientError(
         message,
         bootTimeoutMs,
         attempt.stages(),
-        Date.now() - attempt.startedAtMs,
+        bootAgeMs,
+        {
+          /*
+          FNXC:TaskStoreBootWaiterBudget 2026-12-17-22:05:
+          The waiter's own expiry reports the deadline; no deadline had been reported before it
+          arrived, so bootDeadlineReported is false here even for a joined caller.
+          */
+          bootId: attempt.bootId,
+          bootAgeMs,
+          bootBudgetMs: bootTimeoutMs,
+          callerWaitMs: Date.now() - waitStartedAtMs,
+          joinedExistingBoot: preexistingAttempt !== undefined,
+          bootDeadlineReported: false,
+        },
       );
     }
     throw error;

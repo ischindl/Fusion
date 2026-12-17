@@ -2423,6 +2423,20 @@ and its deadline are shared by all of them rather than paid per surface:
   `fn extension TaskStore boot recently failed (cooldown <N>ms): <cause>` and returns at once. The
   cooldown message carries the real cause, so it is the surviving evidence of a slow boot after the
   caller has already given up.
+- **The budget belongs to the boot, not to the waiter who arrives (RUFU-1099).** A third rejection
+  shape guards the join path: a caller arriving after the 5 000 ms cooldown expired, while the same
+  abandoned attempt is still in flight, is refused at once — it does not race the shared promise
+  against a fresh `EXTENSION_STORE_BOOT_TIMEOUT_MS`, start a new boot, or re-arm the deadline. The
+  refusal names the boot (`boot#N`, process-unique, never a path or connection fragment), the boot's
+  age, the budget its deadline fired with, and this caller's own wait (zero), and states only that the
+  boot "had not finished" — never that it never will: no surface measured a terminal state for an
+  abandoned boot, and a later call is documented to have been served. Its answer omits the
+  single-clock `(elapsed Nms of the Bms budget)` parenthetical and qualifies the retry by waiting for
+  that boot; the cooldown shape likewise reports the abandoned boot's real budget instead of the
+  module constant. The refusal window is self-limiting: it ends the moment the attempt settles in
+  either direction (a late success serves from the cache, a late failure serves its named cause), a
+  cache hit outranks it, and `setHostTaskStore` clears it. The console line records the refusal as the
+  additive `repeat-refused` outcome.
 - **The deadline never cancels the boot.** An abandoned boot keeps running, caches itself on
   success, and arms the backoff on failure — a cache hit therefore outranks the cooldown a previous
   timeout armed, and later callers are served instead of each queueing behind the same stall.
