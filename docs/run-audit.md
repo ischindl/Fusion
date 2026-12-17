@@ -1348,9 +1348,10 @@ run, so without the sweep the row would exist only for cards that keep getting p
 | `taskId`, `column` | The card, and its column at the moment of re-entry. |
 | `workflowIrPinColumnId`, `workflowIrPinNodeId` | What the pin claims, `null` when that half of the triple is absent — a half-null pin is reported as it is, never guessed at. |
 | `placedNodeId` | The node the resolver chose. `null` when the caller keeps its own fallback. |
-| `placementSource` | Fixed enum of what justified the placement: `continuation`, `column`, `after-released-gate`, `ledger-progress`, or `start`. |
+| `placementSource` | Fixed enum of what justified the placement: `continuation`, `column`, `after-released-gate`, `ledger-progress`, `start`, or `ir-pin` (RUFU-1157: the resolver placed the run AT an outstanding remediation node because entering it was legal). |
 | `mismatchKind` | Fixed enum: `pin-at-release-seam`, `pin-ahead-of-column`, or `pin-behind-column`. |
-| `outcome` | `awaiting-scheduler-release` for the legal seam park, `announced` for genuine incoherence. |
+| `outcome` | `awaiting-scheduler-release` for the legal seam park, `announced` for genuine incoherence, `obligation-reported` for an outstanding remediation obligation the placement could not execute (RUFU-1157), or `obligation-honored` for a placement that entered the obligation node (RUFU-1157). |
+| `obligationNodeId`, `obligationColumnId`, `obligationGateStepId` | RUFU-1157: the remediation node the obligation names, its column, and its owning gate step. Absent on every row that owes no obligation. |
 | `source` | `coherence-sweep`, present only on rows written by the self-healing sweep. |
 
 **A legal park is never an alarm, and that distinction is the event's whole shape.** The KTD-2 refusal
@@ -1362,11 +1363,27 @@ no live release reason, and `pin-behind-column`, are incoherence. Without the en
 card would announce forever and the signal would die the way the pre-RUFU-372 `reason: "capacity"` row did.
 
 Bounding follows the `reconcile-stranded-*` convention: one row per `(card, mismatch signature)` episode,
-where the signature is `(kind, pinNodeId, pinColumnId, column)` and carries no growth counter, so a
-sustained wedge collapses instead of re-announcing per pass. Marking happens *before* the emits, so a sink
-that explodes cannot turn a bounded notice into a flood, and a pass with no sink wired consumes no episode
-— the first sink-less pass would otherwise swallow every later real announcement. Emission is the FN-9175
-bounded seam, so an absent, throwing, rejecting, or hanging sink cannot change the placement.
+where the signature is `(kind, pinNodeId, pinColumnId, column, obligation identity)` and carries no growth
+counter, so a sustained wedge collapses instead of re-announcing per pass. Marking happens *before* the
+emits, so a sink that explodes cannot turn a bounded notice into a flood, and a pass with no sink wired
+consumes no episode — the first sink-less pass would otherwise swallow every later real announcement.
+Emission is the FN-9175 bounded seam, so an absent, throwing, rejecting, or hanging sink cannot change
+the placement.
+
+RUFU-1157: the resolver gained ONE obligation read at the same authority — `outstandingRemediationObligation`
+reads positive evidence only (the gate's latest row is `failed`/`REVISE`, not superseded, not operator-
+bypassed) and refuses to treat missing evidence, paused cards, complete-role columns, drifted pins, or
+absent gate steps as an obligation. Where entering the obligation node is legal (same column or forward;
+never the hold→wip seam, never backward), placement executes it with `source: "ir-pin"` and the row records
+`obligation-honored`. Where it is not legal — the measured RUFU-565 shape, a card `in-review` with a live
+failed `code-review` row and the IR pinning the `code-review-remediation` node in `in-progress` — the
+placement keeps the lane answer byte-identically and records `obligation-reported` with the obligation ids;
+the History line names the obligation and its OWNING seam (`code-review-revise-remediation` in
+`ENGINE_BACKWARD_MOVE_REASONS`) instead of an ownerless `pin-behind-column` complaint. The lane crossing
+the obligation needs belongs to the sanctioned remediation seams, never to resume placement or to the
+sweep: both producers stay report-only, and the core transition policy still refuses the review→wip
+node-column entry (measured as Measurement A). The event remains ids/fixed enums only — no step-result
+content, verdict text, or findings enter the row.
 
 **Neither event may carry step-result content.** No `workflowStepResults` body, verdict text, review
 findings, prompt text, blocker sentence, or error string enters the row; the sentence a human reads lives
@@ -1378,8 +1395,10 @@ released gate behind — is deliberately task-log only, because a released gate 
 resume of a planned card and an audit row per skip is the 185-rows-an-hour flood shape.
 
 The event is intentionally outside the curated delivery-pipeline event catalogue; its shape is pinned by
-`packages/engine/src/__tests__/pin-column-coherence.test.ts` and
-`packages/engine/src/__tests__/resume-placement-after-passed-gate.test.ts`.
+`packages/engine/src/__tests__/pin-column-coherence.test.ts`,
+`packages/engine/src/__tests__/resume-placement-after-passed-gate.test.ts`, and the RUFU-1157 pair
+`packages/engine/src/__tests__/resume-placement-remediation-obligation.test.ts` /
+`packages/engine/src/__tests__/pin-column-coherence-remediation-obligation.test.ts`.
 
 ## Planning re-seed ceiling
 

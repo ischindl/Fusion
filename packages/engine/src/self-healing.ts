@@ -7976,8 +7976,14 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   touches a card a live owner is driving, which is the false-alarm shape: a run mid-flight legitimately
   carries a pin naming the column it is on its way into.
 
-  Only the pin/column pair and the IR classify the verdict, never the step ledger or the gate rows, so
-  the slim board read is sufficient and no per-card `getTask` is taken.
+  Only the pin/column pair and the IR classify the verdict, and since RUFU-1157 the SAME resolver call
+  also reads the card's gate rows: an outstanding remediation obligation (a live `failed`/`REVISE`
+  refusal behind the card's pin) is reported WITH its owning seam instead of an ownerless
+  `pin-behind-column` complaint. The slim board read is sufficient for that too — `TASK_SLIM_PROJECTION`
+  omits only `log` and `searchVector`, so `workflowStepResults` is present on the rows already in hand
+  and no per-card `getTask` is taken (Measurement B, RUFU-1157 Step 0). The sweep stays report-only:
+  the lane crossing a behind-lane obligation needs belongs to the sanctioned remediation seams
+  (`code-review-revise-remediation`), never to this sweep.
   */
   async reconcilePinColumnCoherence(): Promise<number> {
     try {
@@ -8025,6 +8031,11 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
               placedNodeId: event.placedNodeId ?? null,
               placementSource: event.placementSource,
               mismatchKind: event.mismatchKind,
+              // RUFU-1157: the obligation facts the resolver computed — ids and fixed enums only,
+              // never reviewer prose, findings, verdict notes, blocker sentences or paths.
+              obligationNodeId: event.obligationNodeId ?? null,
+              obligationColumnId: event.obligationColumnId ?? null,
+              obligationGateStepId: event.obligationGateStepId ?? null,
               outcome: event.outcome,
               source: "coherence-sweep",
             },

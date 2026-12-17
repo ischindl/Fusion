@@ -77,6 +77,62 @@ export function rufu292Task(over: Partial<TaskDetail> = {}): TaskDetail {
   } as unknown as TaskDetail;
 }
 
+/*
+FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+RUFU-565's recorded state, seeded field for field: a card in `in-review` whose IR pin names its own
+remediation node (`code-review-remediation` @ `in-progress`), a satisfied `plan-review`, a LIVE
+`failed`/`REVISE` `code-review` row authored the same day, and the frozen ledger (steps 1-3 done,
+step 4 in-progress, steps 5-9 pending). This is the obligation seed: the lane answer skips the owed
+correction and the placement authority must name it.
+*/
+export function remediationObligationTask(over: Partial<TaskDetail> = {}): TaskDetail {
+  const pin = computeWorkflowIrPin(codingIr, "code-review-remediation");
+  return {
+    id: "RUFU-565-SEED",
+    title: "Resume umiestnuje according to lane, nie according to IR pin",
+    description: "",
+    prompt: PROMPT,
+    column: "in-review",
+    dependencies: [],
+    steps: [
+      { name: "Step 0", status: "done" as const },
+      { name: "Step 1", status: "done" as const },
+      { name: "Step 2", status: "done" as const },
+      { name: "Step 3", status: "in-progress" as const },
+      { name: "Step 4", status: "pending" as const },
+      { name: "Step 5", status: "pending" as const },
+      { name: "Step 6", status: "pending" as const },
+      { name: "Step 7", status: "pending" as const },
+      { name: "Step 8", status: "pending" as const },
+    ],
+    currentStep: 3,
+    log: [],
+    enabledWorkflowSteps: ["plan-review", "code-review", "post-merge-verification"],
+    workflowStepResults: [
+      {
+        workflowStepId: "plan-review",
+        workflowStepName: "Plan Review",
+        status: "passed",
+        verdict: "APPROVE_WITH_NOTES",
+        completedAt: "2026-11-20T22:10:00.000Z",
+      },
+      {
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        status: "failed",
+        verdict: "REVISE",
+        completedAt: "2026-11-21T04:39:08.000Z",
+      },
+    ],
+    workflowIrPin: pin.irHash,
+    workflowIrPinNodeId: "code-review-remediation",
+    workflowIrPinColumnId: "in-progress",
+    createdAt: "2026-11-20T00:00:00.000Z",
+    updatedAt: "2026-11-21T04:39:08.000Z",
+    ...over,
+  } as unknown as TaskDetail;
+}
+
 /** Records which runtime effects a node handler reached for — the replay detector. */
 export function recordingPrimitives(calls: string[]): WorkflowRuntimePrimitives {
   const ok = { outcome: "success" as const };

@@ -37,7 +37,9 @@ The rules encoded here:
 import {
   PLAN_REVIEW_GROUP_ID,
   acceptedTerminalPlanReviewClose,
+  detectWorkflowDrift,
   findWorkflowColumn,
+  isCompleteColumnRole,
   isHoldToWipBoundary,
   isPlanReviewSatisfied,
   isReviewGateNode,
@@ -68,6 +70,13 @@ export type ResumePlacementSource =
   /** The ledger already carries progress, so the ledger-rewriting `parse-steps` node was traded for
    *  the `foreach` that consumes it. See `ledgerConsumerInsteadOfRewrite`. */
   | "ledger-progress"
+  /*
+   * FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+   * The card's own IR pin names a remediation node whose declared gate carries a LIVE refusal, and
+   * entering that node needs no lane crossing the mover cannot make. The engine honouring its plan,
+   * not a lane answer that skips the owed correction.
+   */
+  | "ir-pin"
   /** Nothing else resolved: the caller keeps its `start`-node fallback. */
   | "start";
 
@@ -106,6 +115,14 @@ export interface ResumePlacement {
    * Names the gate a re-entry must re-run, and names nothing when the two halves agree.
    */
   withheldNodeIds?: string[];
+  /*
+   * FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+   * The card's outstanding remediation obligation, when it has one — whether or not THIS placement
+   * could execute it. A behind-lane obligation keeps the lane answer byte-identical and rides here so
+   * both producers of the mismatch family report the same obligation with its owning seam instead of
+   * an ownerless `pin-behind-column` complaint. Absent means the card owes nothing.
+   */
+  obligation?: RemediationObligation;
   mismatch?: ResumePlacementMismatch;
 }
 
@@ -255,6 +272,95 @@ export function isContentRefusalCode(code: GateReleaseReasonCode): boolean {
 /** Cheap pre-check for whether capturing a descriptor could possibly change anything on this card. */
 export function hasContentBearingGateEvidence(task: Task): boolean {
   return (task.workflowStepResults ?? []).some((row) => requiresContentReviewProof(row.workflowStepId, row));
+}
+
+/*
+FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+THE REMEDIATION OBLIGATION, and why the lane answer alone was wrong for a card the reviewer sent back.
+
+RUFU-565 sat in `in-review` with a fresh `failed`/`REVISE` `code-review` row and an IR pin naming its
+own remediation node (`code-review-remediation` @ `in-progress`). Placement answered by lane
+(`resolveColumnResumeNode`), which put the run AHEAD of the owed correction: the remediation node was
+skipped on every resume, the remaining steps froze, and the only board-visible symptom was
+`merge-blocker: task has incomplete steps`. The mismatch family (RUFU-300) classified the
+pin/column contradiction twice and repaired nothing, because the classification was the whole report.
+
+This predicate computes the obligation from POSITIVE evidence only, at the single placement authority:
+a remediation node (declared by `config.forWorkflowStepId`, never a gate node itself) whose declared
+gate step's LATEST row is a live refusal — `status: "failed"` or `verdict: "REVISE"`, not superseded,
+not operator-waived. Every "no evidence" shape (no row, `pending`, approved, superseded, waived, a
+drifted pin, a human-held card, a complete-role column) owes nothing, and absence is never read as an
+obligation. The predicate returns the facts a consumer needs to decide executability (node id, gate
+step id, declared column, card column) and decides NOTHING about ordering or lane crossings — the
+placement arm owns that, and the lane crossing itself belongs to the sanctioned remediation seams
+(`code-review-revise-remediation` in `ENGINE_BACKWARD_MOVE_REASONS`), never to this module.
+*/
+export interface RemediationObligation {
+  /** The remediation node the card's own plan names for the refused gate. */
+  nodeId: string;
+  /** The gate step the remediation node declares (`config.forWorkflowStepId`). */
+  gateStepId: string;
+  /** The column the remediation node declares, when the IR declares one. */
+  columnId?: string;
+  /** The column the card physically stands in. */
+  cardColumnId: string;
+}
+
+export function outstandingRemediationObligation(input: {
+  ir: WorkflowIr;
+  task: Task;
+  /** Defaults to the card's pinned node — the node the run itself claims to sit at. */
+  nodeId?: string;
+}): RemediationObligation | undefined {
+  const { ir, task } = input;
+  if (ir.version !== "v2") return undefined;
+  /*
+   * Human control first: a paused card, an operator hold, or an external-block fence owns the card now.
+   * An obligation computed under a hand is a claim about a decision a human has suspended.
+   */
+  if (task.paused === true || task.userPaused === true || task.externalBlock != null) return undefined;
+  const nodeId = input.nodeId ?? task.workflowIrPinNodeId;
+  if (!nodeId) return undefined;
+  const node = ir.nodes.find((candidate) => candidate.id === nodeId);
+  // A pin naming no IR node is a mid-edit or KTD-3 drifted pin, not an obligation (and never a placement).
+  if (!node || isGateNode(node)) return undefined;
+  const gateStepId = typeof node.config?.forWorkflowStepId === "string" ? node.config.forWorkflowStepId : undefined;
+  if (!gateStepId) return undefined;
+  /*
+   * The declared gate must exist as a top-level IR node: a remediation node remediating a step the
+   * current graph never declared owes nothing — the graph it was authored against is gone.
+   */
+  if (!ir.nodes.some((candidate) => candidate.id === gateStepId)) return undefined;
+  /*
+   * Drift: the card's STORED pin must still resolve against the CURRENT graph. A matching irHash
+   * short-circuits; a deleted node or column refuses the obligation (KTD-3's own vocabulary).
+   */
+  if (detectWorkflowDrift(ir, {
+    nodeId: task.workflowIrPinNodeId ?? nodeId,
+    irHash: task.workflowIrPin ?? "",
+    ...(task.workflowIrPinColumnId ? { columnId: task.workflowIrPinColumnId } : {}),
+  })) return undefined;
+  /*
+   * A complete-role column is finished work: a refusal row there is history, not an owed correction.
+   */
+  const column = findWorkflowColumn(ir, task.column);
+  if (column && isCompleteColumnRole(resolveColumnFlags(column), task.column)) return undefined;
+  /*
+   * The refusal rule, positive evidence only, from the LATEST row for the gate step (the same reader
+   * the release ladder uses — never a third reader). Two `REVISE` rows never cancel each other:
+   * `latestRowFor` keeps the LAST duplicate, and the obligation stands on it.
+   */
+  const row = latestRowFor(task.workflowStepResults, gateStepId);
+  if (!row) return undefined;
+  if (row.supersededAt != null) return undefined;
+  if (typeof row.bypassedBy === "string" && row.bypassedBy.trim()) return undefined;
+  if (row.status !== "failed" && row.verdict !== "REVISE") return undefined;
+  return {
+    nodeId,
+    gateStepId,
+    ...(node.column ? { columnId: node.column } : {}),
+    cardColumnId: task.column,
+  };
 }
 
 /**
@@ -430,6 +536,42 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
     };
   }
 
+  /*
+  FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+  THE REMEDIATION OBLIGATION ARM, and its two halves.
+
+  Half one — EXECUTABLE obligation: the card's pin names a remediation node whose declared gate carries
+  a live refusal, and entering that node needs no lane crossing the mover cannot make (same column, or
+  forward, and never across the hold→wip seam). Place AT the obligation node with `source: "ir-pin"`:
+  the engine honouring its own plan instead of a lane answer that skips the owed correction. This arm
+  sits AFTER the accepted Plan Review close and the withheld-gate early returns and BEFORE the
+  released-gate successor walk, so RUFU-1021's passed-plan-review skip stays intact.
+
+  Half two — BEHIND the card's own lane: do NOT place there. Measurement A (2026-12-17, RUFU-1157
+  Step 0) proved the core transition policy refuses an engine node-column entry from `in-review` into
+  `in-progress` with reason `workflow-graph-node-column` as `transition.rejected.unsanctionedLifecycleMove`
+  (`packages/core/src/workflows/workflow-transition-policy.ts` `evaluateLifecycleDirectionPostcondition` +
+  `packages/core/src/workflows/workflow-lifecycle-direction.ts` `ENGINE_BACKWARD_MOVE_REASONS`, which
+  deliberately omits that reason). Placing a review-lane card at its `in-progress` remediation node
+  would convert today's silent stall into a hard per-dispatch failure. So the lane answer stays
+  byte-identical and the obligation rides on the result for the mismatch family to report WITH its
+  owning seam — the sanctioned remediation reasons (`code-review-revise-remediation`), never this module.
+  */
+  const obligation = outstandingRemediationObligation({ ir, task });
+  if (obligation) {
+    const obligationNode = ir.nodes.find((candidate) => candidate.id === obligation.nodeId);
+    if (obligationNode && remediationEntryNeedsNoLaneCrossing(ir, task, obligationNode)) {
+      return {
+        nodeId: obligation.nodeId,
+        source: "ir-pin",
+        releasedNodeIds,
+        obligation,
+        ...(withheldNodeIds.length ? { withheldNodeIds } : {}),
+        ...(mismatch ? { mismatch } : {}),
+      };
+    }
+  }
+
   // The furthest released gate along the main path is the one the run must land behind.
   let furthest: string | undefined;
   let furthestIndex = -1;
@@ -459,6 +601,10 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
   const precedence: Record<ResumePlacementSource, number> = {
     continuation: 4,
     "after-released-gate": 3,
+    // Never competes in this loop — the obligation arm RETURNS before selection — but ranked above
+    // `continuation` so a future author who does add it to `candidates` gets the sane ordering: an
+    // unmet refusal outranks a promise about where a run stopped.
+    "ir-pin": 5,
     // Never competes in this loop — the ledger refinement runs AFTER selection — but ranked next to
     // `column` so a future author who does add it to `candidates` gets the sane ordering.
     "ledger-progress": 2,
@@ -479,7 +625,7 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
   }
 
   if (!chosen) {
-    return { source: "start", releasedNodeIds, ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
+    return { source: "start", releasedNodeIds, ...(obligation ? { obligation } : {}), ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
   }
 
   /*
@@ -500,10 +646,36 @@ export function resolveResumePlacement(input: ResumePlacementInput): ResumePlace
   if (chosen.source !== "continuation") {
     const consumer = ledgerConsumerInsteadOfRewrite(ir, ir.nodes.find((node) => node.id === chosen.nodeId), task);
     if (consumer) {
-      return { nodeId: consumer.id, source: "ledger-progress", releasedNodeIds, ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
+      return { nodeId: consumer.id, source: "ledger-progress", releasedNodeIds, ...(obligation ? { obligation } : {}), ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
     }
   }
-  return { nodeId: chosen.nodeId, source: chosen.source, releasedNodeIds, ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
+  return { nodeId: chosen.nodeId, source: chosen.source, releasedNodeIds, ...(obligation ? { obligation } : {}), ...(withheldNodeIds.length ? { withheldNodeIds } : {}), ...(mismatch ? { mismatch } : {}) };
+}
+
+/*
+FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+May placement NAME this remediation node? Only when entering it needs no lane crossing the mover
+cannot make: the node's declared column equals the card's column, or resolves FORWARD of it in lane
+order, and the pair is not the KTD-2 hold→wip release seam (that crossing belongs to
+`execution/hold-release.ts` alone). A backward crossing is refused by the core transition policy for
+reason `workflow-graph-node-column` (Measurement A, RUFU-1157 Step 0), and an unresolvable column
+answers no — placement never names a node whose entry the policy will refuse.
+*/
+function remediationEntryNeedsNoLaneCrossing(ir: WorkflowIr, task: Task, node: WorkflowIrNode): boolean {
+  // A node with no declared column moves the card nowhere: entering it is never a lane crossing.
+  if (!node.column) return true;
+  if (node.column === task.column) return true;
+  const columns = "columns" in ir ? ir.columns : undefined;
+  if (!columns) return false;
+  const cardColumn = columns.find((candidate) => candidate.id === task.column);
+  const obligationColumn = columns.find((candidate) => candidate.id === node.column);
+  if (!cardColumn || !obligationColumn) return false;
+  if (isHoldToWipBoundary(resolveColumnFlags(cardColumn), resolveColumnFlags(obligationColumn))) return false;
+  const laneOrder = columns.map((candidate) => candidate.id);
+  const cardIndex = laneOrder.indexOf(task.column);
+  const obligationIndex = laneOrder.indexOf(node.column);
+  if (cardIndex < 0 || obligationIndex < 0) return false;
+  return obligationIndex > cardIndex;
 }
 
 /*
@@ -550,8 +722,22 @@ export interface ResumePlacementMismatchEvent {
   placedNodeId?: string;
   placementSource: ResumePlacementSource;
   mismatchKind: ResumePlacementMismatchKind;
-  /** `awaiting-scheduler-release` marks the LEGAL seam park; `announced` marks real incoherence. */
-  outcome: "awaiting-scheduler-release" | "announced";
+  /*
+   * FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+   * The obligation facts the resolver computed from the IR — ids and fixed enums only, never reviewer
+   * prose, findings, verdict notes, blocker sentences or paths (the card's History line carries the
+   * sentence; run-audit carries the ids). Absent when the card owes nothing.
+   */
+  obligationNodeId?: string;
+  obligationColumnId?: string;
+  obligationGateStepId?: string;
+  /**
+   * `awaiting-scheduler-release` marks the LEGAL seam park; `announced` marks real incoherence;
+   * `obligation-reported` marks an outstanding remediation the placement could not execute (its
+   * owning seam is named on the History line); `obligation-honored` marks a placement that entered
+   * the obligation node itself — the engine honouring its plan, not incoherence.
+   */
+  outcome: "awaiting-scheduler-release" | "announced" | "obligation-reported" | "obligation-honored";
 }
 
 export interface ResumePlacementSinks {
@@ -577,12 +763,25 @@ export function resetResumePlacementEpisodeForTesting(): void {
 export function resumePlacementMismatchSignature(placement: ResumePlacement): string | null {
   const mismatch = placement.mismatch;
   if (!mismatch) return null;
-  return [
+  const parts = [
     mismatch.kind,
     mismatch.pinNodeId ?? "none",
     mismatch.pinColumnId ?? "none",
     mismatch.columnId,
-  ].join("|");
+  ];
+  /*
+   * FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+   * An obligation outcome and an incoherence outcome for the same card are SEPARATE episodes: the
+   * obligation identity (node, gate step) and the source that resolved it join the signature, so an
+   * episode that begins as an ownerless complaint and ends as an honoured obligation (or the reverse)
+   * announces again instead of being swallowed by its predecessor's marker.
+   */
+  if (placement.obligation) {
+    parts.push(
+      `obligation:${placement.obligation.nodeId}:${placement.obligation.gateStepId}:${placement.source}`,
+    );
+  }
+  return parts.join("|");
 }
 
 /**
@@ -636,14 +835,49 @@ async function announceMismatch(
   // Marked BEFORE the emits: a sink that explodes must not turn a bounded notice into a per-pass flood.
   announcedEpisodes.set(taskId, signature);
 
-  const outcome = mismatch.kind === "pin-at-release-seam" ? "awaiting-scheduler-release" : "announced";
-  const message
-    = `[workflow-graph] ${taskId}: resume placed at '${placement.nodeId ?? "unknown"}'`
-    + ` (source: ${placement.source}) while its IR pin says node '${mismatch.pinNodeId ?? "none"}'`
-    + ` in column '${mismatch.pinColumnId ?? "none"}' and the card is in '${mismatch.columnId}'`
-    + ` — ${mismatch.kind === "pin-at-release-seam"
-      ? "legal release-seam park, waiting for the scheduler (the only hold→wip mover)"
-      : `pin/column incoherence: ${mismatch.kind}`}`;
+  /*
+  FNXC:ResumePlacement 2026-12-17-00:19 (RUFU-1157):
+  An outstanding remediation obligation REPLACES the incoherence report for exactly this card. The
+  pin/column pair alone said "contradiction, nobody's repair"; the obligation says WHICH correction is
+  owed, from WHICH refusal, at WHICH node, and — when the lane crossing is not this authority's to
+  make — WHOSE it is (the sanctioned remediation seams, reason `code-review-revise-remediation`). The
+  KTD-2 `pin-at-release-seam` leg and the `pin-ahead-of-column`-without-obligation leg keep their
+  existing shapes untouched.
+  */
+  const obligation = placement.obligation;
+  const seamPark = mismatch.kind === "pin-at-release-seam";
+  const honored = Boolean(obligation) && !seamPark
+    && placement.source === "ir-pin" && placement.nodeId === obligation?.nodeId;
+  let outcome: ResumePlacementMismatchEvent["outcome"];
+  let message: string;
+  if (seamPark) {
+    outcome = "awaiting-scheduler-release";
+    message
+      = `[workflow-graph] ${taskId}: resume placed at '${placement.nodeId ?? "unknown"}'`
+      + ` (source: ${placement.source}) while its IR pin says node '${mismatch.pinNodeId ?? "none"}'`
+      + ` in column '${mismatch.pinColumnId ?? "none"}' and the card is in '${mismatch.columnId}'`
+      + ` — legal release-seam park, waiting for the scheduler (the only hold→wip mover)`;
+  } else if (obligation) {
+    outcome = honored ? "obligation-honored" : "obligation-reported";
+    message = honored
+      ? `[workflow-graph] ${taskId}: resume placed at '${placement.nodeId ?? "unknown"}' (source: ${placement.source})`
+        + ` to honour an outstanding remediation obligation — gate '${obligation.gateStepId}' carries a live refusal`
+        + ` and its remediation node '${obligation.nodeId}' (declared column '${obligation.columnId ?? "none"}')`
+        + ` is reachable from the card's column '${obligation.cardColumnId}'`
+      : `[workflow-graph] ${taskId}: outstanding remediation obligation — gate '${obligation.gateStepId}' carries a`
+        + ` live refusal and its remediation node '${obligation.nodeId}' sits in column '${obligation.columnId ?? "none"}',`
+        + ` behind the card's lane '${obligation.cardColumnId}'. Resume placement keeps the lane answer`
+        + ` '${placement.nodeId ?? "unknown"}' (source: ${placement.source}) because the core transition policy refuses`
+        + ` a backward node-column entry with reason 'workflow-graph-node-column'; the lane crossing is owned by the`
+        + ` sanctioned remediation seams (reason 'code-review-revise-remediation'), not by resume placement`;
+  } else {
+    outcome = "announced";
+    message
+      = `[workflow-graph] ${taskId}: resume placed at '${placement.nodeId ?? "unknown"}'`
+      + ` (source: ${placement.source}) while its IR pin says node '${mismatch.pinNodeId ?? "none"}'`
+      + ` in column '${mismatch.pinColumnId ?? "none"}' and the card is in '${mismatch.columnId}'`
+      + ` — pin/column incoherence: ${mismatch.kind}`;
+  }
 
   try {
     await sinks?.logEntry?.(taskId, message);
@@ -660,6 +894,11 @@ async function announceMismatch(
       ...(placement.nodeId ? { placedNodeId: placement.nodeId } : {}),
       placementSource: placement.source,
       mismatchKind: mismatch.kind,
+      ...(obligation ? {
+        obligationNodeId: obligation.nodeId,
+        ...(obligation.columnId ? { obligationColumnId: obligation.columnId } : {}),
+        obligationGateStepId: obligation.gateStepId,
+      } : {}),
       outcome,
     });
   } catch {
