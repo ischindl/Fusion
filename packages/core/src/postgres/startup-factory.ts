@@ -87,6 +87,7 @@ import {
   rekeyFallbackProjectPartition,
   stampMigratedProjectRows,
 } from "./migration-stamping.js";
+import { assertProjectRootNotRelocated } from "../central/stale-root-guard.js";
 
 // FNXC:RuntimeStartupWiring 2026-06-24-10:55:
 // The embedded PostgreSQL lifecycle module imports the `embedded-postgres`
@@ -1312,6 +1313,22 @@ export async function createTaskStoreForBackend(
     embeddedRuntimeUrl,
     embeddedOwnsProcess,
   } = boot;
+
+  /*
+  FNXC:StaleRootBootGuard 2026-12-17-14:10 (RUFU-590):
+  The stale-root refusal runs BEFORE any identity resolution, so it also precedes the Step 5.5
+  migration leg's first `?? fallbackProjectIdForRoot(rootDir)` use and every later one: a root
+  carrying a project-identity marker whose project is registered locally elsewhere refuses to
+  boot instead of minting a path-derived fallback partition — the measured 137-card second
+  board. Test databases are skipped by the same evidence rule the migration leg uses: a test
+  database starts clean by definition and never carries an operator's marker. An explicit
+  `projectId` is skipped too: the operator named the partition on purpose, and today's
+  behavior for that override is exactly that it binds the named id — the guard exists to stop
+  SILENT duplication, not to lock an operator out of their board.
+  */
+  if (rootDir && !databaseOptions.testDatabaseMode && !options.projectId) {
+    await assertProjectRootNotRelocated(connections.migration, rootDir);
+  }
 
   /*
   FNXC:PostgresMigration 2026-07-10:

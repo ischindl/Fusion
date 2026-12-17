@@ -20,11 +20,19 @@ import {
   PG_AVAILABLE,
   type PgTestHarness,
 } from "../../__test-utils__/pg-test-harness.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   readProjectIdentityAsync,
+  writeProjectIdentity,
   writeProjectIdentityAsync,
   ProjectIdentityMismatchError,
 } from "../../central/project-identity.js";
+import {
+  assertProjectRootNotRelocated,
+  WorkspaceRootRelocatedError,
+} from "../../central/stale-root-guard.js";
 
 const pgDescribe = PG_AVAILABLE ? describe : describe.skip;
 
@@ -110,5 +118,84 @@ pgDescribe("project-identity async (PostgreSQL integration)", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+/*
+FNXC:StaleRootBootGuardIdentity 2026-12-17-15:05 (RUFU-590):
+The marker is PORTABLE proof of identity across a move — the folder carries the board's id
+wherever the tree lands — and a marker whose registered path disagrees with the opened root is
+a typed refusal, not a re-bind. Both halves are asserted against the same registry row so the
+guard and the marker family cannot disagree about what identity means.
+*/
+pgDescribe("project identity across a root move (stale-root guard semantics)", () => {
+  let h: PgTestHarness | null = null;
+  let dirs: string[] = [];
+
+  afterEach(async () => {
+    if (h) {
+      await h.teardown();
+      h = null;
+    }
+    for (const dir of dirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        /* best-effort */
+      }
+    }
+    dirs = [];
+  });
+
+  it("a marker written at a moved root is refused when the registry still names another existing path", async () => {
+    h = await createTaskStoreForTest({ prefix: "pid_move" });
+    const projectId = "proj_0123456789abcdef";
+
+    const registeredRoot = mkdtempSync(join(tmpdir(), "pid-move-registered-"));
+    const movedRoot = mkdtempSync(join(tmpdir(), "pid-move-moved-"));
+    dirs.push(registeredRoot, movedRoot);
+
+    const now = new Date().toISOString();
+    await h.adminSql`
+      INSERT INTO central.projects (id, name, path, status, created_at, updated_at)
+      VALUES (${projectId}, ${"pid-move"}, ${registeredRoot}, ${"active"}, ${now}, ${now})
+    `;
+
+    // The operator moved the tree: the marker lands at the NEW root (the rename action
+    // re-asserts it there), while the registry still names the old, still-existing path.
+    writeProjectIdentity(movedRoot, { id: projectId, createdAt: now });
+
+    await expect(
+      assertProjectRootNotRelocated(h.adminDb as never, movedRoot),
+    ).rejects.toSatisfy((error: unknown) => {
+      expect(error).toBeInstanceOf(WorkspaceRootRelocatedError);
+      const refusal = error as WorkspaceRootRelocatedError;
+      expect(refusal.markerProjectId).toBe(projectId);
+      expect(refusal.authoritativePath).toBe(registeredRoot);
+      expect(refusal.reason).toBe("relocated");
+      return true;
+    });
+
+    // The registered root itself passes: same marker, same path.
+    await expect(assertProjectRootNotRelocated(h.adminDb as never, registeredRoot)).resolves.toBeUndefined();
+  });
+
+  it("a marker at its registered path never refuses, and a markerless root is never refused", async () => {
+    h = await createTaskStoreForTest({ prefix: "pid_move" });
+    const projectId = "proj_0123456789abcdef";
+
+    const registeredRoot = mkdtempSync(join(tmpdir(), "pid-ok-"));
+    const plainRoot = mkdtempSync(join(tmpdir(), "pid-plain-"));
+    dirs.push(registeredRoot, plainRoot);
+
+    const now = new Date().toISOString();
+    await h.adminSql`
+      INSERT INTO central.projects (id, name, path, status, created_at, updated_at)
+      VALUES (${projectId}, ${"pid-ok"}, ${registeredRoot}, ${"active"}, ${now}, ${now})
+    `;
+    writeProjectIdentity(registeredRoot, { id: projectId, createdAt: now });
+
+    await expect(assertProjectRootNotRelocated(h.adminDb as never, registeredRoot)).resolves.toBeUndefined();
+    await expect(assertProjectRootNotRelocated(h.adminDb as never, plainRoot)).resolves.toBeUndefined();
   });
 });

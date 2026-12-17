@@ -5,7 +5,7 @@
  * for operating on tasks across multiple registered projects.
  */
 
-import { buildConsumerId, createTaskStoreForBackend, type AsyncDataLayer, type RegisteredProject, type ResolvedBackend, type TaskStore, CentralCore, GlobalSettingsStore, hasProjectIdentity, isValidSqliteDatabaseFile } from "@fusion/core";
+import { buildConsumerId, createTaskStoreForBackend, type AsyncDataLayer, type RegisteredProject, type ResolvedBackend, type TaskStore, CentralCore, GlobalSettingsStore, hasProjectIdentity, isValidSqliteDatabaseFile, readProjectIdentity, WorkspaceRootRelocatedError } from "@fusion/core";
 import { resolve, dirname, basename } from "node:path";
 
 /*
@@ -201,7 +201,7 @@ export async function resolveProject(
     the operator's folder and a cross-project target left no trace anywhere. Provenance is advisory:
     a detection failure collapses to `undefined` and must never fail resolution.
     */
-    const cwdProject = await detectCwdProjectSnapshot(cwd, central);
+    const cwdProject = await detectCwdProjectSnapshot(cwd, central, { surfaceRelocation: !projectNameFlag });
 
     /*
     1. Explicit --project flag. `@default` is the one flag value that dereferences the stored default
@@ -345,12 +345,22 @@ export async function resolveHostRuntimeProjectPath(
 async function detectCwdProjectSnapshot(
   cwd: string,
   central: CentralCore,
+  options?: { surfaceRelocation?: boolean },
 ): Promise<CwdProjectSnapshot | undefined> {
   try {
     const detected = await detectProjectFromCwd(cwd, central);
     if (!detected) return undefined;
     return { id: detected.id ?? "", name: detected.name, path: detected.path };
-  } catch {
+  } catch (error) {
+    /*
+    FNXC:StaleRootCliRefusal 2026-12-17-14:20 (RUFU-590):
+    The swallow rule stays for provenance failures — but a relocated-root refusal is a FIRST-CLASS
+    refusal, not missing evidence: silently collapsing it sent the operator to the generic "No
+    fusion project found" error while the real answer ("your root moved, open the authoritative
+    one") existed. It re-surfaces only when the caller has no explicit --project target, because
+    an explicit flag resolves against the registry path and never touches the stale folder.
+    */
+    if (options?.surfaceRelocation && error instanceof WorkspaceRootRelocatedError) throw error;
     return undefined;
   }
 }
@@ -447,6 +457,26 @@ export async function detectProjectFromCwd(
       const project = await central.getProjectByPath(currentDir);
       if (project) {
         return project;
+      }
+
+      /*
+      FNXC:StaleRootCliRefusal 2026-12-17-14:20 (RUFU-590):
+      A marker whose project IS registered at a different directory is a relocated root:
+      returning the unregistered stub here (or walking on) let commands operate against a ghost
+      project while the registry named a different path. Refuse with the typed error instead — the
+      message names the authoritative root, and the governed remedy is 'fn project
+      rename-workspace' (which catches this error and reconciles instead of resolving).
+
+      An UNREGISTERED marker falls through to the legacy stub/walk behavior below on purpose: it
+      describes a legacy single-project root with no registered board to duplicate, and refusing it
+      would break the documented legacy detection contract.
+      */
+      const identity = readProjectIdentity(fusionDir);
+      if (identity) {
+        const markerOwner = await central.getProject(identity.id);
+        if (markerOwner && resolve(markerOwner.path) !== resolve(currentDir)) {
+          throw new WorkspaceRootRelocatedError(currentDir, identity.id, markerOwner.path, "relocated");
+        }
       }
 
       // For unregistered projects, only accept an exact CWD match.
@@ -675,6 +705,25 @@ export async function closeProjectStore(context: ProjectContext): Promise<void> 
   await closeOwnedProjectStore(context.store);
   if (storeCache.get(context.projectId) === context.store) {
     storeCache.delete(context.projectId);
+  }
+}
+
+/*
+FNXC:StaleRootEviction 2026-12-17-14:25 (RUFU-590):
+Per-project eviction helper for the CLI store cache. A long-lived host that survives a workspace
+rename holds a cached TaskStore rooted at the RETIRED path; every later command would silently
+read through it. Eviction is keyed by project id (the cache key), best-effort close, idempotent:
+calling it for an uncached project is a no-op, and the rename command calls it after the registry
+moves so the next resolution boots over the authoritative root.
+*/
+export async function evictCachedProjectStore(projectId: string): Promise<void> {
+  const cached = storeCache.get(projectId);
+  if (!cached) return;
+  storeCache.delete(projectId);
+  try {
+    await cached.close();
+  } catch {
+    // Best-effort: an unclosable store must not block the rename's report.
   }
 }
 

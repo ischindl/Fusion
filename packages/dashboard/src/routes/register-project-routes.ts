@@ -15,6 +15,9 @@ import {
   isTerminalColumnRole,
   resolveEffectiveConcurrency,
   emitBoundedRunAudit,
+  renameWorkspaceRoot,
+  WorkspaceRenameRefusedError,
+  type WorkspaceRenameStoreHost,
   /*
   FNXC:TaskPrefixCorpusCoherence 2026-12-06-11:58 (RUFU-582):
   Registration asks the same question the id-integrity metric asks, so it imports the one corpus rule
@@ -1353,6 +1356,109 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  /*
+  FNXC:WorkspaceRenameRoute 2026-12-17-14:50 (RUFU-590):
+  The governed rename action's HTTP surface. The refusal ladder is the service's — the route only
+  maps refusal codes to statuses and never re-decides one: input-shaped refusals answer 400, state
+  conflicts (a live engine, a moving board, a cross-device tree, a registry collision) answer 409,
+  and an unknown project answers 404. On a completed non-dry-run the cached project store — which
+  is rooted at the RETIRED path — is evicted before the response, so the next read boots over the
+  authoritative root instead of the ghost the rename just retired.
+  */
+  router.post("/projects/:id/rename-workspace", async (req, res) => {
+    const projectId = req.params.id;
+    try {
+      const { newPath, dryRun, reconcileExistingRoot } = (req.body ?? {}) as {
+        newPath?: unknown;
+        dryRun?: unknown;
+        reconcileExistingRoot?: unknown;
+      };
+      if (typeof newPath !== "string" || !newPath.trim()) {
+        throw badRequest("newPath is required and must be a non-empty string");
+      }
+      const normalizedPath = newPath.trim();
+      if (normalizedPath.includes("\0")) {
+        throw badRequest("newPath cannot contain null bytes");
+      }
+      if (dryRun !== undefined && typeof dryRun !== "boolean") {
+        throw badRequest("dryRun must be a boolean when provided");
+      }
+      if (reconcileExistingRoot !== undefined && typeof reconcileExistingRoot !== "boolean") {
+        throw badRequest("reconcileExistingRoot must be a boolean when provided");
+      }
+
+      const project = await withCentralCore(async (central) => await central.getProject(projectId));
+      if (!project) {
+        throw notFound(`Project ${projectId} not found`);
+      }
+
+      // The store is the registry-rooted TaskStore: in move mode it reads the tree at its CURRENT
+      // (old) location, which is exactly where the service's pointer rebase must run.
+      const store = options?.engineManager?.getStore(projectId) ?? await getOrCreateProjectStore(projectId);
+      const host: WorkspaceRenameStoreHost = {
+        listTasks: (listOptions) => store.listTasks(listOptions),
+        updateTaskAtomic: (id, updater) => store.updateTaskAtomic(id, updater as never),
+        mergeWorkspaceWorktreeEntry: (id, repoRelPath, patch) => store.mergeWorkspaceWorktreeEntry(id, repoRelPath, patch as never),
+        taskDir: (id) => store.taskDir(id),
+        writeTaskJsonFile: (dir, task) => store.writeTaskJsonFile(dir, task),
+        recordRunAuditEvent: (input) => store.recordRunAuditEvent(input as never),
+      };
+
+      const result = await withCentralCore(async (central) =>
+        await renameWorkspaceRoot(central, {
+          projectId,
+          newPath: normalizedPath,
+          dryRun: dryRun === true,
+          reconcileExistingRoot: reconcileExistingRoot === true,
+          store: host,
+          // Liveness is re-probed at refusal time: a warm engine this registrar holds is live.
+          probeEngine: async () => Boolean(options?.engineManager?.getEngine(projectId)),
+          /*
+          FNXC:WorkspaceRenameRoute 2026-12-17-15:25 (RUFU-590):
+          The spec's second refusal gate: a board that is actively running agent tasks must not
+          have its root moved underneath them. countRunningAgentTasks is the SAME counter the
+          pause/resume sibling routes consult, so the two doors cannot disagree.
+          */
+          probeRunningAgentTasks: async () => countRunningAgentTasks(await store.listTasks()),
+        }),
+      );
+
+      if (!result.dryRun) {
+        // Evict the cached store rooted at the retired path BEFORE answering, so no later read
+        // in this process serves the ghost. Best-effort: a failed eviction is reported by the
+        // response, never hides the completed rename.
+        try {
+          await evictProjectStore(projectId);
+        } catch (error) {
+          runtimeLogger.child("rename-workspace").warn(
+            `rename-workspace: completed for ${projectId} but the cached store eviction failed (${error instanceof Error ? error.message : String(error)}); a restart clears it`,
+          );
+        }
+      }
+
+      res.json(result);
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      if (err instanceof WorkspaceRenameRefusedError) {
+        const { code, details } = err.refusal;
+        const status =
+          code === "project-not-found"
+            ? 404
+            : code === "same-path"
+              || code === "new-path-not-absolute"
+              || code === "new-path-inside-old-path"
+              || code === "new-path-missing"
+              || code === "path-mismatch"
+              ? 400
+              : 409;
+        throw new ApiError(status, err.message, { code, details }, err);
       }
       rethrowAsApiError(err);
     }

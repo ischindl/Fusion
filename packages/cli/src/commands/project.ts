@@ -35,7 +35,12 @@ import {
   buildIsolationModeRequirementNotice,
   isolationModeLooksUnhonoredLocally,
   needsHonorBoundIsolationRuntime,
+  renameWorkspaceRoot,
+  WorkspaceRenameRefusedError,
+  type WorkspaceRenameStoreHost,
 } from "@fusion/core";
+import { readEngineHeartbeatFile } from "@fusion/engine";
+import { evictCachedProjectStore } from "../project-context.js";
 import { resolve, isAbsolute, relative, basename, join } from "node:path";
 import { existsSync, statSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
@@ -1011,4 +1016,188 @@ function isValidProjectName(name: string): boolean {
     return false;
   }
   return /^[a-zA-Z0-9_-]+$/.test(name);
+}
+
+/*
+FNXC:WorkspaceRenameCli 2026-12-17-15:45 (RUFU-590):
+The governed rename action's operator surface. The CLI never decides a refusal itself: it hands
+the request to the core service, prints the typed refusal code and message, and changes nothing.
+The engine-liveness probe reads the published heartbeat at the project's CURRENT root (the same
+fail-closed record the dashboard's presence lane consumes) because a one-shot CLI command cannot
+ask the serve process directly; a heartbeat-less machine answers "not proven live".
+*/
+
+/** Freshness bound for the CLI's engine-heartbeat probe; mirrors the dashboard presence lane. */
+const CLI_ENGINE_HEARTBEAT_STALE_MS = 30_000;
+
+/**
+ * Options for the project rename-workspace command.
+ */
+export interface ProjectRenameWorkspaceOptions {
+  /** Explicit project locator (name or id). Defaults to CWD detection. */
+  project?: string;
+  /** Skip the confirmation prompt. */
+  yes?: boolean;
+  /** Preview without changing anything. */
+  dryRun?: boolean;
+  /** Adopt a tree that was already moved in the shell. */
+  reconcileExistingRoot?: boolean;
+}
+
+/**
+ * Move a project's root under governed bookkeeping (RUFU-590).
+ *
+ * Prints the dry-run preview counts, requires explicit confirmation unless --yes, then performs
+ * the rename through the core service. A refusal prints its typed code and exits non-zero with
+ * the tree untouched. On success the cached project store for this process is evicted and the
+ * operator is reminded to restart any serve process, whose engine still holds the old root.
+ */
+export async function runProjectRenameWorkspace(
+  newPath: string,
+  options: ProjectRenameWorkspaceOptions = {},
+): Promise<void> {
+  if (!newPath || !newPath.trim()) {
+    console.error("Usage: fn project rename-workspace <new-path> [--project <name|id>] [--dry-run] [--yes] [--reconcile-existing-root]");
+    process.exit(1);
+  }
+  const target = newPath.trim();
+
+  const central = new CentralCore();
+  await central.init();
+  try {
+    let project: RegisteredProject | undefined;
+    if (options.project) {
+      project = await findProjectByNameOrId(central, options.project);
+      if (!project) {
+        console.error(`Error: Project '${options.project}' not found.`);
+        process.exit(1);
+      }
+    } else {
+      const detected = await detectProjectFromCwd(process.cwd(), central);
+      if (!detected || !("id" in detected) || !detected.id) {
+        console.error("Error: No fn project found at the current directory. Pass --project <name|id>.");
+        process.exit(1);
+      }
+      project = await central.getProject(detected.id);
+      if (!project) {
+        console.error(`Error: Project at ${formatDisplayPath(detected.path)} is not registered.`);
+        process.exit(1);
+      }
+    }
+    const resolved = project;
+
+    // The published heartbeat proves a live engine holder on this machine; missing or stale
+    // records answer "not proven live" (fail-closed reader, never a throw).
+    const probeEngine = async (): Promise<boolean> => {
+      try {
+        const record = readEngineHeartbeatFile(resolved.path);
+        if (record && record.projectId === resolved.id) {
+          const atMs = Date.parse(record.at);
+          if (Number.isFinite(atMs) && Date.now() - atMs <= CLI_ENGINE_HEARTBEAT_STALE_MS) {
+            return true;
+          }
+        }
+      } catch {
+        // A failed probe proves nothing; the service's own refusal ladder still guards the move.
+      }
+      return false;
+    };
+
+    // In reconcile mode the tree already sits at the target; in move mode the store reads the
+    // CURRENT (old) root, which is where the pointer rebase must run.
+    /*
+    FNXC:WorkspaceRenameCliProjectId 2026-12-17-16:10 (RUFU-590):
+    The partition binding must be the REGISTERED project id, never a path-derived guess: in
+    reconcile mode the registry still names the old root, so a rootDir-only boot would resolve
+    lookup(newRoot) to undefined and bind the fallback partition local-<sha256(newRoot)> — an
+    empty board that re-points nothing. options.projectId is the explicit binding; rootDir still
+    scopes the filesystem (the new root in reconcile mode, the old root in move mode).
+    */
+    const bootRoot = options.reconcileExistingRoot === true ? target : resolved.path;
+    const boot = await createTaskStoreForBackend({ rootDir: bootRoot, projectId: resolved.id });
+    const store = boot.taskStore;
+    const host: WorkspaceRenameStoreHost = {
+      listTasks: (listOptions) => store.listTasks(listOptions),
+      updateTaskAtomic: (id, updater) => store.updateTaskAtomic(id, updater as never),
+      mergeWorkspaceWorktreeEntry: (id, repoRelPath, patch) =>
+        store.mergeWorkspaceWorktreeEntry(id, repoRelPath, patch as never),
+      taskDir: (id) => store.taskDir(id),
+      writeTaskJsonFile: (dir, task) => store.writeTaskJsonFile(dir, task),
+      recordRunAuditEvent: (input) => store.recordRunAuditEvent(input as never),
+    };
+
+    const request = {
+      projectId: resolved.id,
+      newPath: target,
+      reconcileExistingRoot: options.reconcileExistingRoot === true,
+      store: host,
+      probeEngine,
+      probeRunningAgentTasks: async () => countRunningAgentTasks(await store.listTasks()),
+    };
+
+    try {
+      // 1. Preview: the service's read-only pass computes the same counts the dry run reports.
+      const preview = await renameWorkspaceRoot(central, { ...request, dryRun: true });
+      console.log();
+      console.log(`  Project: ${resolved.name}`);
+      console.log(`    ${formatDisplayPath(preview.oldPath)} -> ${formatDisplayPath(preview.newPath)} (${preview.mode})`);
+      console.log(`    Cards to re-point: ${preview.movedTaskCount}`);
+      console.log(`    Engine pointers to rebase: ${preview.rebasedPointerCount}`);
+      console.log(`    Path mappings to rebase: ${preview.rebasedMappingCount}`);
+      console.log(`    Worktree entries to repair: ${preview.repairedWorktreeCount}`);
+
+      if (options.dryRun === true) {
+        console.log();
+        console.log("  Dry-run: nothing was changed. Re-run without --dry-run to apply.");
+        console.log();
+        return;
+      }
+
+      // 2. Confirmation: the runProjectRemove prompt pattern, unless --yes.
+      if (!options.yes) {
+        console.log();
+        const rl = createInterface({ input: process.stdin, output: promptOutputStream() });
+        const answer = await rl.question(
+          `Move '${formatDisplayPath(preview.oldPath)}' to '${formatDisplayPath(preview.newPath)}'? [y/N] `,
+        );
+        rl.close();
+        if (answer.trim().toLowerCase() !== "y") {
+          console.log("Cancelled. Nothing was changed.");
+          return;
+        }
+      }
+
+      // 3. Apply: the service re-validates every gate at mutation time; a refusal changes nothing.
+      const result = await renameWorkspaceRoot(central, { ...request, dryRun: false });
+      console.log();
+      console.log(`  ✓ Renamed project root for '${resolved.name}'`);
+      console.log(`    ${formatDisplayPath(result.oldPath)} -> ${formatDisplayPath(result.newPath)}`);
+      console.log(`    Cards re-pointed: ${result.movedTaskCount}`);
+      console.log(`    Engine pointers rebased: ${result.rebasedPointerCount}`);
+      console.log(`    Path mappings rebased: ${result.rebasedMappingCount}`);
+      console.log(`    Worktree entries repaired: ${result.repairedWorktreeCount}`);
+      console.log(`    Post-verified: ${result.postVerified ? "yes" : "no"}`);
+
+      // This process holds no engine for the project, but a serve process on another shell does:
+      // its runtime and cached store were rooted at the retired path.
+      await evictCachedProjectStore(resolved.id);
+      console.log();
+      console.log("  Note: restart any running engine/serve process for this project so its runtime");
+      console.log(`        and cached store re-read the registry at ${formatDisplayPath(result.newPath)}.`);
+      console.log();
+    } catch (error) {
+      if (error instanceof WorkspaceRenameRefusedError) {
+        console.error();
+        console.error(`  ✗ Rename refused (${error.refusal.code})`);
+        console.error(`    ${error.message}`);
+        console.error("    Nothing was changed. Fix the condition above and retry.");
+        process.exit(1);
+      }
+      throw error;
+    } finally {
+      await boot.shutdown();
+    }
+  } finally {
+    await central.close();
+  }
 }

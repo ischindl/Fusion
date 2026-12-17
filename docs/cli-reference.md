@@ -1480,10 +1480,13 @@ fn project info my-app
 fn project set-default my-app
 fn project clear-default
 fn project detect
+fn project rename-workspace /new/root/path --project my-app --dry-run
 fn project remove my-app --force
 ```
 
-Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default`, `clear-default|clear`, `set-node`, `detect`.
+Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default`, `clear-default|clear`, `set-node`, `rename-workspace`, `detect`.
+
+`fn project rename-workspace <new-path>` is the governed root rename (RUFU-590). It prints the dry-run preview counts (cards to re-point, engine pointers and path mappings to rebase, worktree entries to repair), requires explicit confirmation unless `--yes`, and then performs the move through the core service: exactly one of completing every re-point together or refusing with a typed code and changing nothing. A cross-device destination refuses (`cross-device`) — move the tree with your own tooling and re-run with `--reconcile-existing-root`, which adopts an already-moved tree by re-pointing every pointer and repairing the git links without moving anything. A live engine for the project, board cards with running agent tasks, an occupied or inside-the-source destination, a missing or mismatched identity marker, and a registry collision are all refusals. See [docs/multi-project.md](./multi-project.md) → Governed workspace rename.
 
 `fn project clear-default` (alias `clear`) removes the stored `defaultProjectId` from the global settings file. It names the project it removed (or the raw id when that project is no longer registered), is idempotent - clearing with no default set is a success that prints `No default project set` - and afterwards `--project @default` has no target until a new default is set. Plain `fn …` commands are unaffected either way: they always target the folder you are standing in.
 

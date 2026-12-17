@@ -847,6 +847,43 @@ export function removeProjectPathMapping(projectId: string, nodeId: string): Pro
   );
 }
 
+/*
+FNXC:WorkspaceRenameClient 2026-12-17-14:55 (RUFU-590):
+The governed rename action's client surface. The result shape mirrors the core service's
+`WorkspaceRenameResult` structurally (the app layer does not import core types), and a refusal
+arrives as an ApiError-shaped response whose body carries the typed refusal code — callers map
+`code` to operator guidance, never the prose.
+*/
+export interface WorkspaceRenameResultInfo {
+  projectId: string;
+  mode: "moved" | "reconciled";
+  oldPath: string;
+  newPath: string;
+  dryRun: boolean;
+  movedTaskCount: number;
+  rebasedPointerCount: number;
+  rebasedMappingCount: number;
+  repairedWorktreeCount: number;
+  postVerified: boolean;
+}
+
+export interface RenameWorkspaceInputInfo {
+  newPath: string;
+  dryRun?: boolean;
+  reconcileExistingRoot?: boolean;
+}
+
+/** Preview or perform the governed project-root rename (RUFU-590). */
+export function renameWorkspace(
+  projectId: string,
+  input: RenameWorkspaceInputInfo,
+): Promise<WorkspaceRenameResultInfo> {
+  return api<WorkspaceRenameResultInfo>(`/projects/${encodeURIComponent(projectId)}/rename-workspace`, {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
 /** Fetch health metrics for a specific project */
 export function fetchProjectHealth(id: string): Promise<ProjectHealth> {
   return api<ProjectHealth>(`/projects/${encodeURIComponent(id)}/health`);

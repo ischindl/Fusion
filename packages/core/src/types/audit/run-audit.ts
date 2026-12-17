@@ -511,6 +511,18 @@ export type RunAuditMutationType =
   */
   | "project:runtime-toggled"
   /*
+  FNXC:WorkspaceRenameAudit 2026-12-17-14:25 (RUFU-590):
+  One row per COMPLETED governed workspace rename (`renameWorkspaceRoot`), emitted through the
+  FN-9177 bounded core seam so an absent or hostile sink cannot fail the rename it reports.
+  Metadata is ids, counts and fixed enums only — `projectId`, `outcome` (`renamed`), `mode`
+  (`moved` | `reconciled`), `movedTaskCount`, `rebasedPointerCount`, `rebasedMappingCount`,
+  `repairedWorktreeCount`, `postVerified`. Paths NEVER enter the row: the old/new roots are the
+  operator's business and live in the action response, the CLI stdout, and the on-disk intent
+  record. Deliberately OUTSIDE the curated delivery-pipeline catalogue (documented as prose in
+  `docs/run-audit.md`): relocating a project root is not a delivery-pipeline step.
+  */
+  | "project:workspace-root-renamed"
+  /*
   FNXC:TaskListReadProjectScope 2026-11-07-05:20 (RUFU-871 slice 2, staged):
   One row per violating READ SITE per 15-minute window when a task LIST read runs on a
   shared-PostgreSQL layer with no bound project — the shape that pulled other projects'

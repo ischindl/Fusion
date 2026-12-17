@@ -2646,6 +2646,39 @@ export {
   assertProjectRootDir,
   LinkedWorktreeBootstrapRefusedError,
 } from "./central/project-root-guard.js";
+export {
+  renameWorkspaceRoot,
+  previewWorkspaceRename,
+  collectRenameRefusals,
+  resolveRenameContext,
+  rebaseUnderRoot,
+  describeRefusal,
+  WorkspaceRenameRefusedError,
+} from "./central/workspace-rename.js";
+export type {
+  WorkspaceRenameRefusalCode,
+  WorkspaceRenameRefusal,
+  RenameWorkspaceInput,
+  WorkspaceRenameStoreHost,
+  WorkspaceRenamePreview,
+  WorkspaceRenameResult,
+  AdmissibleRenameContext,
+  WorkspaceRenameRefusalListResult,
+} from "./central/workspace-rename.js";
+/*
+FNXC:StaleRootBootGuard 2026-12-17-14:15 (RUFU-590):
+  The guard module is public because the CLI's project detection and the dashboard's rename
+  route consume the SAME classifier and error type the boot leg throws with.
+*/
+export {
+  WorkspaceRootRelocatedError,
+  classifyProjectRootRelocation,
+  lookupRegisteredProjectById,
+  lookupRegisteredProjectPathById,
+  resolveGuardLocalNodeId,
+  assertProjectRootNotRelocated,
+} from "./central/stale-root-guard.js";
+export type { ProjectRootRelocationReason, ProjectRootRelocationVerdict } from "./central/stale-root-guard.js";
 export { discoverPiExtensions, formatPiExtensionSource, getEnabledPiExtensionPaths, getFusionAgentDir, getFusionAgentSettingsPath, getLegacyPiAgentDir, getPiExtensionDiscoveryDirs, getProjectRootFromWorktree, reconcileClaudeCliPaths, reconcileDroidCliPaths, resolvePiExtensionProjectRoot, updatePiExtensionDisabledIds } from "./plugins/pi-extensions.js";
 export type { PiExtensionEntry, PiExtensionSettings, PiExtensionSource } from "./plugins/pi-extensions.js";
 export { canTransition, getValidTransitions, resolveDependencyOrder } from "./board/board.js";

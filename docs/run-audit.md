@@ -5468,3 +5468,23 @@ WHERE mutation_type = 'task:workflow-switch-continuation'
 GROUP BY target, workflow, source, dropped_nodes, pin_cleared
 ORDER BY last DESC;
 ```
+
+## The governed root rename a boot used to answer with a second board (RUFU-590)
+
+`project:workspace-root-renamed` records the COMPLETION of a governed project-root rename — the
+one event that proves the durable pointer rebase finished, not merely that a filesystem move ran.
+A moved root without this row is indistinguishable from an unmanaged `mv` after the fact: every
+persisted pointer (per-card `worktree` paths, task mirrors, git worktree links, per-node path
+mappings, the registry row) would have been left behind, and the next store boot over the unknown
+root would mint a path-derived fallback partition — a second, silent copy of the board.
+
+Metadata is ids, counts and fixed enums only: `projectId`, `outcome` (`renamed`), `mode` (`moved`
+| `reconciled`), `movedTaskCount`, `rebasedPointerCount`, `rebasedMappingCount`,
+`repairedWorktreeCount`, and `postVerified`. Paths never enter the row — they live in the response,
+the CLI stdout, and the intent record's durable home (`.fusion/recovery/project-rename.json`,
+cleared only after post-verification succeeds). Emission uses the core bounded seam, so an absent,
+throwing, rejecting, hanging or late-settling sink cannot alter the rename.
+
+Like RUFU-279's `memory:*` trio this event is deliberately outside the curated delivery-pipeline
+catalogue; it is documented here as prose, and `run-audit-catalogue.test.ts`'s table-for-table lock
+does not claim it.

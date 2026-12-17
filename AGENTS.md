@@ -421,6 +421,10 @@ Never make a stale test pass by weakening it. The honest resolutions are: update
 
 Never kill processes on port 4040 and never start test servers on 4040. Use `--port 0` or another free port.
 
+### Never Move A Project Root With A Shell `mv` (RUFU-590)
+
+A project's registered root is referenced by persisted pointers (per-card worktree paths, task mirrors, git worktree links, per-node path mappings, the registry row). Moving the root directory with a shell `mv` strands every one of them, and the next store boot over the unknown root mints a path-derived fallback partition — a second, silent copy of the board. Root moves go through the governed action only: `fn project rename-workspace <new-path>` (CLI) or `POST /api/projects/:id/rename-workspace` (HTTP). A root carrying a relocated project-identity marker refuses to boot (`WorkspaceRootRelocatedError`) instead of duplicating. An already-moved tree is adopted with `--reconcile-existing-root`. See `docs/multi-project.md` → Governed workspace rename.
+
 ### Never run an unbounded `find` against the system temp directory
 
 Do not issue a recursive `find` (or any unbounded recursive directory walk) rooted at the OS temp directory — `$TMPDIR`, `/tmp`, or macOS `/var/folders/...` (canonical `/private/var/...`). The temp root can hold an enormous number of entries on CI and long-lived dev hosts, so a broad scan can hang for minutes and pin I/O.

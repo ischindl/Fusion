@@ -52,6 +52,14 @@ const mockTaskStoreClose = vi.fn();
 const mockEnsureMemoryFileWithBackend = vi.fn();
 const mockGetTaskWorkflowSelectionAsync = vi.fn(async () => null);
 const mockGetWorkflowDefinition = vi.fn(async () => undefined);
+/*
+FNXC:WorkspaceRenameCli 2026-12-17-16:00 (RUFU-590):
+The rename command's service seam and per-project eviction helper. renameWorkspaceRoot is
+overridden in the @fusion/core mock below; WorkspaceRenameRefusedError stays REAL (the command
+maps it with instanceof), so the real class arrives through the importOriginal spread.
+*/
+const mockRenameWorkspaceRoot = vi.fn();
+const mockEvictCachedProjectStore = vi.fn(async () => {});
 const { mockInstallSkillsForProject } = vi.hoisted(() => ({
   mockInstallSkillsForProject: vi.fn(() => []),
 }));
@@ -116,6 +124,9 @@ vi.mock("@fusion/core", async (importOriginal) => ({
   ensureMemoryFileWithBackend: mockEnsureMemoryFileWithBackend,
   readProjectIdentity: vi.fn().mockReturnValue(undefined),
   writeProjectIdentity: vi.fn(),
+  // FNXC:WorkspaceRenameCli 2026-12-17-16:00 (RUFU-590): the rename command delegates every
+  // decision to the service; the mock pins what the command prints, never what it decides.
+  renameWorkspaceRoot: mockRenameWorkspaceRoot,
 }));
 
 vi.mock("../claude-skills-runner.js", () => ({
@@ -139,6 +150,9 @@ vi.mock("../../project-context.js", () => ({
   // its own output and rejects it as an argument, so the module mock must expose it.
   DEFAULT_PROJECT_TOKEN: "@default",
   resolveProject: vi.fn(),
+  // FNXC:WorkspaceRenameCli 2026-12-17-16:00 (RUFU-590): the rename command evicts this
+  // process's cached store after a completed rename.
+  evictCachedProjectStore: mockEvictCachedProjectStore,
 }));
 
 describe("project commands", () => {
@@ -168,6 +182,23 @@ describe("project commands", () => {
     mockTaskStoreInit.mockResolvedValue(undefined);
     mockTaskStoreListTasks.mockResolvedValue([]);
     mockTaskStoreClose.mockResolvedValue(undefined);
+    /*
+    FNXC:WorkspaceRenameCli 2026-12-17-16:00 (RUFU-590): clearAllMocks keeps queued resolved
+    values, so the rename service mock is reset per test and re-defaulted to a preview result.
+    */
+    mockRenameWorkspaceRoot.mockReset().mockResolvedValue({
+      projectId: "proj-1",
+      mode: "moved",
+      oldPath: "/tmp/app-one",
+      newPath: "/tmp/app-one-new",
+      dryRun: true,
+      movedTaskCount: 3,
+      rebasedPointerCount: 4,
+      rebasedMappingCount: 1,
+      repairedWorktreeCount: 2,
+      postVerified: false,
+    });
+    mockEvictCachedProjectStore.mockClear();
   });
 
   afterEach(() => {
@@ -186,6 +217,7 @@ describe("project commands", () => {
     expect(typeof project.runProjectInfo).toBe("function");
     expect(typeof project.runProjectSetDefault).toBe("function");
     expect(typeof project.runProjectClearDefault).toBe("function");
+    expect(typeof project.runProjectRenameWorkspace).toBe("function");
     expect(typeof project.runProjectDetect).toBe("function");
   });
 
@@ -387,6 +419,85 @@ describe("project commands", () => {
     expect(mockUnregisterProject).toHaveBeenCalledWith("proj-1");
     // Question should not be called when force is true
     expect(mockQuestion).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:WorkspaceRenameCli 2026-12-17-16:05 (RUFU-590):
+  The rename command's contract with the service: preview first, confirm, apply, evict. The
+  command never decides a refusal — a service refusal exits non-zero naming its typed code.
+  */
+  it("runProjectRenameWorkspace prints the preview, confirms, applies, and evicts the cached store", async () => {
+    mockGetProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/app-one", status: "active", isolationMode: "in-process" });
+    mockRenameWorkspaceRoot
+      .mockResolvedValueOnce({
+        projectId: "proj-1", mode: "moved", oldPath: "/tmp/app-one", newPath: "/tmp/app-one-new", dryRun: true,
+        movedTaskCount: 3, rebasedPointerCount: 4, rebasedMappingCount: 1, repairedWorktreeCount: 2, postVerified: false,
+      })
+      .mockResolvedValueOnce({
+        projectId: "proj-1", mode: "moved", oldPath: "/tmp/app-one", newPath: "/tmp/app-one-new", dryRun: false,
+        movedTaskCount: 3, rebasedPointerCount: 4, rebasedMappingCount: 1, repairedWorktreeCount: 2, postVerified: true,
+      });
+
+    const { runProjectRenameWorkspace } = await import("../project.js");
+    await runProjectRenameWorkspace("/tmp/app-one-new", { project: "proj-1", yes: false });
+
+    // Preview printed before the confirmation, summary after.
+    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("Cards to re-point: 3"));
+    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("Renamed project root for 'demo'"));
+    expect(mockQuestion).toHaveBeenCalledTimes(1);
+    // The service ran twice: preview (dryRun) then apply.
+    expect(mockRenameWorkspaceRoot).toHaveBeenCalledTimes(2);
+    const secondCall = mockRenameWorkspaceRoot.mock.calls[1][1] as { dryRun: boolean; probeEngine: unknown };
+    expect(secondCall.dryRun).toBe(false);
+    expect(typeof secondCall.probeEngine).toBe("function");
+    // This process's cached store for the retired root is evicted after completion.
+    expect(mockEvictCachedProjectStore).toHaveBeenCalledWith("proj-1");
+  });
+
+  it("runProjectRenameWorkspace --dry-run mutates nothing and asks no confirmation", async () => {
+    mockGetProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/app-one", status: "active", isolationMode: "in-process" });
+
+    const { runProjectRenameWorkspace } = await import("../project.js");
+    await runProjectRenameWorkspace("/tmp/app-one-new", { project: "proj-1", dryRun: true });
+
+    expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining("Dry-run: nothing was changed"));
+    expect(mockRenameWorkspaceRoot).toHaveBeenCalledTimes(1);
+    expect((mockRenameWorkspaceRoot.mock.calls[0][1] as { dryRun: boolean }).dryRun).toBe(true);
+    expect(mockQuestion).not.toHaveBeenCalled();
+    expect(mockEvictCachedProjectStore).not.toHaveBeenCalled();
+  });
+
+  it("runProjectRenameWorkspace prints Cancelled and applies nothing when the answer is not yes", async () => {
+    mockGetProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/app-one", status: "active", isolationMode: "in-process" });
+    mockQuestion.mockResolvedValue("n");
+
+    const { runProjectRenameWorkspace } = await import("../project.js");
+    await runProjectRenameWorkspace("/tmp/app-one-new", { project: "proj-1" });
+
+    expect(consoleSpy).toHaveBeenCalledWith("Cancelled. Nothing was changed.");
+    // Only the preview call ran; the apply call never happened.
+    expect(mockRenameWorkspaceRoot).toHaveBeenCalledTimes(1);
+    expect(mockEvictCachedProjectStore).not.toHaveBeenCalled();
+  });
+
+  it("runProjectRenameWorkspace exits non-zero naming the typed code on a service refusal", async () => {
+    const { WorkspaceRenameRefusedError } = await import("@fusion/core");
+    mockGetProject.mockResolvedValue({ id: "proj-1", name: "demo", path: "/tmp/app-one", status: "active", isolationMode: "in-process" });
+    mockRenameWorkspaceRoot.mockRejectedValue(
+      new WorkspaceRenameRefusedError({ code: "engine-running", details: { projectId: "proj-1" } }),
+    );
+
+    const { runProjectRenameWorkspace } = await import("../project.js");
+    await expect(
+      runProjectRenameWorkspace("/tmp/app-one-new", { project: "proj-1", yes: true }),
+    ).rejects.toThrow("process.exit:1");
+    expect(consoleErrorSpy).toHaveBeenCalledWith(expect.stringContaining("engine-running"));
+    expect(mockEvictCachedProjectStore).not.toHaveBeenCalled();
+  });
+
+  it("runProjectRenameWorkspace exits on a missing target path", async () => {
+    const { runProjectRenameWorkspace } = await import("../project.js");
+    await expect(runProjectRenameWorkspace("")).rejects.toThrow("process.exit:1");
   });
 
   it("runProjectShow prints detailed project metadata without absolute path leakage", async () => {

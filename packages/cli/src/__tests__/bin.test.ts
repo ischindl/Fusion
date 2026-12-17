@@ -132,6 +132,13 @@ const commandMocks = vi.hoisted(() => ({
   loadCommandHandlers and kills every test in the file.
   */
   runProjectSetNode: vi.fn(),
+  /*
+  FNXC:WorkspaceRenameCli 2026-12-17-16:10 (RUFU-590): bin.ts now destructures
+  runProjectRenameWorkspace from ./commands/project.js, so the mock-completeness gate
+  requires this factory to name it too — an absent name throws inside
+  loadCommandHandlers and kills every test in the file.
+  */
+  runProjectRenameWorkspace: vi.fn(),
   runProjectDetect: vi.fn(),
 
   runNodeList: vi.fn(),
@@ -407,6 +414,7 @@ vi.mock("../commands/project.js", () => ({
   runProjectSetDefault: commandMocks.runProjectSetDefault,
   runProjectClearDefault: commandMocks.runProjectClearDefault,
   runProjectSetNode: commandMocks.runProjectSetNode,
+  runProjectRenameWorkspace: commandMocks.runProjectRenameWorkspace,
   runProjectDetect: commandMocks.runProjectDetect,
 }));
 

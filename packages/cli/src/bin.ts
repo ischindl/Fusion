@@ -218,7 +218,7 @@ async function loadCommandHandlers() {
   const { runKnowledgeGraphBuild } = await import("./commands/knowledge-graph.js");
   const { runMissionCreate, runMissionList, runMissionShow, runMissionDelete, runMissionActivateSlice, runMissionLinkGoal, runMissionUnlinkGoal, runMissionGoals } = await import("./commands/mission.js");
   const { runGoalsList, runGoalsCreate, runGoalsArchive, runGoalsCitations } = await import("./commands/goals.js");
-  const { runProjectList, runProjectAdd, runProjectRemove, runProjectShow, runProjectInfo, runProjectSetDefault, runProjectClearDefault, runProjectSetNode, runProjectDetect } = await import("./commands/project.js");
+  const { runProjectList, runProjectAdd, runProjectRemove, runProjectShow, runProjectInfo, runProjectSetDefault, runProjectClearDefault, runProjectSetNode, runProjectRenameWorkspace, runProjectDetect } = await import("./commands/project.js");
   const { runNodeList, runNodeConnect, runNodeDisconnect, runNodeShow, runNodeHealth, runMeshStatus } = await import("./commands/node.js");
   const {
     runCloudPairStart,
@@ -350,6 +350,7 @@ async function loadCommandHandlers() {
     runProjectSetDefault,
     runProjectClearDefault,
     runProjectSetNode,
+    runProjectRenameWorkspace,
     runProjectDetect,
     runNodeList,
     runNodeConnect,
@@ -1356,6 +1357,7 @@ export async function main() {
     runProjectClearDefault,
     runProjectDetect,
     runProjectSetNode,
+    runProjectRenameWorkspace,
     runNodeList,
     runNodeConnect,
     runNodeDisconnect,
@@ -1708,9 +1710,28 @@ export async function main() {
           case "detect":
             await runProjectDetect();
             break;
+          /*
+          FNXC:WorkspaceRenameCli 2026-12-17-15:50 (RUFU-590):
+          The governed rename action's operator door. Preview counts print first, an explicit
+          confirmation is required unless --yes, and a service refusal exits non-zero naming its
+          typed code with the tree untouched.
+          */
+          case "rename-workspace": {
+            const target = args[2];
+            const projectFlagIndex = args.indexOf("--project");
+            const projectFlag =
+              projectFlagIndex !== -1 && projectFlagIndex !== 2 ? args[projectFlagIndex + 1] : undefined;
+            await runProjectRenameWorkspace(target ?? "", {
+              project: projectFlag,
+              yes: args.includes("--yes"),
+              dryRun: args.includes("--dry-run"),
+              reconcileExistingRoot: args.includes("--reconcile-existing-root"),
+            });
+            break;
+          }
           default:
             console.error(`Unknown subcommand: project ${subcommand || ""}`);
-            console.log("Try: fn project list | add | remove | show | info | set-default | clear-default | set-node | detect");
+            console.log("Try: fn project list | add | remove | show | info | set-default | clear-default | set-node | rename-workspace | detect");
             process.exit(1);
         }
         break;

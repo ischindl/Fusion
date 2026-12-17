@@ -16,7 +16,7 @@ import {
   closeProjectStore,
   clearStoreCache,
 } from "../project-context.js";
-import { CentralCore, GlobalSettingsStore, type RegisteredProject } from "@fusion/core";
+import { CentralCore, GlobalSettingsStore, WorkspaceRootRelocatedError, type RegisteredProject } from "@fusion/core";
 import {
   pgDescribe,
   createTaskStoreForTest,
@@ -150,6 +150,76 @@ pgDescribe("project-context (PostgreSQL-backed detection)", () => {
       const found = await detectProjectFromCwd(projectPath, central);
 
       expect(found).toBeUndefined();
+    });
+
+    /*
+    FNXC:StaleRootCliRefusal 2026-12-17-14:40 (RUFU-590):
+    The CLI half of the boot guard. A leftover location carrying the identity marker of a project
+    registered ELSEWHERE must refuse with the typed error (naming the authoritative root) instead
+    of returning the unregistered stub — the stub is what let commands operate against a ghost
+    project while the registry named a different path. An UNREGISTERED marker keeps the legacy
+    stub behavior (asserted above), and an explicit --project flag still resolves: the flag names
+    the registry target and never touches the stale folder.
+    */
+    it("refuses a relocated root whose marker names a project registered elsewhere", async () => {
+      const authoritativePath = createMockProject("authoritative");
+      const project = await central.registerProject({ name: "authoritative", path: resolve(authoritativePath) });
+      createdProjectIds.push(project.id);
+
+      const stalePath = join(tempDir, "stale-copy");
+      mkdirSync(join(stalePath, ".fusion"), { recursive: true });
+      writeFileSync(
+        join(stalePath, ".fusion", "project.json"),
+        JSON.stringify({ id: project.id, createdAt: "2026-12-17T00:00:00.000Z" }),
+      );
+
+      await expect(detectProjectFromCwd(stalePath, central)).rejects.toSatisfy((error: unknown) => {
+        expect(error).toBeInstanceOf(WorkspaceRootRelocatedError);
+        const refusal = error as WorkspaceRootRelocatedError;
+        expect(refusal.rootDir).toBe(resolve(stalePath));
+        expect(refusal.markerProjectId).toBe(project.id);
+        expect(refusal.authoritativePath).toBe(resolve(authoritativePath));
+        expect(refusal.reason).toBe("relocated");
+        return true;
+      });
+    });
+
+    it("resolveProject surfaces the relocation refusal when resolution depends on cwd", async () => {
+      const authoritativePath = createMockProject("authoritative2");
+      const project = await central.registerProject({ name: "authoritative2", path: resolve(authoritativePath) });
+      createdProjectIds.push(project.id);
+
+      const stalePath = join(tempDir, "stale-copy-2");
+      mkdirSync(join(stalePath, ".fusion"), { recursive: true });
+      writeFileSync(
+        join(stalePath, ".fusion", "project.json"),
+        JSON.stringify({ id: project.id, createdAt: "2026-12-17T00:00:00.000Z" }),
+      );
+
+      await expect(resolveProject(undefined, stalePath, homeDir)).rejects.toThrow(WorkspaceRootRelocatedError);
+    });
+
+    it("an explicit --project flag still resolves from a stale cwd", async () => {
+      const authoritativePath = createMockProject("authoritative3");
+      const project = await central.registerProject({ name: "authoritative3", path: resolve(authoritativePath) });
+      createdProjectIds.push(project.id);
+
+      const stalePath = join(tempDir, "stale-copy-3");
+      mkdirSync(join(stalePath, ".fusion"), { recursive: true });
+      writeFileSync(
+        join(stalePath, ".fusion", "project.json"),
+        JSON.stringify({ id: project.id, createdAt: "2026-12-17T00:00:00.000Z" }),
+      );
+
+      const context = await resolveProject(project.id, stalePath, homeDir);
+      try {
+        // The flag names the registry target; the stale folder is evidence-free provenance only.
+        expect(context.projectName).toBe("authoritative3");
+        expect(context.projectPath).toBe(resolve(authoritativePath));
+        expect(context.resolvedFrom).toBe("flag");
+      } finally {
+        await closeProjectStore(context);
+      }
     });
   });
 

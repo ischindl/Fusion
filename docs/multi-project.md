@@ -319,6 +319,53 @@ fn project detect
 fn project remove my-app --force
 ```
 
+### Governed workspace rename (RUFU-590)
+
+Moving a project's root location is a governed action, not a shell `mv`. Before RUFU-590 a moved
+root left every persisted pointer behind: per-card `worktree`/`workspaceWorktrees` paths, task
+mirror locations, git worktree registrations, per-node path mappings, and the registry row itself
+all disagreed, and any store that booted over the unknown root minted a path-derived fallback
+partition (`local-<sha256(root)>`) — a second, silent copy of the board (measured: 403 frozen cards
+in the real partition plus 137 live cards in a fallback one).
+
+```bash
+fn project rename-workspace <new-path> [--project <name|id>] [--dry-run] [--yes] [--reconcile-existing-root]
+```
+
+The action (`renameWorkspaceRoot` in core, `POST /api/projects/:id/rename-workspace` over HTTP) does
+exactly one of two things: it completes every re-point together, or it refuses with a typed code
+and changes nothing. There is no partial state and no second board.
+
+What a completed rename moves together:
+
+- the root tree, once, via a single filesystem rename (a cross-device destination refuses with
+  `cross-device` — move the tree with your own tooling and re-run with `--reconcile-existing-root`);
+- every persisted per-card pointer under the old root (`worktree`, `workspaceWorktrees[].worktreePath`,
+  and the task.json-only `sessionFile`), re-emitted mirrors included;
+- git worktree links in both directions, via `git worktree repair` (not per-worktree `git worktree
+  move` — the managed worktrees live inside the root, so the tree move already relocated them);
+- the central registry row and every per-node path mapping under the old root;
+- the project-identity marker, re-asserted at the new root.
+
+While the action runs, an on-disk intent record (`.fusion/recovery/project-rename.json`) names the
+phase it is in; it is cleared only after post-verification succeeds, so a half-state stays
+explainable. Run-audit records one `project:workspace-root-renamed` row carrying ids, counts and
+fixed enums only — never paths.
+
+Refusal gates (the action refuses, the tree stays untouched): a live engine for the project, board
+cards with running agent tasks, a destination that does not exist or is occupied by another
+project, a destination inside the source, a missing identity marker or a mismatched one, and a
+registry collision re-checked immediately before the registry commit.
+
+**Reconcile mode** (`--reconcile-existing-root`) adopts a tree that was already moved in a shell:
+it skips the filesystem move, re-points every pointer at the new root, and repairs the git links.
+
+**The boot guard.** Independently of the action, a root that carries a project-identity marker
+whose project is registered at a different, existing local path refuses to boot
+(`WorkspaceRootRelocatedError`) instead of minting a fallback partition. A root without a marker
+(legacy single-project) and a marker whose registered path no longer exists (the reconcile case)
+keep today's behavior; a registry read failure fails open.
+
 ## `--project` Flag and Resolution
 
 You can target a project explicitly:
@@ -522,6 +569,7 @@ Dashboard and node workflows should use dedicated mapping endpoints rather than 
 | GET | `/api/projects/:id/path-mappings/:nodeId` | Read a single project+node mapping. |
 | PUT | `/api/projects/:id/path-mappings/:nodeId` | Upsert a project+node absolute path mapping. |
 | DELETE | `/api/projects/:id/path-mappings/:nodeId` | Remove a project+node mapping. |
+| POST | `/api/projects/:id/rename-workspace` | Governed root rename (RUFU-590): `{ newPath, dryRun?, reconcileExistingRoot? }`. Maps the service refusal ladder to statuses (400 input-shaped, 404 unknown project, 409 state conflicts) and evicts the cached project store after a completed non-dry-run. |
 | GET | `/api/nodes/:id/path-mappings` | List all project mappings known for one node. |
 
 These APIs persist/read `projectNodePathMappings` (`projectId` + `nodeId` key). They do **not** assign runtime hosting, and they do **not** change task routing defaults.
