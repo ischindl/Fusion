@@ -145,7 +145,9 @@ describe("planning-fence wedge descriptor (RUFU-288)", () => {
     expect(describeTaskWedge(authoring)?.action).toBe("Inspect the task error, fix the underlying issue, then retry or reset to todo.");
     expect(classifyTerminalFailureAutoRecoveryForTask(authoring, { autoRecoveryEnabled: true }))
       .toEqual({ action: "retry", attempt: 1 });
-    expect(shouldWithholdWedgeAlertForAutoRecovery(authoring, { autoRecoveryEnabled: true })).toBe(true);
+    // RUFU-488: the budget permits a retry, but nothing mints the claim - a bare retry proves no
+    // owner, so the alert is delivered rather than withheld.
+    expect(shouldWithholdWedgeAlertForAutoRecovery(authoring, { autoRecoveryEnabled: true })).toBe(false);
   });
 
   it("keeps retained fence evidence inert once the card has moved on", () => {

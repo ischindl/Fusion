@@ -424,11 +424,15 @@ describe("NotificationService review-lane stall wedges", () => {
 
   it("keeps the terminal-failed descriptor byte-identical for a failed card that also carries a stall reason", async () => {
     /*
-    Auto-recovery stays ON in production for a generic terminal failure, so its recovery budget
-    withholds the first alert. Turn the lane off to ask the question this case is about: when a card
-    carries BOTH the legacy failed markers and a stall reason, which descriptor reaches the operator.
+    FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+    This case used to turn auto-recovery OFF to ask its question, because the old withhold
+    silenced any bare-`retry` card and the case was about descriptor selection, not withholding.
+    The honest card now runs with auto-recovery ENABLED and NO claim: RUFU-488 proved a bare
+    retry is a permission, not a commitment, so the card delivers and the descriptor question is
+    answered on the delivered content. The paired control below proves the same card carrying an
+    outstanding claim stays silent under a named cause.
     */
-    const { store, service, sendMessageOnce } = await stallSetup({ settings: { autoRecovery: { mode: "off" } } });
+    const { store, service, sendMessageOnce } = await stallSetup();
     const failedStall = reviewStall({
       id: "FN-failed-stall",
       status: "failed",
@@ -444,6 +448,41 @@ describe("NotificationService review-lane stall wedges", () => {
     expect(delivered.content).toContain("The task entered a terminal failed state and needs operator intervention.");
     expect(delivered.content).not.toContain(MERGE_BLOCKER_REASON);
     expect(sendMessageOnce).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^task-wedge:.+/));
+    await service.stop();
+  });
+
+  it("withholds the failed stall card for a named cause when a recovery claim is outstanding", async () => {
+    /*
+    FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+    The paired control for the case above: the same honest card, now carrying an outstanding
+    terminal-failure claim, reports `withheld-for-owned-recovery` with cause
+    `auto-recovery-claim-outstanding` through the detailed sweep API and performs ZERO hand-offs.
+    A pass already mid-flight must never be interrupted by an alert.
+    */
+    const { store, service, sendNotification, sendMessageOnce } = await stallSetup();
+    const now = Date.now();
+    const claimedStall = reviewStall({
+      id: "FN-failed-claimed",
+      status: "failed",
+      error: "opaque terminal failure",
+      mergeRetries: 5,
+      wedgeNotification: {
+        reasonKey: "terminal-failed", episodeId: "e", status: "active", transitionedAt: new Date(now - 1_000).toISOString(),
+        autoRecovery: {
+          attempts: 1,
+          lastAttemptAt: new Date(now - 500).toISOString(),
+          lastApplyStartedAt: new Date(now - 500).toISOString(),
+          applyToken: "token-1",
+        },
+      },
+    } as Partial<Task>);
+    store.setTask(claimedStall);
+
+    const result = await service.notifyTaskStallWedgeWithCause(claimedStall);
+
+    expect(result).toEqual({ outcome: "withheld-for-owned-recovery", unavailableCause: "auto-recovery-claim-outstanding" });
+    expect(sendNotification).not.toHaveBeenCalled();
+    expect(sendMessageOnce).not.toHaveBeenCalled();
     await service.stop();
   });
 

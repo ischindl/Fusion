@@ -17,10 +17,43 @@ import { DEFAULT_NTFY_EVENTS, buildNtfyClickUrl, formatTaskIdentifier } from "..
 import { schedulerLog } from "../logger.js";
 import { NtfyNotificationProvider } from "./ntfy-provider.js";
 import { WebhookNotificationProvider } from "./webhook-provider.js";
-import { classifyTerminalFailureAutoRecoveryForTask, describeTaskRecoveryOwner, describeTaskWedge, describeTaskWedgeWithStall, isPlanningStrandedWedgeRow, isTaskProgressing, shouldWithholdWedgeAlertForAutoRecovery, type TaskWedgeDescriptor } from "./task-wedge-notification.js";
+import { classifyTerminalFailureAutoRecoveryForTask, describeAutoRecoveryOwnershipProof, describeTaskRecoveryOwner, describeTaskWedge, describeTaskWedgeWithStall, isPlanningStrandedWedgeRow, isTaskProgressing, shouldWithholdWedgeAlertForAutoRecovery, type TaskWedgeDescriptor } from "./task-wedge-notification.js";
 import { deliverMailboxMessageOnce } from "./mailbox-delivery.js";
 
 type PendingWedgeCompletionOutcome = "delivered" | "suppressed" | "cleared" | "rearmed" | "held" | "absent" | "unreadable";
+
+/*
+FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+Every declining site of the wedge dispatch names itself with one fixed literal, so the audit row can
+say WHO owns a card or WHY nothing was actionable instead of one word that meant both. The two
+ownership causes ride `withheld-for-owned-recovery` (durable proof a recovery lane is committed);
+the rest are plain `unavailable`. Closed union: a new declining site must add its literal here.
+*/
+export type WedgeUnavailableCause =
+  | "auto-recovery-claim-outstanding"
+  | "auto-recovery-escalation-delivered"
+  | "scheduled-recovery-owner"
+  | "live-read-failed"
+  | "stale-terminal-descriptor"
+  | "no-wedge-descriptor"
+  | "settle-window-armed"
+  | "completion-held-or-rearmed";
+
+export interface WedgeDispatchResult {
+  outcome: "delivered" | "suppressed" | "unavailable" | "withheld-for-owned-recovery";
+  /** Set on `unavailable` and `withheld-for-owned-recovery` only, never on `delivered` or `suppressed`. */
+  unavailableCause?: WedgeUnavailableCause;
+}
+
+/*
+FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+The two public string callers (`notifyTaskWedge`, `notifyTaskStallWedge`) keep their published
+`delivered | suppressed | unavailable` contract; an ownership withhold maps onto `"unavailable"`
+for them. The sweep uses `notifyTaskStallWedgeWithCause` and reads the tagged result directly.
+*/
+function toLegacyWedgeOutcome(result: WedgeDispatchResult): "delivered" | "suppressed" | "unavailable" {
+  return result.outcome === "withheld-for-owned-recovery" ? "unavailable" : result.outcome;
+}
 
 function formatWedgeMailboxContent(task: Task, descriptor: TaskWedgeDescriptor, link: string | undefined): string {
   if (descriptor.externalBlockReport) {
@@ -729,7 +762,7 @@ export class NotificationService {
     options?: { source?: "auto-recovery-escalation" },
   ): Promise<"delivered" | "suppressed" | "unavailable"> {
     let result: "delivered" | "suppressed" | "unavailable" = "unavailable";
-    await this.enqueueWedgeHandling(task.id, async () => { result = await this.maybeNotifyTaskWedge(task, descriptor, options); });
+    await this.enqueueWedgeHandling(task.id, async () => { result = toLegacyWedgeOutcome(await this.maybeNotifyTaskWedge(task, descriptor, options)); });
     return result;
   }
 
@@ -748,6 +781,22 @@ export class NotificationService {
   */
   async notifyTaskStallWedge(task: Task): Promise<"delivered" | "suppressed" | "unavailable"> {
     let result: "delivered" | "suppressed" | "unavailable" = "unavailable";
+    await this.enqueueWedgeHandling(task.id, async () => { result = toLegacyWedgeOutcome(await this.maybeNotifyTaskWedge(task)); });
+    return result;
+  }
+
+  /*
+  FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+  Detailed sibling of `notifyTaskStallWedge` for the sweep's audit row. The sweep records WHY a
+  dispatch stayed silent (the fixed-enum `unavailableCause`) instead of one word that meant both
+  "someone else is handling this" and "nothing can handle this". The legacy string callers keep
+  their published contract via `toLegacyWedgeOutcome`; all three entry points share the
+  never-reject contract of `enqueueWedgeHandling`.
+  */
+  async notifyTaskStallWedgeWithCause(task: Task): Promise<WedgeDispatchResult> {
+    // The default stands only if the queued body died before assigning a result; enqueueWedgeHandling
+    // swallows the throw (never-reject), so an unnamed decline is honest rather than a false cause.
+    let result: WedgeDispatchResult = { outcome: "unavailable" };
     await this.enqueueWedgeHandling(task.id, async () => { result = await this.maybeNotifyTaskWedge(task); });
     return result;
   }
@@ -756,8 +805,17 @@ export class NotificationService {
     task: Task,
     suppliedDescriptor?: TaskWedgeDescriptor | null,
     options?: { source?: "auto-recovery-escalation" },
-  ): Promise<"delivered" | "suppressed" | "unavailable"> {
-    if (options?.source !== "auto-recovery-escalation" && shouldWithholdWedgeAlertForAutoRecovery(task, { autoRecoveryEnabled: this.autoRecoveryEnabled })) return "unavailable";
+  ): Promise<WedgeDispatchResult> {
+    /*
+    FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+    Silence requires proof of ownership: an outstanding claim or a delivered escalation names the
+    cause and reports `withheld-for-owned-recovery`; a bare `retry` no longer withholds, so the
+    failing 29-card shape reaches the live-read and episode machinery below and delivers.
+    */
+    if (options?.source !== "auto-recovery-escalation") {
+      const ownershipProof = describeAutoRecoveryOwnershipProof(task, { autoRecoveryEnabled: this.autoRecoveryEnabled });
+      if (ownershipProof) return { outcome: "withheld-for-owned-recovery", unavailableCause: ownershipProof };
+    }
     /*
     FNXC:TaskWedgeNotifications 2026-08-10-04:35:
     `getTask` throws TaskNotFoundError for soft-deleted rows instead of returning
@@ -786,7 +844,7 @@ export class NotificationService {
         ? "not found"
         : `read failure (${error instanceof Error ? error.message : String(error)})`;
       schedulerLog.warn(`[notify] ${task.id} wedge live-read failed (${detail}) — suppressed notification`);
-      return "unavailable";
+      return { outcome: "unavailable", unavailableCause: "live-read-failed" };
     }
     const classification = classifyTerminalFailureAutoRecoveryForTask(liveTask, { autoRecoveryEnabled: this.autoRecoveryEnabled });
     const requestedAutoRecoveryEscalation = options?.source === "auto-recovery-escalation";
@@ -804,7 +862,7 @@ export class NotificationService {
       requestedAutoRecoveryEscalation
       && suppliedDescriptor?.reasonKey === "terminal-failed"
       && classification.action !== "notify"
-    ) return "unavailable";
+    ) return { outcome: "unavailable", unavailableCause: "stale-terminal-descriptor" };
     const recoveryOwner = describeTaskRecoveryOwner(liveTask);
     if (recoveryOwner && !ownEscalation) {
       // Recovery ownership is not a wedge episode. Resolve only an episode we
@@ -814,7 +872,7 @@ export class NotificationService {
         this.activeWedgeReasons.delete(task.id);
         await this.store.claimTaskWedgeNotificationEpisode?.(task.id, null);
       }
-      return "unavailable";
+      return { outcome: "unavailable", unavailableCause: "scheduled-recovery-owner" };
     }
     /*
     FNXC:TaskWedgeNotifications 2026-08-10-04:35:
@@ -915,7 +973,7 @@ export class NotificationService {
         this.activeWedgeReasons.delete(task.id);
         await this.store.claimTaskWedgeNotificationEpisode?.(task.id, null);
       }
-      return "unavailable";
+      return { outcome: "unavailable", unavailableCause: "no-wedge-descriptor" };
     }
     const source: "auto" | "supplied" = suppliedDescriptor === undefined ? "auto" : "supplied";
     if (this.wedgeNotificationSettleMs > 0) {
@@ -926,13 +984,17 @@ export class NotificationService {
       this.pendingWedgeNotifications.set(task.id, { ...existing, descriptor, source, since: marked.since, task });
       if (marked.armed) {
         this.armPendingWedgeTimer(task.id, this.wedgeNotificationSettleMs);
-        return "unavailable";
+        return { outcome: "unavailable", unavailableCause: "settle-window-armed" };
       }
       const completion = await this.runPendingWedgeCompletion(task.id);
       if ((completion.outcome === "held" || completion.outcome === "rearmed") && !this.pendingWedgeNotifications.get(task.id)?.timer) {
         this.armPendingWedgeTimer(task.id, completion.remainingMs ?? this.wedgeNotificationSettleMs);
       }
-      return completion.outcome === "delivered" ? "delivered" : completion.outcome === "suppressed" ? "suppressed" : "unavailable";
+      if (completion.outcome === "delivered") return { outcome: "delivered" };
+      if (completion.outcome === "suppressed") return { outcome: "suppressed" };
+      // The completion tail's non-delivery vocabulary is `held`/`rearmed` (plus the rare
+      // cleared/absent/unreadable): the card is still settling, not deliverable now.
+      return { outcome: "unavailable", unavailableCause: "completion-held-or-rearmed" };
     }
     await this.clearPendingWedgeNotification(task.id);
     const isAutoRecoveryEscalationDispatch = ownEscalation && descriptor.reasonKey === "terminal-failed";
@@ -964,12 +1026,12 @@ export class NotificationService {
             schedulerLog.debug(`[notify] ${task.id} could not stamp suppressed terminal recovery delivery: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        return "suppressed";
+        return { outcome: "suppressed" };
       }
       episode = claim.episodeId;
     } else {
       episode = this.claimFallbackWedgeNotificationEpisode(task.id, descriptor.reasonKey, task.updatedAt);
-      if (!episode) return "suppressed";
+      if (!episode) return { outcome: "suppressed" };
     }
     const link = buildNtfyClickUrl({ dashboardHost: this.dashboardHost, projectId: this.options.projectId, taskId: task.id });
     const content = formatWedgeMailboxContent(task, descriptor, link);
@@ -994,7 +1056,7 @@ export class NotificationService {
         schedulerLog.debug(`[notify] ${task.id} could not stamp terminal recovery delivery: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    return "delivered";
+    return { outcome: "delivered" };
   }
 
   /*

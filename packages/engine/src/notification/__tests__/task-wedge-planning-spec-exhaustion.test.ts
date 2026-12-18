@@ -140,14 +140,16 @@ describe("planning-exhaustion wedge descriptor (RUFU-575)", () => {
 
   it("leaves the authoring-park population in the generic terminal-failure lane it has today", () => {
     /* `task-wedge-planning-fence.test.ts` and `task-wedge-deterministic-spec.test.ts` both pin that a
-       genuine authoring exhaustion stays `terminal-failed` WITH automatic recovery claiming it. The new
-       arm selects the same `PLANNING_FAILED_EXHAUSTED:` prefix through the broad evidence marker list, so
-       without the two ownership guards it placed above, this is the assertion that breaks first. */
+       genuine authoring exhaustion stays `terminal-failed` while the budget classifier still permits a
+       retry. RUFU-488: that permission no longer withholds the alert - silence requires an outstanding
+       claim or a delivered escalation, which this card has neither of. The new arm selects the same
+       `PLANNING_FAILED_EXHAUSTED:` prefix through the broad evidence marker list, so the assertions
+       below are the ones that break first if the descriptor routing drifts. */
     const authoringPark = planningLaneTask({ status: "failed", error: AUTHORING_PARK_ERROR });
     expect(describeTaskWedge(authoringPark)!.reasonKey).toBe("terminal-failed");
     expect(classifyTerminalFailureAutoRecoveryForTask(authoringPark, { autoRecoveryEnabled: true }))
       .toEqual({ action: "retry", attempt: 1 });
-    expect(shouldWithholdWedgeAlertForAutoRecovery(authoringPark, { autoRecoveryEnabled: true })).toBe(true);
+    expect(shouldWithholdWedgeAlertForAutoRecovery(authoringPark, { autoRecoveryEnabled: true })).toBe(false);
   });
 
   it("does not hand automatic recovery a card it cannot advance", () => {

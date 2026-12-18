@@ -236,7 +236,7 @@ describe("reconcile review stall wedge notifications", () => {
       status: "blocked" as Task["status"],
       stallReason: { code: "dependency-blocker", reason: "waiting on FN-BLOCKER", observedAt: new Date().toISOString() },
     }));
-    const spy = vi.spyOn(h.service, "notifyTaskStallWedge");
+    const spy = vi.spyOn(h.service, "notifyTaskStallWedgeWithCause");
     await h.service.start();
     getActiveNotificationServiceMock.mockReturnValue(h.service);
 
@@ -280,7 +280,7 @@ describe("reconcile review stall wedge notifications", () => {
       recoveryRetryCount: 1,
       nextRecoveryAt: new Date(Date.now() + 60_000).toISOString(),
     }));
-    const spy = vi.spyOn(h.service, "notifyTaskStallWedge");
+    const spy = vi.spyOn(h.service, "notifyTaskStallWedgeWithCause");
     await h.service.start();
     getActiveNotificationServiceMock.mockReturnValue(h.service);
 
@@ -291,8 +291,145 @@ describe("reconcile review stall wedge notifications", () => {
     expect(h.store.markTaskWedgeNotificationPending).not.toHaveBeenCalled();
     expect(h.getTask().wedgeNotification).toBeUndefined();
     expect(h.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
-      metadata: expect.objectContaining({ taskId: "FN-STAND-RECOVERY-OWNER", outcome: "unavailable" }),
+      metadata: expect.objectContaining({ taskId: "FN-STAND-RECOVERY-OWNER", outcome: "unavailable", unavailableCause: "scheduled-recovery-owner" }),
     }));
+    await h.service.stop();
+  });
+
+  /*
+  FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+  The symptom verification, encoded. Measured 2026-10-02: 112 `unavailable` rows across 29 distinct
+  review cards in four hours, zero `delivered`, because a bare `retry` classification silenced the
+  alert for a recovery that was never scheduled. This card is that exact shape - a failed review card
+  with an opaque terminal error, a hydrated merge-blocker stall, and NO claim and NO scheduled owner -
+  and it must announce itself once under the existing storm controls, with every declining row
+  naming its cause.
+  */
+  it("delivers the measured symptom shape: a failed stall card with no claim announces itself exactly once", async () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const h = createHarness(stalledTask("FN-STAND-SYMPTOM", {
+      status: "failed" as Task["status"],
+      error: "opaque terminal failure",
+      mergeRetries: 5,
+      recoveryRetryCount: null,
+      nextRecoveryAt: null,
+      stallReason: { code: "merge-blocker", reason: "the review lane refuses to merge this card", observedAt: new Date(now - 45_000).toISOString() },
+    }));
+    await h.service.start();
+    getActiveNotificationServiceMock.mockReturnValue(h.service);
+
+    // Pass 1 arms the settle window: the row names the cause, never a bare "unavailable".
+    await expect(h.manager().reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+    expect(h.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({ taskId: "FN-STAND-SYMPTOM", outcome: "unavailable", unavailableCause: "settle-window-armed" }),
+    }));
+
+    // The settle window elapses: the card DELIVERS - the measured 29-card window never did.
+    await vi.advanceTimersByTimeAsync(1_001);
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
+    expect(h.dispatch).toHaveBeenCalledWith("task-wedged", expect.objectContaining({ taskId: "FN-STAND-SYMPTOM" }));
+    expect(h.sendMessageOnce).toHaveBeenCalledTimes(1);
+
+    // Re-pass: the active episode collapses the repeat (storm bound); no second hand-off.
+    await h.manager().reconcileReviewStallWedgeNotifications();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.dispatch).toHaveBeenCalledTimes(1);
+    expect(h.sendMessageOnce).toHaveBeenCalledTimes(1);
+
+    // Guard: every declining row for this card names its cause - no bare "unavailable" for a card
+    // that has neither a claim nor a scheduled owner.
+    const rows = (h.recordRunAuditEvent.mock.calls as unknown as Array<[{ metadata?: Record<string, unknown> }]>)
+      .map(([event]) => event.metadata)
+      .filter((metadata): metadata is Record<string, unknown> => metadata != null && metadata.taskId === "FN-STAND-SYMPTOM");
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    for (const row of rows) {
+      if (row.outcome === "unavailable") expect(row.unavailableCause).toBeDefined();
+    }
+    await h.service.stop();
+    vi.useRealTimers();
+  });
+
+  it("reports withheld-for-owned-recovery with the claim cause and sends nothing when a claim is outstanding", async () => {
+    /*
+    FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+    The paired control for the symptom case: the SAME card carrying an outstanding terminal-failure
+    claim. Silence is earned here - a recovery pass is mid-flight - and the row says so with a named
+    outcome and cause instead of the old bare "unavailable".
+    */
+    const now = Date.now();
+    const h = createHarness(stalledTask("FN-STAND-CLAIMED", {
+      status: "failed" as Task["status"],
+      error: "opaque terminal failure",
+      mergeRetries: 5,
+      recoveryRetryCount: null,
+      nextRecoveryAt: null,
+      stallReason: { code: "merge-blocker", reason: "the review lane refuses to merge this card", observedAt: new Date(now - 45_000).toISOString() },
+      wedgeNotification: {
+        reasonKey: "terminal-failed", episodeId: "e", status: "active", transitionedAt: new Date(now - 1_000).toISOString(),
+        autoRecovery: {
+          attempts: 1,
+          lastAttemptAt: new Date(now - 500).toISOString(),
+          lastApplyStartedAt: new Date(now - 500).toISOString(),
+          applyToken: "token-1",
+        },
+      },
+    }));
+    await h.service.start();
+    getActiveNotificationServiceMock.mockReturnValue(h.service);
+
+    await expect(h.manager().reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+    expect(h.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
+      metadata: expect.objectContaining({
+        taskId: "FN-STAND-CLAIMED",
+        outcome: "withheld-for-owned-recovery",
+        unavailableCause: "auto-recovery-claim-outstanding",
+      }),
+    }));
+    expect(h.dispatch).not.toHaveBeenCalled();
+    expect(h.sendMessageOnce).not.toHaveBeenCalled();
+    await h.service.stop();
+  });
+
+  it("still credits the convergence-escalation mailbox notice for a card refused for ownership", async () => {
+    /*
+    FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+    The RUFU-371 widening: a card relabelled `withheld-for-owned-recovery` must not silently lose
+    its operator notice. The convergence-escalated class gets its idempotent mailbox notice on the
+    ownership refusal exactly as it did on the old bare "unavailable".
+    */
+    const now = Date.now();
+    const escalatedTask = stalledTask("FN-STAND-ESCALATED-CLAIMED", {
+      status: "failed" as Task["status"],
+      error: "opaque terminal failure",
+      reviewConvergenceStage: 3,
+      reviewConvergenceEscalationCount: 1,
+      stallReason: { code: "merge-blocker", reason: "Code Review produced no verdict", observedAt: new Date(now - 1_000).toISOString() },
+      wedgeNotification: {
+        reasonKey: "terminal-failed", episodeId: "e", status: "active", transitionedAt: new Date(now - 1_000).toISOString(),
+        autoRecovery: {
+          attempts: 1,
+          lastAttemptAt: new Date(now - 500).toISOString(),
+          lastApplyStartedAt: new Date(now - 500).toISOString(),
+          applyToken: "token-1",
+        },
+      },
+    });
+    const h = createHarness(escalatedTask);
+    await h.service.start();
+    getActiveNotificationServiceMock.mockReturnValue(h.service);
+    const manager = new SelfHealingManager(h.store, {
+      rootDir: "/repo",
+      messageStore: { sendMessageOnce: h.sendMessageOnce },
+    } as never);
+
+    await expect(manager.reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
+    const noticeKeys = h.sendMessageOnce.mock.calls.map(([, key]) => String(key));
+    expect(noticeKeys.filter((key) => key.includes("system:review-convergence-escalation:FN-STAND-ESCALATED-CLAIMED:3:"))).toHaveLength(1);
+    const row = (h.recordRunAuditEvent.mock.calls as unknown as Array<[{ metadata?: Record<string, unknown> }]>)
+      .map(([event]) => event.metadata)
+      .find((metadata) => metadata?.reasonKey === "stall:merge-blocker");
+    expect(row).toMatchObject({ outcome: "withheld-for-owned-recovery", unavailableCause: "auto-recovery-claim-outstanding", notice: "inserted" });
     await h.service.stop();
   });
 
@@ -335,11 +472,16 @@ describe("reconcile review stall wedge notifications", () => {
     expect(h.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({ taskId: "FN-STAND-DEFERRED", outcome: "deferred" }),
     }));
+    // RUFU-488: `deferred` and `failed` are sweep-local dispositions and carry no dispatch cause.
+    const deferredRow = (h.recordRunAuditEvent.mock.calls as unknown as Array<[{ metadata?: Record<string, unknown> }]>)
+      .map(([event]) => event.metadata)
+      .find((metadata) => metadata?.taskId === "FN-STAND-DEFERRED");
+    expect(deferredRow && "unavailableCause" in deferredRow).toBe(false);
   });
 
   it("records a failed outcome without rejecting when the service throws", async () => {
     getActiveNotificationServiceMock.mockReturnValue({
-      notifyTaskStallWedge: vi.fn(async () => {
+      notifyTaskStallWedgeWithCause: vi.fn(async () => {
         throw new Error("service unavailable");
       }),
     });
@@ -349,6 +491,11 @@ describe("reconcile review stall wedge notifications", () => {
     expect(h.recordRunAuditEvent).toHaveBeenCalledWith(expect.objectContaining({
       metadata: expect.objectContaining({ taskId: "FN-STAND-THROW", outcome: "failed" }),
     }));
+    // RUFU-488: a throwing dispatch carries no cause - the sweep's own `failed` disposition stands.
+    const throwRow = (h.recordRunAuditEvent.mock.calls as unknown as Array<[{ metadata?: Record<string, unknown> }]>)
+      .map(([event]) => event.metadata)
+      .find((metadata) => metadata?.taskId === "FN-STAND-THROW");
+    expect(throwRow && "unavailableCause" in throwRow).toBe(false);
   });
 
   it("selects candidates by the stall code alone, never by a review-column literal", async () => {
@@ -367,7 +514,7 @@ describe("reconcile review stall wedge notifications", () => {
     const clean = stalledTask("FN-STAND-CLEAN");
     delete (clean as { stallReason?: unknown }).stallReason;
     const h = createHarness(clean);
-    const spy = vi.spyOn(h.service, "notifyTaskStallWedge");
+    const spy = vi.spyOn(h.service, "notifyTaskStallWedgeWithCause");
     await h.service.start();
     getActiveNotificationServiceMock.mockReturnValue(h.service);
 
@@ -604,7 +751,7 @@ describe("project-scoped stall notification routing (RUFU-720)", () => {
     await h.service.start();
     getActiveNotificationServiceMock.mockImplementation((projectId?: string) =>
       (projectId === "proj-a" ? h.service : undefined));
-    const spy = vi.spyOn(h.service, "notifyTaskStallWedge");
+    const spy = vi.spyOn(h.service, "notifyTaskStallWedgeWithCause");
 
     // Pass 1 arms the durable pending hold through the proj-a service.
     await expect(h.manager().reconcileReviewStallWedgeNotifications()).resolves.toBe(1);
@@ -622,7 +769,7 @@ describe("project-scoped stall notification routing (RUFU-720)", () => {
   it("never calls a foreign project's service for this project's candidate; the sweep defers and still audits", async () => {
     const h = createHarness(stalledTask("FN-ROUTING-FOREIGN"));
     const foreignNotify = vi.fn(async () => "delivered" as const);
-    const foreignService = { notifyTaskStallWedge: foreignNotify };
+    const foreignService = { notifyTaskStallWedgeWithCause: foreignNotify };
     getActiveNotificationServiceMock.mockImplementation((projectId?: string) =>
       (projectId === "proj-b" ? (foreignService as never) : undefined));
 
@@ -638,8 +785,8 @@ describe("project-scoped stall notification routing (RUFU-720)", () => {
     const hb = createHarness(stalledTask("FN-ROUTING-B2"));
     await ha.service.start();
     await hb.service.start();
-    const spyA = vi.spyOn(ha.service, "notifyTaskStallWedge");
-    const spyB = vi.spyOn(hb.service, "notifyTaskStallWedge");
+    const spyA = vi.spyOn(ha.service, "notifyTaskStallWedgeWithCause");
+    const spyB = vi.spyOn(hb.service, "notifyTaskStallWedgeWithCause");
     getActiveNotificationServiceMock.mockImplementation((projectId?: string) => {
       if (projectId === "proj-a") return ha.service;
       if (projectId === "proj-b") return hb.service;

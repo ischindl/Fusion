@@ -882,6 +882,7 @@ a fresh hand-off, `deduped` means the operator was already told earlier in this 
 nobody could be told.
 */
 import type { MailboxNoticeOutcome } from "./notification/mailbox-delivery.js";
+import type { WedgeUnavailableCause } from "./notification/notification-service.js";
 /*
 FNXC:UnrunGateParkWithheldNotice 2026-11-02-03:45 (RUFU-318): the withheld half of the never-ran-gate repair
 arm keeps its event name, key derivations, and mailbox notice in one module, so the arm owns no copy of a
@@ -14681,11 +14682,24 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       let processed = 0;
       for (const task of candidates) {
         const stallReason = task.stallReason!;
-        let outcome: "delivered" | "suppressed" | "unavailable" | "deferred" | "failed" = "deferred";
+        /*
+        FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+        The sweep reads the CAUSE-TAGGED dispatch result: every declining outcome now names why it
+        stayed silent with one fixed-enum literal, and an ownership-proof withhold reports its own
+        outcome. The sweep still decides nothing - `NotificationService` remains the sole validation
+        and dispatch authority; this only carries the tag into the audit row.
+        */
+        let outcome: "delivered" | "suppressed" | "unavailable" | "withheld-for-owned-recovery" | "deferred" | "failed" = "deferred";
+        let unavailableCause: WedgeUnavailableCause | undefined;
         try {
-          outcome = service ? await service.notifyTaskStallWedge(task) : "deferred";
+          if (service) {
+            const result = await service.notifyTaskStallWedgeWithCause(task);
+            outcome = result.outcome;
+            unavailableCause = result.unavailableCause;
+          }
         } catch {
           outcome = "failed";
+          unavailableCause = undefined;
         }
         /*
         FNXC:ReviewEscalationNotice 2026-09-28-07:34 (RUFU-371):
@@ -14709,7 +14723,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           now,
         });
         let notice: MailboxNoticeOutcome | undefined;
-        if (outcome === "unavailable" && isConvergenceEscalatedTask(task)) {
+        // RUFU-488 widened the class: a card relabelled `withheld-for-owned-recovery` must not
+        // silently lose its convergence-escalation mailbox notice.
+        if ((outcome === "unavailable" || outcome === "withheld-for-owned-recovery") && isConvergenceEscalatedTask(task)) {
           // Absent convergence fields on a slim row fail safe: no notice, no false claim of one.
           notice = await notifyReviewEscalationUnreachable({
             store: this.store,
@@ -14730,6 +14746,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
             taskId: task.id,
             reasonKey: `stall:${stallReason.code}`,
             outcome,
+            ...(unavailableCause ? { unavailableCause } : {}),
             ...(notice ? { notice } : {}),
             ...(stallAgeMs !== undefined ? { stallAgeMs } : {}),
           },

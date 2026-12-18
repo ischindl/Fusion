@@ -1,6 +1,7 @@
 import {
   buildTaskExternalBlockReport,
   classifyTerminalFailureAutoRecovery,
+  hasOutstandingTerminalFailureAutoRecoveryClaim,
   isPreMergeGateReseedBudgetExhaustedPark,
   isPreMergeStepsNotRunRefusal,
   PRE_MERGE_GATE_RESEED_BUDGET_WEDGE_REASON_KEY,
@@ -281,9 +282,57 @@ export function classifyTerminalFailureAutoRecoveryForTask(
   });
 }
 
-export function shouldWithholdWedgeAlertForAutoRecovery(task: Task, options: { autoRecoveryEnabled: boolean }): boolean {
+/*
+FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+Measured 2026-10-02 on production: 112 `unavailable` rows across 29 distinct review cards in a
+four-hour window, zero `delivered`. The withhold below returned true for any card the budget
+classifier answered `retry` for - but `retry` only means "the durable budget would permit an
+attempt": no production code mints a claim (source read confirms only the TaskStore definition,
+its pg tests, and the durable-write inventory fixture reference
+`claimTerminalFailureAutoRecoveryAttempt`). So a card the classifier merely permits retrying was
+silent by construction, for a recovery that never came - the RUFU-225 shape, promoted from one
+card to the steady state of a review lane.
+
+The rule this change encodes: **an alert may be silenced only on durable proof that a recovery
+lane is committed to the card** - a claim it minted and has not applied (checked FIRST, so a pass
+already mid-flight is never interrupted by an alert), or an escalation already delivered. A bare
+`retry` proves nothing and returns null.
+*/
+export type AutoRecoveryOwnershipProof = "auto-recovery-claim-outstanding" | "auto-recovery-escalation-delivered";
+
+/**
+ * Durable proof that automatic recovery is committed to this card, or null when nothing proves it.
+ * An outstanding claim is checked independently of the classifier: a recovery pass already
+ * mid-flight must never be interrupted by an alert. Everything else - including the bare `retry`
+ * on a card with no claim - proves nothing. When `autoRecoveryEnabled` is false the classifier
+ * already answers its never-withheld arm, so behavior there is unchanged.
+ */
+export function describeAutoRecoveryOwnershipProof(
+  task: Task,
+  options: { autoRecoveryEnabled: boolean; now?: number },
+): AutoRecoveryOwnershipProof | null {
+  // A claim is only a commitment while the lane that mints claims is enabled: with
+  // autoRecovery.mode "off" no recovery pass runs, so an outstanding claim proves nothing.
+  if (options.autoRecoveryEnabled
+    && hasOutstandingTerminalFailureAutoRecoveryClaim(task, options.now !== undefined ? { now: options.now } : {})) {
+    return "auto-recovery-claim-outstanding";
+  }
   const decision = classifyTerminalFailureAutoRecoveryForTask(task, options);
-  return decision.action === "retry" || (decision.action === "skip" && decision.reason === "escalation-already-delivered");
+  if (decision.action === "skip" && decision.reason === "escalation-already-delivered") {
+    return "auto-recovery-escalation-delivered";
+  }
+  return null;
+}
+
+/*
+FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+Reimplemented as the boolean projection of `describeAutoRecoveryOwnershipProof`. The old two-line
+rule withheld on a bare `retry` decision; a bare retry is a permission, not a commitment, and the
+29-card measured window proved that silence. Signature and export name are kept intact so
+`handleTaskUpdated` and the `maybeNotifyTaskWedge` first line move together.
+*/
+export function shouldWithholdWedgeAlertForAutoRecovery(task: Task, options: { autoRecoveryEnabled: boolean }): boolean {
+  return describeAutoRecoveryOwnershipProof(task, options) !== null;
 }
 
 export function describeTaskWedge(task: Task): TaskWedgeDescriptor | null {

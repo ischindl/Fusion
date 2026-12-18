@@ -125,12 +125,13 @@ describe("deterministic-spec wedge descriptor (RUFU-485)", () => {
 
     const wedge = describeTaskWedge(authoring);
     expect(wedge?.reasonKey).toBe("terminal-failed");
-    // For an authoring exhaustion a retry really is the next move, so auto-recovery keeps claiming it.
-    // That is what makes the sentinel case above a distinction rather than a blanket rule over every
-    // planning failure.
+    // RUFU-488: the budget classifier genuinely still permits a retry here - but a bare retry is a
+    // PERMISSION, not a commitment. No lane mints the claim, so the alert must not be silenced for
+    // it: withholding now requires durable ownership proof (an outstanding claim or a delivered
+    // escalation), which this card has neither of.
     expect(classifyTerminalFailureAutoRecoveryForTask(authoring, { autoRecoveryEnabled: true }))
       .toEqual({ action: "retry", attempt: 1 });
-    expect(shouldWithholdWedgeAlertForAutoRecovery(authoring, { autoRecoveryEnabled: true })).toBe(true);
+    expect(shouldWithholdWedgeAlertForAutoRecovery(authoring, { autoRecoveryEnabled: true })).toBe(false);
   });
 
   it("does not absorb the RUFU-768 re-seed ceiling park", () => {

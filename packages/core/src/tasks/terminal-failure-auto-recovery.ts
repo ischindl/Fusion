@@ -34,6 +34,37 @@ function nonNegativeInteger(value: unknown): number {
 }
 
 /*
+FNXC:StallWedgeWithholdProof 2026-12-18-05:56 (RUFU-488):
+Alert silence must be earned by durable proof that a recovery lane is committed to the card.
+This is the read-only half of that proof: whether a claim on the terminal-failure budget is
+still outstanding. It mirrors the outstanding rule inside
+`TaskStore.claimTerminalFailureAutoRecoveryAttempt` field-for-field (the `unapplied`
+expression, the `lastApplyStartedAt` -> `lastAttemptAt` fallback, and NOT requiring
+`applyToken`), so a helper that disagrees would call an in-flight recovery pass abandoned
+and re-open the very alert that pass is mid-flight to satisfy. Pure read: no lifecycle write,
+no clock beyond the caller-supplied `now`, and it never consults the classifier.
+*/
+export function hasOutstandingTerminalFailureAutoRecoveryClaim(
+  task: Task,
+  options: { now?: number; claimApplyGraceMs?: number } = {},
+): boolean {
+  const budget = task.wedgeNotification?.autoRecovery;
+  if (!budget) return false;
+  const attempts = nonNegativeInteger(budget.attempts);
+  if (attempts <= 0) return false;
+  const lastAttempt = Date.parse(budget.lastAttemptAt ?? "");
+  const retryApplied = Date.parse(budget.retryAppliedAt ?? "");
+  const unapplied = !Number.isFinite(retryApplied) || !Number.isFinite(lastAttempt) || retryApplied < lastAttempt;
+  if (!unapplied) return false;
+  // Mirrors the store's `started` derivation: prefer the apply-start stamp, fall back to the attempt stamp.
+  const started = Date.parse(budget.lastApplyStartedAt ?? budget.lastAttemptAt ?? "");
+  if (!Number.isFinite(started)) return false;
+  const now = options.now ?? Date.now();
+  const graceMs = options.claimApplyGraceMs ?? TERMINAL_FAILURE_CLAIM_APPLY_GRACE_MS;
+  return now - started < graceMs;
+}
+
+/*
 FNXC:TaskWedgeNotifications 2026-08-10-20:30:
 Soft deletion is the last observable boundary for a task, so every delete entry point must
 share this reset shape with the public budget-reset primitive. The helper removes only the

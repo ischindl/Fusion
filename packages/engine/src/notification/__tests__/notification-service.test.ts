@@ -325,6 +325,12 @@ describe("NotificationService deferred failure notifications", () => {
         autoRecovery: {
           attempts: 3,
           lastAttemptAt: exhaustedAt,
+          // RUFU-488: a recent UNAPPLIED attempt now proves an outstanding claim and withholds
+          // the alert. This case is about the suppressed-exhaustion stamp seam, so the fixture
+          // states a claim that was already APPLIED (retryAppliedAt >= lastAttemptAt): not an
+          // outstanding claim, budget spent, escalation not yet delivered - the card reaches the
+          // episode CAS and the suppression stamp below.
+          retryAppliedAt: exhaustedAt,
           budgetStartedAt: exhaustedAt,
           exhaustedAt,
           lastBudgetWriteAt: exhaustedAt,
@@ -597,7 +603,16 @@ describe("NotificationService deferred failure notifications", () => {
     await service.stop();
   });
 
-  it("FN-5627: generic concurrent-advance failures are withheld for terminal auto-recovery", async () => {
+  it("FN-5627: generic concurrent-advance failures deliver the wedge alert once (RUFU-488)", async () => {
+    /*
+    FNXC:StallWedgeWithholdProof 2026-12-18-04:52 (RUFU-488):
+    The old expectation here (sendNotification never called) encoded the bug this card removes:
+    a bare `retry` classification withheld the alert forever because nothing ever minted a claim
+    (112 `unavailable` rows across 29 cards in the measured window). This card carries no claim
+    and no scheduled owner, so the honest expectation is ONE wedge hand-off through the provider
+    dispatch this file's `setup()` wires. The generic `failed` push still never fires: that arm
+    requires `failed && !wedge`, and this card HAS a wedge descriptor.
+    */
     const { store, service, sendNotification } = await setup();
     const genuineError = "Integration branch main advanced concurrently (expected aaa1111aaa1111aaa1111aaa1111aaa1111aaaa, observed bbb2222bbb2222bbb2222bbb2222bbb2222bbbb) while applying ccc3333ccc3333ccc3333ccc3333ccc3333cccc for FN-genuine";
     store.setTask(task({ id: "FN-genuine", status: "failed", error: genuineError }));
@@ -605,7 +620,12 @@ describe("NotificationService deferred failure notifications", () => {
 
     await vi.advanceTimersByTimeAsync(500);
 
-    expect(sendNotification).not.toHaveBeenCalled();
+    expect(sendNotification).toHaveBeenCalledTimes(1);
+    expect(sendNotification).toHaveBeenCalledWith("task-wedged", expect.objectContaining({
+      taskId: "FN-genuine",
+      metadata: expect.objectContaining({ wedgeReason: "terminal-failed" }),
+    }));
+    expect(sendNotification).not.toHaveBeenCalledWith("failed", expect.anything());
     await service.stop();
   });
 
