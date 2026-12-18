@@ -52,7 +52,15 @@ import {
   createProjectListCoalescer,
 } from "./project-list-coalescer.js";
 import { mergeProjectListAcrossNodes } from "./project-list-merge.js";
-import { getOrCreateProjectStore, evictProjectStore } from "../project-store-resolver.js";
+import { getOrCreateProjectStore, evictProjectStore, invalidateAllGlobalSettingsCaches } from "../project-store-resolver.js";
+/*
+FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+Attribution for the default-project writes. `resolveRequestActor` never answers 401 — authorization is
+the global `createAuthMiddleware` mounted once in front of every `/api/*` path — so this only names WHO
+made an already-authorized change in the settings audit trail, exactly like every other central
+settings mutation.
+*/
+import { resolveRequestActor } from "../request-actor.js";
 import { computeCodebaseMetrics } from "../lib/codebase-metrics.js";
 import type { ApiRouteRegistrar } from "./types.js";
 
@@ -277,7 +285,77 @@ async function runIsolationTransition(
 }
 
 export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
-  const { router, options, runtimeLogger, prioritizeProjectsForCurrentDirectory, rethrowAsApiError } = ctx;
+  const { router, store, options, runtimeLogger, prioritizeProjectsForCurrentDirectory, rethrowAsApiError } = ctx;
+
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  The default project's AUTHORITY is global settings `defaultProjectId`, not the central
+  `central_settings.default_project_id` column. The CLI reads the authority (`getDefaultProject()` in
+  `packages/cli/src/project-context.ts`, and the second copy feeding the `fn project list` asterisk in
+  `packages/cli/src/commands/project.ts`), so writing the authority is what makes the UI, the asterisk,
+  and `--project @default` agree at once. The central column is a READ-ONLY ORPHAN before this card:
+  `CentralCore.setDefaultProjectId` had zero production callers, so every server-side reader saw
+  "no default". This route writes the authority first and mirrors the column best-effort afterwards —
+  a mirror failure is a 200 with `mirrorSynced: false`, never a 500 and never a rollback of the
+  authority write.
+
+  The read degrades to "no default" (undefined) instead of failing the list: an unreadable settings
+  store must never turn `GET /api/projects` into a 500.
+  */
+  async function readDefaultProjectId(): Promise<string | undefined> {
+    try {
+      const settings = await store?.getGlobalSettingsStore?.().getSettings?.();
+      const id = settings?.defaultProjectId;
+      return typeof id === "string" && id.trim() ? id : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Project `isDefault` from ONE settings read per request (never per row — that is RUFU-871's
+   * measured N+1 lesson). An orphan default id (global settings naming a deleted project) simply
+   * matches no row, so no badge renders anywhere and no special branch is needed.
+   */
+  function withDefaultProjectProjection<T extends { id: string }>(
+    projects: T[],
+    defaultProjectId: string | undefined,
+  ): Array<T & { isDefault: boolean }> {
+    return projects.map((project) => ({ ...project, isDefault: project.id === defaultProjectId }));
+  }
+
+  /**
+   * The write-path cache invalidation copied from the closest existing write route
+   * (`register-auth-routes.ts` POST /auth/claude-cli): invalidate the process-wide global settings
+   * caches, then each engine's own store cache, so the next read — in this process or in the CLI on
+   * the next invocation — sees the new default without a restart.
+   */
+  function invalidateDefaultProjectCaches(): void {
+    invalidateAllGlobalSettingsCaches();
+    const engineManager = options?.engineManager;
+    if (engineManager) {
+      for (const engine of engineManager.getAllEngines().values()) {
+        engine.getTaskStore().getGlobalSettingsStore().invalidateCache();
+      }
+    }
+  }
+
+  /**
+   * Best-effort mirror of the authority into the central column the server-side readers consult
+   * (`server.ts` running-agent counts / engine presence, `serve.ts` and `daemon.ts` bind arms).
+   * Never throws: a central outage must not fail the request that already wrote the authority.
+   */
+  async function mirrorDefaultProjectId(projectId: string | null): Promise<boolean> {
+    try {
+      await withCentralCore(async (central) => await central.setDefaultProjectId(projectId));
+      return true;
+    } catch (error) {
+      runtimeLogger.child("projects").warn(
+        `Default-project central mirror write failed for ${projectId ?? "(clear)"}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  }
 
   /** When the last `initializing` sweep ran, in `statusReconcileClock` units. 0 = never. */
   let initializingStatusSweptAt = 0;
@@ -418,7 +496,16 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
       );
 
       // FNXC:ProjectRuntimeOff 2026-11-07-20:24 (RUFU-871): one central read, projected onto every row.
-      res.json(await withRuntimeProjection(projects, runtimeFlags, openStoreFor, undefined, noteRuntimeFallback("projects")));
+      /*
+      FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+      ONE settings read per request feeds the `isDefault` projection; a read that throws degrades to
+      "no default", never to a 500 on the list.
+      */
+      const defaultProjectId = await readDefaultProjectId();
+      res.json(withDefaultProjectProjection(
+        await withRuntimeProjection(projects, runtimeFlags, openStoreFor, undefined, noteRuntimeFallback("projects")),
+        defaultProjectId,
+      ));
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;
@@ -495,7 +582,14 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
         // local-only fast path carries the runtime field exactly like GET /projects.
         // FNXC:ProjectListCoalescing 2026-11-09-10:18 (RUFU-905): returned, not answered — the handler
         // is the only thing that writes a response, so every joined request serializes its own.
-        return await withRuntimeProjection(prioritizedProjects, runtimeFlags, openStoreFor, undefined, noteRuntimeFallback("projects:across-nodes"));
+        // FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270): the local-only fast path
+        // carries `isDefault` too — `useProjects` reads THIS route, so a field on only one of the two
+        // list routes would never reach the badge.
+        const defaultProjectId = await readDefaultProjectId();
+        return withDefaultProjectProjection(
+          await withRuntimeProjection(prioritizedProjects, runtimeFlags, openStoreFor, undefined, noteRuntimeFallback("projects:across-nodes")),
+          defaultProjectId,
+        );
       }
 
       // Fetch projects from all remote nodes in parallel
@@ -592,12 +686,21 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
       */
       const prioritizedProjects = prioritizeProjectsForCurrentDirectory(mergedProjects);
 
-      return await withRuntimeProjection(
-        prioritizedProjects,
-        runtimeFlags,
-        openStoreFor,
-        new Set(localProjects.map((project: { id: string }) => project.id)),
-        noteRuntimeFallback("projects:across-nodes"),
+      /*
+      FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+      ONE settings read for the whole merged board. Remote rows are compared against the same id: the
+      default names a registered project id, and an orphan id matches nothing.
+      */
+      const defaultProjectId = await readDefaultProjectId();
+      return withDefaultProjectProjection(
+        await withRuntimeProjection(
+          prioritizedProjects,
+          runtimeFlags,
+          openStoreFor,
+          new Set(localProjects.map((project: { id: string }) => project.id)),
+          noteRuntimeFallback("projects:across-nodes"),
+        ),
+        defaultProjectId,
       );
     } catch (err: unknown) {
       if (err instanceof ApiError) {
@@ -618,6 +721,89 @@ export const registerProjectRoutes: ApiRouteRegistrar = (ctx) => {
   router.get("/projects/across-nodes", async (req, res) => {
     try {
       res.json(await acrossNodesCoalescer.run(acrossNodesRequestKey(req), computeAcrossNodesProjects));
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  THE write side the default project never had: before this pair the setting could only be written
+  from the CLI, and the column the server's own readers consult had NO writer at all. Both routes are
+  registered BEFORE `GET /projects/:id` and `DELETE /projects/:id` so `default` is never swallowed as
+  an `:id`.
+
+  Ordering is the contract: (1) validate; (2) write the AUTHORITY
+  `store.updateGlobalSettings({ defaultProjectId }, resolveRequestActor(req))`; (3) invalidate the
+  settings caches so the change applies immediately; (4) best-effort mirror into
+  `central_settings.default_project_id`. A mirror failure still answers 200 with
+  `mirrorSynced: false` — no rollback, no 500. DELETE sends `null` (null-as-delete: omitting the key
+  would be `undefined` and would NOT clear) and is idempotent when nothing was set.
+  */
+  router.put("/projects/default", async (req, res) => {
+    try {
+      if (!store) {
+        throw new ApiError(500, "Settings store unavailable");
+      }
+      const projectId = req.body?.projectId;
+      if (!projectId || typeof projectId !== "string") {
+        throw badRequest(
+          "projectId is required and must be a string; the CLI equivalent is `fn project set-default <name>`",
+        );
+      }
+      /*
+      FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270, RUFU-572 drift guard):
+      The reserved token `@default` is REFUSED with a 400 before any read, mirroring the CLI's own
+      pre-registry guard (`runProjectSetDefault`): storing `@default` as the default would make
+      `--project @default` dereference itself. The CLI refuses it without touching the database, and
+      this route must not become the only door that CAN store it — the refusal is a named AC point,
+      not a happy-path detail.
+      */
+      if (projectId === "@default") {
+        throw badRequest(
+          "'@default' is not a project id — it is the flag value that stands for the default project. " +
+            "Name a real project instead.",
+        );
+      }
+      // Existence is verified through the registry BEFORE anything is written: the mirror's own
+      // guard would refuse a dangling id anyway, but the authority must never name a project that
+      // does not exist.
+      const project = await withCentralCore(async (central) => await central.getProject(projectId));
+      if (!project) {
+        throw notFound("Project not found");
+      }
+
+      await store.updateGlobalSettings({ defaultProjectId: projectId }, resolveRequestActor(req));
+      invalidateDefaultProjectCaches();
+
+      const mirrorSynced = await mirrorDefaultProjectId(projectId);
+
+      res.json({ success: true, projectId, mirrorSynced, restartRequired: false });
+    } catch (err: unknown) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
+      rethrowAsApiError(err);
+    }
+  });
+
+  router.delete("/projects/default", async (_req, res) => {
+    try {
+      if (!store) {
+        throw new ApiError(500, "Settings store unavailable");
+      }
+      // Null-as-delete: the patch key must be PRESENT with `null` — omitting it would be
+      // `undefined` and would NOT clear. `null` is the store's documented delete sentinel
+      // (`GlobalSettings` types the field `string | undefined`, so the cast is bounded to the
+      // sentinel itself, exactly like `clearDefaultProject` in the CLI). Idempotent — clearing
+      // an unset default is a 204, not an error.
+      await store.updateGlobalSettings({ defaultProjectId: null as unknown as string }, resolveRequestActor(_req));
+      invalidateDefaultProjectCaches();
+      await mirrorDefaultProjectId(null);
+      res.status(204).end();
     } catch (err: unknown) {
       if (err instanceof ApiError) {
         throw err;

@@ -628,6 +628,47 @@
   box-shadow: var(--focus-ring-strong);
 }
 
+/*
+FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+Default-project badge and action on the compact mobile switch row. Same vocabulary as the
+bookmark toggle beside it: tokens only, accent for the interactive/reversible press, muted chip for
+the badge (a choice, not a state). Both are role="button" spans inside the row <button>.
+*/
+.mobile-project-switch-default-badge {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  white-space: nowrap;
+}
+
+.mobile-project-switch-default-action {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.mobile-project-switch-default-action.is-default {
+  color: var(--accent);
+}
+
+.mobile-project-switch-default-action:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring-strong);
+}
+
 .mobile-project-switch-manage {
   width: 100%;
   display: flex;
@@ -883,4 +924,54 @@ styling guide; the trigger variant sits inline beside the project name.
 
 .project-selector__trigger .project-selector__item-node {
   margin-left: var(--space-xs);
+}
+
+/*
+FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+Default-project badge and in-row action on selector rows. Tokens only, per the styling guide.
+The badge rides the same muted chip vocabulary as the host-node chip — it names a choice, not a
+state — and is subordinate to the project name (never larger, never a click target). The action is
+the in-row secondary control in text form: visible whenever the row is (unlike the hover-only
+bookmark star, an invisible "Set as default" would be undiscoverable), accent on the default row so
+the one reversible press reads distinctly. Both are role="button" spans inside a row <button>.
+*/
+.project-selector__default-badge {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--text-muted) 14%, transparent);
+  white-space: nowrap;
+}
+
+.project-selector__default-action {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: var(--font-size-xs);
+  line-height: 1.3;
+  padding: var(--space-3xs) var(--space-xs);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: color var(--duration-fast) ease, background var(--duration-fast) ease;
+}
+
+.project-selector__item:hover .project-selector__default-action,
+.project-selector__item.highlighted .project-selector__default-action {
+  color: var(--text);
+  background: var(--card-hover);
+}
+
+.project-selector__default-action.is-default {
+  color: var(--accent);
+}
+
+.project-selector__default-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: var(--space-3xs);
 }

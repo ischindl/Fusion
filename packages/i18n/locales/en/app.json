@@ -1657,6 +1657,13 @@
     "exactMatch": "Exact match — press Enter to select",
     "noProjects": "No other projects on this machine"
   },
+  "projectDefault": {
+    "badge": "Default",
+    "setAction": "Set as default",
+    "clearAction": "Clear default",
+    "setFailed": "Failed to set {{name}} as the default project",
+    "clearFailed": "Failed to clear the default project"
+  },
   "appName": "Fusion",
   "agentError": {
     "copied": "Copied",

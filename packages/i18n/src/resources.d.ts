@@ -6187,6 +6187,13 @@ export default interface Resources {
       "resume": "Start engine",
       "resumeProject": "Start engine"
     },
+    "projectDefault": {
+      "badge": "Default",
+      "clearAction": "Clear default",
+      "clearFailed": "Failed to clear the default project",
+      "setAction": "Set as default",
+      "setFailed": "Failed to set {{name}} as the default project"
+    },
     "projectDetection": {
       "editName": "Edit name",
       "empty": "No projects detected",

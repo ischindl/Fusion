@@ -5064,6 +5064,13 @@
     "viewAll": "查看所有專案",
     "exactMatch": ""
   },
+  "projectDefault": {
+    "badge": "預設",
+    "setAction": "設為預設",
+    "clearAction": "取消預設",
+    "setFailed": "將 {{name}} 設為預設專案失敗",
+    "clearFailed": "取消預設專案失敗"
+  },
   "githubImport": {
     "gitlab": "",
     "github": ""

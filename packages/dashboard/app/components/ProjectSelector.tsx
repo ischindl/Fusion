@@ -227,12 +227,77 @@ function renderHostNodeChip(project: ProjectInfo, registry: NodeRegistry, t: (ke
   );
 }
 
+/*
+FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+The default-project badge + in-row action for a selector row. Module scope, and a lowercase render
+function returning elements rather than a component, for the same FN-8606 reason as the state line
+above. The action is a `role="button"` SPAN because a row is itself a `<button>`/`role="option"` and a
+nested `<button>` is invalid HTML — the same shape as the bookmark toggle. It lives INSIDE the row so
+`totalItems` and the keyboard index math do not change; firing it stops propagation so the row is
+never selected and the dropdown never closes. The badge is subordinate to the project name (rendered
+after it) and is never a click target: it has no handler.
+*/
+function renderDefaultProjectControls(
+  project: ProjectInfo,
+  defaultProjectId: string | undefined,
+  onSetDefaultProject: ((project: ProjectInfo, next: boolean) => void | Promise<void>) | undefined,
+  t: (key: string, fallback: string) => string,
+) {
+  if (!onSetDefaultProject) return null;
+  const isDefault =
+    project.isDefault === true ||
+    (defaultProjectId !== undefined && project.id === defaultProjectId);
+  const label = isDefault
+    ? t("projectDefault.clearAction", "Clear default")
+    : t("projectDefault.setAction", "Set as default");
+  return (
+    <>
+      {isDefault && (
+        <span className="project-selector__default-badge" data-testid="project-default-badge">
+          {t("projectDefault.badge", "Default")}
+        </span>
+      )}
+      <span
+        role="button"
+        tabIndex={0}
+        className={`project-selector__default-action${isDefault ? " is-default" : ""}`}
+        aria-label={label}
+        title={label}
+        data-testid={isDefault ? `project-clear-default-${project.id}` : `project-set-default-${project.id}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          void onSetDefaultProject(project, !isDefault);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.stopPropagation();
+            e.preventDefault();
+            void onSetDefaultProject(project, !isDefault);
+          }
+        }}
+      >
+        {label}
+      </span>
+    </>
+  );
+}
+
 export interface ProjectSelectorProps {
   projects: ProjectInfo[];
   currentProject: ProjectInfo | null;
   onSelect?: (project: ProjectInfo) => void;
   /** Optional in picker hosts (transfer modal) that have no project overview to navigate to. */
   onViewAll?: () => void;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Default-project affordance. BOTH props are optional and the affordance renders ONLY when
+  `onSetDefaultProject` is provided — exactly how `onViewAll` keeps the footer out of picker hosts
+  (transfer modal, platform-project settings). `defaultProjectId` lets a host name the default when
+  the rows themselves do not carry the projected `isDefault` field; the row field and the prop are OR-ed
+  so neither source alone can hide the badge. `next` carries the DESIRED state: `false` clears.
+  */
+  defaultProjectId?: string;
+  onSetDefaultProject?: (project: ProjectInfo, next: boolean) => void | Promise<void>;
   recentProjectIds?: string[];
   allowSingleProject?: boolean;
   viewAllLabel?: string;
@@ -310,6 +375,8 @@ export function ProjectSelector({
   currentProject,
   onSelect,
   onViewAll,
+  defaultProjectId,
+  onSetDefaultProject,
   recentProjectIds = NO_RECENT_IDS,
   allowSingleProject = false,
   viewAllLabel,
@@ -768,6 +835,7 @@ export function ProjectSelector({
                     {project.name}
                   </span>
                   {renderHostNodeChip(project, nodeRegistry, t)}
+                  {renderDefaultProjectControls(project, defaultProjectId, onSetDefaultProject, t)}
                   {renderBookmarkToggle(project.id)}
                   {currentProject?.id === project.id && (
                     <Check size={14} className="project-selector__item-check" />
@@ -805,6 +873,7 @@ export function ProjectSelector({
                       {project.name}
                     </span>
                     {renderHostNodeChip(project, nodeRegistry, t)}
+                    {renderDefaultProjectControls(project, defaultProjectId, onSetDefaultProject, t)}
                     {renderBookmarkToggle(project.id)}
                     {currentProject?.id === project.id && (
                       <Check size={14} className="project-selector__item-check" />
@@ -892,6 +961,7 @@ export function ProjectSelector({
                         {disabledReason}
                       </span>
                     )}
+                    {renderDefaultProjectControls(project, defaultProjectId, onSetDefaultProject, t)}
                     {renderBookmarkToggle(project.id)}
                     {currentProject?.id === project.id && (
                       <Check size={14} className="project-selector__item-check" />

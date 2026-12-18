@@ -512,7 +512,12 @@ function AppInner() {
   }, []);
 
   // Project management hooks - MUST be called before any conditional logic
-  const { projects, loading: projectsLoading, error: projectsError, refresh: refreshProjects } = useProjects();
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  `setDefault`/`clearDefault` are the list mutations the default-project handler applies after a
+  successful request; they are handed to `useProjectActions` below.
+  */
+  const { projects, loading: projectsLoading, error: projectsError, refresh: refreshProjects, setDefault: applyDefaultProjectInList, clearDefault: clearDefaultProjectInList } = useProjects();
   const hasEverLoadedProjectsRef = useRef(projects.length > 0);
   const { nodes, loading: nodesLoading } = useNodes();
 
@@ -1689,6 +1694,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     handlePauseProject,
     handleResumeProject,
     handleEnableProjectRuntime,
+    handleSetDefaultProject,
     handleRemoveProject,
     handleToggleFavorite,
     handleToggleModelFavorite,
@@ -1708,6 +1714,8 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     closeModelOnboarding: modalManager.closeModelOnboarding,
     closeProjectScopedModals: closeProjectScopedUi,
     requestCloseProjectScopedUi: desktopViewWindows.requestCloseAll,
+    applyDefaultProjectInList,
+    clearDefaultProjectInList,
     // FNXC:GithubStarAsk 2026-08-19-03:59: finishing onboarding is the first moment we ask for a GitHub star.
     onOnboardingCompleted: handleStarPrompt,
   });
@@ -2620,6 +2628,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
     handlePauseProject,
     handleResumeProject,
     handleEnableProjectRuntime,
+    handleSetDefaultProject,
     handleRemoveProject,
     nodes,
     graphPluginTaskView,
@@ -2992,6 +3001,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
         currentProject={currentProject}
         onSelectProject={handleSelectProject}
         onViewAllProjects={handleViewAllProjects}
+        onSetDefaultProject={handleSetDefaultProject}
         projectId={currentProject?.id}
         mobileNavEnabled={mobileShellActive}
         /* FNXC:WorkflowControls 2026-09-16-23:24: FN-483 — le Board de fond garde la propriété du slot pendant les drawers téléphone. */
@@ -3108,6 +3118,7 @@ const { tasks, isStale, isBoardRefreshInFlight, createTask, moveTask, boostTask,
                 onResumeProject={handleResumeProject}
                 onRemoveProject={handleRemoveProject}
                 onEnableProjectRuntime={handleEnableProjectRuntime}
+                onSetDefaultProject={handleSetDefaultProject}
                 nodes={nodes}
               />
             </ProjectsDrawer>

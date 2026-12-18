@@ -359,6 +359,7 @@ export function MainContent(props: MainContentProps) {
   handlePauseProject,
   handleResumeProject,
   handleEnableProjectRuntime,
+  handleSetDefaultProject,
   handleRemoveProject,
   nodes,
   graphPluginTaskView,
@@ -766,6 +767,7 @@ export function MainContent(props: MainContentProps) {
           onResumeProject={handleResumeProject}
           onRemoveProject={handleRemoveProject}
           onEnableProjectRuntime={handleEnableProjectRuntime}
+          onSetDefaultProject={handleSetDefaultProject}
           nodes={nodes}
         />
       </PageErrorBoundary>

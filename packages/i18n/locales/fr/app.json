@@ -5064,6 +5064,13 @@
     "viewAll": "Voir tous les projets",
     "exactMatch": ""
   },
+  "projectDefault": {
+    "badge": "Par défaut",
+    "setAction": "Définir par défaut",
+    "clearAction": "Retirer le projet par défaut",
+    "setFailed": "Échec de la définition de {{name}} comme projet par défaut",
+    "clearFailed": "Échec du retrait du projet par défaut"
+  },
   "githubImport": {
     "gitlab": "",
     "github": ""

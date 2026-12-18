@@ -14,7 +14,7 @@ The projects projection gained `runtimeEnabled` beside `status`; the core regist
 the card widens the type locally instead of pushing a route projection into the domain model.
 Absent means enabled, which is `isProjectRuntimeEnabled`'s own default.
 */
-export type ProjectCardEntry = RegisteredProject & { runtimeEnabled?: boolean };
+export type ProjectCardEntry = RegisteredProject & { runtimeEnabled?: boolean; isDefault?: boolean };
 
 export interface ProjectCardProps {
   project: ProjectCardEntry;
@@ -41,6 +41,15 @@ export interface ProjectCardProps {
    * outside this slice.
    */
   onEnableRuntime?: (project: ProjectCardEntry, enabled?: boolean) => void | Promise<void>;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Writes the install-wide default project. `next` carries the DESIRED state: `true` points the
+  default at this project, `false` clears it. Optional so every existing host compiles unchanged;
+  without it the card shows the Default badge but offers no press (a badge is never a click target).
+  The card is NOT a button row, so this affordance is a real <button> with its own pending state —
+  the same shape as the runtime toggle — holding `aria-busy` for the length of the returned promise.
+  */
+  onSetDefaultProject?: (project: ProjectCardEntry, next: boolean) => void | Promise<void>;
   availabilityMappings?: Array<ProjectNodeAvailability & { displayName: string }>;
   /** Health is being fetched, while project navigation and controls remain available. */
   healthLoading?: boolean;
@@ -96,6 +105,13 @@ function areProjectCardPropsEqual(previous: ProjectCardProps, next: ProjectCardP
   the memo would swallow the refresh and the operator would still see "Runtime off".
   */
   if (previous.project.runtimeEnabled !== next.project.runtimeEnabled) return false;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  The default flag is its own comparison for the same reason as the runtime gate: setting or clearing
+  the default changes ONLY this field, and without this line the memo would swallow the rewrite and
+  the operator would still see the old badge/action.
+  */
+  if (previous.project.isDefault !== next.project.isDefault) return false;
   if (previous.isLoading !== next.isLoading) return false;
   if (previous.healthLoading !== next.healthLoading) return false;
 
@@ -137,6 +153,7 @@ function ProjectCardInner({
   onResume,
   onRemove,
   onEnableRuntime,
+  onSetDefaultProject,
   availabilityMappings = [],
   healthLoading = false,
   isLoading = false,
@@ -152,6 +169,13 @@ function ProjectCardInner({
    * prop is what actually changes the card, this only covers the window before it arrives.
    */
   const [runtimePending, setRuntimePending] = useState<"on" | "off" | null>(null);
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Which direction the in-flight default-project request is heading, or null. Same contract as
+  `runtimePending`: the press is never double-fired and never looks ignored; the refreshed
+  `isDefault` projection is what actually changes the card.
+  */
+  const [defaultPending, setDefaultPending] = useState<"set" | "clear" | null>(null);
   const statusConfig = getProjectStatusConfig(project.status);
   const StatusIcon = statusConfig.icon;
 
@@ -200,6 +224,24 @@ function ProjectCardInner({
   }, [onEnableRuntime, project]);
 
   /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  One press, one direction. The default project is a DIFFERENT axis from runtime and status: it
+  names which project headless operations address (`--project @default`, the CLI asterisk), so this
+  control never touches `status` or the engine. Pending state only for hosts that report a promise.
+  */
+  const requestDefaultProject = useCallback((e: React.MouseEvent, next: boolean) => {
+    e.stopPropagation();
+    if (!onSetDefaultProject) return;
+    const outcome = onSetDefaultProject(project, next);
+    if (!outcome || typeof outcome.then !== "function") return;
+    setDefaultPending(next ? "set" : "clear");
+    void outcome.then(
+      () => setDefaultPending(null),
+      () => setDefaultPending(null),
+    );
+  }, [onSetDefaultProject, project]);
+
+  /*
    * FNXC:ProjectRuntimeOff 2026-11-07-17:41 (RUFU-871):
    * The runtime gate is a SECOND axis beside `status`. `status: "paused"` means the operator paused the
    * project row; `runtimeEnabled: false` means they unloaded the engine runtime so the project does no
@@ -228,6 +270,18 @@ function ProjectCardInner({
       : t("projectCard.disableRuntime", "Turn runtime off"));
 
   const isPaused = project.status === "paused";
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  `isDefault` is the projected flag; absent means not the default (the server omits the field only on
+  an unupgraded deployment, where no project IS the default from this client's view). The pressed
+  control relabels itself; label and accessible name are the same words.
+  */
+  const isDefaultProject = project.isDefault === true;
+  const defaultPendingHere = defaultPending !== null && defaultPending === (isDefaultProject ? "clear" : "set");
+  /* The pressed control keeps its words while busy; aria-busy carries the pending state. */
+  const defaultLabel = isDefaultProject
+    ? t("projectDefault.clearAction", "Clear default")
+    : t("projectDefault.setAction", "Set as default");
   const isErrored = project.status === "errored";
   const isInitializing = isInitializingStatus(project.status);
 
@@ -294,6 +348,22 @@ function ProjectCardInner({
           >
             <PowerOff size={12} />
             <span>{t("projectCard.runtimeOff", "Runtime off")}</span>
+          </div>
+        )}
+        {/*
+        FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+        A third instance of the SAME badge primitive, tinted with the accent token: the default flag
+        names a choice, so it is subordinate to the project name and never a click target. Silence
+        means "not the default" — no badge is rendered for any other row.
+        */}
+        {isDefaultProject && (
+          <div
+            className="project-card-status-badge"
+            style={{ color: "var(--accent)", borderColor: "var(--accent)" }}
+            title={defaultLabel}
+            data-testid="project-default-badge"
+          >
+            <span>{t("projectDefault.badge", "Default")}</span>
           </div>
         )}
       </div>
@@ -368,6 +438,20 @@ function ProjectCardInner({
             >
               {isRuntimeOff ? <Power size={14} /> : <PowerOff size={14} />}
               <span>{runtimeLabel}</span>
+            </button>
+          )}
+          {onSetDefaultProject && (
+            <button
+              className="project-card-action"
+              onClick={(e) => requestDefaultProject(e, !isDefaultProject)}
+              disabled={isLoading || defaultPendingHere}
+              aria-busy={defaultPendingHere || undefined}
+              data-testid={isDefaultProject ? "project-clear-default" : "project-set-default"}
+              data-default-pending={defaultPendingHere ? "true" : undefined}
+              title={defaultLabel}
+              aria-label={defaultLabel}
+            >
+              <span>{defaultLabel}</span>
             </button>
           )}
           {/*

@@ -54,6 +54,15 @@ export interface ProjectInfo {
   with `runtimeState: "unknown"` as "not confirmed running", not as "turned off".
   */
   runtimeState?: "enabled" | "disabled" | "unknown";
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Whether this project is the install-wide DEFAULT project (global settings `defaultProjectId`, the
+  same value `fn project list` asterisks and `--project @default` dereferences). Optional: an older
+  server, or a remote node that has not shipped the projection, simply OMITS the field — the badge
+  renders as absent, which is the correct degradation, and callers must never coerce a missing value
+  into a rendered `false` state (no `undefined === false` comparisons that claim a read happened).
+  */
+  isDefault?: boolean;
 }
 
 /** Project health metrics */
@@ -806,6 +815,32 @@ export function detectWorkspace(path: string): Promise<{ repos: string[]; isWork
 /** Unregister a project */
 export function unregisterProject(id: string): Promise<void> {
   return api<void>(`/projects/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/*
+FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+The write side of the default project. `mirrorSynced` reports whether the server-side central mirror
+also landed; a `false` still means the authority (global settings) was written, which is what the
+CLI reads — the request succeeded either way.
+*/
+export interface DefaultProjectMutationResult {
+  projectId: string;
+  mirrorSynced: boolean;
+}
+
+/** Point the install-wide default project at `projectId` (authority: global settings `defaultProjectId`). */
+export function setDefaultProject(projectId: string): Promise<DefaultProjectMutationResult> {
+  return api<DefaultProjectMutationResult>("/projects/default", {
+    method: "PUT",
+    body: JSON.stringify({ projectId }),
+  });
+}
+
+/** Clear the default project. Answers 204 (void) and is idempotent when nothing was set. */
+export function clearDefaultProject(): Promise<void> {
+  return api<void>("/projects/default", {
     method: "DELETE",
   });
 }

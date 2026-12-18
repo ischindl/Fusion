@@ -5064,6 +5064,13 @@
     "viewAll": "Ver todos los proyectos",
     "exactMatch": ""
   },
+  "projectDefault": {
+    "badge": "Predeterminado",
+    "setAction": "Establecer como predeterminado",
+    "clearAction": "Quitar predeterminado",
+    "setFailed": "No se pudo establecer {{name}} como proyecto predeterminado",
+    "clearFailed": "No se pudo quitar el proyecto predeterminado"
+  },
   "githubImport": {
     "gitlab": "",
     "github": ""

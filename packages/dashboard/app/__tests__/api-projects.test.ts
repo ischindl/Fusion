@@ -50,6 +50,8 @@ import {
   fetchProjectsAcrossNodes,
   registerProject,
   unregisterProject,
+  setDefaultProject,
+  clearDefaultProject,
   fetchProjectHealth,
   fetchCodebaseMetrics,
   fetchProjectPathMappings,
@@ -881,6 +883,73 @@ describe("registerProject", () => {
           cloneUrl: "https://github.com/runfusion/fusion.git",
         }),
       }),
+    );
+  });
+});
+
+/*
+FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+The client half of the default-project write path: the two mutation calls and the `isDefault`
+passthrough on list rows, including the absence-degradation contract (an older server omitting the
+field leaves it `undefined` — no badge, never a fabricated `false` read).
+*/
+describe("default project client calls", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  it("passes isDefault through from a project-list row", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse(true, [
+      { ...FAKE_PROJECT, isDefault: true },
+      { ...FAKE_PROJECT, id: "proj_other", name: "Other", isDefault: false },
+    ]));
+
+    const result = await fetchProjects();
+
+    expect(result[0].isDefault).toBe(true);
+    expect(result[1].isDefault).toBe(false);
+  });
+
+  it("degrades an absent isDefault to undefined, never a rendered false", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse(true, [FAKE_PROJECT]));
+
+    const result = await fetchProjects();
+
+    expect(result[0].isDefault).toBeUndefined();
+  });
+
+  it("setDefaultProject PUTs the projectId and returns the mutation result", async () => {
+    globalThis.fetch = vi.fn().mockReturnValue(mockFetchResponse(true, {
+      success: true,
+      projectId: "proj_abc123",
+      mirrorSynced: false,
+      restartRequired: false,
+    }));
+
+    const result = await setDefaultProject("proj_abc123");
+
+    expect(result).toMatchObject({ projectId: "proj_abc123", mirrorSynced: false });
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "/api/projects/default",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ projectId: "proj_abc123" }),
+      }),
+    );
+  });
+
+  it("clearDefaultProject DELETEs and resolves void on a 204", async () => {
+    const fetchSpy = vi.fn().mockReturnValue(mockFetchResponse(true, undefined, 204, ""));
+    globalThis.fetch = fetchSpy;
+
+    const result = await clearDefaultProject();
+
+    expect(result).toBeUndefined();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/projects/default",
+      expect.objectContaining({ method: "DELETE" }),
     );
   });
 });

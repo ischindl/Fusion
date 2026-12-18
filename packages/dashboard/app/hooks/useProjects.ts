@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import type { ProjectInfo } from "../api";
 import {
+  clearDefaultProject,
   fetchProjectsAcrossNodes,
   hasNodeMappingsSupport,
   registerProject,
+  setDefaultProject,
   unregisterProject,
   updateProject,
   type ProjectCreateInput,
@@ -29,6 +31,16 @@ export interface UseProjectsResult {
   update: (id: string, updates: Partial<ProjectInfo>) => Promise<ProjectInfo>;
   /** Unregister a project */
   unregister: (id: string) => Promise<void>;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Default-project mutations. The request is AWAITED first and the local list only rewritten after it
+  succeeds, so a rejected request leaves the exact prior `isDefault` arrangement — and the prior SWR
+  cache bytes — untouched; there is nothing to roll back because nothing was applied.
+  */
+  /** Point the install-wide default project at `projectId` and rewrite the list + SWR cache. */
+  setDefault: (projectId: string) => Promise<void>;
+  /** Clear the default project and rewrite the list + SWR cache. */
+  clearDefault: () => Promise<void>;
 }
 
 const POLL_INTERVAL_MS = 5000; // 5 seconds
@@ -232,6 +244,31 @@ export function useProjects(): UseProjectsResult {
     clearCache(`${SWR_CACHE_KEYS.TASKS_PREFIX}${id}`);
   }, []);
 
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  The mutation response is the authoritative post-write client state: the server's across-nodes
+  coalescer has NO invalidation seam and the client dedupes in-flight fetches, so an immediate
+  refetch MAY legitimately return the pre-write answer. Both mutations therefore rewrite the SWR
+  cache the way `unregister` does, or a remount would read a stale list from the cache.
+  */
+  const setDefault = useCallback(async (projectId: string): Promise<void> => {
+    await setDefaultProject(projectId);
+    setProjects((prev) => {
+      const nextProjects = prev.map((p) => ({ ...p, isDefault: p.id === projectId }));
+      writeCache(SWR_CACHE_KEYS.PROJECTS, nextProjects);
+      return nextProjects;
+    });
+  }, []);
+
+  const clearDefault = useCallback(async (): Promise<void> => {
+    await clearDefaultProject();
+    setProjects((prev) => {
+      const nextProjects = prev.map((p) => ({ ...p, isDefault: false }));
+      writeCache(SWR_CACHE_KEYS.PROJECTS, nextProjects);
+      return nextProjects;
+    });
+  }, []);
+
   return {
     projects,
     loading,
@@ -240,5 +277,7 @@ export function useProjects(): UseProjectsResult {
     register,
     update,
     unregister,
+    setDefault,
+    clearDefault,
   };
 }

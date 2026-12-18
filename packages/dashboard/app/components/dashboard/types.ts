@@ -130,6 +130,12 @@ export interface MainContentProps {
    * it the card names the state but offers no way back on.
    */
   handleEnableProjectRuntime?: (project: ProjectInfo) => Promise<void>;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Writes the install-wide default project from the projects-overview card grid. Optional so hosts
+  that do not surface the default axis keep compiling. `next: false` clears the default.
+  */
+  handleSetDefaultProject?: (project: ProjectInfo, next: boolean) => Promise<void>;
   handleRemoveProject: (project: ProjectInfo) => Promise<void>;
   nodes: NodeInfo[];
   graphPluginTaskView: PluginTaskView | null;

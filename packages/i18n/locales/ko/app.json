@@ -5064,6 +5064,13 @@
     "viewAll": "모든 프로젝트 보기",
     "exactMatch": ""
   },
+  "projectDefault": {
+    "badge": "기본",
+    "setAction": "기본으로 설정",
+    "clearAction": "기본 해제",
+    "setFailed": "기본 프로젝트로 {{name}}을(를) 설정하지 못했습니다",
+    "clearFailed": "기본 프로젝트를 해제하지 못했습니다"
+  },
   "githubImport": {
     "gitlab": "",
     "github": ""

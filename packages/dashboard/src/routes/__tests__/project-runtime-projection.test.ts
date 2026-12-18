@@ -229,7 +229,12 @@ describe("GET /api/projects runtime projection", () => {
     for (const expected of PROJECT_ROWS) {
       const row = rows.find((candidate) => candidate.id === expected.id);
       expect(row).toMatchObject(expected);
-      expect(Object.keys(row!)).toEqual([...Object.keys(expected), "runtimeEnabled", "runtimeState"]);
+      /*
+      FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+      `isDefault` joined the projected key set — the row projection gained the default-project flag
+      beside the runtime pair. The key-set assertion states the full current contract, not an append.
+      */
+      expect(Object.keys(row!)).toEqual([...Object.keys(expected), "runtimeEnabled", "runtimeState", "isDefault"]);
     }
   });
 

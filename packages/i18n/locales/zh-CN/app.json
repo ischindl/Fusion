@@ -5064,6 +5064,13 @@
     "viewAll": "查看所有项目",
     "exactMatch": ""
   },
+  "projectDefault": {
+    "badge": "默认",
+    "setAction": "设为默认",
+    "clearAction": "取消默认",
+    "setFailed": "将 {{name}} 设为默认项目失败",
+    "clearFailed": "取消默认项目失败"
+  },
   "githubImport": {
     "gitlab": "",
     "github": ""

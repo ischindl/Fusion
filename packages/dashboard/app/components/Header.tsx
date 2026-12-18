@@ -131,6 +131,13 @@ export interface HeaderProps {
   currentProject?: ProjectInfo | null;
   onSelectProject?: (project: ProjectInfo) => void;
   onViewAllProjects?: () => void;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Default-project affordance, threaded from ONE props block to BOTH breakpoints: the desktop dropdown
+  (`StandaloneProjectSelector`) and the compact mobile switch row. Optional — a host without it keeps
+  every row byte-identical. `next` carries the DESIRED state: `false` clears the default.
+  */
+  onSetDefaultProject?: (project: ProjectInfo, next: boolean) => void | Promise<void>;
   projectId?: string;
   shellHost?: ShellHostContext;
   /** When true, the mobile bottom nav bar handles primary navigation and header nav controls are hidden. */
@@ -206,6 +213,7 @@ export function Header({
   currentProject,
   onSelectProject,
   onViewAllProjects,
+  onSetDefaultProject,
   projectId,
   shellHost = { kind: "browser" },
   mobileNavEnabled,
@@ -367,6 +375,45 @@ export function Header({
             {getTrailingPath(project.path, 2)}
           </span>
         </div>
+        {/*
+        FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+        Badge + in-row action on the mobile switch row, using the SAME span/stopPropagation shape the
+        bookmark toggle in this row already uses (the row is a <button>; a nested <button> is invalid).
+        One renderer serves the favorites group AND the others group, so both carry the affordance.
+        */}
+        {project.isDefault === true && (
+          <span className="mobile-project-switch-default-badge" data-testid="project-default-badge">
+            {t("projectDefault.badge", "Default")}
+          </span>
+        )}
+        {onSetDefaultProject && (
+          <span
+            role="button"
+            tabIndex={0}
+            className={`mobile-project-switch-default-action${project.isDefault === true ? " is-default" : ""}`}
+            aria-label={project.isDefault === true
+              ? t("projectDefault.clearAction", "Clear default")
+              : t("projectDefault.setAction", "Set as default")}
+            data-testid={project.isDefault === true
+              ? `mobile-project-clear-default-${project.id}`
+              : `mobile-project-set-default-${project.id}`}
+            onClick={(event) => {
+              event.stopPropagation();
+              void onSetDefaultProject(project, project.isDefault !== true);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                event.stopPropagation();
+                void onSetDefaultProject(project, project.isDefault !== true);
+              }
+            }}
+          >
+            {project.isDefault === true
+              ? t("projectDefault.clearAction", "Clear default")
+              : t("projectDefault.setAction", "Set as default")}
+          </span>
+        )}
         <span
           role="button"
           tabIndex={0}
@@ -679,6 +726,7 @@ export function Header({
             currentProject={currentProject ?? null}
             onViewAll={onViewAllProjects}
             onSelect={onSelectProject}
+            onSetDefaultProject={onSetDefaultProject}
             allowSingleProject
             viewAllLabel={t("header.manageProjects", "Manage Projects")}
           />

@@ -420,7 +420,12 @@ Nothing asks for confirmation. An explicit `--project` is the operator's own ins
 - **Boot-time host runtime directory** (`resolveHostRuntimeProjectPath()`): the dashboard/daemon/engine resolve their runtime dir from the default project once, at startup. That binding is unchanged.
 - **`--project @default`**: the token dereferences the stored name in `resolveProject()` and nowhere else, so the default is reachable but never implicit. `@default` with no default set is an actionable error, and a default naming an unregistered project is reported as stale. See [CLI reference — Project routing visibility](./cli-reference.md#project-routing-visibility).
 
-The stored value is written by `fn project set-default <name>` and removed by `fn project clear-default` (alias `clear`). The clear is idempotent - running it with no default set is a success that says so - and it names the project it removed, so the action is auditable. Clearing changes no routing rule: plain `fn …` commands keep targeting the folder you are standing in, and `--project @default` simply has no target until a new default is set.
+The stored value lives in ONE authority and is mirrored to one best-effort column:
+
+- **Authority:** global settings `defaultProjectId`. It is written by `fn project set-default <name>` / `fn project clear-default` and, since RUFU-270, by the dashboard too — `PUT /api/projects/default` and `DELETE /api/projects/default` (the "Set as default" / "Clear default" controls in the project switcher and project card grid) write the same setting through the same store, so a default chosen in the browser is the default the CLI reads a second later. No restart is required, and the settings cache behind this write is per-process, not cross-process.
+- **Best-effort mirror:** `central_settings.default_project_id`. The route writes it after the authority write succeeds, and a mirror failure still answers 200 with `mirrorSynced: false` — no rollback, no 500. Its readers are the server-side boot bindings (`server.ts` running-agent counts and engine presence, `serve.ts` / `daemon.ts` `default-setting` bind arms).
+
+The clear is idempotent - running it with no default set is a success that says so - and it names the project it removed, so the action is auditable. Clearing changes no routing rule: plain `fn …` commands keep targeting the folder you are standing in, and `--project @default` simply has no target until a new default is set.
 
 ## Request tenancy: a request that names a project mutates only that project
 

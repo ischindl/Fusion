@@ -30,6 +30,13 @@ export interface ProjectOverviewProps {
   state for the length of the request. Optional so hosts that do not surface the runtime axis compile.
   */
   onEnableProjectRuntime?: (project: ProjectInfo, enabled?: boolean) => void | Promise<void>;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  Writes the install-wide default project from the card grid (`next: false` clears). Optional so
+  hosts that do not surface the default axis compile; one card change covers both mounts (the desktop
+  Projects page and the mobile Projects drawer, which renders this same grid).
+  */
+  onSetDefaultProject?: (project: ProjectInfo, next: boolean) => void | Promise<void>;
   onViewAllProjects?: () => void;
   nodes?: NodeInfo[];
 }
@@ -65,6 +72,7 @@ export function ProjectOverview({
   onResumeProject,
   onRemoveProject,
   onEnableProjectRuntime,
+  onSetDefaultProject,
   nodes = [],
 }: ProjectOverviewProps) {
   const { t } = useTranslation("app");
@@ -466,6 +474,7 @@ export function ProjectOverview({
               onResume={onResumeProject}
               onRemove={onRemoveProject}
               onEnableRuntime={onEnableProjectRuntime}
+              onSetDefaultProject={onSetDefaultProject}
             />
           );
         })}

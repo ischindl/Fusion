@@ -1,6 +1,13 @@
 import { useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { pauseProject, resumeProject, setProjectRuntime, unregisterProject } from "../api";
+import {
+  clearDefaultProject,
+  pauseProject,
+  resumeProject,
+  setDefaultProject,
+  setProjectRuntime,
+  unregisterProject,
+} from "../api";
 import type { ProjectInfo } from "../api";
 import { replaceProjectIdInUrl } from "../utils/projectUrlState";
 import type { ViewMode, TaskView } from "./useViewState";
@@ -37,6 +44,15 @@ interface UseProjectActionsOptions {
   closeProjectScopedModals: () => void;
   /** Guard project-scope destruction before any URL, project, view, or modal mutation. */
   requestCloseProjectScopedUi?: () => boolean | Promise<boolean>;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  The `useProjects` list mutations the default-project handler applies AFTER a successful request.
+  Optional: a host without them still performs the write (the authority lands server-side) and simply
+  does not get the local list rewrite; a rejection leaves every surface byte-identical because the
+  list is only touched after the request resolves.
+  */
+  applyDefaultProjectInList?: (projectId: string) => Promise<void>;
+  clearDefaultProjectInList?: () => Promise<void>;
 }
 
 export interface UseProjectActionsResult {
@@ -64,6 +80,12 @@ export interface UseProjectActionsResult {
    * slice's file scope.
    */
   handleEnableProjectRuntime: (project: ProjectInfo, enabled?: boolean) => Promise<void>;
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  `next` carries the DESIRED state: `true` points the default project at this project, `false` clears
+  it. One callback, one direction per press — the same shape as the runtime toggle.
+  */
+  handleSetDefaultProject: (project: ProjectInfo, next: boolean) => Promise<void>;
   handleRemoveProject: (project: ProjectInfo) => Promise<void>;
   handleToggleFavorite: (provider: string) => Promise<void>;
   handleToggleModelFavorite: (modelId: string) => Promise<void>;
@@ -88,6 +110,8 @@ export function useProjectActions(options: UseProjectActionsOptions): UseProject
     closeProjectScopedModals,
     onOnboardingCompleted,
     requestCloseProjectScopedUi,
+    applyDefaultProjectInList,
+    clearDefaultProjectInList,
   } = options;
 
   const handleSelectProject = useCallback(async (project: ProjectInfo) => {
@@ -192,6 +216,31 @@ export function useProjectActions(options: UseProjectActionsOptions): UseProject
     }
   }, [addToast, refreshProjects, t]);
 
+  /*
+  FNXC:DefaultProjectWritableFromUI 2026-12-18-02:34 (RUFU-270):
+  The failure copy names what actually happened: the default project was NOT changed. The list is
+  rewritten only after the request resolves, so a rejection needs no rollback — the prior arrangement
+  and the prior SWR cache bytes are still exactly what was on screen.
+  */
+  const handleSetDefaultProject = useCallback(async (project: ProjectInfo, next: boolean) => {
+    try {
+      if (next) {
+        await setDefaultProject(project.id);
+        await applyDefaultProjectInList?.(project.id);
+      } else {
+        await clearDefaultProject();
+        await clearDefaultProjectInList?.();
+      }
+    } catch {
+      addToast(
+        next
+          ? t("projectDefault.setFailed", "Failed to set {{name}} as the default project", { name: project.name })
+          : t("projectDefault.clearFailed", "Failed to clear the default project"),
+        "error",
+      );
+    }
+  }, [addToast, applyDefaultProjectInList, clearDefaultProjectInList, t]);
+
   const handleRemoveProject = useCallback(async (project: ProjectInfo) => {
     try {
       if (currentProject?.id === project.id && requestCloseProjectScopedUi && !await requestCloseProjectScopedUi()) return;
@@ -236,6 +285,7 @@ export function useProjectActions(options: UseProjectActionsOptions): UseProject
     handlePauseProject,
     handleResumeProject,
     handleEnableProjectRuntime,
+    handleSetDefaultProject,
     handleRemoveProject,
     handleToggleFavorite,
     handleToggleModelFavorite,
