@@ -197,6 +197,34 @@ describe("applyChangesRequestedTransition rebounds to a lane the board actually 
     expect(moves).toEqual([{ id: "FN-1", to: "backlog" }]);
   });
 
+  /*
+  FNXC:StoredTextCharset 2026-12-18-14:25 (RUFU-1215):
+  ACCEPTANCE 3 (transition half): a human CHANGES_REQUESTED whose review body carries foreign letters
+  must STILL complete the transition. The callers of applyChangesRequestedTransition have no local
+  try/catch, so any throw here would silently stop a human review from ever moving the card — the
+  stored-text guard classifies this text as external-origin REPORT (never refuse), and this case pins
+  that the document upsert and the rebound both run to completion with a contaminated body. Offenders
+  are \u escapes only, per the family convention.
+  */
+  it("completes the rebound even when the review body carries foreign letters (external-origin text is REPORT, never refused)", async () => {
+    const task = { id: "FN-3", column: "signoff", prInfo: { number: 9 } };
+    const { store, moves } = storeForMove(NO_TODO_IR, "wf-no-todo", task);
+    const contaminatedSnapshot = {
+      decision: "CHANGES_REQUESTED",
+      items: [{ id: "gh-review-1", state: "CHANGES_REQUESTED", author: { login: "reviewer" }, body: "please fix the \u4F9D\u7136 handling" }],
+    } as never;
+
+    await applyChangesRequestedTransition(store as never, task, contaminatedSnapshot, { number: 9 } as never);
+
+    // The review-feedback document is upserted and carries the reviewer's text verbatim.
+    const upsert = (store.upsertTaskDocument as unknown as { mock: { calls: Array<[string, { key: string; content: string }]> } }).mock;
+    expect(upsert.calls.length).toBeGreaterThan(0);
+    expect(upsert.calls.at(-1)?.[1]).toMatchObject({ key: "review-feedback" });
+    expect(upsert.calls.at(-1)?.[1].content).toContain("\u4F9D\u7136");
+    // The card still rebounds to the board's own hold lane — a throw here would strand it in review.
+    expect(moves).toEqual([{ id: "FN-3", to: "backlog" }]);
+  });
+
   it("still rebounds to `todo` on a v1-upgraded board, whose columns carry no traits", async () => {
     /*
     The fallback direction. `resolveReboundTarget` returns the first declared column when no column

@@ -69,6 +69,47 @@ pgDescribe("Stored text charset guard (PostgreSQL)", () => {
     expect(kept?.text).toBe("A clean original comment.");
   });
 
+  /*
+  FNXC:StoredTextCharset 2026-12-18-14:20 (RUFU-1215):
+  ACCEPTANCE 3 (funnel half): a GitHub review import whose body carries a foreign letter LANDS.
+  External-origin text is legitimate third-party content, never a model code-switch, so the locked
+  table resolves it to REPORT (external-origin-text) and the real funnel must persist the text
+  byte-identical. The two variants pin both external-import arms of resolveStoredTextOrigin:
+  the explicit `source: "github-review"` and the `github:` author prefix alone. Offenders stay
+  \u escapes per the file convention above.
+  */
+  it("a GitHub review import with a contaminated body lands byte-identical through the real funnel (source arm)", async () => {
+    const store = h.store();
+    const task = await store.createTask({ title: "Import card", description: "Clean." });
+    const contaminated = "review body \u4F9D\u7136 inside, authored by the reviewer";
+
+    await store.addComment(
+      task.id,
+      contaminated,
+      "github:reviewer",
+      { skipRefinement: true, source: "github-review" },
+    );
+
+    const latest = await store.getTask(task.id);
+    const landed = latest?.comments ?? [];
+    expect(landed).toHaveLength(1);
+    // Byte-identical: a REPORT surface observes, it never rewrites or refuses.
+    expect(landed[0]?.text).toBe(contaminated);
+  });
+
+  it("an author-prefix-only external import lands too (github: author arm, no source)", async () => {
+    const store = h.store();
+    const task = await store.createTask({ title: "Prefix card", description: "Clean." });
+    const contaminated = "import \u4F9D carried by a github: author alone";
+
+    await store.addComment(task.id, contaminated, "github:reviewer");
+
+    const latest = await store.getTask(task.id);
+    const landed = latest?.comments ?? [];
+    expect(landed).toHaveLength(1);
+    expect(landed[0]?.text).toBe(contaminated);
+  });
+
   it("REPORT surfaces never refuse: a contaminated create persists, announced not blocked", async () => {
     const store = h.store();
     // Title/description are REPORT surfaces: the row persists byte-identical, the guard only observes.

@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterAll, describe, it, expect, vi, beforeEach } from "vitest";
 import { PrCommentHandler } from "../merge/pr-comment-handler.js";
 import { RENAMED_VOCAB, lifecycleIr } from "./_workflow-vocabulary-fixture.js";
+import { setSelectionMemoTtlMsForTests, selectionMemoTtlMs } from "@fusion/core";
 import type { TaskStore, Task } from "@fusion/core";
 
 const mockStore = {
@@ -23,8 +24,22 @@ const mockStore = {
 
 describe("PrCommentHandler", () => {
   let handler: PrCommentHandler;
+  /*
+  FNXC:WorkflowIrSelectionMemo 2026-12-18-14:40 (RUFU-1215):
+  The suite reuses ONE mockStore across tests, and the RUFU-871 selection memo (500 ms TTL, weakly keyed
+  by store) serves an earlier test's no-selection answer for FN-001 to the RENAMED-lane test that then
+  re-points the workflow readers at a renamed IR — the memo hit masks the new readers and the handler
+  degrades to the built-in lane, failing the test in suite order while it passes in isolation (measured).
+  Disable the memo for this suite via the documented test seam and restore the prior TTL afterwards.
+  */
+  const priorMemoTtl = selectionMemoTtlMs();
+
+  afterAll(() => {
+    setSelectionMemoTtlMsForTests(priorMemoTtl);
+  });
 
   beforeEach(() => {
+    setSelectionMemoTtlMsForTests(0);
     vi.clearAllMocks();
     (mockStore.getTask as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "FN-001", review: undefined } as Task);
     (mockStore.listTasks as ReturnType<typeof vi.fn>).mockResolvedValue([]);
@@ -242,6 +257,40 @@ describe("PrCommentHandler", () => {
             ]),
           }),
         }),
+      );
+      expect(mockStore.moveTask).toHaveBeenCalledWith("FN-001", "in-progress");
+    });
+
+    /*
+    FNXC:StoredTextCharset 2026-12-18-14:30 (RUFU-1215):
+    ACCEPTANCE 4: a human changes-requested whose review body carries foreign letters must still queue
+    the review item and still write the feedback comment. The remote body is third-party content, so
+    the store seam classifies it as external-import REPORT (never refuse); this case pins that the
+    handler completes with a contaminated body and that the comment still carries the external-import
+    origin annotation. Offenders are \u escapes only, per the family convention.
+    */
+    it("still queues the review item when the review body carries foreign letters (external-import REPORT)", async () => {
+      (mockStore.getTask as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "FN-001", column: "in-review", review: undefined } as Task);
+
+      await handler.handleChangesRequested("FN-001", mockPrInfo, "reviewer", "please fix the \u4F9D\u7136 handling");
+
+      // The review item is queued with the reviewer's own (contaminated) body, verbatim.
+      expect(mockStore.updateTask).toHaveBeenCalledWith(
+        "FN-001",
+        expect.objectContaining({
+          review: expect.objectContaining({
+            items: expect.arrayContaining([
+              expect.objectContaining({ source: "github-pr", status: "queued", body: expect.stringContaining("\u4F9D\u7136") }),
+            ]),
+          }),
+        }),
+      );
+      // The feedback comment lands with the external-import origin annotation, not refused.
+      expect(mockStore.addTaskComment).toHaveBeenCalledWith(
+        "FN-001",
+        expect.stringContaining("\u4F9D\u7136"),
+        "agent",
+        { charsetOrigin: "external-import" },
       );
       expect(mockStore.moveTask).toHaveBeenCalledWith("FN-001", "in-progress");
     });

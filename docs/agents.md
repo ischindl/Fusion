@@ -127,7 +127,19 @@ The tracked-file gate and the agent-tool guard above both answer "which code poi
 
 Legitimate foreign-language content stays legal: every Latin letter (Slovak, Czech, French diacritics) and every script-less Common glyph (arrow, check mark, ellipsis, fraction) remains allowed, no script is ever banned outright, and the i18n locale set is pinned legal by the policy gate.
 
-**Deliberately unguarded:** human, dashboard, and HTTP/API writes; the shared store seams those paths share; `fn_task_attach` and any file or binary payload; engine-internal log lines; and the character content of `fn_task_document_write`. The character guard is also independent of the task-title **shape** guard (a heading or multi-line paste is refused by `describeTaskTitleRejection`): a title can be shape-valid and character-invalid, and both must hold. Finally, nothing already stored is rewritten — repairing contaminated text that predates this guard is an operator decision.
+<!--
+FNXC:StoredTextCharset 2026-12-18-14:37 (RUFU-1215):
+This paragraph used to claim "human, dashboard, and HTTP/API writes" are deliberately unguarded.
+That contradicted the shipped code: the single comment funnel (`addCommentImpl`) refuses
+authored-origin comment text regardless of author kind, and the CLI and dashboard catchers turn
+the refusal into an operator-visible 400/stderr sentence. Corrected to match the code, and the
+open RUFU-1215 DECISION 1 question (human-authored comment population) is recorded without
+pre-answering it.
+-->
+
+**Deliberately unguarded:** `fn_task_attach` and any file or binary payload; engine-internal log lines; and the character content of `fn_task_document_write`. The character guard is also independent of the task-title **shape** guard (a heading or multi-line paste is refused by `describeTaskTitleRejection`): a title can be shape-valid and character-invalid, and both must hold. Finally, nothing already stored is rewritten — repairing contaminated text that predates this guard is an operator decision.
+
+**Authored comment text refuses regardless of author kind.** The comment/steering/update funnel (`addCommentImpl` and its delegate `addSteeringCommentImpl`, plus the rewrite seam `updateTaskCommentImpl`) refuses authored-origin text no matter who typed it: `fn task comment`, `fn task steer`, and dashboard-authored comments are all covered, and the routes answer 400 via the bad-request helper, never 500. Whether human-authored comments should be exempt is the open question RUFU-1215 flagged for the operator (the card's DECISION 1 said human-typed comments are never refused; the later directive made the refusal author-kind-independent); that decision is pending and belongs to a separate operator-ratified card, not to this boundary description.
 
 ### Flags
 
