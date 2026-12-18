@@ -44,7 +44,7 @@ const BACKLOG_DRAIN_LIMIT = 100;
 const BACKLOG_DRAIN_ROUNDS = 50;
 
 export interface InboundOutcome {
-  kind: "callback" | "reply" | "ignored" | "unauthorized";
+  kind: "callback" | "reply" | "chat" | "ignored" | "unauthorized";
   questionId?: string;
   reason?: string;
 }
@@ -130,6 +130,13 @@ export async function processUpdate(args: {
   answers: AnswerHandler;
   logger: TelegramLogger;
   client: Pick<TelegramClient, "answerCallbackQuery" | "editMessageReplyMarkup">;
+  /** FNXC:TelegramChatBridge 2026-12-18-17:28: chat fallback for unmatched allowed-chat text; absent keeps the pre-chat contract. */
+  chat?: {
+    handleInboundText(input: { chatId: number | string; threadId: number | null; text: string; updateId: number }): Promise<{
+      status: "replied" | "skipped";
+      reason?: string;
+    }>;
+  } | null;
 }): Promise<InboundOutcome> {
   const { update, allowedChatIds, questions, projectsForMessage, answers, logger, client } = args;
   const chatId = chatIdOf(update);
@@ -179,11 +186,10 @@ export async function processUpdate(args: {
   }
 
   const message = update.message;
-  const repliedTo = message?.reply_to_message_id;
-  if (!message || typeof repliedTo !== "number" || !message.text) {
+  if (!message?.text) {
     return { kind: "ignored", reason: "not-an-answer" };
   }
-  if (!questions) return { kind: "ignored", reason: "no-correlation-store" };
+  const repliedTo = message.reply_to_message_id;
 
   /*
   * A reply carries no project. Its `message_thread_id` usually names one, because a topic belongs to a
@@ -191,19 +197,40 @@ export async function processUpdate(args: {
   * row is searched across the projects this instance serves. A message id is unique per chat, so at most
   * one project can own it and the search stops at the first hit rather than asking everyone.
   */
-  const threadIdOfUpdate = threadId;
-  for (const projectId of await projectsForMessage(chatId, threadIdOfUpdate)) {
-    const match = await questions.findOpenByMessage(projectId, chatId, repliedTo);
-    if (!match) continue;
-    const result = await answers.onReply({ projectId, chatId, botMessageId: repliedTo, text: message.text });
-    if (result.notice) logger.info(`[telegram] answer from chat ${chatId} on card question ${match.questionId}: ${result.notice}`);
-    if (result.dropButtons) {
-      await client.editMessageReplyMarkup({ chatId, messageId: repliedTo }).catch(() => undefined);
+  if (typeof repliedTo === "number" && questions) {
+    const threadIdOfUpdate = threadId;
+    for (const projectId of await projectsForMessage(chatId, threadIdOfUpdate)) {
+      const match = await questions.findOpenByMessage(projectId, chatId, repliedTo);
+      if (!match) continue;
+      const result = await answers.onReply({ projectId, chatId, botMessageId: repliedTo, text: message.text });
+      if (result.notice) logger.info(`[telegram] answer from chat ${chatId} on card question ${match.questionId}: ${result.notice}`);
+      if (result.dropButtons) {
+        await client.editMessageReplyMarkup({ chatId, messageId: repliedTo }).catch(() => undefined);
+      }
+      return { kind: "reply", questionId: match.questionId };
     }
-    return { kind: "reply", questionId: match.questionId };
   }
-  // Replies to anything else (the operator's own note, another bot, an old question) change nothing.
-  return { kind: "ignored", reason: "no-correlation" };
+
+  /*
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  Unmatched text — a channel free-text question, or a reply to a notification that registered no
+  question row — falls through to the chat bridge so the operator gets a model answer back instead of
+  silence. Question correlation keeps precedence above; the allowlist gate ran before this function's
+  body, so only allowed chats reach here. A skipped turn (no AI factory, empty reply, failed turn)
+  reports its reason so the caller can log it instead of dropping the update invisibly.
+  */
+  if (args.chat) {
+    const result = await args.chat.handleInboundText({
+      chatId,
+      threadId,
+      text: message.text,
+      updateId: update.update_id,
+    });
+    if (result.status === "replied") return { kind: "chat" };
+    logger.warn(`[telegram] inbound update ${update.update_id} not answered: ${result.reason ?? "chat-skipped"}`);
+    return { kind: "ignored", reason: result.reason ?? "chat-skipped" };
+  }
+  return { kind: "ignored", reason: typeof repliedTo === "number" ? "no-correlation" : "not-an-answer" };
 }
 
 /**
@@ -220,6 +247,7 @@ export function createInboundLoop(args: {
   questions: Parameters<typeof processUpdate>[0]["questions"];
   projectsForMessage(chatId: string, threadId: number | null): Promise<string[]>;
   answers: AnswerHandler;
+  chat?: Parameters<typeof processUpdate>[0]["chat"];
   pollTimeoutSec?: number;
   leaseTtlMs?: number;
   holderId?: string;
@@ -227,7 +255,7 @@ export function createInboundLoop(args: {
   now?: () => number;
 }): InboundLoop {
   const {
-    client, logger, botToken, chatId, settings, inbound, questions, projectsForMessage, answers,
+    client, logger, botToken, chatId, settings, inbound, questions, projectsForMessage, answers, chat,
     pollTimeoutSec = DEFAULT_POLL_TIMEOUT_SEC,
     leaseTtlMs = DEFAULT_LEASE_TTL_MS,
     holderId = defaultHolderId(),
@@ -347,7 +375,7 @@ export function createInboundLoop(args: {
       }
       try {
         const outcome = await processUpdate({
-          update, allowedChatIds: allowlist, questions, projectsForMessage, answers, logger, client,
+          update, allowedChatIds: allowlist, questions, projectsForMessage, answers, logger, client, chat,
         });
         processedUpdates += 1;
         if (outcome.kind === "callback" || outcome.kind === "reply") resumeRequests += 1;

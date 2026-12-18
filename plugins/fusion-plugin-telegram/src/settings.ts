@@ -78,6 +78,18 @@ export const settingsSchema: Record<string, PluginSettingSchema> = {
     description:
       "Private chat id (send the bot /start, then read the id from getUpdates) or the forum supergroup id. Start with -100... for a group.",
   },
+  /*
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  Operator-overridable system prompt for the chat fallback. Empty/absent keeps the built-in Fusion
+  assistant prompt in chat-bridge.ts.
+  */
+  agentSystemPrompt: {
+    type: "string",
+    label: "Chat System Prompt",
+    group: "Chat",
+    description:
+      "Optional system prompt for the chat fallback that answers unmatched free-text messages with a model reply. Empty keeps the built-in Fusion assistant prompt.",
+  },
   groupingMode: {
     type: "enum",
     label: "Project Grouping",

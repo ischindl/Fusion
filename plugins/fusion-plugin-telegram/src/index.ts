@@ -4,6 +4,7 @@ import type { FusionPlugin, PluginContext, PluginRouteDefinition } from "@fusion
 import { createTelegramClient, type FetchLike, type TelegramClient, type TelegramLogger } from "./bot-api.js";
 import { createAnswerHandler } from "./answer-handler.js";
 import { createInboundLoop, type AnswerHandler } from "./inbound.js";
+import { createChatBridge } from "./chat-bridge.js";
 import { createTelegramOutbox } from "./outbox.js";
 import { createTopicRouter, type TopicBindingStore, type TopicRouter } from "./topics.js";
 import { createProjectRegistry, type ProjectRegistry } from "./project-registry.js";
@@ -23,7 +24,7 @@ import {
   type PluginRouteResponse,
   type QuestionRecord,
 } from "./ingest.js";
-import { getBotToken, getChatId, getGroupingMode, getHubProjectId, isIngestSecretConfigured, settingsSchema } from "./settings.js";
+import { getBotToken, getChatId, getGroupingMode, getHubProjectId, getSettingString, isIngestSecretConfigured, settingsSchema } from "./settings.js";
 import { createTelegramPersistence, type TelegramPersistence } from "./persistence.js";
 
 /**
@@ -263,12 +264,28 @@ function buildBridge(ctx: PluginContext, logger: TelegramLogger): Bridge {
       onReply: async () => ({ notice: "This Fusion instance has no database for the bridge, so answers must be given in the dashboard.", dropButtons: false }),
     };
 
+  /*
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  The chat fallback for unmatched allowed-chat text. Built only when the engine registered a session
+  factory; without one the bridge keeps its pre-chat contract (ignored + logged reason) and nothing here
+  can throw into plugin load, so a bridge without an engine still loads and still delivers notifications.
+  */
+  const chatBridge = ctx.createAiSession
+    ? createChatBridge({
+      ctx,
+      client,
+      logger,
+      systemPrompt: getSettingString(settings, "agentSystemPrompt"),
+    })
+    : null;
+
   const loop = createInboundLoop({
     client,
     logger,
     botToken: botToken ?? "",
     chatId: chatId ?? "",
     settings,
+    chat: chatBridge,
     inbound: persistence?.inbound ?? null,
     questions: persistence
       ? {
