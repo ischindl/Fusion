@@ -137,7 +137,7 @@ A near-duplicate flag is only actionable while the canonical task is active. The
 Dashboard surfaces this as a yellow Duplicate chip plus modal actions only while the canonical exists and is active:
 
 - **Delete** (soft-deletes the duplicate after confirmation)
-- **Keep** (dismisses the warning by setting `nearDuplicateDismissed: true`)
+- **Keep** (dismisses the warning by setting `nearDuplicateDismissed: true`; on a triage-marker hold it additionally applies the shared marker-clear patch below)
 
 This layer complements, rather than replaces, FN-4829 similarity detection, FN-4918 deterministic deduplication, and FN-4892 same-agent intake heuristics.
 
@@ -170,6 +170,8 @@ Layer behavior:
 - **Self-healing sweep** — maintenance Batch 2 runs `resolveExplicitDuplicateMarkerTasks()` across `triage`/`todo` tasks to clean up older stuck marker tasks. The sweep is best-effort, capped at 50 marker tasks per cycle, and can be disabled with the internal setting `resolveExplicitDuplicateMarkerEnabled: false` (default `true`).
 
 An operator's decision is durable for a task and its active canonical pair. **Keep** records the acknowledgement, retires the marker source, clears the triage decision hold, and lets planning continue; triage and self-healing will not ask again if that same marker is reprocessed. A marker for a different active canonical remains a new decision. **Delete** soft-deletes the duplicate; deleted rows are never reopened as duplicate decisions.
+
+On a triage-marker hold (`duplicateSource: "triage-marker"` with `pausedReason: "duplicate-decision-required"`), a **Keep** applies the shared marker-clear patch produced by `buildMarkerClearedReplanTaskPatch` in `@fusion/core` — the same builder triage's marker path and self-healing's Keep-acknowledged recovery use, so the three writers cannot drift. The released card is left `status: "needs-replan"`, `paused: false`, `pausedReason: null`, `error: null`, with `nearDuplicateDismissed: true` and `duplicateMarkerClearCount` incremented, plus a durable `Duplicate marker cleared for re-specification` feedback line the planner's re-specification pass reads. `status: null` means "planning finished" to the scheduler, so a released duplicate is never left with it; `needs-replan` is the only signal that re-admits a hold-column card to planning. `duplicateMarkerClearCount` bounds one free replan: after it, a re-emitted duplicate marker parks the card `failed` instead of looping. A Keep on a plain (non-hold) near-duplicate only clears the `nearDuplicateDismissed` flag and touches neither `status` nor the pause. A card whose `nearDuplicateOf` was cleared by inactive-canonical cleanup still releases — with no canonical id recorded — because the builder omits the key rather than storing a null. The scheduler's task-directory / `PROMPT.md`-presence gate is a filesystem guard, **not** the mechanism that makes a released duplicate safe to leave unplanned, and must not be weakened or relied on for this.
 
 All three layers fail open: parse errors, task lookup failures, file-read failures, activity-recording errors, or other unexpected exceptions log a warning and continue normal intake/triage/self-healing flow instead of blocking task creation or recovery.
 

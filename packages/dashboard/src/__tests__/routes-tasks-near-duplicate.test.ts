@@ -1,8 +1,14 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, mkdir, writeFile, access } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import * as core from "@fusion/core";
 import * as engine from "@fusion/engine";
+import { buildMarkerClearedReplanTaskPatch, TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION } from "@fusion/core";
 import type { Column, Task, TaskStore } from "@fusion/core";
 import { registerTaskWorkflowRoutes } from "../routes/register-task-workflow-routes.js";
 import { request as performRequest } from "../test-request.js";
@@ -27,7 +33,7 @@ function mkTask(overrides: Partial<Task> & { id: string; description: string; co
   } as Task;
 }
 
-function buildApp(seed: Task[]) {
+function buildApp(seed: Task[], rootDir: string = process.cwd()) {
   const tasks = [...seed];
   const runtimeLogger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
   const store: Partial<TaskStore> = {
@@ -47,7 +53,7 @@ function buildApp(seed: Task[]) {
       return created;
     }),
     getTask: vi.fn().mockImplementation(async (id: string) => tasks.find((task) => task.id === id) ?? null),
-    getRootDir: () => process.cwd(),
+    getRootDir: () => rootDir,
     updateTask: vi.fn().mockImplementation(async (id: string, updates: Record<string, unknown>) => {
       const index = tasks.findIndex((task) => task.id === id);
       if (index < 0) throw new Error("Task not found");
@@ -113,7 +119,7 @@ function buildApp(seed: Task[]) {
     sendErrorResponse(res, 500, error instanceof Error ? error.message : "Internal server error");
   });
 
-  return { app, tasks, runtimeLogger };
+  return { app, tasks, runtimeLogger, store };
 }
 
 describe("routes /api/tasks near duplicate", () => {
@@ -331,8 +337,58 @@ describe("routes /api/tasks near duplicate", () => {
   });
 
   it("PATCH Keep resumes a triage-marker duplicate for real planning", async () => {
+    /*
+    FNXC:DuplicateKeepReplan 2026-12-18-18:30 (RUFU-709):
+    The sanctioned shape: a triage-marker Keep releases to needs-replan with durable feedback and an
+    incremented clear count — NEVER status:null, which is the scheduler's planning-finished signal.
+    This test failed on the pre-fix shape (status:null, no clear count, no feedback line) recorded at
+    Step 0, which is the symptom reproduction.
+    */
     const seeded = mkTask({
       id: "FN-6002",
+      title: "Triage marker duplicate",
+      description: "Test candidate",
+      column: "triage",
+      paused: true,
+      pausedReason: "duplicate-decision-required",
+      sourceMetadata: { nearDuplicateOf: "FN-1000", duplicateSource: "triage-marker" },
+    });
+    const { app, tasks, store } = buildApp([seeded]);
+
+    const res = await performRequest(
+      app,
+      "PATCH",
+      "/api/tasks/FN-6002",
+      JSON.stringify({ dismissNearDuplicate: true }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(200);
+    const stored = tasks[0]!;
+    expect((res.body as Task)).toMatchObject({ paused: false, pausedReason: null, status: "needs-replan", error: null });
+    expect(stored).toMatchObject({ paused: false, pausedReason: null, status: "needs-replan", error: null });
+    // The forbidden value: status:null must NEVER come back from this path.
+    expect(stored.status).not.toBeNull();
+    expect(stored.sourceMetadata).toMatchObject({
+      nearDuplicateOf: "FN-1000",
+      duplicateSource: "triage-marker",
+      nearDuplicateDismissed: true,
+      duplicateMarkerClearCount: 1,
+    });
+    // Durable re-specification feedback, logged before the state write (triage's reference order).
+    expect(store.logEntry).toHaveBeenCalledWith(
+      "FN-6002",
+      TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+      expect.stringContaining("FN-1000"),
+    );
+    expect((store.logEntry as ReturnType<typeof vi.fn>).mock.calls.some(
+      ([, action, feedback]) => action === TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION && typeof feedback === "string" && feedback.includes("Do not re-emit"),
+    )).toBe(true);
+  });
+
+  it("PATCH Keep with a caller-supplied status:null still lands needs-replan (sanctioned patch wins)", async () => {
+    const seeded = mkTask({
+      id: "FN-6003",
       title: "Triage marker duplicate",
       description: "Test candidate",
       column: "triage",
@@ -345,19 +401,220 @@ describe("routes /api/tasks near duplicate", () => {
     const res = await performRequest(
       app,
       "PATCH",
-      "/api/tasks/FN-6002",
+      "/api/tasks/FN-6003",
+      JSON.stringify({ status: null, dismissNearDuplicate: true }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(tasks[0]).toMatchObject({ status: "needs-replan", paused: false, pausedReason: null, error: null });
+    expect(tasks[0]!.status).not.toBeNull();
+  });
+
+  it("PATCH Keep releases a cleared-marker shape (no nearDuplicateOf) without storing null fields", async () => {
+    /*
+    FNXC:DuplicateKeepReplan 2026-12-18-18:30 (RUFU-709):
+    branch-group-ops.ts inactive-canonical cleanup strips nearDuplicateOf but not duplicateSource, so a
+    paused triage-marker hold with NO canonical id exists. It must release to needs-replan, and the
+    sourceMetadataPatch merge must OMIT nearDuplicateOf (a null-valued field would be stored literally).
+    */
+    const seeded = mkTask({
+      id: "FN-6004",
+      title: "Triage marker duplicate",
+      description: "Test candidate",
+      column: "triage",
+      paused: true,
+      pausedReason: "duplicate-decision-required",
+      sourceMetadata: { duplicateSource: "triage-marker" },
+    });
+    const { app, tasks, store } = buildApp([seeded]);
+
+    const res = await performRequest(
+      app,
+      "PATCH",
+      "/api/tasks/FN-6004",
       JSON.stringify({ dismissNearDuplicate: true }),
       { "content-type": "application/json" },
     );
 
     expect(res.status).toBe(200);
-    expect((res.body as Task)).toMatchObject({ paused: false, pausedReason: null, status: null });
-    expect((res.body as Task).sourceMetadata).toMatchObject({
-      nearDuplicateOf: "FN-1000",
+    expect(tasks[0]).toMatchObject({ status: "needs-replan", paused: false, pausedReason: null, error: null });
+    expect("nearDuplicateOf" in (tasks[0]!.sourceMetadata ?? {})).toBe(false);
+    expect(tasks[0]!.sourceMetadata).toMatchObject({
       duplicateSource: "triage-marker",
       nearDuplicateDismissed: true,
+      duplicateMarkerClearCount: 1,
     });
-    expect(tasks[0]).toMatchObject({ paused: false, pausedReason: null, status: null });
+    // The null-id feedback still instructs a full PROMPT.md and names no canonical.
+    expect((store.logEntry as ReturnType<typeof vi.fn>).mock.calls.some(
+      ([, action, feedback]) => action === TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION && typeof feedback === "string" && !feedback.includes("FN-") && feedback.includes("PROMPT.md"),
+    )).toBe(true);
+  });
+
+  it("PATCH Keep twice increments duplicateMarkerClearCount (the bounded clear count)", async () => {
+    const seeded = mkTask({
+      id: "FN-6005",
+      title: "Triage marker duplicate",
+      description: "Test candidate",
+      column: "triage",
+      paused: true,
+      pausedReason: "duplicate-decision-required",
+      sourceMetadata: { nearDuplicateOf: "FN-1000", duplicateSource: "triage-marker", duplicateMarkerClearCount: 1 },
+    });
+    const { app, tasks } = buildApp([seeded]);
+
+    const res = await performRequest(
+      app,
+      "PATCH",
+      "/api/tasks/FN-6005",
+      JSON.stringify({ dismissNearDuplicate: true }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(tasks[0]!.sourceMetadata).toMatchObject({ duplicateMarkerClearCount: 2 });
+  });
+
+  it("PATCH Keep on a triage-marker card with an unrelated pausedReason clears only the dismissal flag", async () => {
+    const seeded = mkTask({
+      id: "FN-6006",
+      title: "Triage marker duplicate",
+      description: "Test candidate",
+      column: "triage",
+      paused: true,
+      pausedReason: "operator",
+      sourceMetadata: { nearDuplicateOf: "FN-1000", duplicateSource: "triage-marker" },
+    });
+    const { app, tasks, store } = buildApp([seeded]);
+
+    const res = await performRequest(
+      app,
+      "PATCH",
+      "/api/tasks/FN-6006",
+      JSON.stringify({ dismissNearDuplicate: true }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(200);
+    // Pause and status untouched: only a duplicate-decision-required pause is this lane's to release.
+    expect(tasks[0]).toMatchObject({ paused: true, pausedReason: "operator" });
+    expect(tasks[0]!.status).toBeUndefined();
+    expect(tasks[0]!.sourceMetadata).toMatchObject({ nearDuplicateDismissed: true });
+    expect("duplicateMarkerClearCount" in (tasks[0]!.sourceMetadata ?? {})).toBe(false);
+    expect((store.logEntry as ReturnType<typeof vi.fn>).mock.calls.some(
+      ([, action]) => action === TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+    )).toBe(false);
+  });
+
+  it("PATCH Keep on a prompt-sourced explicit marker removes PROMPT.md and releases to needs-replan", async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), "rufu-709-prompt-"));
+    const taskDir = join(rootDir, ".fusion", "tasks", "FN-6007");
+    await mkdir(taskDir, { recursive: true });
+    const promptPath = join(taskDir, "PROMPT.md");
+    // The explicit-marker parser treats a redirect-only PROMPT.md (one DUPLICATE: line, nothing else)
+    // as the marker source; any other content is not an explicit marker.
+    await writeFile(promptPath, "DUPLICATE: FN-1000\n", "utf-8");
+
+    const seeded = mkTask({
+      id: "FN-6007",
+      title: "Prompt marker duplicate",
+      description: "Test candidate",
+      column: "triage",
+      paused: true,
+      pausedReason: "duplicate-decision-required",
+      sourceMetadata: { nearDuplicateOf: "FN-1000", duplicateSource: "triage-marker" },
+    });
+    const { app, tasks, store } = buildApp([seeded], rootDir);
+
+    const res = await performRequest(
+      app,
+      "PATCH",
+      "/api/tasks/FN-6007",
+      JSON.stringify({ dismissNearDuplicate: true }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(200);
+    expect(tasks[0]).toMatchObject({ status: "needs-replan", paused: false, pausedReason: null, error: null });
+    expect(tasks[0]!.sourceMetadata).toMatchObject({
+      nearDuplicateOf: "FN-1000",
+      nearDuplicateDismissed: true,
+      duplicateMarkerClearCount: 1,
+    });
+    // The post-update prompt-sourced cleanup still removes the redirect-only PROMPT.md.
+    await expect(access(promptPath)).rejects.toThrow();
+    expect((store.logEntry as ReturnType<typeof vi.fn>).mock.calls.some(
+      ([, action]) => action === TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+    )).toBe(true);
+  });
+
+  it("PATCH Keep persists the same field set the engine writers persist (parity)", async () => {
+    /*
+    FNXC:DuplicateKeepReplan 2026-12-18-18:30 (RUFU-709):
+    The route and the engine writers (triage clearDuplicateMarkerForReplan, self-healing
+    Keep-acknowledged recovery) must persist ONE field set, computed here from the SAME shared builder
+    they import, so drift fails on either side rather than silently splitting the contract.
+    */
+    const seeded = mkTask({
+      id: "FN-6008",
+      title: "Triage marker duplicate",
+      description: "Test candidate",
+      column: "triage",
+      paused: true,
+      pausedReason: "duplicate-decision-required",
+      sourceMetadata: { nearDuplicateOf: "FN-1000", duplicateSource: "triage-marker" },
+    });
+    const { app, tasks } = buildApp([seeded]);
+
+    const res = await performRequest(
+      app,
+      "PATCH",
+      "/api/tasks/FN-6008",
+      JSON.stringify({ dismissNearDuplicate: true }),
+      { "content-type": "application/json" },
+    );
+
+    expect(res.status).toBe(200);
+    const expected = buildMarkerClearedReplanTaskPatch("FN-1000", 0);
+    const stored = tasks[0]!;
+    // The named literals the engine suites (self-healing-stale-duplicate-decision, triage-explicit-duplicate-marker)
+    // pin, restated here so a builder rename or value change breaks BOTH sides.
+    expect(stored.status).toBe("needs-replan");
+    expect(stored.paused).toBe(false);
+    expect(stored.pausedReason).toBeNull();
+    expect(stored.error).toBeNull();
+    expect(stored.sourceMetadata).toMatchObject({
+      duplicateSource: "triage-marker",
+      nearDuplicateDismissed: true,
+      duplicateMarkerClearCount: expected.sourceMetadataPatch.duplicateMarkerClearCount,
+    });
+    // Every field the shared builder produces is present on the persisted row.
+    expect(stored.status).toBe(expected.status);
+    expect(stored.paused).toBe(expected.paused);
+    expect(stored.pausedReason).toBe(expected.pausedReason);
+    expect(stored.error).toBe(expected.error);
+  });
+
+  it("structural ratchet: no status:null assignment remains reachable from the dismissNearDuplicate branch", () => {
+    /*
+    FNXC:DuplicateKeepReplan 2026-12-18-18:30 (RUFU-709):
+    A code-construct guard, not a comment assertion: the region of the route between the
+    dismissNearDuplicate branch opening and the scopedStore.updateTask call must contain no
+    `updates.status = null` assignment and must build the patch with the shared builder. Sliced by the
+    two bounded anchors so the legitimate `if (hasBodyField("status")) updates.status = validatedStatus;`
+    above the branch and the unrelated assignee-user `updates.status = null;` below it are not flagged.
+    */
+    const routePath = fileURLToPath(new URL("../routes/register-task-workflow-routes.ts", import.meta.url));
+    const source = readFileSync(routePath, "utf-8");
+    const branchStart = source.indexOf("if (dismissNearDuplicate === true) {");
+    const updateCall = source.indexOf("const task = await scopedStore.updateTask(req.params.id, updates);");
+    expect(branchStart, "dismissNearDuplicate branch anchor must exist").toBeGreaterThan(-1);
+    expect(updateCall, "scopedStore.updateTask anchor must exist").toBeGreaterThan(branchStart);
+    const region = source.slice(branchStart, updateCall);
+    expect(region).not.toMatch(/updates\.status\s*=\s*null/);
+    expect(region).toContain("buildMarkerClearedReplanTaskPatch(");
+    expect(region).toContain("buildKeepDuplicateClearFeedback(");
+    expect(region).toContain("TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION");
   });
 
   it("PATCH dismissNearDuplicate applies sourceMetadataPatch merge", async () => {
@@ -368,7 +625,7 @@ describe("routes /api/tasks near duplicate", () => {
       column: "todo",
       sourceMetadata: { nearDuplicateOf: "FN-1000" },
     });
-    const { app, tasks } = buildApp([seeded]);
+    const { app, tasks, store } = buildApp([seeded]);
 
     const res = await performRequest(
       app,
@@ -387,6 +644,12 @@ describe("routes /api/tasks near duplicate", () => {
       nearDuplicateOf: "FN-1000",
       nearDuplicateDismissed: true,
     });
+    // A plain near-duplicate dismissal (no hold, no triage marker) must NOT touch status/pause and
+    // must NOT write the re-specification feedback line.
+    expect((res.body as Task).status).toBeUndefined();
+    expect((store.logEntry as ReturnType<typeof vi.fn>).mock.calls.some(
+      ([, action]) => action === TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+    )).toBe(false);
   });
 
   it("PATCH external-checkout persists one clean Git checkout for execution and review", async () => {

@@ -1,4 +1,10 @@
 import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, recordMergeRetryAdmissionRefusal, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, isOperatorCommentAuthor, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, OPERATOR_COMMENT_AUTHOR, StoredTextCharsetError } from "@fusion/core";
+/*
+FNXC:DuplicateKeepReplan 2026-12-18-18:05 (RUFU-709):
+The Keep patch is built by the SAME shared builder triage and self-healing use, exported from
+@fusion/core (the only package both dashboard and engine may import for this contract).
+*/
+import { buildMarkerClearedReplanTaskPatch, buildKeepDuplicateClearFeedback, TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION } from "@fusion/core";
 import type { AgentLogEntry, AgentLogLane } from "@fusion/core";
 import type { Request, Response } from "express";
 
@@ -9102,9 +9108,57 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
          */
         updates.sourceMetadataPatch = { nearDuplicateDismissed: true };
         if (isTriageMarkerDecision) {
-          updates.paused = false;
-          updates.pausedReason = null;
-          updates.status = null;
+          /*
+          FNXC:DuplicateKeepReplan 2026-12-18-18:05 (RUFU-709):
+          A released (unpaused) triage-marker duplicate must NEVER be left with status:null —
+          status:null IS the planning-finished signal the scheduler wakes on, and this branch used to
+          write exactly that forbidden value (measured 2026-10-16: six cards left this path with
+          todo/status=NULL and no PROMPT.md — RUFU-398, RUFU-413, RUFU-581, RUFU-668, RUFU-690, and
+          RUFU-502; no storm fired only because an unrelated scheduler guard refuses cards whose
+          PROMPT.md is missing or empty, and that filesystem guard is NOT the safety mechanism here,
+          must not be weakened, and must not be relied on). `needs-replan` is the graph's durable
+          replan signal and the ONLY thing that re-admits a hold-column card to planning
+          (scheduler.ts isTaskAwaitingPlanning/clearBlockedStatusOnly comment block).
+
+          The sanctioned patch comes from the shared builder in @fusion/core that triage's
+          clearDuplicateMarkerForReplan and self-healing's Keep-acknowledged recovery also use, so
+          the two paths cannot drift: status "needs-replan", paused false, pausedReason null,
+          error null, nearDuplicateDismissed true, and duplicateMarkerClearCount incremented (which
+          is what makes triage's exhausted-after-one-replan park reachable for a route-sourced Keep).
+          The patch is applied AFTER the hasBodyField("status") assignment above, so it wins over a
+          caller-supplied status:null while the caller guard itself ("status may only be cleared via
+          this endpoint (must be null)") stays untouched. A cleared-marker shape with no
+          nearDuplicateOf releases too: the builder omits the key instead of storing a literal null.
+          */
+          const duplicateKeepCanonicalId = duplicateDismissalResolution?.marker?.canonicalId
+            ?? (typeof existingTaskForDuplicateDismissal?.sourceMetadata?.nearDuplicateOf === "string"
+              ? existingTaskForDuplicateDismissal.sourceMetadata.nearDuplicateOf
+              : null);
+          const priorClearCountRaw = existingTaskForDuplicateDismissal?.sourceMetadata?.duplicateMarkerClearCount;
+          const priorClearCount = typeof priorClearCountRaw === "number" && priorClearCountRaw >= 0 ? priorClearCountRaw : 0;
+          const markerPatch = buildMarkerClearedReplanTaskPatch(duplicateKeepCanonicalId, priorClearCount);
+          updates.sourceMetadataPatch = { ...updates.sourceMetadataPatch, ...markerPatch.sourceMetadataPatch };
+          updates.paused = markerPatch.paused;
+          updates.pausedReason = markerPatch.pausedReason;
+          updates.status = markerPatch.status;
+          updates.error = markerPatch.error;
+          /*
+          Durable re-specification feedback BEFORE the state write, mirroring the reference writer's
+          order (triage logs TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION before writing the patch) and its
+          non-throwing style: a logging failure must never turn a released card into a 500. Only the
+          triage-marker release logs this; a plain near-duplicate dismissal does not.
+          */
+          try {
+            await scopedStore.logEntry(
+              req.params.id,
+              TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+              buildKeepDuplicateClearFeedback(duplicateKeepCanonicalId),
+            );
+          } catch (feedbackErr: unknown) {
+            severityAuditLog.warn(
+              `duplicate Keep feedback log failed for ${req.params.id}: ${feedbackErr instanceof Error ? feedbackErr.message : String(feedbackErr)}`,
+            );
+          }
         }
       }
 

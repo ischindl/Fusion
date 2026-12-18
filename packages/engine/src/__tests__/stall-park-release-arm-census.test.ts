@@ -184,7 +184,15 @@ const OTHER_PAUSE_CLEARING_MODULES: Record<string, string> = {
   "packages/engine/src/merge/zero-commit-finalization-guard.ts": "delivery is proven; the release closes a card with no loop left",
   "packages/engine/src/auto-recovery-handlers/contamination.ts": "contamination recovery re-runs execution, not a merge attempt",
   "packages/engine/src/recovery/foreign-only-contamination.ts": "same recovery family: drops foreign commits and re-queues work",
-  "packages/engine/src/duplicate-marker-clear.ts": "the canonical card went away; clears a marker and drives no merge",
+  /*
+  FNXC:StallParkCensusDuplicateMove 2026-12-18-17:50 (RUFU-709):
+  The marker-clear contract moved to @fusion/core, and the `pausedReason: null` writes live in the PURE
+  patch builders there (buildMarkerClearedReplanTaskPatch / buildMarkerExhaustedFailedTaskPatch /
+  buildDuplicateClosedTaskPatch), not in the engine closure application (duplicate-closure.ts only
+  SETS `duplicate-decision-required` on its withheld arm). The census measures where the writes
+  actually are, so the key follows the writes.
+  */
+  "packages/core/src/duplicates/duplicate-marker-clear.ts": "the canonical card went away; clears a marker and drives no merge",
   // Operator and other-owner doors, never gated by this card.
   "packages/core/src/tasks/manual-retry-reset.ts": "the operator Retry door itself (and it nulls this register)",
   "packages/core/src/task-store/reset-lifecycle.ts": "lifecycle reset requested by a human lane move",

@@ -1533,6 +1533,30 @@ export {
   type SameAgentDuplicateCandidate,
   type SameAgentDuplicateMatch,
 } from "./duplicates/duplicate-intake.js";
+/*
+FNXC:DuplicateKeepReplan 2026-12-18-16:40 (RUFU-709):
+Mirror of the index.ts export block — the reduced merge-gate barrel must surface the same pure
+marker-clear contract, or the engine-core lane resolves the builders as runtime undefined.
+*/
+export {
+  TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+  DUPLICATE_REPLAN_EXHAUSTED_PREFIX,
+  DUPLICATE_CLOSED_PREFIX,
+  buildInactiveDuplicateClearFeedback,
+  buildKeepDuplicateClearFeedback,
+  buildDuplicateReplanExhaustedError,
+  buildDuplicateClosedError,
+  buildMarkerClearedReplanTaskPatch,
+  buildMarkerExhaustedFailedTaskPatch,
+  buildDuplicateClosedTaskPatch,
+  isDuplicateClosedTask,
+  buildDuplicateClosureAdmission,
+  duplicateMarkerPlannerColumns,
+  canonicalPointsBackAtTask,
+  type DuplicateClosureRefusalCode,
+  type DuplicateClosureAdmission,
+  type DuplicateClosureCandidateRow,
+} from "./duplicates/duplicate-marker-clear.js";
 export { computeRetrySummary, RETRY_STORM_WARNING_RATIO } from "./tasks/retry-summary.js";
 export { RetryStormError, serializeRetryStormError } from "./tasks/retry-storm-error.js";
 export { aggregateAgentTokenUsage, aggregateTaskTokenTotalsByAgentLink } from "./agents/agent-token-usage.js";

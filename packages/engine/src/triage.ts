@@ -675,9 +675,13 @@ import {
   type WorktreeDependencyReadiness,
 } from "./worktree/worktree-dependency-install.js";
 import { softDeleteAsGhostBug } from "./self-healing.js";
+/*
+FNXC:DuplicateKeepReplan 2026-12-18-16:40 (RUFU-709):
+The pure marker-clear contract moved to @fusion/core (shared with the dashboard route); the
+engine-dependent closure application moved to ./duplicate-closure.js. One contract, one home.
+*/
 import {
   TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
-  applyLiveCanonicalDuplicateClosure,
   duplicateMarkerPlannerColumns,
   buildInactiveDuplicateClearFeedback,
   buildKeepDuplicateClearFeedback,
@@ -685,8 +689,11 @@ import {
   buildMarkerExhaustedFailedTaskPatch,
   buildDuplicateReplanExhaustedError,
   isDuplicateClosedTask,
+} from "@fusion/core";
+import {
+  applyLiveCanonicalDuplicateClosure,
   logDuplicateClosureRefusal,
-} from "./duplicate-marker-clear.js";
+} from "./duplicate-closure.js";
 import { createRunAuditor, generateSyntheticRunId } from "./util/run-audit.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
 import { resolveAndEmitGoalContext } from "./goals/goal-injection-diagnostics.js";

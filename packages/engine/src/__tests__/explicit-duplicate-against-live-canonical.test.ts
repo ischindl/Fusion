@@ -13,7 +13,7 @@ import {
   buildDuplicateClosedTaskPatch,
   canonicalPointsBackAtTask,
   isDuplicateClosedTask,
-} from "../duplicate-marker-clear.js";
+} from "@fusion/core";
 
 /*
 FNXC:DuplicateIntake 2026-11-25-15:38 (RUFU-1070):

@@ -1985,6 +1985,32 @@ export {
   type SameAgentDuplicateCandidate,
   type SameAgentDuplicateMatch,
 } from "./duplicates/duplicate-intake.js";
+/*
+FNXC:DuplicateKeepReplan 2026-12-18-16:40 (RUFU-709):
+The domain barrel's wildcard does NOT surface symbols onto `@fusion/core`, so the pure
+marker-clear contract needs its own explicit export here AND in index.gate.ts (the reduced
+merge-gate barrel): pnpm test:gate resolves @fusion/core through the gate barrel, and triage.ts /
+self-healing.ts are in that lane, where an omission is a runtime undefined TypeError, not a type error.
+*/
+export {
+  TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
+  DUPLICATE_REPLAN_EXHAUSTED_PREFIX,
+  DUPLICATE_CLOSED_PREFIX,
+  buildInactiveDuplicateClearFeedback,
+  buildKeepDuplicateClearFeedback,
+  buildDuplicateReplanExhaustedError,
+  buildDuplicateClosedError,
+  buildMarkerClearedReplanTaskPatch,
+  buildMarkerExhaustedFailedTaskPatch,
+  buildDuplicateClosedTaskPatch,
+  isDuplicateClosedTask,
+  buildDuplicateClosureAdmission,
+  duplicateMarkerPlannerColumns,
+  canonicalPointsBackAtTask,
+  type DuplicateClosureRefusalCode,
+  type DuplicateClosureAdmission,
+  type DuplicateClosureCandidateRow,
+} from "./duplicates/duplicate-marker-clear.js";
 export { computeRetrySummary, RETRY_STORM_WARNING_RATIO } from "./tasks/retry-summary.js";
 export { RetryStormError, serializeRetryStormError } from "./tasks/retry-storm-error.js";
 export { aggregateAgentTokenUsage, aggregateTaskTokenTotalsByAgentLink, aggregateTaskTokenTotalsByAgentLinkAsync } from "./agents/agent-token-usage.js";

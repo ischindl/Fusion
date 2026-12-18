@@ -415,9 +415,13 @@ import {
   type EmptyLandEvidenceResult,
 } from "./merge/empty-land-evidence.js";
 import { createProcfsGitChildProbe, reapOrphanedGitChildren, type GitChildProcessProbe } from "./util/orphaned-git-child-reaper.js";
+/*
+FNXC:DuplicateKeepReplan 2026-12-18-16:40 (RUFU-709):
+The pure marker-clear contract moved to @fusion/core (shared with the dashboard route); the
+engine-dependent closure application moved to ./duplicate-closure.js. One contract, one home.
+*/
 import {
   TRIAGE_MARKER_CLEARED_REPLAN_LOG_ACTION,
-  applyLiveCanonicalDuplicateClosure,
   duplicateMarkerPlannerColumns,
   buildInactiveDuplicateClearFeedback,
   buildKeepDuplicateClearFeedback,
@@ -425,8 +429,11 @@ import {
   buildMarkerExhaustedFailedTaskPatch,
   buildDuplicateReplanExhaustedError,
   isDuplicateClosedTask,
+} from "@fusion/core";
+import {
+  applyLiveCanonicalDuplicateClosure,
   logDuplicateClosureRefusal,
-} from "./duplicate-marker-clear.js";
+} from "./duplicate-closure.js";
 import { mergeEffectiveSettings } from "./project/effective-settings.js";
 import { RemovalReason, canonicalizePath, classifyTaskWorktree, describeRegisteredWorktrees, isInsideWorktreesDir, getRegisteredWorktreeBranchMap, getRegisteredWorktreePaths, isUsableTaskWorktree, relocateReclaimableWorktreeIntoRoot, removeWorktree, resolveWorktreeBackend, scanIdleWorktrees, scanOrphanedBranches } from "./worktree/worktree-pool.js";
 /*
