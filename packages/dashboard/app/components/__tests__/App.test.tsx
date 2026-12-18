@@ -153,6 +153,13 @@ vi.mock("../../api", async (importOriginal) => {
       taskIdIntegrity: { status: "ok", checkedAt: "2026-05-12T00:00:00.000Z", anomalies: [], recommendedAction: null },
     })),
     fetchPluginDashboardViews: vi.fn(() => Promise.resolve([])),
+    /*
+    FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+    The engine-unavailable banner gate consumes this project-scoped status; the connected default
+    keeps unrelated cases silent, and the engine-banner cases below override it explicitly (per
+    suite, via mockResolvedValue/Once) instead of falling through to the auto-synthesized fallback.
+    */
+    fetchEngineStatus: vi.fn(() => Promise.resolve({ connected: true, starting: false, canStart: false, reason: "not-started" })),
     fetchBoardWorkflows: vi.fn(() => Promise.resolve(DEFAULT_BOARD_WORKFLOWS)),
     fetchExecutorStats: vi.fn(() => Promise.resolve({
       globalPause: false,
@@ -850,7 +857,7 @@ vi.mock("../../hooks/useMobileScrollLock", () => ({
 
 import { App, didEnterAwaitingApproval, didEnterDone, shouldShowFirstEverBootLoader } from "../../App";
 import { AUTH_TOKEN_RECOVERY_REQUIRED_EVENT, clearAuthToken, hasDaemonAuthFailure, installAuthFetch } from "../../auth";
-import { fetchAuthStatus, fetchSettings, fetchGlobalSettings, fetchTaskDetail, fetchUnreadCount, updateSettings, runScript, fetchScripts, fetchModels, fetchPluginDashboardViews, fetchDashboardHealth, fetchBoardWorkflows, fetchPatchnode } from "../../api";
+import { fetchAuthStatus, fetchSettings, fetchGlobalSettings, fetchTaskDetail, fetchUnreadCount, updateSettings, runScript, fetchScripts, fetchModels, fetchPluginDashboardViews, fetchDashboardHealth, fetchEngineStatus, fetchBoardWorkflows, fetchPatchnode } from "../../api";
 import { __resetShellHostContextForTests } from "../../shell-host";
 import { __test_clearDashboardViewsCache } from "../../hooks/usePluginDashboardViews";
 import * as pluginViewRegistry from "../../plugins/pluginViewRegistry";
@@ -1297,7 +1304,7 @@ beforeEach(() => {
    * leaked auth/settings Once value made App render an auto-opened modal surface instead of the
    * board. mockReset each once-queue-prone API mock here, then re-apply its default below.
    */
-  for (const onceProneApiMock of [fetchSettings, updateSettings, fetchGlobalSettings, fetchDashboardHealth, fetchAuthStatus, fetchModels, fetchScripts, runScript, fetchBoardWorkflows, fetchPluginDashboardViews, fetchPatchnode]) {
+  for (const onceProneApiMock of [fetchSettings, updateSettings, fetchGlobalSettings, fetchDashboardHealth, fetchEngineStatus, fetchAuthStatus, fetchModels, fetchScripts, runScript, fetchBoardWorkflows, fetchPluginDashboardViews, fetchPatchnode]) {
     vi.mocked(onceProneApiMock).mockReset();
   }
   vi.mocked(fetchPatchnode).mockResolvedValue({ days: [], totalEntries: 0, hasMore: false });
@@ -1318,6 +1325,7 @@ beforeEach(() => {
     },
     taskIdIntegrity: { status: "ok", checkedAt: "2026-05-12T00:00:00.000Z", anomalies: [], recommendedAction: null },
   });
+  vi.mocked(fetchEngineStatus).mockResolvedValue({ connected: true, starting: false, canStart: false, reason: "not-started" });
   vi.mocked(fetchBoardWorkflows).mockResolvedValue(DEFAULT_BOARD_WORKFLOWS);
   vi.mocked(apiNodeModule.useRemoteNodeData).mockReset();
   vi.mocked(apiNodeModule.useRemoteNodeData).mockReturnValue({
@@ -3350,21 +3358,66 @@ describe("official dashboard design production wiring", () => {
 });
 
 describe("FN-4250 FileBrowserProvider coverage", () => {
-  it("shows engine restart instructions when health reports a UI-only dashboard", async () => {
-    vi.mocked(fetchDashboardHealth).mockResolvedValueOnce({
-      status: "ok",
-      version: "1.0.0",
-      uptime: 1,
-      engine: {
-        available: false,
+  /*
+   * FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+   * The old cases pinned the pre-split-era copy ("AI engine is not running" + "pnpm local" +
+   * "Stop this server") as EXPECTED whenever the process health said `engine.available:false`.
+   * On a split deployment that flag is always false by design, so the pinned behavior was the
+   * production defect: an operator obeying it killed the serving board and spawned a second
+   * engine against the same singleton lock. The cases are rewritten as class assertions:
+   * (a) process-no + project-live (externally-owned) hides the banner at both breakpoints,
+   * (b) process-no + genuinely-down lane (start-failed) shows reason-driven copy and never the
+   * old instructions, (c) the two negative cases stay hidden assertions, and (d) the banner
+   * follows the active project's status evidence on project switch.
+   */
+  const engineUnavailableHealth = {
+    status: "ok",
+    version: "1.0.0",
+    uptime: 1,
+    engine: {
+      available: false,
+    },
+    database: {
+      healthy: true,
+      corruptionDetected: false,
+      corruptionErrors: [],
+      lastCheckedAt: null,
+    },
+    taskIdIntegrity: { status: "ok", checkedAt: "2026-05-12T00:00:00.000Z", anomalies: [], recommendedAction: null },
+  };
+
+  it("hides the engine banner on desktop when health says unavailable but the project lane is externally-owned live", async () => {
+    vi.mocked(fetchDashboardHealth).mockResolvedValueOnce(engineUnavailableHealth as never);
+    vi.mocked(fetchEngineStatus).mockResolvedValue({ connected: true, starting: false, canStart: false, reason: "externally-owned", externallyOwned: true });
+    mockProjectsState.loading = false;
+    mockProjectsState.projects = [
+      { id: DEFAULT_PROJECT_ID, name: "Test Project", path: "/test", status: "active", isolationMode: "in-process", createdAt: "", updatedAt: "" },
+    ];
+    mockCurrentProjectState.loading = false;
+
+    render(<App />);
+
+    // The measured production contradiction: process health and per-project status disagree, and
+    // the per-project evidence wins. The old restart instruction must never render.
+    await waitFor(() => expect(fetchEngineStatus).toHaveBeenCalled());
+    expect(screen.queryByText("AI engine is not running")).not.toBeInTheDocument();
+    expect(screen.queryByText("pnpm local")).not.toBeInTheDocument();
+    expect(screen.queryByText("Stop this server")).not.toBeInTheDocument();
+  });
+
+  it("names a genuinely-down lane start failure instead of ordering a Fusion restart", async () => {
+    vi.mocked(fetchDashboardHealth).mockResolvedValueOnce(engineUnavailableHealth as never);
+    vi.mocked(fetchEngineStatus).mockResolvedValue({
+      connected: false,
+      starting: false,
+      canStart: false,
+      reason: "start-failed",
+      lastStartFailure: {
+        at: "2026-12-02T22:16:00.000Z",
+        stage: "runtime-start",
+        message: "EACCES: permission denied, bind engine singleton",
+        timedOut: false,
       },
-      database: {
-        healthy: true,
-        corruptionDetected: false,
-        corruptionErrors: [],
-        lastCheckedAt: null,
-      },
-      taskIdIntegrity: { status: "ok", checkedAt: "2026-05-12T00:00:00.000Z", anomalies: [], recommendedAction: null },
     });
     mockProjectsState.loading = false;
     mockProjectsState.projects = [
@@ -3375,8 +3428,10 @@ describe("FN-4250 FileBrowserProvider coverage", () => {
     render(<App />);
 
     expect(await screen.findByText("AI engine is not running")).toBeInTheDocument();
-    expect(screen.getByText("pnpm local")).toBeInTheDocument();
-    expect(screen.getByText("fn dashboard")).toBeInTheDocument();
+    expect(screen.getByText(/failed to start: EACCES: permission denied, bind engine singleton/)).toBeInTheDocument();
+    // The real remedy names the start retry / engine host, never the old kill-the-board instruction.
+    expect(screen.queryByText("pnpm local")).not.toBeInTheDocument();
+    expect(screen.queryByText("Stop this server")).not.toBeInTheDocument();
   });
 
   it("does not show engine restart instructions when health reports an engine", async () => {
@@ -3390,6 +3445,7 @@ describe("FN-4250 FileBrowserProvider coverage", () => {
 
     await waitFor(() => expect(fetchDashboardHealth).toHaveBeenCalled());
     expect(screen.queryByText("AI engine is not running")).not.toBeInTheDocument();
+    expect(screen.queryByText("pnpm local")).not.toBeInTheDocument();
   });
 
   it("does not show engine restart instructions when an older health payload omits engine status", async () => {
@@ -3404,7 +3460,7 @@ describe("FN-4250 FileBrowserProvider coverage", () => {
         lastCheckedAt: null,
       },
       taskIdIntegrity: { status: "ok", checkedAt: "2026-05-12T00:00:00.000Z", anomalies: [], recommendedAction: null },
-    });
+    } as never);
     mockProjectsState.loading = false;
     mockProjectsState.projects = [
       { id: DEFAULT_PROJECT_ID, name: "Test Project", path: "/test", status: "active", isolationMode: "in-process", createdAt: "", updatedAt: "" },
@@ -3415,24 +3471,12 @@ describe("FN-4250 FileBrowserProvider coverage", () => {
 
     await waitFor(() => expect(fetchDashboardHealth).toHaveBeenCalled());
     expect(screen.queryByText("AI engine is not running")).not.toBeInTheDocument();
+    expect(screen.queryByText("pnpm local")).not.toBeInTheDocument();
   });
 
-  it("shows engine restart instructions on mobile when health reports a UI-only dashboard", async () => {
-    vi.mocked(fetchDashboardHealth).mockResolvedValueOnce({
-      status: "ok",
-      version: "1.0.0",
-      uptime: 1,
-      engine: {
-        available: false,
-      },
-      database: {
-        healthy: true,
-        corruptionDetected: false,
-        corruptionErrors: [],
-        lastCheckedAt: null,
-      },
-      taskIdIntegrity: { status: "ok", checkedAt: "2026-05-12T00:00:00.000Z", anomalies: [], recommendedAction: null },
-    });
+  it("hides the engine banner on mobile when health says unavailable but the project lane is externally-owned live", async () => {
+    vi.mocked(fetchDashboardHealth).mockResolvedValueOnce(engineUnavailableHealth as never);
+    vi.mocked(fetchEngineStatus).mockResolvedValue({ connected: true, starting: false, canStart: false, reason: "externally-owned", externallyOwned: true });
     mockUseViewportMode.mockReturnValue("mobile");
     mockProjectsState.loading = false;
     mockProjectsState.projects = [
@@ -3442,8 +3486,55 @@ describe("FN-4250 FileBrowserProvider coverage", () => {
 
     render(<App />);
 
+    await waitFor(() => expect(fetchEngineStatus).toHaveBeenCalled());
+    expect(screen.queryByText("AI engine is not running")).not.toBeInTheDocument();
+    expect(screen.queryByText("fn dashboard")).not.toBeInTheDocument();
+    expect(screen.queryByText("Stop this server")).not.toBeInTheDocument();
+  });
+
+  it("follows the newly active project's engine status instead of the mount-time value", async () => {
+    vi.mocked(fetchDashboardHealth).mockResolvedValue(engineUnavailableHealth as never);
+    const OTHER_PROJECT_ID = "proj_456";
+    vi.mocked(fetchEngineStatus).mockImplementation(async (projectId?: string) =>
+      projectId === OTHER_PROJECT_ID
+        ? { connected: true, starting: false, canStart: false, reason: "externally-owned", externallyOwned: true }
+        : {
+            connected: false,
+            starting: false,
+            canStart: false,
+            reason: "start-failed",
+            lastStartFailure: { at: "2026-12-02T22:16:00.000Z", stage: "runtime-start", message: "engine boom", timedOut: false },
+          });
+    mockProjectsState.loading = false;
+    mockProjectsState.projects = [
+      { id: DEFAULT_PROJECT_ID, name: "Test Project", path: "/test", status: "active", isolationMode: "in-process", createdAt: "", updatedAt: "" },
+      { id: OTHER_PROJECT_ID, name: "Other Project", path: "/other", status: "active", isolationMode: "in-process", createdAt: "", updatedAt: "" },
+    ];
+    mockCurrentProjectState.loading = false;
+    mockCurrentProjectState.currentProject = { ...DEFAULT_PROJECT };
+
+    const { rerender } = render(<App />);
+
+    // First project: the lane is down, so the reason-driven banner renders.
     expect(await screen.findByText("AI engine is not running")).toBeInTheDocument();
-    expect(screen.getByText("fn dashboard")).toBeInTheDocument();
+    expect(screen.getByText(/failed to start: engine boom/)).toBeInTheDocument();
+
+    // Switch to the project whose lane is externally-owned live: the keyed render must follow the
+    // new project's evidence instead of sticking from mount.
+    mockCurrentProjectState.currentProject = {
+      id: OTHER_PROJECT_ID,
+      name: "Other Project",
+      path: "/other",
+      status: "active",
+      isolationMode: "in-process",
+      createdAt: "",
+      updatedAt: "",
+    };
+    rerender(<App />);
+
+    await waitFor(() => expect(fetchEngineStatus).toHaveBeenCalledWith(OTHER_PROJECT_ID));
+    await waitFor(() => expect(screen.queryByText("AI engine is not running")).not.toBeInTheDocument());
+    expect(screen.queryByText(/failed to start: engine boom/)).not.toBeInTheDocument();
   });
 
   it("FN-4779: renders app shell immediately when project data is ready", () => {

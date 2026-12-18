@@ -222,7 +222,10 @@
   },
   "engineUnavailable": {
     "title": "AI engine is not running",
-    "body": "This dashboard can display project data, but task automation will not run until you restart Fusion with the engine. Stop this server and run <sourceCmd>pnpm local</sourceCmd> from a source checkout, or <cliCmd>fn dashboard</cliCmd> from an installed CLI."
+    "bodyNoProject": "此專案尚未啟動任何引擎。請從專案引擎橫幅啟動，或在引擎主機上為這個專案執行 `fn serve`。",
+    "bodyNotStarted": "此專案的引擎未在執行。請從專案引擎橫幅啟動；在拆分部署中，請先確認引擎主機（服務單元或 serve 程序），再改動此儀表板。",
+    "bodyStartFailed": "此專案的引擎啟動失敗{{failure}}。請從專案引擎橫幅重試啟動，或檢查提供此專案 lane 的引擎主機（其服務單元或 serve 程序）。",
+    "bodyStarting": "此專案的引擎正在啟動；連線後任務自動化會恢復。若一直處於此狀態，請檢查引擎主機（服務單元或 serve 程序），而非重啟此儀表板。"
   },
   "groups": {
     "prLinkLabel": ""

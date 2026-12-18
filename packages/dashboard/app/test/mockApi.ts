@@ -37,6 +37,14 @@ export const dashboardApiMocks: Record<string, AnyFn> = {
   fetchTaskDetail: vi.fn(),
   fetchTaskReview: vi.fn(),
   fetchUnreadCount: vi.fn(async () => ({ unreadCount: 0 })),
+  /*
+  FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+  Canonical default for the project-scoped engine status the dashboard banner gate consumes.
+  `connected: true` keeps every unrelated suite's engine banners silent; suites that exercise the
+  unavailable-banner gate override it explicitly instead of falling through to the auto-synthesized
+  `undefined` fallback (which the hook would fold into an unreachable disconnected status).
+  */
+  fetchEngineStatus: vi.fn(async () => ({ connected: true, starting: false, canStart: false, reason: "not-started" })),
 };
 
 /*
@@ -86,5 +94,6 @@ export function resetDashboardApiMockState(): void {
   dashboardApiMocks.fetchAuthStatus.mockResolvedValue({ providers: [] });
   dashboardApiMocks.fetchModels.mockResolvedValue({ models: [], favoriteProviders: [], favoriteModels: [] });
   dashboardApiMocks.fetchUnreadCount.mockResolvedValue({ unreadCount: 0 });
+  dashboardApiMocks.fetchEngineStatus.mockResolvedValue({ connected: true, starting: false, canStart: false, reason: "not-started" });
   for (const fn of fallbackFns.values()) fn.mockReset();
 }

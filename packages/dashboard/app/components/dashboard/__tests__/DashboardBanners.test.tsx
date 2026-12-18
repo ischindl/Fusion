@@ -1,19 +1,50 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AiSessionSummary } from "../../../api";
 import type { ModalManager } from "../../../hooks/useModalManager";
 import { AuthTokenRecoveryPage } from "../../AuthTokenRecoveryPage";
 import type { DashboardBannersProps } from "../types";
 
 vi.mock("../../TestModeBanner", () => ({ TestModeBanner: () => null }));
-vi.mock("../../EngineUnavailableBanner", () => ({
-  EngineUnavailableBanner: ({ isVisible }: { isVisible: boolean }) => (
-    isVisible ? (
-      <section role="status" aria-live="polite" data-testid="engine-unavailable-banner">
-        <button type="button">Start engine</button>
-      </section>
-    ) : null
-  ),
+/*
+ * FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+ * The child mock now carries the new `status` prop and delegates the visibility decision to the
+ * REAL exported predicate (spread from the actual module), so these cluster tests assert the gate
+ * contract itself rather than a test-local re-implementation of it.
+ */
+vi.mock("../../EngineUnavailableBanner", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../EngineUnavailableBanner")>();
+  return {
+    ...actual,
+    EngineUnavailableBanner: ({ isVisible, status }: { isVisible: boolean; status: { reason?: string; connected?: boolean } | null }) =>
+      actual.isEngineUnavailableBannerActive(isVisible, status as never) ? (
+        <section role="status" aria-live="polite" data-testid="engine-unavailable-banner" data-reason={status?.reason ?? ""}>
+          <button type="button">Start engine</button>
+        </section>
+      ) : null,
+  };
+});
+/*
+ * FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+ * The cluster tests must control the per-project status deterministically: the default is a
+ * genuinely-down lane (matching the existing `unavailableEngineHealth()` fixtures) so the
+ * pre-RUFU-1310 assertions keep their meaning, and the gate cases below flip it.
+ */
+const mockEngineStatusState = vi.hoisted(() => ({
+  status: null as { connected: boolean; starting: boolean; canStart: boolean; reason?: string } | null,
+}));
+mockEngineStatusState.status = { connected: false, starting: false, canStart: false, reason: "not-started" };
+vi.mock("../../../hooks/useEngineStatus", () => ({
+  useEngineStatus: () => ({
+    status: mockEngineStatusState.status,
+    loading: false,
+    error: null,
+    canStart: false,
+    starting: false,
+    canResume: false,
+    refetch: vi.fn(),
+    start: vi.fn(),
+  }),
 }));
 vi.mock("../../EngineStatusBanner", () => ({
   EngineStatusBanner: ({ projectId }: { projectId: string }) => (
@@ -40,13 +71,17 @@ own job is the routing decision: which of the two failure banners a given health
 payload shows. Rendering null made "unmeasured is visible" unassertable here.
 */
 vi.mock("../../TaskIdIntegrityBanner", () => ({
-  TaskIdIntegrityBanner: ({ report }: { report: { status: string; failure?: string } }) => (
+  TaskIdIntegrityBanner: ({ report, onRefresh }: { report: { status: string; failure?: string }; onRefresh?: (report: { status: string; failure?: string }, recommendedAction: string | null) => void }) => (
     <section
       role="status"
       data-testid="integrity-banner"
       data-status={report.status}
       data-failure={report.failure ?? ""}
-    />
+    >
+      <button type="button" data-testid="integrity-refresh" onClick={() => onRefresh?.({ status: "ok", anomalies: [], recommendedAction: null }, null)}>
+        Refresh integrity
+      </button>
+    </section>
   ),
 }));
 vi.mock("../../DbCorruptionBanner", () => ({
@@ -575,6 +610,78 @@ describe("DashboardBanners engine remediation visibility", () => {
     expect(screen.queryByTestId("engine-status-banner")).not.toBeInTheDocument();
     expect(screen.queryByTestId("engine-unavailable-banner")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /start engine/i })).not.toBeInTheDocument();
+  });
+});
+
+describe("DashboardBanners engine unavailable gate (RUFU-1310)", () => {
+  /*
+  FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+  The cluster gate now combines the process-scoped health claim with the per-project status
+  evidence. These cases drive `useEngineStatus` through the controllable mock so the routing
+  decision is deterministic, and the child mock delegates to the real exported predicate.
+  */
+  const defaultEngineStatus = { connected: false, starting: false, canStart: false, reason: "not-started" };
+
+  beforeEach(() => {
+    mockEngineStatusState.status = { ...defaultEngineStatus };
+  });
+  afterEach(() => {
+    mockEngineStatusState.status = { ...defaultEngineStatus };
+  });
+
+  it("hides the unavailable banner when the project lane is externally-owned live", () => {
+    mockEngineStatusState.status = { connected: true, starting: false, canStart: false, reason: "externally-owned" };
+
+    render(<DashboardBanners {...buildProps({ authTokenRecoveryOpen: false, dashboardHealth: unavailableEngineHealth() })} />);
+
+    expect(screen.queryByTestId("engine-unavailable-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("engine-status-banner")).toBeInTheDocument();
+  });
+
+  it("renders the unavailable banner for a genuinely-down lane with a named reason", () => {
+    mockEngineStatusState.status = { connected: false, starting: false, canStart: false, reason: "start-failed" };
+
+    render(<DashboardBanners {...buildProps({ authTokenRecoveryOpen: false, dashboardHealth: unavailableEngineHealth() })} />);
+
+    expect(screen.getByTestId("engine-unavailable-banner")).toHaveAttribute("data-reason", "start-failed");
+  });
+
+  it("hides the unavailable banner while the per-project status is still unknown", () => {
+    mockEngineStatusState.status = null;
+
+    render(<DashboardBanners {...buildProps({ authTokenRecoveryOpen: false, dashboardHealth: unavailableEngineHealth() })} />);
+
+    expect(screen.queryByTestId("engine-unavailable-banner")).not.toBeInTheDocument();
+  });
+
+  it("still routes TaskIdIntegrityBanner refreshes into setDashboardHealth", () => {
+    const setDashboardHealth = vi.fn();
+    render(
+      <DashboardBanners
+        {...buildProps({
+          authTokenRecoveryOpen: false,
+          setDashboardHealth,
+          dashboardHealth: {
+            ...unavailableEngineHealth(),
+            taskIdIntegrity: {
+              status: "error",
+              anomalies: [],
+              error: "integrity probe failed",
+              failure: "unreachable",
+              recommendedAction: "Check the database.",
+            },
+          } as DashboardBannersProps["dashboardHealth"],
+        })}
+      />,
+    );
+
+    expect(screen.getByTestId("integrity-banner")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("integrity-refresh"));
+
+    expect(setDashboardHealth).toHaveBeenCalledTimes(1);
+    const updater = setDashboardHealth.mock.calls[0][0] as (current: Record<string, unknown>) => Record<string, unknown>;
+    const next = updater(unavailableEngineHealth());
+    expect((next as { taskIdIntegrity: { status: string } }).taskIdIntegrity.status).toBe("ok");
   });
 });
 

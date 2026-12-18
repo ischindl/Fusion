@@ -222,7 +222,10 @@
   },
   "engineUnavailable": {
     "title": "AI engine is not running",
-    "body": "This dashboard can display project data, but task automation will not run until you restart Fusion with the engine. Stop this server and run <sourceCmd>pnpm local</sourceCmd> from a source checkout, or <cliCmd>fn dashboard</cliCmd> from an installed CLI."
+    "bodyNoProject": "이 프로젝트에는 시작된 엔진이 없습니다. 프로젝트 엔진 배너에서 시작하거나 엔진 호스트에서 이 프로젝트에 대해 `fn serve`를 실행하세요.",
+    "bodyNotStarted": "이 프로젝트의 엔진이 실행 중이 아닙니다. 프로젝트 엔진 배너에서 시작하세요. 분리된 배포에서는 이 대시보드를 수정하기 전에 엔진 호스트(서비스 유닛 또는 serve 프로세스)를 확인하세요.",
+    "bodyStartFailed": "이 프로젝트의 엔진 시작에 실패했습니다{{failure}}. 프로젝트 엔진 배너에서 시작을 다시 시도하거나 이 프로젝트의 레인을 제공하는 엔진 호스트(서비스 유닛 또는 serve 프로세스)를 확인하세요.",
+    "bodyStarting": "이 프로젝트의 엔진이 시작 중입니다. 연결되면 작업 자동화가 재개됩니다. 이 상태가 지속되면 이 대시보드를 다시 시작하는 대신 엔진 호스트(서비스 유닛 또는 serve 프로세스)를 확인하세요."
   },
   "groups": {
     "prLinkLabel": ""

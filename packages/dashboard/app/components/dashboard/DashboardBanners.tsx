@@ -5,6 +5,7 @@ DashboardBanners is the conditional banner cluster rendered above the dashboard-
 import type { DashboardBannersProps } from "./types";
 import type { DashboardHealthResponse } from "../../api/client/health";
 import type { SectionId } from "../SettingsModal";
+import { useEngineStatus } from "../../hooks/useEngineStatus";
 import { TestModeBanner } from "../TestModeBanner";
 import { MigrationInProgressBanner } from "../MigrationInProgressBanner";
 import { SqliteMigrationBanner } from "../SqliteMigrationBanner";
@@ -112,6 +113,17 @@ export function DashboardBanners({
     dashboardHealth?.database?.healthy === false && !integrityUnmeasuredOnly;
   /* FNXC:AuthRecovery 2026-09-10-21:28: Daemon-auth token recovery owns unauthorized remediation while its blocking full-screen page is open. Suppress engine remediation banners in parallel so operators fix the token once without seeing stale engine restart/start controls or live-region shells. */
   const showEngineRemediationBanners = !authTokenRecoveryOpen;
+  /*
+  FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310):
+  The process-scoped `health.engine.available` is always false on a split deployment by design, so
+  gating the unavailable banner on it alone ordered a Fusion restart even while the project's lane
+  was live in another process. The banner now combines that process claim with the per-project
+  `GET /api/engine/status` evidence via `isEngineUnavailableBannerActive`. The second
+  `useEngineStatus` instance next to `EngineStatusBanner`'s own is the accepted cost of not
+  modifying the shared hook: one extra initial fetch, no steady-state traffic while connected (the
+  hook suspends its poll once connected and resets on project change).
+  */
+  const engineStatus = useEngineStatus(currentProject?.id);
 
 
   return (
@@ -143,7 +155,12 @@ export function DashboardBanners({
               self-fetches settings, keyed to re-check on project switch. */}
           <SqliteMigrationBanner key={`sqlite-migration-${currentProject.id}`} projectId={currentProject.id} />
           {showEngineRemediationBanners && (
-            <EngineUnavailableBanner isVisible={dashboardHealth?.engine?.available === false} />
+            /* FNXC:EngineUnavailableTruth 2026-12-18-07:16 (RUFU-1310): keyed on the project id (with a distinct prefix, because a sibling key collision with EngineStatusBanner makes React drop or duplicate children) so the banner re-evaluates against the new project's status evidence on project switch instead of sticking from mount. */
+            <EngineUnavailableBanner
+              key={`engine-unavailable-${currentProject.id}`}
+              isVisible={dashboardHealth?.engine?.available === false}
+              status={engineStatus.status}
+            />
           )}
           {showEngineRemediationBanners && (
             /* FNXC:EngineStatusBanner 2026-06-22-00:00: Project-scoped engine remediation belongs in the same project-only banner guard family as the existing operational notices, and the key resets polling immediately when the user switches projects. */

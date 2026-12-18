@@ -2936,7 +2936,10 @@ export default interface Resources {
       "title": "Project engine is not connected"
     },
     "engineUnavailable": {
-      "body": "This dashboard can display project data, but task automation will not run until you restart Fusion with the engine. Stop this server and run <sourceCmd>pnpm local</sourceCmd> from a source checkout, or <cliCmd>fn dashboard</cliCmd> from an installed CLI.",
+      "bodyNoProject": "No engine has been started for this project. Start it from the Project engine banner, or run `fn serve` for this project on an engine host.",
+      "bodyNotStarted": "The engine for this project is not running. Start it from the Project engine banner; on a split deployment, verify the engine host (service unit or serve process) before touching this dashboard.",
+      "bodyStartFailed": "The engine for this project failed to start{{failure}}. Retry the start from the Project engine banner, or check the engine host serving this project's lanes (its service unit or serve process).",
+      "bodyStarting": "The engine for this project is starting; task automation resumes when it connects. If it stays in this state, check the engine host (service unit or serve process) instead of restarting this dashboard.",
       "title": "AI engine is not running"
     },
     "errorBoundary": {

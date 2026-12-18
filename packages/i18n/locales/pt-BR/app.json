@@ -222,7 +222,10 @@
   },
   "engineUnavailable": {
     "title": "AI engine is not running",
-    "body": "This dashboard can display project data, but task automation will not run until you restart Fusion with the engine. Stop this server and run <sourceCmd>pnpm local</sourceCmd> from a source checkout, or <cliCmd>fn dashboard</cliCmd> from an installed CLI."
+    "bodyNoProject": "Nenhum motor foi iniciado para este projeto. Inicie-o pelo banner de motor do projeto, ou execute `fn serve` para este projeto em um host de motores.",
+    "bodyNotStarted": "O motor deste projeto não está em execução. Inicie-o pelo banner de motor do projeto; em uma implantação dividida, verifique o host de motores (unidade de serviço ou processo de serve) antes de mexer neste painel.",
+    "bodyStartFailed": "O motor deste projeto não conseguiu iniciar{{failure}}. Tente iniciar novamente pelo banner de motor do projeto, ou verifique o host de motores que serve as lanes deste projeto (sua unidade de serviço ou seu processo de serve).",
+    "bodyStarting": "O motor deste projeto está iniciando; a automação de tarefas retoma quando ele conectar. Se permanecer nesse estado, verifique o host de motores (unidade de serviço ou processo de serve) em vez de reiniciar este painel."
   },
   "groups": {
     "prLinkLabel": "PR #{{number}} ({{state}})"
