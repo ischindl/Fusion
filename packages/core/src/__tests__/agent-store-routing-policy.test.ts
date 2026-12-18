@@ -13,6 +13,23 @@
 import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, vi } from "vitest";
 import { getBuiltinWorkflow } from "../workflows/builtin-workflows.js";
 import type { WorkflowIrNode } from "../workflows/workflow-ir-types.js";
+/*
+FNXC:AgentRoutingSelectionMemoSeam 2026-12-18-08:01:
+The durable-handoff instance-shape cases below mock the resolver's store reads
+(getTaskWorkflowSelectionAsync / getWorkflowDefinition) to prove the durable
+handoff recovers the exact held executor instance inside each IR shape.
+The production resolver legitimately bypasses those reads when the RUFU-871
+selection memo holds a fresh entry for the same (store, taskId) — the setup
+path (task moves plus work-item upserts) populates that memo with the task's
+real absent selection within the 500 ms TTL, so the spies were never consulted
+and the handoff matched against the default coding IR instead of the mocked
+one (measured: all five shape cases failing `expected { ok: false } to match
+{ ok: true }` while the adjacent non-mocked case stayed green). The resolver
+exports setSelectionMemoTtlMsForTests as the documented seam for exactly this
+fixture condition: TTL 0 restores live-per-call reads so the mocked definition
+is the one the handoff resolves.
+*/
+import { selectionMemoTtlMs, setSelectionMemoTtlMsForTests } from "../workflows/workflow-ir-resolver.js";
 import { AgentStore } from "../agents/agent-store.js";
 import { TaskStore } from "../store.js";
 import { AgentTaskRoutingPolicyError } from "../agents/agent-role-policy.js";
@@ -448,36 +465,49 @@ pgTest("task→agent routing policy (issue #2015)", () => {
     });
 
     it.each(["direct", "optional", "nested-optional", "nested-foreach", "multiple-templates"])("recovers the exact executor instance inside %s without changing its cursor", async (shape) => {
-      const { engineer, task, item } = await idlePrincipalHold(shape === "direct");
-      const ir = structuredClone(getBuiltinWorkflow("builtin:coding")!.ir);
-      const pin = ir.nodes.find(node => node.id === "steps")!;
-      const executor: WorkflowIrNode = { id: "step-execute", kind: "prompt", config: { seam: "execute" } };
-      let instance = "steps::step-execute";
-      if (shape === "direct") {
-        pin.kind = "prompt";
-        pin.config = { seam: "execute" };
-        instance = "steps";
-      } else if (shape === "optional") {
-        pin.kind = "optional-group";
-        pin.config = { template: { nodes: [executor], edges: [] } };
-      } else {
-        const nestedKind = shape === "nested-foreach" ? "foreach" : "optional-group";
-        const nested: WorkflowIrNode = { id: "inner", kind: nestedKind, config: { template: { nodes: [executor], edges: [] } } };
-        pin.config = { template: { nodes: [nested, ...(shape === "multiple-templates" ? [{ ...nested, id: "other" }] : [])], edges: [] } };
-        instance = nestedKind === "foreach" ? "steps#0:inner#2:step-execute" : "steps#0:inner::step-execute";
-      }
-      const selection = vi.spyOn(h.store(), "getTaskWorkflowSelectionAsync").mockResolvedValue({ workflowId: "custom-recovery", stepIds: [] });
-      const definition = vi.spyOn(h.store(), "getWorkflowDefinition").mockResolvedValue({ ir } as never);
+      /*
+      FNXC:AgentRoutingSelectionMemoSeam 2026-12-18-08:01:
+      Disable the selection memo for this case via the resolver's own documented
+      test seam so the mocked definition — not a memoized absent selection — is
+      what handoffTaskToWorkflowExecutor resolves. Restored in the finally so no
+      sibling case or later file inherits the change.
+      */
+      const priorMemoTtlMs = selectionMemoTtlMs();
+      setSelectionMemoTtlMsForTests(0);
       try {
-        await h.store().transitionWorkflowWorkItem(item.id, "held", { nodeInstanceId: instance });
-        await expect(agentStore.handoffTaskToWorkflowExecutor(engineer.id, task.id, undefined, {
-          allowIdleWipPrincipalHold: true,
-        })).resolves.toMatchObject({ ok: true });
-        expect((await h.store().listWorkflowWorkItemsForTask(task.id))[0]).toMatchObject({ state: "runnable", nodeInstanceId: instance });
-        expect(await h.store().getTask(task.id)).toMatchObject({ column: "in-progress", currentStep: 0 });
+        const { engineer, task, item } = await idlePrincipalHold(shape === "direct");
+        const ir = structuredClone(getBuiltinWorkflow("builtin:coding")!.ir);
+        const pin = ir.nodes.find(node => node.id === "steps")!;
+        const executor: WorkflowIrNode = { id: "step-execute", kind: "prompt", config: { seam: "execute" } };
+        let instance = "steps::step-execute";
+        if (shape === "direct") {
+          pin.kind = "prompt";
+          pin.config = { seam: "execute" };
+          instance = "steps";
+        } else if (shape === "optional") {
+          pin.kind = "optional-group";
+          pin.config = { template: { nodes: [executor], edges: [] } };
+        } else {
+          const nestedKind = shape === "nested-foreach" ? "foreach" : "optional-group";
+          const nested: WorkflowIrNode = { id: "inner", kind: nestedKind, config: { template: { nodes: [executor], edges: [] } } };
+          pin.config = { template: { nodes: [nested, ...(shape === "multiple-templates" ? [{ ...nested, id: "other" }] : [])], edges: [] } };
+          instance = nestedKind === "foreach" ? "steps#0:inner#2:step-execute" : "steps#0:inner::step-execute";
+        }
+        const selection = vi.spyOn(h.store(), "getTaskWorkflowSelectionAsync").mockResolvedValue({ workflowId: "custom-recovery", stepIds: [] });
+        const definition = vi.spyOn(h.store(), "getWorkflowDefinition").mockResolvedValue({ ir } as never);
+        try {
+          await h.store().transitionWorkflowWorkItem(item.id, "held", { nodeInstanceId: instance });
+          await expect(agentStore.handoffTaskToWorkflowExecutor(engineer.id, task.id, undefined, {
+            allowIdleWipPrincipalHold: true,
+          })).resolves.toMatchObject({ ok: true });
+          expect((await h.store().listWorkflowWorkItemsForTask(task.id))[0]).toMatchObject({ state: "runnable", nodeInstanceId: instance });
+          expect(await h.store().getTask(task.id)).toMatchObject({ column: "in-progress", currentStep: 0 });
+        } finally {
+          selection.mockRestore();
+          definition.mockRestore();
+        }
       } finally {
-        selection.mockRestore();
-        definition.mockRestore();
+        setSelectionMemoTtlMsForTests(priorMemoTtlMs);
       }
     });
 

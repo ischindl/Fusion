@@ -241,6 +241,8 @@ type ColumnType = "jsonb" | "bytea" | "identity" | "generated" | "plain";
 interface ColumnMapping {
   /** The camelCase column name in SQLite (PRAGMA table_info name). */
   readonly sqliteName: string;
+  /** The declared SQLite type name (PRAGMA table_info type; "" when untyped). */
+  readonly sqliteType: string;
   /** The snake_case column name in PostgreSQL. */
   readonly pgName: string;
   /** The resolved type for value conversion. */
@@ -1101,14 +1103,21 @@ async function sourceRowsArePrimaryKeyConflictCovered(
   });
   if (primaryKeyColumns.some((column) => column === undefined)) return false;
 
-  const selectableCols = [...new Set(
-    primaryKeyColumns.flatMap((column) => {
-      if (!column || column.pgName === "project_id" && plan.partitionProjectId !== undefined) return [];
-      return [quoteIdent(columnByPgName.get(column.pgName)!.sqliteName)];
-    }),
-  )].join(", ") || "1";
-  const rows = sqlite.prepare(`SELECT ${selectableCols} FROM ${quoteIdent(plan.table)}`)
-    .all() as Array<Record<string, unknown>>;
+  const pkColumns = [
+    ...new Map(
+      primaryKeyColumns.flatMap((column) => {
+        if (!column || column.pgName === "project_id" && plan.partitionProjectId !== undefined) return [];
+        const mapping = columnByPgName.get(column.pgName)!;
+        return [[mapping.sqliteName, mapping] as const];
+      }),
+    ).values()
+  ];
+  const selectableCols = textSafeProjection(pkColumns);
+  const rows = decodeTextSafeRows(
+    sqlite.prepare(`SELECT ${selectableCols} FROM ${quoteIdent(plan.table)}`)
+      .all() as Array<Record<string, unknown>>,
+    pkColumns,
+  );
   for (const row of rows) {
     const predicates = primaryKeyColumns.map((column) => {
       const resolved = column!;
@@ -1238,7 +1247,17 @@ async function migrateLegacyProjectPluginRowsOnSession(
   const sqlite = openSqlite(sqlitePath);
   let rows: LegacyProjectPluginMigrationRow[];
   try {
-    rows = sqlite.prepare(`SELECT * FROM plugins ORDER BY id`).all() as LegacyProjectPluginMigrationRow[];
+    /*
+    FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+    Read through the NUL-safe projection so text-affinity plugin cells
+    (settings, dependencies, error) arrive byte-exact on every runtime.
+    */
+    const pluginColumns = pragmaTextSafeColumns(sqlite, "plugins");
+    rows = decodeTextSafeRows(
+      sqlite.prepare(`SELECT ${textSafeProjection(pluginColumns)} FROM plugins ORDER BY id`)
+        .all() as LegacyProjectPluginMigrationRow[],
+      pluginColumns,
+    );
   } finally {
     sqlite.close();
   }
@@ -1518,7 +1537,7 @@ function resolveColumnMapping(
     }
     const preserveEmptyJsonbString =
       type === "jsonb" && pgCol.is_nullable === "NO" && !hasJsonbDefault;
-    mapping.push({ sqliteName: sc.name, pgName, type, nullJsonbFallback, preserveEmptyJsonbString });
+    mapping.push({ sqliteName: sc.name, sqliteType: sc.type, pgName, type, nullJsonbFallback, preserveEmptyJsonbString });
   }
 
   return {
@@ -1578,6 +1597,82 @@ function classifyColumnType(pgCol: {
     return "bytea";
   }
   return "plain";
+}
+
+/*
+FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+node:sqlite on Node v22.x converts TEXT values through NUL-terminated C strings:
+a bound string carrying an embedded U+0000 is truncated at write, and a read of
+a cell that genuinely contains a NUL byte (written by the legacy
+better-sqlite3-era runtime, which preserved them — the very reason the NUL
+sanitization in ./nul-sanitize.js exists) is truncated at read. Both paths
+drop the tail of legacy text silently, and the content checksum compares the
+SAME truncated read against the target, so `verified` passes over the loss.
+bun:sqlite does not truncate, which made migration behavior runtime-dependent.
+
+To keep source reads byte-exact on every runtime, every migrator source read
+casts TEXT-affinity columns (SQLite affinity rules: a declared type containing
+CHAR, CLOB, or TEXT) to BLOB — raw bytes survive both runtimes' value
+conversions — and decodes them back to strings in JS before conversion, so
+stripNulChars and deepStripNulChars see the real cell content. Untyped (BLOB
+affinity) and numeric/blob-declared columns are NOT cast: a cast would
+stringify a number stored there. The cast is transparent for NUL-free text:
+the decoded bytes are the same characters the driver returned before.
+*/
+const TEXT_AFFINITY_TYPE_RE = /CHAR|CLOB|TEXT/i;
+
+function isTextAffinityType(declaredType: string): boolean {
+  return declaredType.trim() !== "" && TEXT_AFFINITY_TYPE_RE.test(declaredType);
+}
+
+interface TextSafeColumn {
+  readonly sqliteName: string;
+  readonly sqliteType: string;
+}
+
+/** Projection expression for one source column: text-affinity columns arrive as raw bytes. */
+function textSafeColumnProjection(column: TextSafeColumn): string {
+  const quoted = quoteIdent(column.sqliteName);
+  return isTextAffinityType(column.sqliteType)
+    ? `CAST(${quoted} AS BLOB) AS ${quoted}`
+    : quoted;
+}
+
+function textSafeProjection(columns: readonly TextSafeColumn[]): string {
+  return columns.map(textSafeColumnProjection).join(", ") || "1";
+}
+
+/** Decode the BLOB projections of text-affinity columns back to strings, per row. */
+function decodeTextSafeRows<T>(
+  rows: readonly T[],
+  columns: readonly TextSafeColumn[],
+): T[] {
+  const textCols = columns
+    .filter((column) => isTextAffinityType(column.sqliteType))
+    .map((column) => column.sqliteName);
+  if (textCols.length === 0) return rows as T[];
+  const decoder = new TextDecoder("utf-8");
+  return rows.map((row) => {
+    const record = row as Record<string, unknown>;
+    let changed = false;
+    const decoded: Record<string, unknown> = { ...record };
+    for (const column of textCols) {
+      const value = decoded[column];
+      if (value instanceof Uint8Array) {
+        decoded[column] = decoder.decode(value);
+        changed = true;
+      }
+    }
+    return (changed ? decoded : record) as T;
+  });
+}
+
+/** PRAGMA-declared column types for a table, used to build NUL-safe projections for `SELECT *` reads. */
+function pragmaTextSafeColumns(sqlite: DatabaseSync, table: string): TextSafeColumn[] {
+  return (sqlite.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all() as Array<{
+    name: string;
+    type: string;
+  }>).map(({ name, type }) => ({ sqliteName: name, sqliteType: type }));
 }
 
 /*
@@ -1765,14 +1860,23 @@ async function migrateLegacyPreservationTable(
     let insertedRows = 0;
     let contentOk = true;
     const occurrences = new Map<string, number>();
-    const sourceColumnOrder = (sqlite.prepare(
-      `PRAGMA table_info(${quoteIdent(plan.table)})`,
-    ).all() as Array<{ name: string }>).map(({ name }) => quoteIdent(name)).join(", ");
+    const sourceColumns = pragmaTextSafeColumns(sqlite, plan.table);
+    const sourceColumnOrder = sourceColumns.map(({ sqliteName }) => quoteIdent(sqliteName)).join(", ");
     const reportCopyProgress = createQuarterProgressReporter(sourceRows, progress.onCopyProgress);
     for (let offset = 0; offset < sourceRows; offset += INSERT_BATCH_SIZE) {
-      const rawBatch = sqlite.prepare(
-        `SELECT * FROM ${quoteIdent(plan.table)} ORDER BY ${sourceColumnOrder} LIMIT ? OFFSET ?`,
-      ).all(INSERT_BATCH_SIZE, offset) as Array<Record<string, unknown>>;
+      /*
+      FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+      Read through the NUL-safe projection: opaque legacy cells genuinely
+      containing U+0000 must reach canonicalizeLegacyRows intact so the
+      text-cell sanitization there strips the NUL instead of the driver
+      having truncated the cell content before this loop ran.
+      */
+      const rawBatch = decodeTextSafeRows(
+        sqlite.prepare(
+          `SELECT ${textSafeProjection(sourceColumns)} FROM ${quoteIdent(plan.table)} ORDER BY ${sourceColumnOrder} LIMIT ? OFFSET ?`,
+        ).all(INSERT_BATCH_SIZE, offset) as Array<Record<string, unknown>>,
+        sourceColumns,
+      );
       const batch = canonicalizeLegacyRows(rawBatch, occurrences);
       const values = batch.map((row) => sql`(
         ${projectId},
@@ -1925,9 +2029,10 @@ async function migrateTable(
   let insertedRows = 0;
   try {
     // Only select columns that have a PostgreSQL counterpart and are insertable.
-    const selectableCols = insertableCols
-      .map((c) => quoteIdent(c.sqliteName))
-      .join(", ");
+    // FNXC:SqliteNulSafeReads 2026-12-18-07:01: text-affinity columns are read
+    // as raw bytes and decoded below, so NUL-bearing legacy text survives the
+    // driver's NUL-terminated string conversion on every runtime.
+    const selectableCols = textSafeProjection(insertableCols);
 
     // Count source rows.
     const countRow = sqlite.prepare(`SELECT COUNT(*) AS n FROM ${quoteIdent(plan.table)}`).get() as { n: number };
@@ -1967,7 +2072,10 @@ async function migrateTable(
       reportCopyProgress(processedRows);
     };
 
-    for (const row of stmt.all() as Array<Record<string, unknown>>) {
+    for (const row of decodeTextSafeRows(
+      stmt.all() as Array<Record<string, unknown>>,
+      insertableCols,
+    )) {
       const converted: Record<string, unknown> = {};
       for (const col of insertableCols) {
         converted[col.pgName] = convertValue(
@@ -2030,7 +2138,16 @@ async function migrateTable(
       contentOk = isSharedSingletonTable(plan.pgSchema, plan.pgTable)
         ? await verifySharedSingletonTable(
             db, plan.pgSchema, plan.pgTable,
-            sqlite.prepare(`SELECT * FROM ${quoteIdent(plan.table)}`).all() as Record<string, unknown>[],
+            /* FNXC:SqliteNulSafeReads 2026-12-18-07:01: the singleton source
+            rows use the same NUL-safe projection as every other source read. */
+            (() => {
+              const singletonColumns = pragmaTextSafeColumns(sqlite, plan.table);
+              return decodeTextSafeRows(
+                sqlite.prepare(`SELECT ${textSafeProjection(singletonColumns)} FROM ${quoteIdent(plan.table)}`)
+                  .all() as Record<string, unknown>[],
+                singletonColumns,
+              );
+            })(),
             plan.partitionProjectId,
           )
         : verifiesSharedProjectTable
@@ -2417,10 +2534,13 @@ function computeSourceCanonicalRows(
   partitionProjectId?: string,
 ): string[] {
   if (cols.length === 0) return [];
-  const selectCols = cols.map((c) => quoteIdent(c.sqliteName)).join(", ");
-  const rows = sqlite
-    .prepare(`SELECT ${selectCols} FROM ${quoteIdent(table)}`)
-    .all() as Array<Record<string, unknown>>;
+  const selectCols = textSafeProjection(cols);
+  const rows = decodeTextSafeRows(
+    sqlite
+      .prepare(`SELECT ${selectCols} FROM ${quoteIdent(table)}`)
+      .all() as Array<Record<string, unknown>>,
+    cols,
+  );
 
   return rows.map((row) => {
     let canonical = "";

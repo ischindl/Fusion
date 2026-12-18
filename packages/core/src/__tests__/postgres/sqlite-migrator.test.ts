@@ -32,6 +32,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "../../db/sqlite-adapter.js";
+/*
+FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+stripNulChars backs the new round-trip assertion that pins the deciding layer
+of the U+0000 contract below (char(0)-deposited NUL recovered through the
+migrator's NUL-safe BLOB read and stripped to the expected text).
+*/
+import { stripNulChars } from "../../postgres/nul-sanitize.js";
 import {
   formatMigrationProgress,
   migrateLegacyProjectPluginRows,
@@ -743,28 +750,32 @@ pgDescribe("SQLite-to-PostgreSQL migrator", () => {
     const sqlitePath = join(ctx!.fusionDir, "fusion.db");
     const legacy = new DatabaseSync(sqlitePath);
     try {
-      const insert = legacy.prepare(
+      /*
+      FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+      The raw NUL bytes are deposited through SQL char(0), not bound string
+      parameters: node:sqlite on Node v22.x truncates a bound string at the
+      NUL on write, so the bound-parameter form cannot create the legacy state
+      this test describes on that runtime (the better-sqlite3-era runtime
+      preserved NULs — that is exactly why the migrator's strip path exists).
+      char(0) concatenation deposits a real NUL on every runtime, which is the
+      state the migrator's NUL-safe projection and stripNulChars must handle.
+      The JSON document stays bound via JSON.stringify — it escapes control
+      characters as the literal six-character text, so it is pure ASCII and
+      survives every runtime's bind path unchanged.
+      */
+      legacy.prepare(
         `INSERT INTO tasks (id, title, description, "column", customFields, createdAt, updatedAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-      insert.run(
+         VALUES (?, 'nul' || char(0) || 'title', 'desc' || char(0) || 'ription', 'todo', ?,
+                 '2026-07-17T00:00:00Z', '2026-07-17T00:00:00Z')`,
+      ).run(
         "FN-NUL-1",
-        "nul\u0000title",
-        "desc\u0000ription",
-        "todo",
         JSON.stringify({ ["key\u0000nul"]: "value\u0000nul", nested: ["a\u0000b"] }),
-        "2026-07-17T00:00:00Z",
-        "2026-07-17T00:00:00Z",
       );
-      insert.run(
-        "FN-NUL-2",
-        "clean title",
-        "malformed json cell",
-        "todo",
-        "not-json\u0000tail",
-        "2026-07-17T00:00:00Z",
-        "2026-07-17T00:00:00Z",
-      );
+      legacy.prepare(
+        `INSERT INTO tasks (id, title, description, "column", customFields, createdAt, updatedAt)
+         VALUES ('FN-NUL-2', 'clean title', 'malformed json cell', 'todo',
+                 'not-json' || char(0) || 'tail', '2026-07-17T00:00:00Z', '2026-07-17T00:00:00Z')`,
+      ).run();
     } finally {
       legacy.close();
     }
@@ -800,8 +811,16 @@ pgDescribe("SQLite-to-PostgreSQL migrator", () => {
     const legacy = new DatabaseSync(sqlitePath);
     try {
       legacy.exec(`CREATE TABLE mission_feature_evidence_links (id TEXT, featureId TEXT)`);
-      legacy.prepare(`INSERT INTO mission_feature_evidence_links VALUES (?, ?)`)
-        .run("nul\u0000id", "feat\u0000ure");
+      /*
+      FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+      char(0) deposit for the same reason as the tasks fixture above: a bound
+      string with a raw NUL is truncated at write on Node v22.x runtimes, so
+      the opaque legacy-preservation cell must be deposited through the SQL
+      mechanism to describe the state this case asserts.
+      */
+      legacy.prepare(
+        `INSERT INTO mission_feature_evidence_links VALUES ('nul' || char(0) || 'id', 'feat' || char(0) || 'ure')`,
+      ).run();
     } finally {
       legacy.close();
     }
@@ -828,6 +847,34 @@ pgDescribe("SQLite-to-PostgreSQL migrator", () => {
         id: { type: "text", value: "nulid" },
       },
     }]);
+  });
+
+  /*
+  FNXC:SqliteNulSafeReads 2026-12-18-07:01:
+  Pins the deciding layer of the U+0000 contract above. A char(0)-deposited
+  legacy cell genuinely holds the NUL byte, and the migrator's
+  CAST(... AS BLOB) read must recover it losslessly so stripNulChars sees
+  the real content. A future driver change that alters NUL behavior on either
+  side of this round-trip makes this assertion announce itself instead of
+  silently truncating migration data (the failure mode this card measured on
+  node:sqlite/Node v22.23.5: bound strings truncated at write AND text reads
+  truncated at NUL, while bun:sqlite preserved both).
+  */
+  it("preserves char(0)-deposited U+0000 through the NUL-safe read round-trip", () => {
+    const sqlitePath = join(ctx!.fusionDir, "nul-roundtrip.db");
+    const legacy = new DatabaseSync(sqlitePath);
+    try {
+      legacy.exec(`CREATE TABLE rt (v TEXT)`);
+      legacy.prepare(`INSERT INTO rt VALUES ('nul' || char(0) || 'title')`).run();
+      const row = legacy.prepare(`SELECT CAST(v AS BLOB) AS v FROM rt`).get() as { v: unknown };
+      expect(row.v).toBeInstanceOf(Uint8Array);
+      expect(Array.from(row.v as Uint8Array)).toEqual(
+        Array.from(Buffer.from("nul\u0000title", "utf8")),
+      );
+      expect(stripNulChars(new TextDecoder("utf-8").decode(row.v as Uint8Array))).toBe("nultitle");
+    } finally {
+      legacy.close();
+    }
   });
 
   it("requires a project identity before preserving opaque project rows", async () => {
