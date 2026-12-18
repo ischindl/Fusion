@@ -980,6 +980,17 @@ export type DatabaseMutationType =
   refused to start execution because a file-scope predecessor had not delivered, and the proof-gated verdict
   on releasing the registration that refusal used to leak. Ids, counts and fixed enums only: the refusal
   sentence, delivered paths, diffs and reviewer prose never enter run-audit.
+
+  FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+  The row gains `registrationReleaseCode`, present ONLY when a release was attempted and FAILED
+  (`registrationRelease: "failed"`). It is derived from the thrown error's class and shape, never its
+  message text, from the closed vocabulary: `worktrunk-operation-failed`, `worktrunk-binary-missing`,
+  `worktrunk-timeout`, `worktrunk-sync-conflict`, `worktrunk-unsupported-operation` (the
+  `WorktrunkOperationError` code domain), `checkout-path-missing` (ENOENT), `checkout-path-denied`
+  (EACCES/EPERM), `settings-read-failed`, `pointer-clear-failed`, `release-raised` (escaped the
+  classifier), `unknown`. `preserved` and every `refused-*` / `retained-wip-lease` verdict grow no code
+  key — the absence IS the "not applicable" answer. The underlying error text stays on the card's
+  History line and the daemon log; the card face carries one sentence naming the code.
   */
   | "task:overlap-acquisition-parked"
   /** Metadata: { taskId, artifactKeys, owner, source, action, attempt, maxAttempts, nodeId? } */

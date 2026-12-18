@@ -7218,6 +7218,13 @@ export class HeartbeatMonitor {
                   missingEvidence: worktreeErr.artifacts.missingEvidence,
                   blockerTaskIds: worktreeErr.artifacts.blockerTaskIds,
                   registrationRelease: park.registrationRelease,
+                  /*
+                   * FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+                   * The lane's own run result must carry the cause the daemon log carries, because the
+                   * lane cannot read that log (the `fusion-global-dir` boundary). Absent unless the
+                   * release was attempted AND failed, mirroring the audit-row contract exactly.
+                   */
+                  ...(park.registrationReleaseCode ? { registrationReleaseCode: park.registrationReleaseCode } : {}),
                   strikeBudgetConsumed: 0,
                   holdWrite,
                 },

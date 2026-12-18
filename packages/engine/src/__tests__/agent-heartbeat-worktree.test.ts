@@ -657,4 +657,52 @@ describe("heartbeat worktree acquisition refused by overlap synchronization", ()
     }));
     expect(auditRows()).toHaveLength(0);
   });
+
+  /*
+  FNXC:OverlapReleaseRefusalCode 2026-11-15-02:45 (RUFU-1044 item A):
+  The heartbeat lane must carry the cause the daemon log carries, because the lane cannot read that log
+  (the `fusion-global-dir` boundary verified on RUFU-1044's reproduction: 14 identical failed releases,
+  the agent every cycle answering from a stream that never contained the reason). The code is a fixed
+  enum on BOTH lane surfaces — the run's `resultJson` and the audit row — plus one History sentence.
+  */
+  it("carries the release failure CODE in the run result, the audit row, and the card face", async () => {
+    vi.spyOn(worktreeBackend, "removeWorktree").mockRejectedValue(
+      new worktreeBackend.WorktrunkOperationError({ operation: "remove", code: "worktrunk_timeout", stderr: "timed out waiting on git" }),
+    );
+    const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "repo-root" });
+
+    await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
+
+    // The lane's own run result answers "why" without the daemon log.
+    const completedRun = store.saveRun.mock.calls
+      .map((call: any[]) => call[0])
+      .find((run: any) => run?.resultJson?.reason === "overlap_acquisition_parked");
+    expect(completedRun?.resultJson).toMatchObject({
+      reason: "overlap_acquisition_parked",
+      registrationRelease: "failed",
+      registrationReleaseCode: "worktrunk-timeout",
+      strikeBudgetConsumed: 0,
+    });
+    // The audit row carries the enum, never the stderr text.
+    expect(auditRows()[0]?.metadata).toMatchObject({
+      registrationRelease: "failed",
+      registrationReleaseCode: "worktrunk-timeout",
+    });
+    expect(JSON.stringify(auditRows()[0]?.metadata)).not.toContain("timed out waiting on git");
+    // The operator's History line names the code in fixed vocabulary.
+    expect(taskStore.logEntry).toHaveBeenCalledWith("FN-1", expect.stringContaining("worktrunk-timeout"), expect.any(String));
+  });
+
+  it("leaves the code key ABSENT in the run result when the release never failed", async () => {
+    vi.spyOn(worktreeBackend, "removeWorktree").mockResolvedValue({ removed: true, classification: "removed" } as any);
+    const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "repo-root" });
+
+    await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
+
+    const completedRun = store.saveRun.mock.calls
+      .map((call: any[]) => call[0])
+      .find((run: any) => run?.resultJson?.reason === "overlap_acquisition_parked");
+    expect(completedRun?.resultJson?.registrationRelease).toBe("removed");
+    expect("registrationReleaseCode" in (completedRun?.resultJson ?? {})).toBe(false);
+  });
 });

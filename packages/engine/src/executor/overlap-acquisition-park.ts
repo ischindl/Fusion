@@ -6,7 +6,7 @@ import { resolveExternalExecutionCheckoutRoute } from "../execution/external-exe
 import { executorLog } from "../logger.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
 import type { OverlapRefusalArtifacts, OverlapResumeSynchronizationError } from "../executor/overlap-resume-gate.js";
-import { RemovalReason, removeWorktree, WorktreeContentPreservationError } from "../worktree/worktree-backend.js";
+import { RemovalReason, removeWorktree, WorktreeContentPreservationError, WorktrunkOperationError } from "../worktree/worktree-backend.js";
 
 /*
 FNXC:OverlapAcquisitionPark 2026-11-04-01:35 (RUFU-373):
@@ -44,6 +44,85 @@ export type OverlapRegistrationRelease =
   | "retained-wip-lease"
   | "failed";
 
+/*
+FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+The `failed` verdict used to be the whole answer, and the whole reason died in an `executorLog.warn`
+the agent lane cannot read (the `fusion-global-dir` boundary blocks the daemon log from agent sessions —
+verified on this card's own reproduction). Measured on the live board: 14 identical
+`registrationRelease: "failed"` parks across two engine processes with nothing on the card and nothing
+in run-audit naming WHY the release failed, so every occurrence was diagnosable only from a log file
+nobody could open.
+
+The code is derived from the thrown error's CLASS and SHAPE, never its message text (RUFU-356's rule:
+a decision made from prose is the defect): a `WorktrunkOperationError` carries its own closed code
+domain and is mapped 1:1; an errnod string names a missing or unreadable path; the two awaited store
+seams inside the release (`getSettings`, the pointer-clear `updateTask`) name themselves; anything else
+is `unknown`, and the outer guard's escape is `release-raised`. `preserved` is a DELIBERATE refusal
+(`WorktreeContentPreservationError`) and never receives a code — it is not a failure — and the key stays
+ABSENT when no release was attempted (`retained-wip-lease`), so a reader can tell "not applicable"
+from "we could not classify".
+*/
+export type OverlapRegistrationReleaseCode =
+  /** `WorktrunkOperationError` code domain, mapped 1:1 from `WorktrunkOperationCode`. */
+  | "worktrunk-operation-failed"
+  | "worktrunk-binary-missing"
+  | "worktrunk-timeout"
+  | "worktrunk-sync-conflict"
+  | "worktrunk-unsupported-operation"
+  /** ENOENT-shaped removal fault: the recorded path is not there to remove. */
+  | "checkout-path-missing"
+  /** EACCES/EPERM-shaped removal fault: the host refuses the removal. */
+  | "checkout-path-denied"
+  /** `store.getSettings()` rejected — the removal could not even be configured. */
+  | "settings-read-failed"
+  /** The worktree removal settled but the pointer-clear `updateTask` rejected: the release is incomplete. */
+  | "pointer-clear-failed"
+  /** Anything that escaped the classifier at all — the outer guard's own catch arm. */
+  | "release-raised"
+  /** Reached the failed arm with no recognizable class or shape. */
+  | "unknown";
+
+/** Census of the closed vocabulary; asserted by a test so a new arm cannot enter the row unlisted. */
+export const OVERLAP_REGISTRATION_RELEASE_CODES = [
+  "worktrunk-operation-failed",
+  "worktrunk-binary-missing",
+  "worktrunk-timeout",
+  "worktrunk-sync-conflict",
+  "worktrunk-unsupported-operation",
+  "checkout-path-missing",
+  "checkout-path-denied",
+  "settings-read-failed",
+  "pointer-clear-failed",
+  "release-raised",
+  "unknown",
+] as const satisfies readonly OverlapRegistrationReleaseCode[];
+
+/** The release ladder's answer: the fixed verdict plus, only for `failed`, the fixed cause code. */
+export interface OverlapRegistrationReleaseOutcome {
+  release: OverlapRegistrationRelease;
+  /** Present ONLY when `release === "failed"`. Absent means "no failure to explain". */
+  code?: OverlapRegistrationReleaseCode;
+}
+
+/** Derive the code from the error's class and shape — never from its message text. */
+function classifyReleaseFailure(error: unknown): OverlapRegistrationReleaseCode {
+  if (error instanceof WorktrunkOperationError) {
+    switch (error.code) {
+      case "worktrunk_binary_missing": return "worktrunk-binary-missing";
+      case "worktrunk_timeout": return "worktrunk-timeout";
+      case "worktrunk_sync_conflict": return "worktrunk-sync-conflict";
+      case "worktrunk_unsupported_operation": return "worktrunk-unsupported-operation";
+      default: return "worktrunk-operation-failed";
+    }
+  }
+  const errcode = typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string"
+    ? (error as { code: string }).code
+    : undefined;
+  if (errcode === "ENOENT") return "checkout-path-missing";
+  if (errcode === "EACCES" || errcode === "EPERM") return "checkout-path-denied";
+  return "unknown";
+}
+
 /** Deduped per (task, reason, episode set) so a repeated wait is countable, not a per-heartbeat flood. */
 const announcedEpisodes = new Set<string>();
 
@@ -52,8 +131,16 @@ export function __resetOverlapAcquisitionParkDedup(): void {
   announcedEpisodes.clear();
 }
 
-function episodeKey(taskId: string, reason: string, artifacts: OverlapRefusalArtifacts): string {
-  return `${taskId}|${reason}|${[...artifacts.episodeIds].sort().join(",")}`;
+function episodeKey(taskId: string, reason: string, artifacts: OverlapRefusalArtifacts, code?: OverlapRegistrationReleaseCode): string {
+  /*
+  FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+  The code joins the announce identity because it is a STATE field, not a counter (RUFU-442's hygiene
+  rule excludes growth counters, not changed conditions): a release that fails for a NEW reason is new
+  information and must re-announce; the identical reason collapses exactly as before. With no code the
+  key is byte-identical to the pre-RUFU-1044 key, so every release that never failed keeps its shipped
+  dedupe behavior.
+  */
+  return `${taskId}|${reason}|${[...artifacts.episodeIds].sort().join(",")}${code ? `|${code}` : ""}`;
 }
 
 /*
@@ -70,21 +157,33 @@ export async function releaseRefusedAcquisitionRegistration(input: {
   store: TaskStore;
   rootDir: string;
   task: Task;
-}): Promise<OverlapRegistrationRelease> {
+}): Promise<OverlapRegistrationReleaseOutcome> {
   const { store, rootDir, task } = input;
-  if (!task.worktree) return "no-registration";
+  if (!task.worktree) return { release: "no-registration" };
   // A workspace lane's registration spans per-repo members; only the workspace lane owns that teardown.
-  if (isWorkspaceTask(task)) return "refused-workspace-task";
+  if (isWorkspaceTask(task)) return { release: "refused-workspace-task" };
   /*
    * An operator-configured external checkout is never an engine-owned acquisition to roll back. The
    * refusal can be misread when the operator set `enabled:false` while a stale pointer still names their
    * path — the `configured` flag alone is the proof of intent, matching every other release site's guard.
    */
-  if ((await resolveExternalExecutionCheckoutRoute(task)).configured) return "refused-external-checkout";
+  if ((await resolveExternalExecutionCheckoutRoute(task)).configured) return { release: "refused-external-checkout" };
   // Fail closed while anything still holds the path: a live session outranks a refusal that predates it.
-  if (activeSessionRegistry.isPathActive(task.worktree)) return "refused-active";
+  if (activeSessionRegistry.isPathActive(task.worktree)) return { release: "refused-active" };
 
-  const settings = await store.getSettings();
+  let settings: Awaited<ReturnType<TaskStore["getSettings"]>>;
+  try {
+    /*
+    FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+    This store seam used to sit OUTSIDE the try, so a rejected settings read escaped to the outer guard
+    and the ladder answered `failed` with no cause. Named here because "we could not even read the
+    settings that gate removal" is a different operator diagnosis than "git refused the removal".
+    */
+    settings = await store.getSettings();
+  } catch (error) {
+    executorLog.warn(`${task.id}: overlap release could not read project settings: ${error instanceof Error ? error.message : String(error)}`);
+    return { release: "failed", code: "settings-read-failed" };
+  }
   try {
     const outcome = await removeWorktree({
       rootDir,
@@ -96,16 +195,26 @@ export async function releaseRefusedAcquisitionRegistration(input: {
     // The backend signals preservation by THROWING, so a returned outcome is never a preservation.
     if (outcome.classification === "not-registered-after-prune") {
       // Nothing left to remove but the pointers still named it: clearing them is the whole repair.
-      await store.updateTask(task.id, { worktree: null, branch: null, baseCommitSha: null });
-      return "absent";
+      return await clearRegistrationPointers(store, task, "absent");
     }
-    await store.updateTask(task.id, { worktree: null, branch: null, baseCommitSha: null });
-    return "removed";
+    return await clearRegistrationPointers(store, task, "removed");
   } catch (error) {
     // A preservation refusal keeps the pointers: clearing them over a preserved checkout is how orphans are made.
-    if (error instanceof WorktreeContentPreservationError) return "preserved";
-    executorLog.warn(`${task.id}: could not release the worktree refused by overlap synchronization: ${error instanceof Error ? error.message : String(error)}`);
-    return "failed";
+    if (error instanceof WorktreeContentPreservationError) return { release: "preserved" };
+    const code = classifyReleaseFailure(error);
+    executorLog.warn(`${task.id}: could not release the worktree refused by overlap synchronization (${code}): ${error instanceof Error ? error.message : String(error)}`);
+    return { release: "failed", code };
+  }
+}
+
+/** The release is only done when the pointers are gone too — a rejected pointer-clear is an incomplete release. */
+async function clearRegistrationPointers(store: TaskStore, task: Task, verdict: "removed" | "absent"): Promise<OverlapRegistrationReleaseOutcome> {
+  try {
+    await store.updateTask(task.id, { worktree: null, branch: null, baseCommitSha: null });
+    return { release: verdict };
+  } catch (error) {
+    executorLog.warn(`${task.id}: overlap release cleared or pruned the checkout but could not clear the pointers: ${error instanceof Error ? error.message : String(error)}`);
+    return { release: "failed", code: "pointer-clear-failed" };
   }
 }
 
@@ -126,13 +235,14 @@ export async function recordOverlapAcquisitionPark(input: {
   error: OverlapResumeSynchronizationError;
   nodeId?: string;
   releaseRegistration?: boolean;
-}): Promise<{ registrationRelease: OverlapRegistrationRelease; announced: boolean }> {
+}): Promise<{ registrationRelease: OverlapRegistrationRelease; announced: boolean; registrationReleaseCode?: OverlapRegistrationReleaseCode }> {
   const { store, task, agentId, error } = input;
   const artifacts = error.artifacts;
-  const registrationRelease = input.releaseRegistration === false
-    ? "retained-wip-lease"
+  const releaseOutcome: OverlapRegistrationReleaseOutcome = input.releaseRegistration === false
+    ? { release: "retained-wip-lease" }
     : await releaseRegistrationGuarded(input);
-  const key = episodeKey(task.id, error.reason, artifacts);
+  const { release: registrationRelease, code: registrationReleaseCode } = releaseOutcome;
+  const key = episodeKey(task.id, error.reason, artifacts, registrationReleaseCode);
   const announced = !announcedEpisodes.has(key);
   if (announced) {
     announcedEpisodes.add(key);
@@ -155,6 +265,13 @@ export async function recordOverlapAcquisitionPark(input: {
         // The whole point of the event: a deterministic wait consumed none of the broken-checkout budget.
         strikeBudgetConsumed: 0,
         registrationRelease,
+        /*
+        FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+        The cause travels as a fixed enum only when a release WAS attempted and FAILED. `preserved`,
+        every `refused-*` verdict, and `retained-wip-lease` grow no code key, so a query can tell
+        "not applicable" from "unclassifiable failure" without parsing anything.
+        */
+        ...(registrationReleaseCode ? { registrationReleaseCode } : {}),
       },
     });
     const blockers = artifacts.blockerTaskIds.length > 0 ? artifacts.blockerTaskIds.join(", ") : "unknown";
@@ -165,8 +282,23 @@ export async function recordOverlapAcquisitionPark(input: {
       `Waiting on ${blockers} for file-scope delivery — execution withheld, no retry strike consumed`,
       `Missing artifact: ${artifacts.missingEvidence}; repositories: ${artifacts.repositories.join(", ") || "unknown"}; episodes: ${artifacts.episodeIds.join(", ") || "unknown"}; registration release: ${registrationRelease}`,
     )).catch(() => undefined);
+    /*
+    FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+    The predecessor line above reports the release verdict as an appended detail and said nothing about
+    a FAILED release — the failure was only ever an `executorLog.warn`, which the agent lane cannot read
+    and which no card surface shows. This second line puts the fixed code on the card face where both
+    the lane (agent log) and the operator (History) read it. Prose stays here; run-audit keeps only the
+    enum, per the documented metadata contract.
+    */
+    if (registrationReleaseCode) {
+      await Promise.resolve(store.logEntry(
+        task.id,
+        `Registration release failed (${registrationReleaseCode}) — the card keeps its working-copy registration`,
+        `The proof-gated release of the refused acquisition's worktree failed with cause code ${registrationReleaseCode}; the daemon log holds the underlying error text.`,
+      )).catch(() => undefined);
+    }
   }
-  return { registrationRelease, announced };
+  return { registrationRelease, announced, ...(registrationReleaseCode ? { registrationReleaseCode } : {}) };
 }
 
 /*
@@ -282,11 +414,18 @@ export async function holdRefusedAcquisition(input: {
 }
 
 /** Never let a release failure or a missing pointer turn a refusal into a second failure path. */
-async function releaseRegistrationGuarded(input: { store: TaskStore; rootDir: string; task: Task }): Promise<OverlapRegistrationRelease> {
+async function releaseRegistrationGuarded(input: { store: TaskStore; rootDir: string; task: Task }): Promise<OverlapRegistrationReleaseOutcome> {
   try {
     return await releaseRefusedAcquisitionRegistration(input);
   } catch (error) {
+    /*
+    FNXC:OverlapReleaseRefusalCode 2026-11-15-02:30 (RUFU-1044 item A):
+    The outer arm must classify too — it is the arm that caught the live board's 14 identical failures
+    (a rejected `getSettings` escaped here before RUFU-1044 named the settings seam). Anything still
+    reaching this guard is `release-raised`: the classifier itself was bypassed, which is its own fixed
+    diagnosis, distinct from `unknown` (the classifier ran and recognized nothing).
+    */
     executorLog.warn(`${input.task.id}: overlap registration release raised: ${error instanceof Error ? error.message : String(error)}`);
-    return "failed";
+    return { release: "failed", code: "release-raised" };
   }
 }
