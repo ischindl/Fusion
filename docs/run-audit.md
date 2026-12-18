@@ -5524,3 +5524,47 @@ throwing, rejecting, hanging or late-settling sink cannot alter the rename.
 Like RUFU-279's `memory:*` trio this event is deliberately outside the curated delivery-pipeline
 catalogue; it is documented here as prose, and `run-audit-catalogue.test.ts`'s table-for-table lock
 does not claim it.
+
+## The engine start failure a board used to call connected (RUFU-1268)
+
+`project:engine-start-failed` records that a project's engine could not start: the process that
+attempted the start mirrored the failure into the durable per-project row
+`central.project_engine_start_failure`, and the board lane - the `/api/engine/status` handler, the
+one place that resolves the durable record for a project - reports it through this row. Before the
+record existed, a failed start was a warn line in the engine process's journal only; the board
+answered `connected: true` for the dead project, because `lanesRunning` is derived from task rows
+whose very presence (`merging` / `merging-pr` leftovers) had aborted the start.
+
+Metadata is ids/counts/fixed enums only: `projectId`, `stage` (the closed `EngineStartStage`
+vocabulary: `registry-read` | `working-directory` | `startup-concurrency` | `singleton-acquire` |
+`runtime-start` | `started-hook` | `complete`), `timedOut`, `failureCount`, and the writer's
+`host` and `pid`. The failure MESSAGE is operator-facing prose - it rides the Mailbox item's
+content and the log line, never this row.
+
+The bound is two latches, one per repeat channel. The audit row is written once per distinct
+`(projectId, failedAt)` PER PROCESS through a module-level latch (`packages/dashboard/src/engine-start-failure-notice.ts`),
+so a 10-second banner poll (`POLL_INTERVAL_MS = 10000` in `useEngineStatus.ts`) against a standing
+record cannot turn one failed attempt into hundreds of rows, while a NEW attempt (a new `at`) is a
+new countable row - which is what makes the streak countable after the fact. The Mailbox notice is
+bounded separately to one item per project per UTC day through the idempotent `sendMessageOnce`
+seam with the deterministic key `engine-start-failed:<projectId>:<day-bucket>`, the same one-shot
+channel RUFU-462's heap-ceiling notice uses. Emission is the FN-9175 bounded core seam, so an
+absent, throwing, rejecting, or hanging sink cannot alter the status read that observed the
+failure, and nothing in the notice path is a lifecycle dependency.
+
+Deliberately NOT present: no wedge descriptor and no reuse of the generic `terminal-failed` wedge
+key. RUFU-485 and RUFU-288 both record what reusing that key costs - automatic recovery claims a
+work item it can only re-refuse, and the one alert that named the fix is withheld. This is a
+per-project condition with no work item, so it gets neither; the operator surfaces are the status
+payload (`connected: false`, `reason: "start-failed"`, populated `lastStartFailure`), the banner,
+the Mailbox item, and this row.
+
+Honest-case silence is part of the contract: a project that is merely idle, paused, or whose engine
+is intentionally not running has no record, and no record produces no row, no Mailbox item, and no
+log warn. `EngineAlreadyRunningError` - positive proof another process owns the project's engine -
+never records a failure, so a live engine can never be reported as dead.
+
+Like RUFU-462's `runtime:heap-ceiling` and RUFU-595's `project:isolation-mode-refused` this event
+is deliberately outside the curated delivery-pipeline catalogue: it is a project-lane advisory with
+no delivery surface, and `run-audit-catalogue.test.ts` locks that table table-for-table against
+this document's table rows - so this section is prose, and the exclusion is intentional.

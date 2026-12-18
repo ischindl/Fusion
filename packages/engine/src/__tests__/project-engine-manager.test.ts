@@ -112,6 +112,14 @@ function createMockCentralCore(projects: RegisteredProject[]): CentralCore {
     resolveLocalProjectWorkingDirectory: vi
       .fn()
       .mockImplementation((projectId: string) => Promise.resolve(`/mapped/${projectId}`)),
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+    The durable carrier the manager mirrors its in-memory failure record into. Positive-resolution
+    defaults keep every pre-existing case green; the RUFU-1268 block below overrides them to count
+    calls and to prove hostile seams never alter the manager's behavior.
+    */
+    recordEngineStartFailure: vi.fn().mockResolvedValue(true),
+    clearEngineStartFailure: vi.fn().mockResolvedValue(true),
   } as unknown as CentralCore;
 }
 
@@ -2156,5 +2164,226 @@ describe("ProjectEngineManager child-process isolation refusal", () => {
       const decision = await resolveIsolationHostCapability(core as never, 10);
       expect(decision.enabled).toBe(false);
     });
+  });
+});
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+The durable carrier cases. The board process reads `central.project_engine_start_failure` and this
+process's memory is unreadable to it, so the manager must mirror every recorded failure into the
+row, clear it on the first successful start AND on pause, never record `EngineAlreadyRunningError`
+(positive proof another process owns this project's engine), and treat the carrier as hostile:
+writing to it may never alter, delay, or reject the start path it reports.
+*/
+describe("ProjectEngineManager durable start-failure carrier (RUFU-1268)", () => {
+  let core: CentralCore;
+  let previousTimeoutEnv: string | undefined;
+
+  const project = makeProject("proj_aaa", "Project A", "/tmp/a");
+
+  /** Settle the fire-and-forget persist/clear microtask chains. */
+  async function flushAsync(rounds = 16): Promise<void> {
+    for (let i = 0; i < rounds; i += 1) {
+      await Promise.resolve();
+    }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    core = createMockCentralCore([project]);
+    (acquireEngineSingleton as ReturnType<typeof vi.fn>).mockReset().mockResolvedValue({
+      release: vi.fn().mockResolvedValue(undefined),
+      socketPath: "/tmp/test.sock",
+      lockFilePath: "/tmp/test.lock",
+    });
+    previousTimeoutEnv = process.env.FUSION_ENGINE_START_TIMEOUT_MS;
+    process.env.FUSION_ENGINE_START_TIMEOUT_MS = "10000";
+    // Reset the engine double to its always-succeeds shape so ordering cannot leak a fixture.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+  });
+
+  afterEach(() => {
+    if (previousTimeoutEnv === undefined) delete process.env.FUSION_ENGINE_START_TIMEOUT_MS;
+    else process.env.FUSION_ENGINE_START_TIMEOUT_MS = previousTimeoutEnv;
+    vi.useRealTimers();
+  });
+
+  it("persists a timed-out start with stage, timedOut flag, and failure count 1", async () => {
+    vi.useFakeTimers();
+    // Engine double whose start never settles: the deadline is the only way out.
+    let resolveStart!: () => void;
+    const startGate = new Promise<void>((res) => { resolveStart = res; });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      return {
+        start: vi.fn().mockImplementation(() => startGate),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+    const manager = new ProjectEngineManager(core);
+
+    const attempt = manager.ensureEngine("proj_aaa");
+    const rejection = expect(attempt).rejects.toBeInstanceOf(EngineStartTimeoutError);
+    await vi.advanceTimersByTimeAsync(10_001);
+    await rejection;
+    await flushAsync();
+
+    const record = (core.recordEngineStartFailure as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(record?.[0]).toBe("proj_aaa");
+    expect(record?.[1]).toMatchObject({
+      stage: "runtime-start",
+      timedOut: true,
+      failureCount: 1,
+      host: expect.any(String),
+      pid: process.pid,
+    });
+    expect(String(record?.[1]?.message)).toContain("did not settle");
+    resolveStart();
+  });
+
+  it("grows the durable failure count on each consecutive failed attempt", async () => {
+    let calls = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      calls += 1;
+      return {
+        start: vi.fn().mockImplementation(async () => { throw new Error("transient"); }),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+    const manager = new ProjectEngineManager(core);
+
+    await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow("transient");
+    await flushAsync();
+    expect((core.recordEngineStartFailure as ReturnType<typeof vi.fn>).mock.calls[0]?.[1])
+      .toMatchObject({ failureCount: 1, timedOut: false });
+
+    await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow("transient");
+    await flushAsync();
+    const attempts = (core.recordEngineStartFailure as ReturnType<typeof vi.fn>).mock.calls;
+    expect(attempts[1]?.[1]).toMatchObject({ failureCount: 2, timedOut: false });
+  });
+
+  it("clears the durable record when a later start succeeds", async () => {
+    let calls = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      calls += 1;
+      const fails = calls === 1;
+      return {
+        start: vi.fn().mockImplementation(async () => { if (fails) throw new Error("transient"); }),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+    const manager = new ProjectEngineManager(core);
+
+    await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow("transient");
+    await flushAsync();
+    expect(core.recordEngineStartFailure).toHaveBeenCalledTimes(1);
+
+    await manager.ensureEngine("proj_aaa");
+    await flushAsync();
+    expect(core.clearEngineStartFailure).toHaveBeenCalledWith("proj_aaa");
+    expect(manager.getLastStartFailure("proj_aaa")).toBeUndefined();
+  });
+
+  it("clears the durable record on pause so an intentional stop never reads as an outage", async () => {
+    let calls = 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      calls += 1;
+      const fails = calls === 1;
+      return {
+        start: vi.fn().mockImplementation(async () => { if (fails) throw new Error("transient"); }),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+    const manager = new ProjectEngineManager(core);
+
+    await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow("transient");
+    await flushAsync();
+
+    await manager.pauseProject("proj_aaa");
+    await flushAsync();
+    expect(core.clearEngineStartFailure).toHaveBeenCalledWith("proj_aaa");
+  });
+
+  it("writes nothing for an engine already owned by another process", async () => {
+    const manager = new ProjectEngineManager(core);
+    (acquireEngineSingleton as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new EngineAlreadyRunningError("proj_aaa", "socket"),
+    );
+
+    await expect(manager.ensureEngine("proj_aaa")).rejects.toBeInstanceOf(EngineAlreadyRunningError);
+    await flushAsync();
+
+    expect(core.recordEngineStartFailure).not.toHaveBeenCalled();
+    expect(core.clearEngineStartFailure).not.toHaveBeenCalled();
+    expect(manager.getLastStartFailure("proj_aaa")).toBeUndefined();
+  });
+
+  it("leaves manager behavior identical when the carrier throws or never settles", async () => {
+    // A synchronously throwing seam: the fire-and-forget chain must absorb it, and the in-memory
+    // record and the rejection the caller sees must stay byte-identical to the working carrier.
+    (core.recordEngineStartFailure as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      throw new Error("sink down");
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (ProjectEngine as unknown as ReturnType<typeof vi.fn>).mockImplementation(function (config: any) {
+      return {
+        start: vi.fn().mockImplementation(async () => { throw new Error("transient"); }),
+        beginDrain: vi.fn(),
+        stop: vi.fn().mockResolvedValue(undefined),
+        shutdownRemoteTunnelForProcessExit: vi.fn().mockResolvedValue(undefined),
+        getTaskStore: vi.fn().mockReturnValue({ projectId: config.projectId }),
+        getWorkingDirectory: vi.fn().mockReturnValue(config.workingDirectory),
+        _config: config,
+      };
+    });
+    const manager = new ProjectEngineManager(core);
+    await expect(manager.ensureEngine("proj_aaa")).rejects.toThrow("transient");
+    await flushAsync();
+    expect(manager.getLastStartFailure("proj_aaa")).toBeDefined();
+    expect(manager.getLastStartFailure("proj_aaa")!.message).toBe("transient");
+
+    // A never-settling seam: the same behavior, with no timer left behind blocking the test.
+    vi.useFakeTimers();
+    const hostileCore = createMockCentralCore([project]);
+    (hostileCore.recordEngineStartFailure as ReturnType<typeof vi.fn>).mockReturnValue(new Promise(() => {}));
+    const manager2 = new ProjectEngineManager(hostileCore);
+    await expect(manager2.ensureEngine("proj_aaa")).rejects.toThrow("transient");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(manager2.getLastStartFailure("proj_aaa")).toBeDefined();
   });
 });

@@ -4023,6 +4023,24 @@ export {
 
 export { CentralCore } from "./central/central-core.js";
 export type { CentralCoreEvents } from "./central/central-core.js";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the code-owned message bound and its
+truncation seam for the durable per-project engine-start failure record.
+*/
+export {
+  ENGINE_START_FAILURE_MESSAGE_MAX_LENGTH,
+  truncateEngineStartFailureMessage,
+} from "./central/engine-start-failure.js";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the shared vocabulary for the
+durable per-project engine-start failure record, exported from its own module (NOT types.js) so the
+engine write seam and the board read seam compile against one definition.
+*/
+export type {
+  EngineStartFailureStage,
+  EngineStartFailureRecord,
+  EngineStartFailureInput,
+} from "./central/engine-start-failure.js";
 export { CentralDatabase, createCentralDatabase, getDefaultCentralDbPath } from "./central/central-db.js";
 export { NodeConnection } from "./mesh/node-connection.js";
 export { NodeDiscovery } from "./mesh/node-discovery.js";

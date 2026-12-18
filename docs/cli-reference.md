@@ -1511,6 +1511,9 @@ Subcommands: `list|ls`, `add`, `remove|rm`, `show`, `info`, `set-default|default
 
 `fn project list` and `fn project show/info` report `In-Flight Agents` from live task state: in-progress executors plus triage planners whose task is in `triage` with `status === "planning"` and is not paused. The readout intentionally ignores stale persisted `projectHealth.inFlightAgentCount` bookkeeping.
 
+<!-- FNXC:EngineStartFailureSurfacing 2026-12-18-03:06 (RUFU-1268): the `fn project info` health block prints the durable engine-start failure line; documented here because this file already documents the block's other readouts. -->
+When a project's engine failed to start, `fn project show/info` prints one `Engine start failure` line in the health block naming the failure age, the awaited stage, the timed-out flag, the consecutive-failure count, and the bounded message - read from the durable `central.project_engine_start_failure` record that the process which attempted the start wrote. When no record exists (a healthy, idle, or intentionally-stopped project) the line is absent and the output is unchanged.
+
 `fn project add` registers an existing directory with Fusion. Registration first establishes the shared Git-readiness contract: non-Git and unborn repositories receive a baseline `HEAD`, managed Fusion-local paths are ignored, and committed repositories are preserved. For a single repository, its output also reports the reconciled local integration branch and action. If Git, ignore reconciliation, or baseline creation fails, the project is not registered or activated.
 
 <!--

@@ -354,7 +354,7 @@ describe("artifact retraction wiring (no PostgreSQL backend required)", () => {
     FNXC:TaskLogProjections 2026-12-16-20:10 (RUFU-635): bumped for 0105, the envelope v2 marker-signal
     backfill — slot 0105 was free when this was authored; slot numbers are never reused.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0105");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0106");
   });
 
   it("maps every column the migration adds, in BOTH row mappers, so a tombstone can never read as live", () => {

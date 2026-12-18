@@ -38,6 +38,7 @@ import {
   renameWorkspaceRoot,
   WorkspaceRenameRefusedError,
   type WorkspaceRenameStoreHost,
+  type EngineStartFailureRecord,
 } from "@fusion/core";
 import { readEngineHeartbeatFile } from "@fusion/engine";
 import { evictCachedProjectStore } from "../project-context.js";
@@ -154,6 +155,36 @@ function formatLastActivity(timestamp?: string | null): string {
   if (diffHours < 24) return `${diffHours}h ago`;
   if (diffDays < 7) return `${diffDays}d ago`;
   return date.toLocaleDateString();
+}
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-03:06 (RUFU-1268):
+`fn project info` printed `Status: active` over a project whose engine never started, because the
+failure record lived only in the failing process's memory. The durable per-project row in
+`central.project_engine_start_failure` is readable from this process, so the health block now names
+the last recorded start failure when one exists. Best-effort like every other consumer of the record:
+absence, an unreadable central read, or a store missing the method all answer `null` and print
+nothing - a healthy or merely idle project must be byte-identical to before.
+*/
+async function readEngineStartFailure(
+  central: CentralCore,
+  projectId: string,
+): Promise<EngineStartFailureRecord | null> {
+  try {
+    if (typeof central.getEngineStartFailure !== "function") return null;
+    return await central.getEngineStartFailure(projectId);
+  } catch {
+    return null;
+  }
+}
+
+/** Render the durable start-failure line for the `fn project info` health block. */
+function formatEngineStartFailureLine(failure: EngineStartFailureRecord): string {
+  const bits: string[] = [`stage ${failure.stage}`];
+  if (failure.timedOut) bits.push("timed out");
+  bits.push(`${failure.failureCount} consecutive`);
+  const message = failure.message ? ` - ${failure.message}` : "";
+  return `    Engine start failure: ${formatLastActivity(failure.at)} (${bits.join(", ")})${message}`;
 }
 
 /**
@@ -713,6 +744,16 @@ export async function runProjectShow(name?: string): Promise<void> {
     console.log(`    Failed: ${displayHealth.totalTasksFailed}`);
     if (lastHealthActivityAt) {
       console.log(`    Last Activity: ${formatLastActivity(lastHealthActivityAt)}`);
+    }
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-03:06 (RUFU-1268):
+    The recorded engine-start failure outranks the cheerful health block: a project whose engine
+    could not start must not read `Status: active` as "connected" on this surface. Print nothing
+    when no record exists, so the honest case is unchanged.
+    */
+    const startFailure = await readEngineStartFailure(central, project.id);
+    if (startFailure) {
+      console.log(formatEngineStartFailureLine(startFailure));
     }
 
     console.log();

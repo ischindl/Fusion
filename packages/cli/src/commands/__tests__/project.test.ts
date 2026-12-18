@@ -36,6 +36,12 @@ const mockUnregisterProject = vi.fn();
 const mockGetProject = vi.fn();
 const mockGetProjectByPath = vi.fn();
 const mockGetProjectHealth = vi.fn();
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-03:06 (RUFU-1268): the durable per-project
+engine-start failure read the `fn project info` health block consumes. Default: no record (honest
+project prints no failure line).
+*/
+const mockGetEngineStartFailure = vi.fn();
 const mockInit = vi.fn();
 const mockClose = vi.fn();
 const mockQuestion = vi.fn();
@@ -87,6 +93,7 @@ vi.mock("@fusion/core", async (importOriginal) => ({
     getProject: mockGetProject,
     getProjectByPath: mockGetProjectByPath,
     getProjectHealth: mockGetProjectHealth,
+    getEngineStartFailure: mockGetEngineStartFailure,
     listNodes: mockListNodes,
   })),
   GlobalSettingsStore: makeConstructibleMock(() => ({
@@ -179,6 +186,7 @@ describe("project commands", () => {
     mockFormatProjectLine.mockImplementation((project, isDefault) => `${isDefault ? "* " : "  "}${project.name}`);
     mockQuestion.mockResolvedValue("y");
     mockGetProjectHealth.mockResolvedValue(undefined);
+    mockGetEngineStartFailure.mockReset().mockResolvedValue(null);
     mockTaskStoreInit.mockResolvedValue(undefined);
     mockTaskStoreListTasks.mockResolvedValue([]);
     mockTaskStoreClose.mockResolvedValue(undefined);
@@ -713,6 +721,68 @@ describe("project commands", () => {
     expect(output).toContain("Active Tasks: 2");
     expect(output).toContain("In-Flight Agents: 1");
     expect(output).toContain("Completed: 10");
+  });
+
+  /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-03:06 (RUFU-1268):
+  The original symptom's CLI half: a project whose engine start failed printed `Status: active`
+  with nothing naming the outage. With a durable record present, the health block must name it
+  (age, stage, consecutive count, timed-out flag, bounded message) while the honest fields stay.
+  */
+  it("runProjectShow prints the durable engine-start failure line when a record exists", async () => {
+    mockGetProject.mockResolvedValue({
+      id: "proj-1",
+      name: "demo",
+      path: "/tmp/demo",
+      status: "active",
+      isolationMode: "in-process",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    mockGetProjectHealth.mockResolvedValue(undefined);
+    mockGetEngineStartFailure.mockResolvedValue({
+      projectId: "proj-1",
+      at: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      firstFailedAt: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+      updatedAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
+      stage: "runtime-start",
+      message: "engine.start() aborted",
+      timedOut: true,
+      failureCount: 3,
+      host: "test-host",
+      pid: 4242,
+    });
+
+    const { runProjectShow } = await import("../project.js");
+    await runProjectShow("proj-1");
+
+    const output = consoleSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).toContain("Engine start failure:");
+    expect(output).toContain("stage runtime-start");
+    expect(output).toContain("timed out");
+    expect(output).toContain("3 consecutive");
+    expect(output).toContain("engine.start() aborted");
+    expect(mockGetEngineStartFailure).toHaveBeenCalledWith("proj-1");
+  });
+
+  it("runProjectShow prints no engine-start failure line when no record exists", async () => {
+    mockGetProject.mockResolvedValue({
+      id: "proj-1",
+      name: "demo",
+      path: "/tmp/demo",
+      status: "active",
+      isolationMode: "in-process",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    });
+    mockGetProjectHealth.mockResolvedValue(undefined);
+    mockGetEngineStartFailure.mockResolvedValue(null);
+
+    const { runProjectShow } = await import("../project.js");
+    await runProjectShow("proj-1");
+
+    const output = consoleSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(output).not.toContain("Engine start failure:");
   });
 
   /*

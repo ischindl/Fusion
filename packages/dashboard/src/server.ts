@@ -34,6 +34,15 @@ import {
 } from "@fusion/core";
 import type { AuthStorageLike, ModelRegistryLike } from "./routes.js";
 import type { EngineStartStage } from "@fusion/engine";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the shared read + demotion helper so
+the manager-backed and manager-free arms answer a recorded start failure identically.
+*/
+import {
+  readEngineStartFailure,
+  applyEngineStartFailure,
+  type NormalizedEngineStartFailure,
+} from "./engine-status-start-failure.js";
 import { createHealthSnapshot } from "./health-snapshot.js";
 import {
   createPresenceCandidateReader,
@@ -66,6 +75,15 @@ import { createBadgePubSub, type BadgePubSubMessage } from "./badge-pubsub.js";
 import { createRuntimeLogger, type RuntimeLogger } from "./runtime-logger.js";
 import { createRetentionPressureNotifier } from "./retention-pressure-notice.js";
 import { reportHeapCeilingAtBoot } from "./heap-ceiling-notice.js";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the route-level notice trigger and
+the mailbox resolver for the no-engine-manager shape.
+*/
+import {
+  reportEngineStartFailure,
+  engineStartFailureFactsFromPayload,
+  resolveEngineStartFailureMailbox,
+} from "./engine-start-failure-notice.js";
 import {
   createDashboardCrashHistory,
   startDashboardChildSelfSampleWriter,
@@ -1107,7 +1125,7 @@ async function buildManagerFreeEngineStatusPayload(
   const lanesRunning = typeof runningAgentCount === "number" && runningAgentCount > 0;
   const connected = externallyOwned || lanesRunning;
 
-  return {
+  const payload: EngineStatusPayload = {
     connected,
     starting: false,
     canStart: false,
@@ -1120,6 +1138,17 @@ async function buildManagerFreeEngineStatusPayload(
     externallyOwned,
     ...(runningAgentCount === undefined ? {} : { runningAgentCount }),
   };
+
+  /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+  This is the arm that was blind by construction: no engine manager means no in-memory failure
+  record, so a failed start on the engine host was unrepresentable here and the leftover
+  `merging`/`merging-pr` rows answered `connected:true` for a project with zero automation. The
+  durable per-project record closes that gap; `canStart`/`canResume` stay false regardless (a
+  process with no manager cannot start anything - RUFU-938 stands).
+  */
+  const durableFailure = await readEngineStartFailure(options?.centralCore, projectId);
+  return applyEngineStartFailure(payload, durableFailure);
 }
 
 /**
@@ -1170,10 +1199,32 @@ export async function buildEngineStatusPayload(
   const engineHandle = Boolean(engineManager.getEngine(projectId));
   const externallyOwned = engineManager.getExternalEngineIds?.().has(projectId) ?? false;
   const runningAgentCount = await resolveRunningAgentCountFromOpenStores(projectId, options, defaultStore);
-  const lanesRunning = typeof runningAgentCount === "number" && runningAgentCount > 0;
 
   const attempt = engineManager.getStartAttempt?.(projectId);
-  const failure = engineManager.getLastStartFailure?.(projectId);
+  /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+  The failure read is the in-memory record FIRST, then the durable per-project row. The durable
+  read covers the shape this process could never see before: a board that watched a DIFFERENT
+  engine process fail (split deployment, or a manager restart that lost the in-memory map).
+  */
+  const inMemoryFailure = engineManager.getLastStartFailure?.(projectId);
+  const durableFailure = await readEngineStartFailure(options?.centralCore, projectId);
+  const failure: NormalizedEngineStartFailure | null = inMemoryFailure
+    ? {
+      at: new Date(inMemoryFailure.at).toISOString(),
+      stage: inMemoryFailure.stage,
+      message: inMemoryFailure.message,
+      timedOut: inMemoryFailure.timedOut,
+    }
+    : durableFailure;
+  /*
+  The lane term is demoted BEFORE `connected`, `canStart`, and the reason ladder read it: leftover
+  `merging`/`merging-pr` rows are outage evidence, not liveness, once a failure is recorded. This
+  is the dashboard's DERIVED term only - `runningAgentTaskHoldReasons` (the capacity authority)
+  and `runningAgentCount` (reported honestly either way) are untouched.
+  */
+  const lanesRunningRaw = typeof runningAgentCount === "number" && runningAgentCount > 0;
+  const lanesRunning = lanesRunningRaw && !failure;
   const backoff = engineManager.getStartBackoff?.(projectId);
   const capacityProbeFailure = engineManager.getCapacityProbeFailure?.(projectId);
 
@@ -1199,17 +1250,29 @@ export async function buildEngineStatusPayload(
       startingStage: attempt.stage,
     }
     : {};
-  const failureField = failure && !engineHandle
-    ? { lastStartFailure: { at: new Date(failure.at).toISOString(), stage: failure.stage, message: failure.message, timedOut: failure.timedOut } }
+  /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the record is gated off for a live
+  external singleton as well as a held handle - another process owning this project's engine is
+  positive proof of life, and an outage record beside it would contradict the verdict.
+  */
+  const failureField = failure && !engineHandle && !externallyOwned
+    ? { lastStartFailure: { at: failure.at, stage: failure.stage, message: failure.message, timedOut: failure.timedOut } }
     : {};
   /*
   FNXC:EngineStartAttemptTruth 2026-11-28-07:01 (RUFU-1235):
   The backoff is gated exactly like the failure it belongs to - a project this process actually holds
   a handle for has no pending next attempt to advertise, whatever its history says.
+
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): when this process has no in-memory
+  backoff (the failure was recorded by another engine process), the durable row's own
+  `failureCount` answers RUFU-1235's "how many times" question; `nextAttemptAt` stays absent
+  because only the writing process knows its reconciliation schedule.
   */
-  const backoffField = backoff && !engineHandle
+  const backoffField = backoff && !engineHandle && !externallyOwned
     ? { failureCount: backoff.failures, nextAttemptAt: new Date(backoff.nextEligibleAt).toISOString() }
-    : {};
+    : failure && failure.failureCount !== undefined && !engineHandle && !externallyOwned
+      ? { failureCount: failure.failureCount }
+      : {};
   /*
   FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
   The capacity degradation is NOT masked by liveness: it describes where a number came from, and a
@@ -1253,7 +1316,7 @@ export async function buildEngineStatusPayload(
     && !paused;
   const canResume = paused && !connected && !starting;
 
-  return {
+  const payload: EngineStatusPayload = {
     // A handle we hold is reported with no alarm reason: it is the ordinary healthy state.
     connected,
     starting,
@@ -1269,6 +1332,13 @@ export async function buildEngineStatusPayload(
     ...backoffField,
     ...capacityProbeField,
   };
+  /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+  The same shared helper the manager-free arm uses, so one file owns what a recorded failure means.
+  With the lane term already demoted above, this re-affirms the verdict; where a handle or live
+  singleton outranks the record, the payload passes through untouched.
+  */
+  return applyEngineStartFailure(payload, failure);
 }
 
 function getErrorMessage(error: unknown): string {
@@ -2966,7 +3036,25 @@ export function createServer(store: TaskStore, options?: ServerOptions): ReturnT
 
   app.get("/api/engine/status", async (req, res) => {
     const projectId = getProjectIdFromRequest(req);
-    res.json(await buildEngineStatusPayload(projectId, options, store));
+    const payload = await buildEngineStatusPayload(projectId, options, store);
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+    The route-level side-effect precedent (`reportMailboxUnread` already fires here): when the
+    resolved status names a recorded failure, report it through the existing operator channels -
+    one log warn, one bounded audit row per distinct (projectId, failedAt) per process, one Mailbox
+    item per project per UTC day. Fire-and-forget: the notice can never delay or alter the answer.
+    Accepted limitation, stated: the notice needs a board that has the project open and polls its
+    status; a board nobody opens still carries the durable row and the banner on first visit.
+    */
+    const noticeFacts = engineStartFailureFactsFromPayload(projectId, payload);
+    if (noticeFacts) {
+      void reportEngineStartFailure(noticeFacts, {
+        logger: runtimeLogger.child("engine-start-failure"),
+        auditHost: store,
+        resolveMailbox: () => resolveEngineStartFailureMailbox(store, options?.engine),
+      }).catch(() => {});
+    }
+    res.json(payload);
   });
 
   app.get("/api/build-info", async (req, res) => {

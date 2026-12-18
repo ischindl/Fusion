@@ -165,6 +165,8 @@ import {
   NODE_EXECUTION_ATTRIBUTION_VERSION,
   TARGET_REPOSITORY_VERSION,
   LOG_RECENT_MARKER_SIGNALS_VERSION,
+  /* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): 0106 joins the expected ledger tails. */
+  ENGINE_START_FAILURE_VERSION,
 } from "../../postgres/schema-applier.js";
 import { ProjectPartitionRekeyError, rekeyFallbackProjectPartition } from "../../postgres/migration-stamping.js";
 import type { PluginSchemaInitHook } from "../../postgres/plugin-schema-hook.js";
@@ -324,7 +326,7 @@ describe("schema-applier: immutable migration identities", () => {
     v2 marker-signal backfill (0105_rufu_635_log_recent_marker_signals.sql). Slot 0105 was free:
     `main`'s head was 0104 when this was authored; slot numbers are never reused.
     */
-    expect(SCHEMA_BASELINE_VERSION).toBe("0105");
+    expect(SCHEMA_BASELINE_VERSION).toBe("0106");
 
       /*
       FNXC:MigrationRestack 2026-10-12-18:24: readiness keeps upstream's 0087 and the receipts keep 0086, so
@@ -1035,7 +1037,7 @@ pgDescribe("schema-applier: VAL-SCHEMA-001 final-schema parity (table counts)", 
     ctx = null;
   });
 
-  it("creates all 126 project tables, 18 central tables, 1 archive table", async () => {
+  it("creates all 126 project tables, 19 central tables, 1 archive table", async () => {
     ctx = await setupFreshDb();
     // FNXC:PostgresCutover 2026-07-05-15:55: apply the BASELINE only.
     // applySchemaBaseline now runs the plugin schema-init hooks by default,
@@ -1106,8 +1108,12 @@ pgDescribe("schema-applier: VAL-SCHEMA-001 final-schema parity (table counts)", 
     key (the project-ownership and forced-RLS guards in this file), and a key that included `project_id`
     would permit exactly the two-projects-one-id state this table exists to forbid. Same-shape convergence
     still holds: the DDL is `CREATE TABLE IF NOT EXISTS`, so fresh and upgraded databases land identically.
+
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): it is 19 now because migration 0106
+    adds `central.project_engine_start_failure`, the per-project durable engine-start failure row the
+    board process reads. Same-shape convergence holds: the DDL is `CREATE TABLE IF NOT EXISTS`.
     */
-    expect(bySchema.central).toBe(18);
+    expect(bySchema.central).toBe(19);
     expect(bySchema.archive).toBe(1);
   });
 
@@ -2652,6 +2658,10 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          the log column is absent, while the bookkeeping insert still lands, so every expected list
          states 0105. */
       LOG_RECENT_MARKER_SIGNALS_VERSION,
+      /* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): 0106 (the durable per-project
+         engine-start failure row) joins the ledger tail - the apply block records the marker whenever
+         the central.projects anchor is present, and this fixture seeds it, so every expected list states 0106. */
+      ENGINE_START_FAILURE_VERSION,
       /*
       FNXC:MigrationProbeAbsentRelation 2026-11-25-11:05 (RUFU-1015): RUFU-551's branch expected 0097 to be
       deliberately ABSENT from this ledger, because on its base `seedVersion0000Automation` hand-built a
@@ -3134,6 +3144,9 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          the log column is absent, while the bookkeeping insert still lands, so every expected list
          states 0105. */
       LOG_RECENT_MARKER_SIGNALS_VERSION,
+      /* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): 0106 joins the ledger tail; the
+         apply block records the marker whenever the central.projects anchor is present. */
+      ENGINE_START_FAILURE_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);
@@ -3306,6 +3319,9 @@ FILE_SCOPE_LEASE_RELEASE_VERSION,
          the log column is absent, while the bookkeeping insert still lands, so every expected list
          states 0105. */
       LOG_RECENT_MARKER_SIGNALS_VERSION,
+      /* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): 0106 joins the ledger tail; the
+         apply block records the marker whenever the central.projects anchor is present. */
+      ENGINE_START_FAILURE_VERSION,
       /* keep the non-numeric repair identity last: ORDER BY version is TEXT */
       MIXED_0065_REPAIR_VERSION,
     ]);

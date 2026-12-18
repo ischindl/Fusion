@@ -15,7 +15,8 @@
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings, TaskStore } from "@fusion/core";
-import type { EngineCapacityProbeRecord, EngineStartAttemptInfo, EngineStartFailureRecord, EngineStartStage } from "@fusion/engine";
+import type { EngineStartFailureRecord } from "@fusion/core";
+import type { EngineCapacityProbeRecord, EngineStartAttemptInfo, EngineStartFailureRecord as EngineManagerFailureRecord, EngineStartStage } from "@fusion/engine";
 import { buildEngineStatusPayload } from "../server.js";
 import type { EngineStatusReason } from "../server.js";
 
@@ -55,12 +56,34 @@ function attempt(overrides: Partial<EngineStartAttemptInfo> = {}): EngineStartAt
   };
 }
 
-function failure(overrides: Partial<EngineStartFailureRecord> = {}): EngineStartFailureRecord {
+function failure(overrides: Partial<EngineManagerFailureRecord> = {}): EngineManagerFailureRecord {
   return {
     at: Date.now() - 20_000,
     stage: "singleton-acquire",
     message: "Engine start did not settle within its deadline",
     timedOut: true,
+    ...overrides,
+  };
+}
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+The durable record shape the CORE carrier returns (ISO instants, failureCount, host/pid), kept
+name-distinct from the engine's in-memory record fixture above - the two are different types with
+the same meaning.
+*/
+function durableFailure(overrides: Partial<EngineStartFailureRecord> = {}): EngineStartFailureRecord {
+  return {
+    projectId: "proj_aaa",
+    at: new Date(Date.now() - 20_000).toISOString(),
+    firstFailedAt: new Date(Date.now() - 90_000).toISOString(),
+    updatedAt: new Date(Date.now() - 20_000).toISOString(),
+    stage: "runtime-start",
+    message: "Engine start did not settle within its deadline",
+    timedOut: true,
+    failureCount: 2,
+    host: "board-host",
+    pid: 4242,
     ...overrides,
   };
 }
@@ -81,7 +104,7 @@ function managerDouble(opts: {
   engine?: unknown;
   externalIds?: string[];
   attempt?: EngineStartAttemptInfo | null;
-  failure?: EngineStartFailureRecord | null;
+  failure?: EngineManagerFailureRecord | null;
   backoff?: { failures: number; nextEligibleAt: number } | null;
   capacityProbe?: EngineCapacityProbeRecord | null;
 } = {}): ManagerDouble {
@@ -98,11 +121,26 @@ function managerDouble(opts: {
   };
 }
 
-function coreDouble(projectStatus: string | null = "active", defaultProjectId?: string) {
+function coreDouble(
+  projectStatus: string | null = "active",
+  defaultProjectId?: string,
+  durableFailure?: EngineStartFailureRecord | (() => Promise<EngineStartFailureRecord | null>),
+) {
   return {
     getProject: vi.fn(async (id: string) =>
       projectStatus === null ? undefined : { id, path: `/tmp/${id}`, status: projectStatus }),
     getDefaultProjectId: vi.fn(async () => defaultProjectId),
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the durable per-project record the
+    board process reads. Absent by default so every pre-existing case keeps the no-record ladder;
+    a rejecting thunk models the central-unreadable case that must NOT produce connected:false.
+    */
+    ...(durableFailure === undefined
+      ? {}
+      : {
+        getEngineStartFailure: vi.fn(async () =>
+          typeof durableFailure === "function" ? durableFailure() : durableFailure),
+      }),
   };
 }
 
@@ -693,5 +731,142 @@ describe("buildEngineStatusPayload — a UI-only (--no-engine) process", () => {
     expect(payload.reason).toBe("dashboard-only");
     expect(payload.connected).toBe(false);
     expect("projectId" in payload).toBe(false);
+  });
+});
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268) - SYMPTOM VERIFICATION:
+The RUFU-1004 forensics reproduction, at the payload seam. A project with a durable engine-start
+failure record AND a leftover review-lane task row (so `lanesRunning` is true) AND no engine handle
+must stop answering `connected:true` from the leftover row: the record wins, `runningAgentCount`
+stays reported honestly, and the retry affordance exists (`canStart:true`) so the operator has a
+control instead of a shrug. Every honest state enumerated in Surface Enumeration stays here too.
+*/
+describe("buildEngineStatusPayload — durable start failure (RUFU-1268)", () => {
+  it("a recorded failure outranks leftover lane rows: not connected, named reason, start offered", async () => {
+    registry.entries = [{ projectId: "proj_aaa", store: storeWithRunningAgents(2) }];
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble() as never, centralCore: coreDouble("active", undefined, durableFailure()) as never },
+    );
+
+    expect(payload.connected).toBe(false);
+    expect(payload.reason).toBe("start-failed");
+    expect(payload.lastStartFailure).toMatchObject({ stage: "runtime-start", timedOut: true });
+    expect(payload.lastStartFailure!.at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    // The count is still the honest one; only the liveness CLAIM derived from the leftover rows is removed.
+    expect(payload.runningAgentCount).toBe(2);
+    // The retry affordance falls out of the demoted lane term, not a second opinion.
+    expect(payload.canStart).toBe(true);
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("a held engine handle wins over the record: the record is not shown", async () => {
+    const engine = { getTaskStore: () => storeWithRunningAgents(0) };
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble({ engine }) as never, centralCore: coreDouble("active", undefined, durableFailure()) as never },
+    );
+
+    expect(payload.connected).toBe(true);
+    expect(payload.engineHandle).toBe(true);
+    expect(payload.reason).toBeUndefined();
+    expect(payload.lastStartFailure).toBeUndefined();
+  });
+
+  it("a live external singleton wins over the record: the record is not shown", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({ externalIds: ["proj_aaa"] }) as never,
+        centralCore: coreDouble("active", undefined, durableFailure()) as never,
+      },
+    );
+
+    expect(payload.connected).toBe(true);
+    expect(payload.reason).toBe("externally-owned");
+    expect(payload.lastStartFailure).toBeUndefined();
+  });
+
+  it("an in-flight attempt keeps its reason and the record rides as context", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({ attempt: attempt() }) as never,
+        centralCore: coreDouble("active", undefined, durableFailure()) as never,
+      },
+    );
+
+    expect(payload.starting).toBe(true);
+    expect(payload.reason).toBe("starting");
+    expect(payload.lastStartFailure).toBeDefined();
+    expect(payload.canStart).toBe(false);
+  });
+
+  it("a paused project keeps paused: pause clears the record, and the race-safe mirror agrees", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble() as never, centralCore: coreDouble("paused", undefined, durableFailure()) as never },
+    );
+
+    expect(payload.reason).toBe("paused");
+    expect(payload.connected).toBe(false);
+  });
+
+  it("an unreadable central store falls back to today's ladder, never to connected:false", async () => {
+    registry.entries = [{ projectId: "proj_aaa", store: storeWithRunningAgents(2) }];
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble() as never,
+        centralCore: coreDouble("active", undefined, () => Promise.reject(new Error("central down"))) as never,
+      },
+    );
+
+    // The lane evidence stands on its own: absence of the record is never an outage claim.
+    expect(payload.connected).toBe(true);
+    expect(payload.reason).toBe("live-without-handle");
+    expect(payload.lastStartFailure).toBeUndefined();
+  });
+
+  it("an in-memory failure still wins and the durable read adds nothing on top", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({ failure: failure(), backoff: { failures: 1, nextEligibleAt: Date.now() + 30_000 } }) as never,
+        centralCore: coreDouble("active", undefined, durableFailure({ message: "different writer", failureCount: 9 })) as never,
+      },
+    );
+
+    expect(payload.reason).toBe("start-failed");
+    expect(payload.connected).toBe(false);
+    expect(payload.lastStartFailure!.message).toBe("Engine start did not settle within its deadline");
+    expect(payload.failureCount).toBe(1);
+  });
+
+  it("a durable-only failure carries the writer's failure count when no in-memory backoff exists", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble() as never, centralCore: coreDouble("active", undefined, durableFailure({ failureCount: 4 })) as never },
+    );
+
+    expect(payload.reason).toBe("start-failed");
+    expect(payload.connected).toBe(false);
+    expect(payload.failureCount).toBe(4);
+    // nextAttemptAt stays absent: only the writing process knows its reconciliation schedule.
+    expect(payload.nextAttemptAt).toBeUndefined();
+  });
+
+  it("no record leaves the manager arm byte-identical to today", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble() as never, centralCore: coreDouble() as never },
+    );
+
+    expect(payload.connected).toBe(false);
+    expect(payload.reason).toBe("not-started");
+    expect(payload.canStart).toBe(true);
+    expect(payload.lastStartFailure).toBeUndefined();
+    expect(payload.failureCount).toBeUndefined();
   });
 });

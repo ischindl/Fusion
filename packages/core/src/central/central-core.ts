@@ -39,6 +39,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { isAbsolute, basename, resolve } from "node:path";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): shared vocabulary for the durable
+per-project engine-start failure record.
+*/
+import type {
+  EngineStartFailureInput,
+  EngineStartFailureRecord,
+} from "./engine-start-failure.js";
 import type {
   RegisteredProject,
   ProjectHealth,
@@ -2124,6 +2132,65 @@ export class CentralCore extends EventEmitter<CentralCoreEvents> {
 
         return asyncCentralCore.getProjectHealth(this.backendHandle, projectId);
 }
+
+  /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+  The durable per-project engine-start failure carrier. The board and the engine are separate
+  processes over one shared central database, so the record cannot live in either process's memory.
+  All three methods are best-effort: the carrier must never become a lifecycle dependency of the
+  start path it reports, so every failure resolves to `false` / `null` instead of throwing, and an
+  FK violation for a project with no registry row is a swallowed `false` (such a project has no
+  board surface left to lie on).
+  */
+
+  /**
+   * Record (upsert) a project's engine-start failure. Returns whether the row landed.
+   *
+   * @param projectId — Project ID
+   * @param input — Stage, bounded message, timeout flag, consecutive failure count, host, pid
+   * @returns True when the row landed; false on any failure (never throws)
+   */
+  async recordEngineStartFailure(
+    projectId: string,
+    input: EngineStartFailureInput,
+  ): Promise<boolean> {
+    this.ensureInitialized();
+    try {
+      return await asyncCentralCore.recordEngineStartFailureRow(this.backendHandle, projectId, input);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Read a project's recorded engine-start failure.
+   *
+   * @param projectId — Project ID
+   * @returns The record, or null for absent-or-unreadable (absence of evidence is never a claim)
+   */
+  async getEngineStartFailure(projectId: string): Promise<EngineStartFailureRecord | null> {
+    this.ensureInitialized();
+    try {
+      return await asyncCentralCore.getEngineStartFailure(this.backendHandle, projectId);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Clear a project's recorded engine-start failure (a successful start or an intentional pause).
+   *
+   * @param projectId — Project ID
+   * @returns True when a row was removed (never throws)
+   */
+  async clearEngineStartFailure(projectId: string): Promise<boolean> {
+    this.ensureInitialized();
+    try {
+      return await asyncCentralCore.clearEngineStartFailureRow(this.backendHandle, projectId);
+    } catch {
+      return false;
+    }
+  }
 
   /**
    * List health metrics for all projects.

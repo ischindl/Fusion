@@ -15,6 +15,9 @@
 
 import { existsSync, realpathSync } from "node:fs";
 import { resolve as pathResolve } from "node:path";
+/* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the recording process names itself
+   on the durable row so an operator can tell which host attempted the failed start. */
+import { hostname as osHostname } from "node:os";
 import {
   createTaskStoreForBackend,
   // FNXC:ChatStaleSweepPause 2026-12-10-22:16 (RUFU-510): the pause-time sweep consumes the ONE
@@ -36,6 +39,9 @@ import {
   buildIsolationRefusalMessage,
   needsHonorBoundIsolationRuntime,
   type CentralCore,
+  // FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): shared durable-record vocabulary.
+  type EngineStartFailureInput,
+  type EngineStartFailureStage,
   type TaskStore,
   type RegisteredProject,
   type MigrationProgressEvent,
@@ -113,15 +119,13 @@ cannot clear or republish a successor attempt. `FUSION_ENGINE_START_TIMEOUT_MS` 
 turns it into a terminal named failure.
 */
 
-/** A named awaited boundary inside `createAndStart`, so a stuck start is describable from outside. */
-export type EngineStartStage =
-  | "registry-read"
-  | "working-directory"
-  | "startup-concurrency"
-  | "singleton-acquire"
-  | "runtime-start"
-  | "started-hook"
-  | "complete";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+The stage union is DERIVED from the core-owned durable-record vocabulary rather than restated here,
+so the in-memory record and the `central.project_engine_start_failure` row cannot drift into
+disagreeing stage sets. The exported name `EngineStartStage` is unchanged.
+*/
+export type EngineStartStage = EngineStartFailureStage;
 
 /** Synchronous view of an in-flight start attempt (no promise, safe to serialize). */
 export interface EngineStartAttemptInfo {
@@ -516,6 +520,14 @@ export class ProjectEngineManager {
     // Remove from starting set to prevent a stalled start from completing
     this.abandonAttempt(projectId);
 
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+    Pause clears the durable start-failure record: an operator's intentional stop is not an outage,
+    and the board arm that never reads the engine registry (dashboard --no-engine) would otherwise
+    keep paging the operator about a project they deliberately paused. Best-effort, never throws.
+    */
+    this.clearStartFailureDurable(projectId);
+
     await this.releaseSingleton(projectId);
   }
 
@@ -744,6 +756,13 @@ export class ProjectEngineManager {
           // A start that got there on its own proves the project is healthy again.
           this.startBackoff.delete(projectId);
           this.lastStartFailures.delete(projectId);
+          /*
+          FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+          The first successful start also clears the DURABLE record, because the board process reads
+          that row and a stale failure would keep a recovered project reporting an outage forever.
+          Best-effort: a clearing failure never blocks the resolved start it merely annotates.
+          */
+          this.clearStartFailureDurable(projectId);
           resolve(engine);
         },
         (err: unknown) => {
@@ -798,6 +817,49 @@ export class ProjectEngineManager {
       failures,
       nextEligibleAt: Date.now() + this.startBackoffDelayMs(failures),
     });
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+    Mirror the in-memory record into the durable per-project row so the board process - which runs
+    as a separate `fn dashboard --no-engine` host and cannot read this process's memory - can see
+    the failure. `EngineAlreadyRunningError` never reaches here (the guard above records nothing),
+    so a live engine owned by another process can never be recorded as an outage. The write is a
+    void side effect: it cannot alter, delay, or reject the start path it reports.
+    */
+    this.persistStartFailureDurable(projectId, {
+      stage: record.stage,
+      message,
+      timedOut,
+      failureCount: failures,
+      host: osHostname(),
+      pid: process.pid,
+    });
+  }
+
+  /**
+   * FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+   * Fire-and-forget durable write of a start failure. `recordEngineStartFailure` is best-effort by
+   * contract (resolves false, never throws), and the extra catch absorbs even a rejecting seam so
+   * the carrier can never become a lifecycle dependency of the failing start path.
+   */
+  private persistStartFailureDurable(
+    projectId: string,
+    input: EngineStartFailureInput,
+  ): void {
+    void Promise.resolve()
+      .then(() => this.centralCore.recordEngineStartFailure(projectId, input))
+      .catch(() => {});
+  }
+
+  /**
+   * FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+   * Fire-and-forget durable clear of a start failure (first successful start, or an intentional
+   * pause). An intentional stop must not read as an outage on the board arm that never reads the
+   * engine registry; the clear is best-effort and never throws into its caller.
+   */
+  private clearStartFailureDurable(projectId: string): void {
+    void Promise.resolve()
+      .then(() => this.centralCore.clearEngineStartFailure(projectId))
+      .catch(() => {});
   }
 
   /** Capped exponential backoff: one reconciliation interval, doubling, capped at 15 minutes. */

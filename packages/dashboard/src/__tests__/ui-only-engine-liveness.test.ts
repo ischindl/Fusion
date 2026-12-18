@@ -29,6 +29,7 @@
 import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings, TaskStore } from "@fusion/core";
+import type { EngineStartFailureRecord } from "@fusion/core";
 import { createServer, resolveDashboardEngineAvailability } from "../server.js";
 import { request } from "../test-request.js";
 
@@ -66,10 +67,38 @@ function storeDouble(): TaskStore {
 }
 
 /** Central-registry double: the launch project is the default project, as in a `fn dashboard` boot. */
-function coreDouble(defaultProjectId: string | undefined = PROJECT) {
+function coreDouble(
+  defaultProjectId: string | undefined = PROJECT,
+  durableFailure?: () => Promise<EngineStartFailureRecord | null>,
+) {
   return {
     getDefaultProjectId: vi.fn(async () => defaultProjectId),
     getProject: vi.fn(async (id: string) => ({ id, status: "active" })),
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the durable per-project record the
+    board process reads. A thunk, so each case chooses record, absence, or an unreadable store.
+    */
+    ...(durableFailure ? { getEngineStartFailure: vi.fn(durableFailure) } : {}),
+  };
+}
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the CORE durable record shape
+(ISO instants, failureCount), what `central.project_engine_start_failure` reads back.
+*/
+function durableFailureRecord(overrides: Partial<EngineStartFailureRecord> = {}): EngineStartFailureRecord {
+  return {
+    projectId: PROJECT,
+    at: new Date(Date.now() - 20_000).toISOString(),
+    firstFailedAt: new Date(Date.now() - 90_000).toISOString(),
+    updatedAt: new Date(Date.now() - 20_000).toISOString(),
+    stage: "runtime-start",
+    message: "Engine start did not settle within its deadline",
+    timedOut: true,
+    failureCount: 2,
+    host: "engine-host",
+    pid: 4242,
+    ...overrides,
   };
 }
 
@@ -258,5 +287,80 @@ describe("the UI-only routes carry the manager-free answer end to end", () => {
     expect(idleRes.status).toBe(409);
     expect(idleBody.reason).toBe("dashboard-only");
     expect(idleBody.error).toBe("Engine manager is unavailable");
+  });
+});
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268) - SYMPTOM VERIFICATION:
+This is the blind arm by construction: no engine manager means no in-memory failure record, so a
+failed start on the engine host was unrepresentable here and the leftover `merging`/`merging-pr`
+rows answered `connected:true` for a project with zero automation. The durable per-project record
+closes that gap on this arm too; RUFU-938 stands (`canStart`/`canResume` stay false - a process
+with no manager cannot start anything), and the machine-scoped surfaces stay deliberately quiet.
+*/
+describe("the UI-only board surfaces a recorded engine-start failure (RUFU-1268)", () => {
+  it("a recorded failure outranks leftover lane rows: not connected, named reason, no start claim", async () => {
+    registry.entries = [{ projectId: PROJECT, store: storeDouble() }];
+    // The leftover review-lane rows: lanes appear running, which is exactly the evidence that used
+    // to hide the outage.
+    storeCounts.count = 1;
+    const app = uiOnlyServer({
+      enginePresenceProbe: presenceProbe(false),
+      centralCore: coreDouble(PROJECT, async () => durableFailureRecord()) as never,
+    });
+
+    const status = await get(app, `/api/engine/status?projectId=${PROJECT}`);
+    expect(status.status).toBe(200);
+    expect(status.body.connected).toBe(false);
+    expect(status.body.reason).toBe("start-failed");
+    expect(status.body.lastStartFailure).toMatchObject({ stage: "runtime-start", timedOut: true });
+    // The count is still the honest one; only the liveness CLAIM is removed.
+    expect(status.body.runningAgentCount).toBe(1);
+    // RUFU-938: a process with no manager must not claim it can start an engine.
+    expect(status.body.canStart).toBe(false);
+    expect(status.body.canResume).toBe(false);
+  });
+
+  it("a live engine singleton on this machine outranks the record", async () => {
+    registry.entries = [{ projectId: PROJECT, store: storeDouble() }];
+    storeCounts.count = 1;
+    const app = uiOnlyServer({
+      enginePresenceProbe: presenceProbe(true),
+      centralCore: coreDouble(PROJECT, async () => durableFailureRecord()) as never,
+    });
+
+    const status = await get(app, `/api/engine/status?projectId=${PROJECT}`);
+    expect(status.body.connected).toBe(true);
+    expect(status.body.reason).toBe("externally-owned");
+    expect(status.body.lastStartFailure).toBeUndefined();
+  });
+
+  it("an unreadable central store never produces connected:false", async () => {
+    registry.entries = [{ projectId: PROJECT, store: storeDouble() }];
+    storeCounts.count = 1;
+    const app = uiOnlyServer({
+      enginePresenceProbe: presenceProbe(false),
+      centralCore: coreDouble(PROJECT, async () => { throw new Error("central down"); }) as never,
+    });
+
+    const status = await get(app, `/api/engine/status?projectId=${PROJECT}`);
+    // The lane evidence stands on its own; absence of the record is never an outage claim.
+    expect(status.body.connected).toBe(true);
+    expect(status.body.reason).toBe("live-without-handle");
+    expect(status.body.lastStartFailure).toBeUndefined();
+  });
+
+  it("the honest case stays quiet: no record leaves today's answer byte-identical", async () => {
+    registry.entries = [];
+    storeCounts.count = 0;
+    const app = uiOnlyServer({
+      enginePresenceProbe: presenceProbe(false),
+      centralCore: coreDouble(PROJECT, async () => null) as never,
+    });
+
+    const status = await get(app, `/api/engine/status?projectId=${PROJECT}`);
+    expect(status.body.connected).toBe(false);
+    expect(status.body.reason).toBe("dashboard-only");
+    expect(status.body.lastStartFailure).toBeUndefined();
   });
 });

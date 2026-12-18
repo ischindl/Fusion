@@ -74,6 +74,17 @@ import type {
   SettingsSyncState,
   SystemMetrics,
 } from "../types.js";
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): shared vocabulary for the durable
+per-project engine-start failure record. Import path is the module, not the barrel, so core has no
+new import-cycle surface.
+*/
+import {
+  truncateEngineStartFailureMessage,
+  type EngineStartFailureInput,
+  type EngineStartFailureRecord,
+  type EngineStartFailureStage,
+} from "../central/engine-start-failure.js";
 import { randomUUID } from "node:crypto";
 
 /** A query-capable handle: either the top-level db or a transaction handle. */
@@ -1260,6 +1271,140 @@ export async function recordTaskCompletionRow(
       updatedAt: fields.updatedAt,
     })
     .where(eq(schema.central.projectHealth.projectId, projectId));
+}
+
+// ── Engine start failure (RUFU-1268) ──────────────────────────────────────────────
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+The durable per-project engine-start failure carrier. The board process and the engine process share
+this central database and nothing else readable, so the record lives here, written by the process
+that attempted the start. All three functions are best-effort by contract: the carrier must never
+become a lifecycle dependency of the start path it reports, so every failure resolves to `false` /
+`null` (absence of evidence is never a claim) instead of throwing.
+*/
+
+const engineStartFailureColumns = {
+  projectId: schema.central.projectEngineStartFailure.projectId,
+  failedAt: schema.central.projectEngineStartFailure.failedAt,
+  firstFailedAt: schema.central.projectEngineStartFailure.firstFailedAt,
+  updatedAt: schema.central.projectEngineStartFailure.updatedAt,
+  stage: schema.central.projectEngineStartFailure.stage,
+  message: schema.central.projectEngineStartFailure.message,
+  timedOut: schema.central.projectEngineStartFailure.timedOut,
+  failureCount: schema.central.projectEngineStartFailure.failureCount,
+  host: schema.central.projectEngineStartFailure.host,
+  pid: schema.central.projectEngineStartFailure.pid,
+};
+
+interface EngineStartFailureRow {
+  projectId: string;
+  failedAt: string;
+  firstFailedAt: string;
+  updatedAt: string;
+  stage: string;
+  message: string | null;
+  timedOut: boolean;
+  failureCount: number;
+  host: string | null;
+  pid: number | null;
+}
+
+function mapEngineStartFailureRow(row: EngineStartFailureRow | undefined): EngineStartFailureRecord | null {
+  if (!row) return null;
+  return {
+    projectId: row.projectId,
+    at: row.failedAt,
+    firstFailedAt: row.firstFailedAt,
+    updatedAt: row.updatedAt,
+    stage: row.stage as EngineStartFailureStage,
+    message: row.message,
+    timedOut: row.timedOut,
+    failureCount: row.failureCount,
+    host: row.host,
+    pid: row.pid,
+  };
+}
+
+/**
+ * Upsert the project's start-failure record. One row per project; a second failure for the same
+ * project updates the row in place and grows `failure_count` (the caller's consecutive-failure
+ * count is authoritative), while `first_failed_at` anchors the streak with a LEAST so a later
+ * failure can never move when the streak began. Resolves `false` on ANY failure (FK violation for
+ * an unregistered project, unreachable store) - the record must never throw into the start path
+ * that produced it.
+ */
+export async function recordEngineStartFailureRow(
+  handle: QueryHandle,
+  projectId: string,
+  input: EngineStartFailureInput,
+): Promise<boolean> {
+  const now = new Date().toISOString();
+  const message = truncateEngineStartFailureMessage(input.message) || null;
+  const failureCount = Math.max(1, Math.trunc(input.failureCount) || 1);
+  try {
+    await handle
+      .insert(schema.central.projectEngineStartFailure)
+      .values({
+        projectId,
+        failedAt: now,
+        firstFailedAt: now,
+        updatedAt: now,
+        stage: input.stage,
+        message,
+        timedOut: input.timedOut,
+        failureCount,
+        host: input.host ?? null,
+        pid: input.pid ?? null,
+      })
+      .onConflictDoUpdate({
+        target: schema.central.projectEngineStartFailure.projectId,
+        set: {
+          failedAt: now,
+          updatedAt: now,
+          stage: input.stage,
+          message,
+          timedOut: input.timedOut,
+          failureCount,
+          host: input.host ?? null,
+          pid: input.pid ?? null,
+          firstFailedAt: sql`LEAST(${schema.central.projectEngineStartFailure.firstFailedAt}, excluded.first_failed_at)`,
+        },
+      });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The project's recorded start failure, or `null` for absent-or-unreadable (absence is never a claim). */
+export async function getEngineStartFailure(
+  handle: QueryHandle,
+  projectId: string,
+): Promise<EngineStartFailureRecord | null> {
+  try {
+    const rows = (await handle
+      .select(engineStartFailureColumns)
+      .from(schema.central.projectEngineStartFailure)
+      .where(eq(schema.central.projectEngineStartFailure.projectId, projectId))
+      .limit(1)) as EngineStartFailureRow[];
+    return mapEngineStartFailureRow(rows[0]);
+  } catch {
+    return null;
+  }
+}
+
+/** Remove the project's record (a successful start or an intentional pause). Never throws. */
+export async function clearEngineStartFailureRow(handle: QueryHandle, projectId: string): Promise<boolean> {
+  try {
+    const deleted = await handle
+      .delete(schema.central.projectEngineStartFailure)
+      .where(eq(schema.central.projectEngineStartFailure.projectId, projectId))
+      .returning({ projectId: schema.central.projectEngineStartFailure.projectId });
+    return deleted.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 // ── Activity Feed ───────────────────────────────────────────────────────────

@@ -439,6 +439,27 @@ export type RunAuditMutationType =
   */
   | "runtime:heap-ceiling"
   /*
+  FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+  One row per distinct failed engine-start attempt the board process observed, mirrored from the
+  durable per-project carrier `central.project_engine_start_failure` (written by the engine process
+  that attempted the start). The event exists because a failed `engine.start()` used to be a warn
+  line in the journal of the process that failed it, while every board surface answered "alive":
+  this row is the countable mirror the board lanes could not read before. Metadata is
+  ids/counts/fixed enums only and exactly these keys: `projectId`, `stage` (the closed
+  `EngineStartFailureStage` vocabulary), `timedOut`, `failureCount`, `host`, `pid`. The failure
+  MESSAGE is operator-facing prose stored on the carrier row and in the Mailbox `content`, and never
+  enters this row. `agentId` is the synthetic `dashboard-engine-status`; `runId` is
+  `project:engine-start-failed:<projectId>:<failedAt>`, which names the attempt without a path. A
+  10-second status poll against a standing record collapses to one row per distinct
+  `(projectId, failedAt)` per process via the notice seam's latch. Emitted through the FN-9177
+  bounded core seam, so an absent, throwing, or hanging sink cannot alter the status read that
+  observed it. Deliberately OUTSIDE the curated delivery-pipeline catalogue, the same exclusion
+  `runtime:heap-ceiling` carries: a project engine that failed to start is not a delivery-pipeline
+  step, so `docs/run-audit.md` documents it in prose and keeps it out of the category tables the
+  catalogue's table-for-table lock-step guard compares.
+  */
+  | "project:engine-start-failed"
+  /*
   FNXC:DashboardChildExitRecord 2026-12-08-18:13 (RUFU-460):
   One row per supervised dashboard child death, drained from the parent's pending-record file handoff
   by the next child boot (the supervisor parent holds no store and cannot write this row itself). On the

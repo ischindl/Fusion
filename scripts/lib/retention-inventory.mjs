@@ -342,6 +342,26 @@ export const RETENTION_INVENTORY = [
     "expiryEvidence": []
   },
   {
+    "file": "packages/dashboard/src/engine-start-failure-notice.ts",
+    "name": "auditLatch",
+    "kind": "Set",
+    "classification": "bounded",
+    "sources": [],
+    "ceilingConstant": "AUDIT_LATCH_MAX_KEYS",
+    "justification": "count ceiling `AUDIT_LATCH_MAX_KEYS` declared in packages/dashboard/src/engine-start-failure-notice.ts",
+    "expiryEvidence": []
+  },
+  {
+    "file": "packages/dashboard/src/engine-start-failure-notice.ts",
+    "name": "messageStoreCache",
+    "kind": "Map",
+    "classification": "config-keyed-registry",
+    "sources": [],
+    "ceilingConstant": null,
+    "justification": "keyed by project rootDir - one cached MessageStore per configured root, same owner shape as project-store-resolver's storeCache",
+    "expiryEvidence": []
+  },
+  {
     "file": "packages/dashboard/src/file-service.ts",
     "name": "MARKDOWN_SCAN_EXCLUDED_DIRS",
     "kind": "Set",

@@ -17,6 +17,7 @@ import {
   pgSchema,
   text,
   integer,
+  boolean,
   jsonb,
   primaryKey,
   foreignKey,
@@ -110,6 +111,26 @@ export const projectHealth = centralSchema.table("project_health", {
   totalTasksFailed: integer("total_tasks_failed").default(0),
   averageTaskDurationMs: integer("average_task_duration_ms"),
   updatedAt: text("updated_at").notNull(),
+}, (t) => [foreignKey({ columns: [t.projectId], foreignColumns: [projects.id] }).onDelete("cascade")]);
+
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+One row per project carrying the last engine-start failure, written by the process that attempted
+the start and read by the board process over the same central database. Mirrors the `projectHealth`
+shape (text PK, text ISO timestamps, cascade FK to projects). Text-timestamp convention and the
+message bound are documented in `central/engine-start-failure.ts`.
+*/
+export const projectEngineStartFailure = centralSchema.table("project_engine_start_failure", {
+  projectId: text("project_id").primaryKey(),
+  failedAt: text("failed_at").notNull(),
+  firstFailedAt: text("first_failed_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  stage: text("stage").notNull(),
+  message: text("message"),
+  timedOut: boolean("timed_out").notNull().default(false),
+  failureCount: integer("failure_count").notNull().default(1),
+  host: text("host"),
+  pid: integer("pid"),
 }, (t) => [foreignKey({ columns: [t.projectId], foreignColumns: [projects.id] }).onDelete("cascade")]);
 
 // ── Central activity log ─────────────────────────────────────────────
@@ -406,4 +427,7 @@ export const centralTableNames = [
   project schema there is no central registry drift ratchet to catch the omission.
   */
   "global_task_id_claim", "__meta",
+  /* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): listed because the pg test harness
+     truncates by this list; an omission would leak the record into every later test case. */
+  "project_engine_start_failure",
 ] as const;

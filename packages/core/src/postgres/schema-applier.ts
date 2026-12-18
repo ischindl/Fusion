@@ -189,7 +189,12 @@ not "highest upstream number", and a number naming two migrations remains the on
  * head was 0104 (RUFU-847) when this was authored, and slot numbers are never reused. Both ceiling-equality
  * assertions move with it in this same change (postgres/schema-applier.test.ts, artifact-retraction.test.ts);
  * rufu-585-list-page-plan.test.ts asserts a floor, so it needed no edit. */
-export const SCHEMA_BASELINE_VERSION = "0105";
+/* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the ceiling follows the highest bundled
+ * file again (0106, the `central.project_engine_start_failure` per-project durable start-failure row).
+ * Slot 0106 was free: `main`'s head was 0105 (RUFU-635) when this was authored, and slot numbers are
+ * never reused. Both ceiling-equality assertions move with it in this same change
+ * (postgres/schema-applier.test.ts, artifact-retraction.test.ts). */
+export const SCHEMA_BASELINE_VERSION = "0106";
 /* FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701): the ceiling follows the highest bundled file
  * again (0101, the `agents.builtin_role` ownership column plus its partial unique index). Slot 0101 was
  * free: `main`'s head was 0100 (RUFU-1222) when this was authored, and slot numbers are never reused.
@@ -594,6 +599,20 @@ artifact-retraction.test.ts).
 */
 export const LOG_RECENT_MARKER_SIGNALS_VERSION = "0105";
 
+/*
+FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+The durable per-project engine-start failure carrier. A failed `engine.start()` used to exist only
+in the memory of the process that attempted it (`lastStartFailures`), so the board process (a separate
+`fn dashboard --no-engine` host) could not read it, and the leftover task row that caused the crash
+also made the status read answer `connected: true`. Slot 0106 was free: `main`'s head was 0105
+(RUFU-635) when this was authored, and slot numbers are never reused. Additive and idempotent
+(`CREATE TABLE IF NOT EXISTS`); the apply block guards on relation presence so an anchorless
+fixture without `central.projects` answers "nothing to drift" instead of raising 42P01. Both
+ceiling-equality assertions move with the baseline bump in this same change
+(postgres/schema-applier.test.ts, artifact-retraction.test.ts).
+*/
+export const ENGINE_START_FAILURE_VERSION = "0106";
+
 export const FILE_SCOPE_LEASE_RELEASE_VERSION = "0089";
 
 /** FNXC:MemoryFocus 2026-08-21-06:10: explicit registration prevents the per-conversation memory-focus migration from being skipped. Renumbered to 0060, then 0061, then 0065: the upstream FN-066..FN-101 batch (2026-08-21) owns 0061-0064 (activity-log index, splitting removal, AI-merge review, repository scope). */
@@ -936,6 +955,8 @@ const TASK_LOG_PROJECTIONS_MIGRATION_PATH = join(MIGRATIONS_DIR, "0092_rufu_615_
 const TASK_LOG_ENTRIES_MIGRATION_PATH = join(MIGRATIONS_DIR, "0093_rufu_312_task_log_entries.sql");
 /* FNXC:TaskLogProjections 2026-12-16-20:10 (RUFU-635): explicit registration; see LOG_RECENT_MARKER_SIGNALS_VERSION. */
 const LOG_RECENT_MARKER_SIGNALS_MIGRATION_PATH = join(MIGRATIONS_DIR, "0105_rufu_635_log_recent_marker_signals.sql");
+/* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): explicit registration; see ENGINE_START_FAILURE_VERSION. */
+const ENGINE_START_FAILURE_MIGRATION_PATH = join(MIGRATIONS_DIR, "0106_rufu_1268_project_engine_start_failure.sql");
 /* FNXC:TaskSearchVectorScope 2026-11-01-22:32 (RUFU-312): explicit registration; see TASK_SEARCH_VECTOR_SCOPE_VERSION. */
 const TASK_SEARCH_VECTOR_SCOPE_MIGRATION_PATH = join(MIGRATIONS_DIR, "0094_rufu_312_search_vector_scope.sql");
 /* FNXC:StrandedContinuationDeferralHorizon 2026-11-02-12:27 (RUFU-299): explicit registration; see WORKFLOW_DEFERRED_SINCE_VERSION. */
@@ -1133,6 +1154,7 @@ export async function applySchemaBaseline(
     const nodePlanningCapacityAlreadyApplied = applied.includes(NODE_PLANNING_CAPACITY_VERSION);
     const nodeExecutionAttributionAlreadyApplied = applied.includes(NODE_EXECUTION_ATTRIBUTION_VERSION);
     const targetRepositoryAlreadyApplied = applied.includes(TARGET_REPOSITORY_VERSION);
+    const engineStartFailureAlreadyApplied = applied.includes(ENGINE_START_FAILURE_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
 
@@ -2872,6 +2894,28 @@ export async function applySchemaBaseline(
       const migrationSql = await readFile(TARGET_REPOSITORY_MIGRATION_PATH, "utf8");
       await tx.execute(sql.raw(migrationSql));
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${TARGET_REPOSITORY_VERSION}) ON CONFLICT (version) DO NOTHING`);
+      schemaChanged = true;
+    }
+
+    /*
+    FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268):
+    The durable per-project engine-start failure row. The probe reports relation presence separately
+    (the RUFU-1458 lesson): the FK references `central.projects`, so a database without the central
+    schema answers "nothing to drift" and the apply is skipped rather than raising 42P01 inside the
+    baseline apply. A recorded marker over a missing table still re-applies when the relation exists;
+    the SQL itself is `CREATE TABLE IF NOT EXISTS`, so re-application is a no-op.
+    */
+    const engineStartFailureProbe = ((await tx.execute(sql`
+      SELECT
+        to_regclass('central.projects') IS NOT NULL AS anchor_present,
+        to_regclass('central.project_engine_start_failure') IS NOT NULL AS relation_present
+    `)) as unknown as Array<{ anchor_present: boolean; relation_present: boolean }>)[0];
+    const engineStartFailureAnchorPresent = engineStartFailureProbe?.anchor_present === true;
+    const engineStartFailureExists = engineStartFailureProbe?.relation_present === true;
+    if (engineStartFailureAnchorPresent && (!engineStartFailureAlreadyApplied || !engineStartFailureExists)) {
+      const migrationSql = await readFile(ENGINE_START_FAILURE_MIGRATION_PATH, "utf8");
+      await tx.execute(sql.raw(migrationSql));
+      await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${ENGINE_START_FAILURE_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
     return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };
