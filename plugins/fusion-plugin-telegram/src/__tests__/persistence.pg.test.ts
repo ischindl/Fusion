@@ -457,6 +457,16 @@ pgDescribe("Telegram bridge PostgreSQL persistence", () => {
 
       await inbound.releaseLease(tokenId, "holder-b");
       expect(await inbound.acquireLease(tokenId, "holder-a", 60_000)).toBe(true);
+
+      /*
+      FNXC:TelegramChatBridge 2026-12-18-17:28:
+      Capability steal: the board host holds a lease it can never turn into a model answer, so the
+      engine-registered process (holder id suffixed `:ai`) takes over, and the reverse never happens.
+      */
+      expect(await inbound.acquireLease(tokenId, "9002-def:ai", 60_000)).toBe(true);
+      expect(await inbound.acquireLease(tokenId, "9003-ghi", 60_000)).toBe(false);
+      expect(await inbound.renewLease(tokenId, "9002-def:ai", 60_000)).toBe(true);
+      expect(await inbound.renewLease(tokenId, "9003-ghi", 60_000)).toBe(false);
     } finally {
       await h.teardown();
     }

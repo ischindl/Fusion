@@ -401,6 +401,12 @@ export function createTelegramPersistence(
       * A lease is granted when it is absent, already ours, or expired, and the expiry test runs inside the
       * same statement as the write: two processes racing on one expired row must not both believe they
       * won, and a lost race must read as a lost race (zero rows) rather than an error.
+      *
+      * FNXC:TelegramChatBridge 2026-12-18-17:28:
+      * Capability steal: a holder whose id carries the `:ai` suffix (an engine-registered process, the
+      * only kind that owns a model session) may take the lease from a holder without the suffix. The
+      * reverse never happens, so a board host that lost the lease stays a stand-by and outbound delivery
+      * is unaffected. Suffix convention lives in inbound.ts; no schema change by design.
       */
       const won = rowsOf<{ bot_token_id: string }>(await own.db.execute(sql`
         INSERT INTO project.telegram_token_lease(project_id, bot_token_id, holder_id, acquired_at, renewed_at, expires_at)
@@ -410,6 +416,7 @@ export function createTelegramPersistence(
               renewed_at = excluded.renewed_at, expires_at = excluded.expires_at
           WHERE telegram_token_lease.holder_id = excluded.holder_id
              OR telegram_token_lease.expires_at < ${stamp}
+             OR (telegram_token_lease.holder_id NOT LIKE '%:ai' AND ${holderId} LIKE '%:ai')
         RETURNING bot_token_id`));
       return won.length === 1;
     },

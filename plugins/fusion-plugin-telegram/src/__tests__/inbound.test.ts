@@ -139,13 +139,17 @@ function inboundSpy(opts: {
   offset?: number | null;
   holder?: boolean;
   claimable?: (updateId: number) => boolean;
-} = {}): InboundRepository & { offsets: number[]; released: string[]; claims: number[] } {
+} = {}): InboundRepository & { offsets: number[]; released: string[]; claims: number[]; acquires: string[] } {
   const state = {
     offsets: [] as number[],
     released: [] as string[],
     claims: [] as number[],
+    acquires: [] as string[],
     tokenFingerprint: () => "tokenhash",
-    acquireLease: async () => opts.holder !== false,
+    acquireLease: async (_token: string, holder: string) => {
+      state.acquires.push(holder);
+      return opts.holder !== false;
+    },
     renewLease: async () => opts.holder !== false,
     releaseLease: async (_token: string, holder: string) => {
       state.released.push(holder);
@@ -315,6 +319,7 @@ function loop(args: {
   botToken?: string;
   chatId?: string;
   schedule?: ReturnType<typeof manualScheduler>["schedule"];
+  chat?: Parameters<typeof createInboundLoop>[0]["chat"];
 }): InboundLoop {
   return createInboundLoop({
     client: args.client,
@@ -326,6 +331,7 @@ function loop(args: {
     questions: args.questions ?? null,
     projectsForMessage: async () => ["p1"],
     answers: args.answers ?? handlerSpy(),
+    ...(args.chat ? { chat: args.chat } : {}),
     ...(args.schedule ? { schedule: args.schedule } : {}),
   });
 }
@@ -512,5 +518,31 @@ describe("project registry as the inbound candidate source", () => {
 
     expect(registry.recentAnswers(2).map((answer) => answer.questionId)).toEqual(["d", "c"]);
     expect(registry.recentAnswers(0)).toEqual([]);
+  });
+});
+
+/*
+FNXC:TelegramChatBridge 2026-12-18-17:28:
+The poll lease elects one consumer of the token's getUpdates stream; only an engine-registered process
+owns a model session, so the AI capability rides in the holder id suffix and the SQL steal clause in
+persistence.ts keys on it. These two cases pin the marker side of that election.
+*/
+describe("poll lease capability election", () => {
+  it("marks an AI-capable holder with the :ai suffix so an engine can take the lease from the board host", async () => {
+    const inbound = inboundSpy();
+    const bridge = loop({
+      client: clientSpy(),
+      inbound,
+      chat: { handleInboundText: async () => ({ status: "skipped", reason: "ai-unavailable" }) },
+    });
+    await bridge.tick();
+    expect(inbound.acquires[0]).toMatch(/:ai$/);
+  });
+
+  it("leaves a process without the chat bridge unmarked so it can never steal the lease back", async () => {
+    const inbound = inboundSpy();
+    const bridge = loop({ client: clientSpy(), inbound });
+    await bridge.tick();
+    expect(inbound.acquires[0]).not.toMatch(/:ai$/);
   });
 });

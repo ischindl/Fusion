@@ -262,6 +262,15 @@ export function createInboundLoop(args: {
     schedule = immediateScheduler,
     now = () => Date.now(),
   } = args;
+  /*
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  The poll lease elects ONE consumer of the token's getUpdates stream, and only an engine-registered
+  process owns a model session. The board host (--no-engine) therefore holds a lease it can never turn
+  into a chat answer, while the engine stands by. The capability rides in the holder id suffix so the
+  election needs no schema change: an AI-capable holder may steal the lease from a non-capable one,
+  and a non-capable process never steals back, so the engine stays holder across board restarts.
+  */
+  const effectiveHolderId = chat ? `${holderId}:ai` : holderId;
 
   let cancel: (() => void) | null = null;
   let running = false;
@@ -287,7 +296,7 @@ export function createInboundLoop(args: {
     if (!inbound) return false;
     const tokenId = inbound.tokenFingerprint(botToken);
     if (holder) {
-      const renewed = await inbound.renewLease(tokenId, holderId, leaseTtlMs);
+      const renewed = await inbound.renewLease(tokenId, effectiveHolderId, leaseTtlMs);
       if (!renewed) {
         // A lost lease stops this poller rather than continuing blind: two pollers on one token split
         // updates arbitrarily, and each would look healthy while answering half the operator's replies.
@@ -296,7 +305,7 @@ export function createInboundLoop(args: {
       }
       return renewed;
     }
-    const won = await inbound.acquireLease(tokenId, holderId, leaseTtlMs);
+    const won = await inbound.acquireLease(tokenId, effectiveHolderId, leaseTtlMs);
     holder = won;
     if (won) logger.info("[telegram] inbound: holding the poll lease for this bot token");
     return won;
@@ -439,7 +448,7 @@ export function createInboundLoop(args: {
       cancel?.();
       cancel = null;
       if (holder && inbound) {
-        void inbound.releaseLease(inbound.tokenFingerprint(botToken), holderId).catch(() => undefined);
+        void inbound.releaseLease(inbound.tokenFingerprint(botToken), effectiveHolderId).catch(() => undefined);
         holder = false;
       }
     },
