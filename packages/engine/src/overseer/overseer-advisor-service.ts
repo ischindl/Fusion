@@ -23,6 +23,7 @@ import {
 } from "@fusion/core";
 import { createLogger } from "../logger.js";
 import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
+import { generateSyntheticRunId } from "../util/run-audit.js";
 import { evaluateOverseerHumanControl } from "./overseer-human-control-policy.js";
 import {
   OverseerAdvisorRuntime,
@@ -427,6 +428,12 @@ export class OverseerAdvisorService {
     outcome: "pending" | "succeeded",
   ): void {
     if (!this.store.recordRunAuditEvent || !this.store.getRunAuditEvents) return;
+    /*
+    FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+    The host adapter consumes the steering write, not the event, but the narrowed seam demands the full
+    event shape: a bare `{ mutationType }` is the object that reached the run_audit_events table with
+    NULL identity columns and was rejected by the NOT NULL constraint.
+    */
     void emitBoundedRunAudit({
       recordRunAuditEvent: () => emitOverseerSteering({
         store: this.store as Parameters<typeof emitOverseerSteering>[0]["store"],
@@ -437,6 +444,13 @@ export class OverseerAdvisorService {
         severity,
         source: "session-advisor",
       }),
-    }, { mutationType: "overseer:intervention" }, { log });
+    }, {
+      agentId: "session-advisor",
+      runId: generateSyntheticRunId("overseer-intervention", taskId),
+      taskId,
+      domain: "database",
+      mutationType: "overseer:intervention",
+      target: taskId,
+    }, { log });
   }
 }

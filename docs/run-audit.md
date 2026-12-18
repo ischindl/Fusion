@@ -1942,6 +1942,78 @@ hold a SELECT over the table and refuses a raw-SQL read of `run_id` that does no
 constant - because the regression here is not a wrong projection, it is a second SELECT written three files
 away.
 
+## The non-null identity invariant: every insert guarantees a run id (RUFU-765)
+
+`run_audit_events` declares five NOT NULL columns with no defaults - `agent_id`, `run_id`, `domain`,
+`mutation_type`, `target` - and PostgreSQL rejects a row missing any of them with
+`null value in column "run_id" ... violates not-null constraint`. On rtm3 (image `33118e21a`,
+2026-10-21) that rejection reached the container log through the `[startup-factory]` lane, which is
+embedded-PostgreSQL stderr forwarding (`startup-factory.ts` `onError`) and NOT evidence about which lane
+emitted the row: the real defect was a class. Three layers now close it, and each names what it owns:
+
+- **The emitter supplies the identity, and the compiler enforces it.** Both bounded seams
+  (`packages/core/src/run-audit/emit-bounded-run-audit.ts` and
+  `packages/engine/src/util/emit-bounded-run-audit.ts`) dropped their loose union arm
+  (`RunAuditEventInput | { mutationType: string; [key: string]: unknown }`) and the dead
+  `as RunAuditEventInput` casts: every event is now a full `RunAuditEventInput`, so an emitter that omits
+  `agentId`, `runId`, `domain`, `mutationType`, or `target` is named by the compiler at its own call site.
+  The engine seam pins this with two `@ts-expect-error` compile-time directives beside the RUFU-430 domain
+  directive - one for the forbidden domain value, one for an event without `runId` - so re-widening the type
+  makes a directive unused and fails `pnpm typecheck`. An incomplete event is an emitter bug, fixed at the
+  emitter; that layer is now compile-enforced.
+- **The statements guarantee non-null, whatever the caller.** A module-local
+  `normalizeRunAuditRequiredColumns` in `packages/core/src/postgres/data-layer.ts` runs at BOTH audit
+  inserts - the transaction-paired funnel (`recordRunAuditEventWithinTransaction`) and the batched
+  statement (`insertRunAuditEventsBatched`, per row) - and repairs a missing, empty, or whitespace-only
+  `runId` with `RUN_AUDIT_UNATTRIBUTED_RUN_ID`, an absent `agentId` with `RUN_AUDIT_UNATTRIBUTED_AGENT_ID`,
+  and an absent `domain` with `RUN_AUDIT_UNSPECIFIED_DOMAIN`, reusing the constants RUFU-969 exports from
+  `audit-sink-writer.ts` (never redefining the literals, never inventing a third sentinel convention). This
+  is what covers the lanes the compiler cannot see: the awaited funnel behind
+  `emitBoundedRunAuditWithOutcome`, the outcome lane, hosts running with the buffered-write kill switch
+  (`FUSION_RUN_AUDIT_BUFFERED=0`) or without a durable backend, the dead-letter replay's direct batch calls,
+  and any future caller. A supplied value is never rewritten, an over-cap id still truncates per RUFU-881
+  (normalization composes AFTER the cap), a row's `id` is never rewritten (it is the `(project_id, id)`
+  idempotency key), and normalization never throws: an audit write inside a transaction shares its caller's
+  transaction and a throw would roll back an unrelated lifecycle mutation (FN-9175 doctrine).
+  The third raw insert site - the merge-queue values objects in
+  `packages/core/src/task-store/async/async-merge-coordination.ts` - pins all five required columns as
+  literals (`runId: "unknown"`) under an FNXC note pointing at the funnel rule. A static insert-site
+  ratchet (`packages/core/src/__tests__/run-audit-insert-site-ratchet.test.ts`) refuses a fourth insert
+  appearing unguarded.
+- **The buffered drain degrades per row.** RUFU-969's submit-time repair (the default lane for best-effort
+  emits) and its per-row replay quarantine stay exactly as landed; this section adds nothing to them.
+
+**Sentinel conventions, and how an operator queries them.** Two placeholder vocabularies coexist and mean
+different things: `"unknown"` is RUFU-881's absent-run-id placeholder (the pre-existing convention the raw
+merge-queue inserts pin), while `"unattributed"` / `"domain-unspecified"` are RUFU-969's unattributed
+sentinels. RUFU-765 reuses the RUFU-969 sentinels at the statements so both lanes store byte-identical
+values for the same condition:
+
+```sql
+-- rows repaired by the statements or the submit-time drain:
+SELECT mutation_type, count(*) FROM run_audit_events
+ WHERE run_id = 'unattributed' GROUP BY mutation_type;
+-- rows carrying the older RUFU-881 absent placeholder:
+SELECT mutation_type, count(*) FROM run_audit_events
+ WHERE run_id = 'unknown' GROUP BY mutation_type;
+```
+
+Any surviving row under either sentinel names a mutation type whose emitter should be supplying a real
+identity. The developer-visible signal is a throttled warn at the shared sink hand-off keyed
+`incomplete-identity:<mutationType>`, naming the missing fields, firing before the hand-off so a dynamic-shape
+omission is visible on the buffered lane instead of failing silently inside the drain later.
+
+**The NOT NULL constraint is intentionally NOT relaxed.** No default was added to any of the five columns,
+no migration touches the table, and `task_id` stays the only nullable column and is never synthesized.
+`mutationType` and `target` remain the emitter's responsibility end to end: the narrowed seam makes them
+compile-required, the buffered lane isolates their absence (`rowRejected`), and the awaited funnel keeps
+failing loudly on their absence rather than fabricating a target.
+
+Pinned by `packages/core/src/__tests__/postgres/run-audit-required-columns.pg.test.ts` (Cases A-F: awaited
+funnel repair, sibling columns, no rewrite of healthy rows, the buffered-lane regression control, batch
+collateral, and the replay shape), the insert-site ratchet above, and both bounded-seam test files. This
+section adds no event name; the curated catalogue table stays unchanged in both directions.
+
 ## Launch refusals: the port promise and the database engine claim (RUFU-1166)
 
 Two startup facts used to be unqueryable because neither produced a row: a boot that could not have the port

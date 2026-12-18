@@ -93,7 +93,9 @@ export async function pruneTaskLifecycleEvents(
   await emitBoundedRunAudit({ recordRunAuditEvent: (input) => recordRunAuditEvent(layer, input) }, {
     agentId: "system",
     runId: "task-deleted-outbox:retention",
-    domain: "task-lifecycle",
+    // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): out-of-enum "task-lifecycle" replaced with
+    // the closed-vocabulary `"database"` convention; the narrowed seam names the old literal.
+    domain: "database",
     mutationType: "task-deleted-outbox:retention-pruned",
     target: projectId,
     metadata: {

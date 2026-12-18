@@ -1,4 +1,4 @@
-import type { RunAuditDomain, RunAuditEventInput } from "@fusion/core";
+import type { RunAuditEventInput } from "@fusion/core";
 /*
 FNXC:RunAuditSink 2026-09-30 (RUFU-453):
 One hand-off implementation, not two. The engine and core seams stay mirrored where mirroring is the
@@ -35,28 +35,43 @@ export type BoundedRunAuditResult =
   | { outcome: "timed-out" };
 
 /*
-FNXC:RunAudit 2026-10-01-00:16, corrected 2026-10-01-00:26 (RUFU-430): the loose arm exists so test doubles
-can hand the seam a partial event. It used to accept ANY key, including a `domain` outside `RunAuditDomain`.
-Pinning it keeps the declared vocabulary honest — but it is HYGIENE, not the fix for RUFU-430's lost rows:
-`run_audit_events.domain` has no CHECK constraint and 13,926 rows already carry the out-of-enum
-`task-lifecycle`, while the demonstrated defect was the missing NOT NULL `target`. Do not read this pin as a
-runtime guarantee; a required column is enforced by the store, and only an emit-shape test catches that.
+FNXC:RunAudit 2026-10-01-00:16, corrected 2026-10-01-00:26 (RUFU-430): the loose arm used to accept ANY key,
+including a `domain` outside `RunAuditDomain`. Pinning it kept the declared vocabulary honest - but it is
+HYGIENE, not the fix for RUFU-430's lost rows: `run_audit_events.domain` has no CHECK constraint and 13,926
+rows already carry the out-of-enum `task-lifecycle`, while the demonstrated defect was the missing NOT NULL
+`target`. Do not read this pin as a runtime guarantee; a required column is enforced by the store, and only
+an emit-shape test catches that.
+
+FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+The loose arm is REMOVED: `RunAuditEvent` is now the full `RunAuditEventInput`, so an engine emitter that
+omits a required identity field (`agentId`, `runId`, `domain`) or `mutationType`/`target` fails
+`pnpm typecheck` at its own call site. The two compile-time directives below pin the narrowing in a
+COMPILED file (packages/engine/tsconfig.json excludes its test directory): re-widening either arm makes a
+directive unused and fails typecheck. The runtime guarantee for dynamic shapes lives at both inserts in
+`packages/core/src/postgres/data-layer.ts`, not here.
 */
-export type RunAuditEvent = RunAuditEventInput | {
-  mutationType: string;
-  domain?: RunAuditDomain;
-  [key: string]: unknown;
-};
+export type RunAuditEvent = RunAuditEventInput;
 
 /*
 FNXC:RunAudit 2026-10-01-00:16 (RUFU-430): compile-time half of the guard, in a COMPILED file because
-packages/engine/tsconfig.json excludes its test directory — an assertion placed in a test file would
+packages/engine/tsconfig.json excludes its test directory - an assertion placed in a test file would
 never be type-checked. If the loose arm widens back to accepting any `domain`, the directive below stops erroring and
 `pnpm typecheck` fails on the unused directive.
 */
 // @ts-expect-error "merge" is not a RunAuditDomain; it is the value that made every RUFU-430 row vanish.
 const _runAuditDomainIsClosedSet: RunAuditEvent = { mutationType: "guard", domain: "merge" };
 void _runAuditDomainIsClosedSet;
+
+/*
+FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): the second directive. An event that omits the
+required `runId` must stay a compile error; if a future edit re-widens the arm so this object type-checks,
+the directive becomes unused and `pnpm typecheck` fails. This is the exact shape that reached
+`project.run_audit_events` with a NULL `run_id` and was rejected by the NOT NULL constraint (rtm3,
+2026-10-21 17:26:34 UTC, forwarded through the embedded-PostgreSQL stderr lane).
+*/
+// @ts-expect-error a run-audit event without runId is the shape that violated the run_id NOT NULL constraint.
+const _runAuditRunIdIsRequired: RunAuditEvent = { agentId: "guard", domain: "database", mutationType: "guard", target: "guard" };
+void _runAuditRunIdIsRequired;
 
 /**
  * FNXC:RunAudit 2026-08-20-04:15:
@@ -143,7 +158,7 @@ export async function emitBoundedRunAuditWithOutcome(
 
   let sinkPromise: Promise<unknown>;
   try {
-    sinkPromise = Promise.resolve(sink.call(host, event as RunAuditEventInput));
+    sinkPromise = Promise.resolve(sink.call(host, event));
   } catch (error) {
     // RUFU-576: counted in the windowed `audit sink degraded` aggregate; the per-event sentence is demoted to debug.
     recordSinkHealthDegradation("failed", { log });

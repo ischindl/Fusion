@@ -289,7 +289,9 @@ export class TaskDeletedOutboxConsumer {
         await emitBoundedRunAudit({ recordRunAuditEvent: (input) => recordRunAuditEvent(layer, input) }, {
           agentId: "system",
           runId: `task-deleted-outbox:${consumerId}`,
-          domain: "task-lifecycle",
+          // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): out-of-enum "task-lifecycle" replaced
+          // with the closed-vocabulary `"database"` convention; the narrowed seam names the old literal.
+          domain: "database",
           mutationType: "task-deleted-outbox:catch-up",
           target: consumerId,
           metadata: { projectId: layer.projectId, consumerId, fromSeq: currentCursor.lastAckedSeq.toString(), toSeq: priorSeq.toString(), dispatchedCount },
@@ -404,7 +406,7 @@ export class TaskDeletedOutboxConsumer {
     const advanced = await advanceTaskLifecycleConsumerCursor(layer, consumerId, priorSeq, headSeq, lease.fencingToken);
     if (!advanced) return false;
     await emitBoundedRunAudit({ recordRunAuditEvent: (input) => recordRunAuditEvent(layer, input) }, {
-      agentId: "system", runId: `task-deleted-outbox:${consumerId}`, domain: "task-lifecycle",
+      agentId: "system", runId: `task-deleted-outbox:${consumerId}`, domain: "database",
       mutationType: "task-deleted-outbox:reconciliation-fallback", target: consumerId,
       metadata: { projectId: layer.projectId, consumerId, reason, reconciliationHeadSeq: headSeq.toString(), dispatchedCount, scannedCount: liveRows.length },
     });
@@ -417,7 +419,7 @@ export class TaskDeletedOutboxConsumer {
     if (!layer || !consumerId) return;
     const cursor = await readTaskLifecycleConsumerCursor(layer, consumerId);
     await emitBoundedRunAudit({ recordRunAuditEvent: (input) => recordRunAuditEvent(layer, input) }, {
-      agentId: "system", runId: `task-deleted-outbox:${consumerId}`, domain: "task-lifecycle",
+      agentId: "system", runId: `task-deleted-outbox:${consumerId}`, domain: "database",
       mutationType: "task-deleted-outbox:lease-fenced", target: consumerId,
       metadata: {
         projectId: layer.projectId, consumerId, staleToken: lease.fencingToken.toString(),

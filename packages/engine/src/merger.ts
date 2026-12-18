@@ -6982,7 +6982,13 @@ export async function aiMergeTask(
   if (finalizedColumns.has(task.column)) {
     const message = `merger: skipping squash for ${taskId} — task already finalized (column=${task.column})`;
     mergerLog.log(message);
+    // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): identity supplied at the site - the
+    // narrowed seam names every emitter that omitted it; "merger"/`merge-<taskId>` is this file's
+    // established convention (see the branch-group emits in this file).
     await emitBoundedRunAudit(store, {
+      taskId,
+      agentId: "merger",
+      runId: `merge-${taskId}`,
       domain: "database",
       mutationType: "task:auto-merge-skipped-already-done",
       target: taskId,
@@ -7179,6 +7185,9 @@ export async function aiMergeTask(
     );
     try {
       await emitBoundedRunAudit(store, {
+        taskId,
+        agentId: "merger",
+        runId: `merge-${taskId}`,
         domain: "git",
         mutationType: "merge:merge-target-rejected-fusion-sibling",
         target: taskId,
@@ -7925,6 +7934,9 @@ export async function aiMergeTask(
           }, null, 2),
         );
         await emitBoundedRunAudit(store, {
+          taskId,
+          agentId: "merger",
+          runId: `merge-${taskId}`,
           domain: "database",
           mutationType: "task:no-commits-finalize-blocked-incomplete-steps",
           target: taskId,
@@ -7963,6 +7975,9 @@ export async function aiMergeTask(
           }, null, 2),
         );
         await emitBoundedRunAudit(store, {
+          taskId,
+          agentId: "merger",
+          runId: `merge-${taskId}`,
           domain: "database",
           mutationType: "task:finalize-lost-work-blocked",
           target: taskId,
@@ -8029,6 +8044,9 @@ export async function aiMergeTask(
       JSON.stringify(classification.details, null, 2),
     );
     await emitBoundedRunAudit(store, {
+      taskId,
+      agentId: "merger",
+      runId: `merge-${taskId}`,
       domain: "database",
       mutationType: "task:finalize-unproven-blocked",
       target: taskId,
@@ -8164,6 +8182,9 @@ export async function aiMergeTask(
         JSON.stringify(classification.details, null, 2),
       );
       await emitBoundedRunAudit(store, {
+        taskId,
+        agentId: "merger",
+        runId: `merge-${taskId}`,
         domain: "database",
         mutationType: "task:finalize-unproven-blocked",
         target: taskId,
@@ -8265,6 +8286,9 @@ export async function aiMergeTask(
           }, null, 2),
         );
         await emitBoundedRunAudit(store, {
+          taskId,
+          agentId: "merger",
+          runId: `merge-${taskId}`,
           domain: "database",
           mutationType: "task:no-commits-finalize-blocked-incomplete-steps",
           target: taskId,

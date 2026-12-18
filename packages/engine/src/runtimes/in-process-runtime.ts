@@ -1890,6 +1890,10 @@ export class InProcessRuntime
           ...event,
           mutationType: event.mutationType as DatabaseMutationType,
           domain: "database",
+          // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): the narrowed seam's `metadata` is
+          // `Record<string, unknown>`; spreading the typed outcome keeps the row's payload while satisfying
+          // the index signature the loose arm used to waive.
+          metadata: { ...event.metadata },
         });
         return Promise.resolve();
       },

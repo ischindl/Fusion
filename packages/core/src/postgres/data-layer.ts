@@ -59,6 +59,19 @@ import type { ResolvedBackend } from "./backend-resolver.js";
 import * as schema from "./schema/index.js";
 import { PROJECT_SCHEMA } from "./schema/_shared.js";
 import { applyRunAuditRunIdCap } from "../run-audit/run-id-cap.js";
+/*
+FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+The three identity sentinels are IMPORTED from the sink writer, never redefined here: the buffered lane
+(RUFU-969's submit() repair) and these statements must store byte-identical values for the same condition,
+and a third convention would fragment the operator's query surface. The import direction is acyclic -
+audit-sink-writer.ts imports only node:crypto, types, run-id-cap, and sink-health-window - and the spec's
+fallback (a thin re-export in a neutral module) is not needed.
+*/
+import {
+  RUN_AUDIT_UNATTRIBUTED_AGENT_ID,
+  RUN_AUDIT_UNSPECIFIED_DOMAIN,
+  RUN_AUDIT_UNATTRIBUTED_RUN_ID,
+} from "../run-audit/audit-sink-writer.js";
 
 /**
  * FNXC:AsyncDataLayer 2026-06-24-09:00:
@@ -322,6 +335,54 @@ async function runInTransaction<T>(
 }
 
 /**
+ * The minimum shape {@link normalizeRunAuditRequiredColumns} understands.
+ */
+type RunAuditRequiredColumnCarrier = {
+  agentId?: string | null;
+  runId?: string | null;
+  domain?: string | null;
+};
+
+/*
+FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+The durable runtime guarantee for the NOT NULL identity columns, at the two statements that can put a row
+into `project.run_audit_events` (`recordRunAuditEventWithinTransaction` and `insertRunAuditEventsBatched`).
+Measured 2026-10-21 17:26:34 UTC on rtm3: `ERROR: null value in column "run_id" of relation
+"run_audit_events" violates not-null constraint`, forwarded through the embedded-PostgreSQL stderr lane -
+the row was lost, the emitting lane kept running as if it had recorded, and nothing named the dropped
+event. The buffered lane already repairs blank identities at submit() (RUFU-969), but the awaited funnel,
+the outcome lane, kill-switched hosts (`FUSION_RUN_AUDIT_BUFFERED=0`), test doubles, and every DIRECT
+batch caller (the dead-letter replay injection, future code) bypass that repair; this normaliser closes
+the class at the statements regardless of who calls them.
+
+Three rules, each load-bearing:
+1. "Absent" means exactly the sink writer's `textOrBlank` semantics - trim, then empty check - so the same
+   event produces byte-identical stored values on both lanes. A supplied non-empty string is never rewritten,
+   including the pre-existing `"unknown"` (RUFU-881) and `"unattributed"` (RUFU-969) conventions.
+2. It NEVER throws. An audit write inside a transaction shares its caller's transaction, and a throw here
+   would roll back an unrelated lifecycle mutation - telemetry must never become a lifecycle dependency
+   (FN-9175). Every operation is a total string check.
+3. It composes with `applyRunAuditRunIdCap`, which runs FIRST: an over-cap id is still truncated with its
+   `runIdChars`/`runIdFingerprint` evidence keys, and an absent id (which the cap returns unchanged) is
+   never mistaken for an over-cap one. `mutationType` and `target` are deliberately NOT normalised here:
+   the narrowed seam makes them compile-required, the buffered lane isolates their absence (`rowRejected`),
+   and the awaited funnel keeps failing loudly on their absence rather than fabricating a target.
+*/
+function normalizeRunAuditRequiredColumns<T extends RunAuditRequiredColumnCarrier>(input: T): T {
+  const rawAgentId = typeof input.agentId === "string" ? input.agentId.trim() : "";
+  const rawRunId = typeof input.runId === "string" ? input.runId.trim() : "";
+  const rawDomain = typeof input.domain === "string" ? input.domain.trim() : "";
+  if (rawAgentId !== "" && rawRunId !== "" && rawDomain !== "") return input;
+  // The cast only tells the compiler the carrier widening did not lose the caller's own fields.
+  return {
+    ...input,
+    agentId: rawAgentId || RUN_AUDIT_UNATTRIBUTED_AGENT_ID,
+    runId: rawRunId || RUN_AUDIT_UNATTRIBUTED_RUN_ID,
+    domain: rawDomain || RUN_AUDIT_UNSPECIFIED_DOMAIN,
+  } as T;
+}
+
+/**
  * FNXC:AsyncDataLayer 2026-06-24-09:20:
  * Insert a run-audit event row *inside* the given transaction handle.
  *
@@ -369,16 +430,18 @@ export async function recordRunAuditEventWithinTransaction(
   const timestamp = input.timestamp ?? new Date().toISOString();
   // Capped BEFORE the row is assembled, so the event this function returns describes what the column holds.
   const capped = applyRunAuditRunIdCap(input);
+  // RUFU-765: identity repair AFTER the cap - see {@link normalizeRunAuditRequiredColumns}.
+  const normalized = normalizeRunAuditRequiredColumns(capped);
   const event: RunAuditEvent = {
     id,
     timestamp,
-    taskId: capped.taskId ?? null,
-    agentId: capped.agentId,
-    runId: capped.runId,
-    domain: capped.domain,
-    mutationType: capped.mutationType,
-    target: capped.target,
-    metadata: capped.metadata ?? null,
+    taskId: normalized.taskId ?? null,
+    agentId: normalized.agentId,
+    runId: normalized.runId,
+    domain: normalized.domain,
+    mutationType: normalized.mutationType,
+    target: normalized.target,
+    metadata: normalized.metadata ?? null,
   };
 
   await tx.insert(schema.project.runAuditEvents).values({
@@ -464,18 +527,24 @@ export async function insertRunAuditEventsBatched(
       .values(rows.map((row) => {
         // One shaping per row: the digest is the only real cost and both fields come from the same verdict.
         const capped = applyRunAuditRunIdCap(row);
+        // RUFU-765: identity repair for EVERY row of the batch, not just the sink writer's - the
+        // dead-letter replay and any future direct caller can hand this statement a row with a blank
+        // identity column, and one such row used to refuse the whole coalesced batch (losing up to 50
+        // innocent rows with it). `row.id` stays the (project_id, id) idempotency key and is never
+        // rewritten; the returned count stays "rows newly landed".
+        const normalized = normalizeRunAuditRequiredColumns(capped);
         return {
           // The id travels from the writer, never from the server: a spilled row and its replay must be
           // the same row for `(project_id, id)` to be the idempotency key at all.
           id: row.id,
           timestamp: row.timestamp,
           taskId: row.taskId,
-          agentId: row.agentId,
-          runId: capped.runId,
-          domain: row.domain,
+          agentId: normalized.agentId,
+          runId: normalized.runId,
+          domain: normalized.domain,
           mutationType: row.mutationType,
           target: row.target,
-          metadata: capped.metadata ?? null,
+          metadata: normalized.metadata ?? null,
         };
       }))
       .onConflictDoNothing({

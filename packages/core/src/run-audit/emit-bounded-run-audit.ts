@@ -45,7 +45,17 @@ export type BoundedRunAuditResult =
   | { outcome: "failed"; error: unknown }
   | { outcome: "timed-out" };
 
-type RunAuditEvent = RunAuditEventInput | { mutationType: string; [key: string]: unknown };
+/*
+FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+The loose union arm (`RunAuditEventInput | { mutationType: string; [key: string]: unknown }`) is REMOVED:
+every event this seam accepts is a full `RunAuditEventInput`, so an emitter that omits a required identity
+field (`agentId`, `runId`, `domain`) or `mutationType`/`target` is named by the compiler at its own call
+site instead of reaching the table as a NULL identity column. RUFU-969 measured 26 inline emit sites that
+omitted one of the two identity columns and its runtime sentinels absorbed them silently; this narrowing is
+the compile-time half that makes the next one impossible to ship unnoticed. The runtime guarantee lives at
+both inserts in `packages/core/src/postgres/data-layer.ts` (funnel normaliser), because dynamic shapes -
+JSONL replay rows, untyped JS callers - still cross this seam without a type check.
+*/
 
 const defaultLog = createLogger("run-audit");
 
@@ -59,6 +69,48 @@ emits one line per window for the WHOLE degraded family rather than one per even
 sentence is demoted to `debug`.
 */
 
+/*
+FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+Developer-visible signal for the ONE condition the compile-time narrowing cannot see: a dynamic caller
+(JS, a test double, a replayed row) handing this seam an event whose identity fields are blank. On the
+buffered lane such an omission fails much later, inside the drain, and would otherwise never surface; on
+the awaited funnel it used to die as a PostgreSQL NOT NULL rejection forwarded through a log lane that
+named nothing. This is a DIFFERENT signal class from RUFU-576's sink-health family (queued/failed/stalled
+are about the sink, this is about the EMITTER), so it does not feed the degraded-window aggregator and it
+is not a per-event flood: at most one warn per mutation type per 60 s window, the cadence the removed
+`sinkNoticeDue` throttle used (keyed `incomplete-identity:<mutationType>` here, distinct from its old
+`queued:`/`submit-failed:` keys). It fires BEFORE the hand-off so the buffered lane still announces the
+shape it is about to absorb, and it never throws: a hostile logger cannot alter the emit.
+*/
+const incompleteIdentityNoticeAt = new Map<string, number>();
+const INCOMPLETE_IDENTITY_NOTICE_WINDOW_MS = 60_000;
+
+function blankIdentityFields(event: RunAuditEventInput): string[] {
+  const missing: string[] = [];
+  if (typeof event.agentId !== "string" || event.agentId.trim() === "") missing.push("agentId");
+  if (typeof event.runId !== "string" || event.runId.trim() === "") missing.push("runId");
+  if (typeof event.domain !== "string" || event.domain.trim() === "") missing.push("domain");
+  return missing;
+}
+
+function noteIncompleteRunAuditIdentity(event: RunAuditEventInput, log: RunAuditLogger): void {
+  const missing = blankIdentityFields(event);
+  if (missing.length === 0) return;
+  const key = `incomplete-identity:${String(event.mutationType ?? "?")}`;
+  const now = Date.now();
+  const last = incompleteIdentityNoticeAt.get(key) ?? 0;
+  if (now - last < INCOMPLETE_IDENTITY_NOTICE_WINDOW_MS) return;
+  incompleteIdentityNoticeAt.set(key, now);
+  try {
+    log.warn(
+      `[run-audit] incomplete identity for ${String(event.mutationType ?? "?")} - missing ${missing.join(", ")}; ` +
+      "the insert lane stores the unattributed sentinel, but the emitter should supply a real identity",
+    );
+  } catch {
+    // The seam never throws: a hostile logger cannot alter the emit it is reporting on.
+  }
+}
+
 /**
  * Hands one fire-and-forget row to the drain writer when the host has one.
  *
@@ -68,14 +120,16 @@ sentence is demoted to `debug`.
  */
 export function submitRunAuditToSinkWriter(
   host: RunAuditSinkHost,
-  event: RunAuditEvent,
+  event: RunAuditEventInput,
   log: RunAuditLogger,
 ): "accepted" | "absent" {
+  // RUFU-765: fires before the hand-off decision, so the buffered lane announces the shape too.
+  noteIncompleteRunAuditIdentity(event, log);
   const submit = (host as { recordRunAuditEventBuffered?: (input: RunAuditEventInput) => RunAuditBufferedSubmitResult } | null | undefined)
     ?.recordRunAuditEventBuffered;
   if (typeof submit !== "function") return "absent";
   try {
-    const result = submit.call(host, event as RunAuditEventInput);
+    const result = submit.call(host, event);
     if (!result?.accepted) return "absent";
     // Backpressure is the only interesting hand-off: a queue at half its ceiling is a sink falling
     // behind, and that is the one moment the operator wants to have already seen. RUFU-576 counts it in
@@ -108,7 +162,7 @@ export function submitRunAuditToSinkWriter(
  */
 export function emitBoundedRunAudit(
   host: RunAuditSinkHost,
-  event: RunAuditEvent,
+  event: RunAuditEventInput,
   options: { timeoutMs?: number; log?: RunAuditLogger } = {},
 ): Promise<void> {
   if (submitRunAuditToSinkWriter(host, event, options.log ?? defaultLog) === "accepted") {
@@ -125,7 +179,7 @@ export function emitBoundedRunAudit(
  */
 export async function emitBoundedRunAuditWithOutcome(
   host: RunAuditSinkHost,
-  event: RunAuditEvent,
+  event: RunAuditEventInput,
   options: { timeoutMs?: number; log?: RunAuditLogger } = {},
 ): Promise<BoundedRunAuditResult> {
   const log = options.log ?? defaultLog;
@@ -135,7 +189,7 @@ export async function emitBoundedRunAuditWithOutcome(
   let sinkPromise: Promise<unknown>;
   try {
     // Invoke before the first await: synchronous timeline consumers observe every audit attempt.
-    sinkPromise = Promise.resolve(sink.call(host, event as RunAuditEventInput));
+    sinkPromise = Promise.resolve(sink.call(host, event));
   } catch (error) {
     // RUFU-576: counted in the window; the per-event sentence is demoted to debug so it cannot return at warn.
     recordSinkHealthDegradation("failed", { log });

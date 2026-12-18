@@ -929,7 +929,9 @@ export async function reviewStep(
           taskId: options.taskId,
           domain: "database",
           mutationType: "task:review-no-usable-model",
-          target: options.taskId,
+          // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): `target` is NOT NULL with no writer
+          // default; the narrowed seam names the optional-taskId shape that used to reach the insert as NULL.
+          target: options.taskId ?? "review",
           metadata: {
             taskId: options.taskId,
             source: "reviewer-escalation",

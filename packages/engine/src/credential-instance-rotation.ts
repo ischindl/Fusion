@@ -4,6 +4,7 @@ import {
   type ProviderInstanceRef,
 } from "@fusion/core";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
+import { generateSyntheticRunId } from "./util/run-audit.js";
 
 export const CREDENTIAL_INSTANCE_COOLDOWN_MS = 15 * 60_000;
 
@@ -98,9 +99,23 @@ export class CredentialInstanceRotator {
     let exhausted = false;
     const attempted: ProviderInstanceRef[] = [];
     const audit = (type: string, metadata: Record<string, unknown>) => {
+      /*
+      FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+      The injected audit adapter consumes only `mutationType` and `metadata`, but the narrowed seam
+      demands the full event shape: a bare `{ mutationType }` is exactly the object that reached the
+      run_audit_events table with NULL identity columns and was rejected by the NOT NULL constraint.
+      The synthetic identity is the established engine convention for lanes without a natural run id.
+      */
       void emitBoundedRunAudit(
         { recordRunAuditEvent: () => this.options.recordRunAuditEvent?.(type, metadata) },
-        { mutationType: type },
+        {
+          agentId: input.agentId ?? "credential-rotation",
+          runId: generateSyntheticRunId("credential-rotation", input.taskId ?? input.providerId),
+          taskId: input.taskId,
+          domain: "database",
+          mutationType: type,
+          target: input.providerId,
+        },
       );
     };
     const common = {

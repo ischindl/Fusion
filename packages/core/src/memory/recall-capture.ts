@@ -152,26 +152,35 @@ export function createRecallCaptureWriter(
     the stalled sink is reported once) is preserved exactly.
     */
     const reportAuditFailure = () => deps.logger.warn(`Automatic recall capture audit failed for ${input.origin}`);
+    /*
+    FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+    The event is built ONCE with every required identity field and shared by both branches. The narrowed
+    seam demands the full `RunAuditEventInput`, and the `deps.audit` branch previously emitted a bare
+    `{ mutationType }` object that the loose arm accepted - a row that would have reached the table with
+    NULL identity columns had the audit host been the real store. Both hosts read the same event; the
+    injected audit adapter only consumes `mutationType` and `metadata`, which are unchanged for it.
+    */
+    const auditEvent: RunAuditEventInput = {
+      agentId: input.agentId ?? "memory-capture",
+      runId: `memory-capture:${input.origin}:${Date.now()}`,
+      taskId: input.taskId,
+      domain: "database",
+      mutationType: type,
+      target: input.insightId ?? input.findingId ?? input.researchRunId ?? input.taskId ?? input.origin,
+      metadata: { origin: input.origin, ...metadata },
+    };
     if (deps.audit) {
       const result = await emitBoundedRunAuditWithOutcome({
         recordRunAuditEvent: (event) => deps.audit?.({
           type: event.mutationType as "memory:capture-recorded" | "memory:capture-failed",
           metadata,
         }),
-      }, { mutationType: type }, {});
+      }, auditEvent, {});
       if (result.outcome === "failed" || result.outcome === "timed-out") reportAuditFailure();
     } else if (!deps.append) {
       const result = await emitBoundedRunAuditWithOutcome({
-        recordRunAuditEvent: (event) => recordRunAuditEvent(deps.layer, event as RunAuditEventInput),
-      }, {
-        agentId: input.agentId ?? "memory-capture",
-        runId: `memory-capture:${input.origin}:${Date.now()}`,
-        taskId: input.taskId,
-        domain: "database",
-        mutationType: type,
-        target: input.insightId ?? input.findingId ?? input.researchRunId ?? input.taskId ?? input.origin,
-        metadata: { origin: input.origin, ...metadata },
-      }, {});
+        recordRunAuditEvent: (event) => recordRunAuditEvent(deps.layer, event),
+      }, auditEvent, {});
       if (result.outcome === "failed" || result.outcome === "timed-out") reportAuditFailure();
     }
   };

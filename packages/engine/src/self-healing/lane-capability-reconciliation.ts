@@ -374,6 +374,7 @@ export async function reconcileLaneCapabilityMisbinds(
 
   if (scannedCount > 0 && repairedCount === 0 && frozenCount === 0) {
     await emitBoundedRunAudit(store, {
+      agentId: "self-healing",
       runId: "lane-capability-reconcile",
       domain: "database",
       mutationType: "task:reconcile-lane-capability-misbind-no-action",

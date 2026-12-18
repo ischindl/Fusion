@@ -377,6 +377,9 @@ export async function reconcileCompleteLaneGateEvidence(
         // The top-level `taskId` is what populates `run_audit_events.task_id`; without it the row exists
         // but cannot be found per card, which is the only query an operator has (RUFU-439's shape).
         taskId: task.id,
+        // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): the narrowed seam demands the domain;
+        // this sweep writes store rows, so the established `"database"` convention applies.
+        domain: "database",
         mutationType: COMPLETE_LANE_EVIDENCE_FINDING_EVENT,
         target: `task:${task.id}`,
         metadata: {

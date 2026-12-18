@@ -12959,6 +12959,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       if (!laneCapabilityAgentStoreBailAnnounced) {
         laneCapabilityAgentStoreBailAnnounced = true;
         await emitBoundedRunAudit(this.store, {
+          agentId: "self-healing",
           runId: "lane-capability-reconcile",
           domain: "database",
           mutationType: "task:reconcile-lane-capability-misbind-no-action",
@@ -19514,7 +19515,10 @@ durable record of "the automatic revival was spent here" stays distinguishable f
     await emitBoundedRunAudit(this.store, {
       taskId: task.id,
       agentId: "self-healing",
-      taskLineageId: task.lineageId,
+      // FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765): the loose arm used to carry a
+      // `taskLineageId` key that NO insert path ever read - the sink shaping and the data-layer insert
+      // both project a fixed column set, so the key was dropped at submit time. The narrowed seam names
+      // it; lineage stays off this row rather than pretending to be persisted.
       runId: generateSyntheticRunId("reconcile-abandoned-planning-sessions", task.id),
       domain: "database",
       mutationType: isNoAction ? "task:reconcile-abandoned-planning-session-no-action" : "task:reconcile-abandoned-planning",

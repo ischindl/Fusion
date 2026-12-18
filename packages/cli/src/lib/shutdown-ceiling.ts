@@ -152,31 +152,46 @@ export function wireShutdownCeiling(deps: {
       */
       const host = deps.auditHost;
       if (host && typeof host.recordRunAuditEvent === "function") {
+        /*
+        FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+        The diagnostic keys used to sit at the TOP level of the event, where the loose seam arm waived
+        them - and where no insert path ever read them: both the sink shaping and the data-layer insert
+        project a fixed column set, so every one of these figures was silently dropped at write time.
+        They now live in `metadata`, which is where docs/run-audit.md has always documented them, and the
+        event carries the full required identity. `launchShape` doubles as the agent identity: the ceiling
+        fires in whichever host shape the process is running.
+        */
         void emitBoundedRunAudit(host, {
+          agentId: deps.launchShape,
+          runId: `shutdown-ceiling:${process.pid}`,
+          domain: "database",
           mutationType: "runtime:shutdown-ceiling-engaged",
-          launchShape: deps.launchShape,
-          budgetMs: record.budgetMs,
-          stepBudgetMs: budget.stepBudgetMs,
-          elapsedMs: record.elapsedMs,
-          reason: record.reason,
-          ceilingSource: budget.ceilingSource,
-          /*
-          `backendMode` separates the two outage classes and `escalated` records that the process which
-          wrote this row was already standing in a supervisor escalation. Both are fixed enum / boolean, so
-          neither can grow. `backendMode` is null rather than guessed when the shape never supplied one.
-          */
-          backendMode: deps.backendMode ?? null,
-          escalated: deps.escalated === true,
-          // Counts only, never the step labels: run-audit metadata has no byte cap.
-          pendingStepCount: record.pendingSteps.length,
-          abandonedStepCount: record.abandonedSteps.length,
-          completedStepCount: record.completedSteps.length,
-          handleCount: record.census.handleCount,
-          sessions: record.census.sessions,
-          auditSinkQueueDepth: record.census.auditSinkQueueDepth,
-          // Two fixed-width numbers, the opposite of the unbounded name lists this row deliberately omits.
-          heapUsedBytes: record.census.heapUsedBytes,
-          heapLimitBytes: record.census.heapLimitBytes,
+          target: "shutdown",
+          metadata: {
+            launchShape: deps.launchShape,
+            budgetMs: record.budgetMs,
+            stepBudgetMs: budget.stepBudgetMs,
+            elapsedMs: record.elapsedMs,
+            reason: record.reason,
+            ceilingSource: budget.ceilingSource,
+            /*
+            `backendMode` separates the two outage classes and `escalated` records that the process which
+            wrote this row was already standing in a supervisor escalation. Both are fixed enum / boolean, so
+            neither can grow. `backendMode` is null rather than guessed when the shape never supplied one.
+            */
+            backendMode: deps.backendMode ?? null,
+            escalated: deps.escalated === true,
+            // Counts only, never the step labels: run-audit metadata has no byte cap.
+            pendingStepCount: record.pendingSteps.length,
+            abandonedStepCount: record.abandonedSteps.length,
+            completedStepCount: record.completedSteps.length,
+            handleCount: record.census.handleCount,
+            sessions: record.census.sessions,
+            auditSinkQueueDepth: record.census.auditSinkQueueDepth,
+            // Two fixed-width numbers, the opposite of the unbounded name lists this row deliberately omits.
+            heapUsedBytes: record.census.heapUsedBytes,
+            heapLimitBytes: record.census.heapLimitBytes,
+          },
         }).catch(() => undefined);
       }
     },

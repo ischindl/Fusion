@@ -117,13 +117,19 @@ export function noteTaskListProjectScope(
    * ids/counts/fixed enums only. No row content, no task ids, no payload text: the whole
    * defect is that this read pulls other projects' content, and a diagnostic that copies it
    * into the audit store doubles the leak it is reporting.
+   *
+   * FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+   * `domain` was the out-of-enum literal `"task"`, accepted only because the core seam's loose arm
+   * allowed any key. The narrowed seam demands the closed `RunAuditDomain` vocabulary, and this lane
+   * reports on a PostgreSQL read, so it uses the established `"database"` convention. Historical rows
+   * keep their stored value; no reader queries this domain by equality.
    */
   void emitBoundedRunAudit(
     { recordRunAuditEvent: (input) => recordRunAuditEvent(layer, input) },
     {
       agentId: "task-list-read-scope",
       runId: `task-list-read-scope:${reader}`,
-      domain: "task",
+      domain: "database",
       mutationType: UNBOUND_TASK_LIST_READ_MUTATION,
       target: "unscoped",
       metadata: {

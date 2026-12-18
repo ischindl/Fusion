@@ -3034,10 +3034,24 @@ export class ProjectEngine {
    * try/catch-degrade-to-no-op contract every FN-7512/FN-7513/FN-7514
    * handler already follows).
    */
-  private async emitOverseerInterventionSafe(fn: () => unknown | Promise<unknown>): Promise<void> {
+  private async emitOverseerInterventionSafe(fn: () => unknown | Promise<unknown>, taskId?: string): Promise<void> {
+    /*
+    FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+    The host adapter consumes the callback, not the event, but the narrowed seam demands the full event
+    shape: a bare `{ mutationType }` is the object that reached the run_audit_events table with NULL
+    identity columns. The synthetic identity is the established engine convention for lanes without a
+    natural run id; every caller supplies its taskId so the row stays attributable.
+    */
     await emitBoundedRunAudit(
       { recordRunAuditEvent: () => fn() },
-      { mutationType: "overseer:intervention" },
+      {
+        agentId: "planner-overseer",
+        runId: generateSyntheticRunId("overseer-intervention", taskId ?? "unscoped"),
+        ...(taskId ? { taskId } : {}),
+        domain: "database",
+        mutationType: "overseer:intervention",
+        target: taskId ?? "unscoped",
+      },
       { log: runtimeLog },
     );
   }
@@ -3103,7 +3117,7 @@ export class ProjectEngine {
         attemptCount: decision.attemptCount,
         attemptLimit: decision.attemptLimit,
         sourceLinks: this.toInterventionSourceLinks(decision.sourceLinks),
-      }),
+      }), taskId
     );
   }
 
@@ -3160,7 +3174,7 @@ export class ProjectEngine {
             reason: decision.reason,
             sourceLinks: this.toInterventionSourceLinks(decision.sourceLinks),
             source: "lifecycle",
-          }),
+          }), task.id
         );
       },
       retryStep: async (task, decision) => {
@@ -3330,7 +3344,7 @@ export class ProjectEngine {
             attemptCount: decision.attemptCount + 1,
             attemptLimit: decision.attemptLimit,
             sourceLinks: this.toInterventionSourceLinks(decision.sourceLinks),
-          }),
+          }), task.id
         );
         return true;
       },
@@ -3350,7 +3364,7 @@ export class ProjectEngine {
             attemptCount: decision.attemptCount + 1,
             attemptLimit: decision.attemptLimit,
             sourceLinks: this.toInterventionSourceLinks(decision.sourceLinks),
-          }),
+          }), task.id
         );
       },
       // FNXC:PlannerOversight 2026-07-04-13:00:
@@ -3382,7 +3396,7 @@ export class ProjectEngine {
             stage: request.watchedStage as PlannerOversightStage,
             reason: request.reason,
             sourceLinks: this.toInterventionSourceLinks(request.sourceLinks),
-          }),
+          }), task.id
         );
       },
       // FNXC:PlannerOversight 2026-07-04-19:45:
@@ -3400,7 +3414,7 @@ export class ProjectEngine {
             reason: request.reason,
             outcome: resolution === "approved" ? "succeeded" : "skipped",
             sourceLinks: this.toInterventionSourceLinks(request.sourceLinks),
-          }),
+          }), taskId
         );
       },
       // FNXC:PlannerOversight 2026-07-04-14:30:

@@ -382,6 +382,13 @@ export async function cleanupStaleMergeQueueRowsInTransaction(
   cap is applied to every row here, at the row shape rather than to the one literal this map happens to carry
   today: routing these rows through the per-row chokepoint instead would undo the batching the comment above
   exists to record (20 stale rows would become 20 round-trips inside the lease-acquisition transaction).
+
+  FNXC:RunAuditRequiredColumns 2026-12-18-13:04 (RUFU-765):
+  This is the one insert that bypasses BOTH normalising statements in `postgres/data-layer.ts`, so its five
+  required columns are pinned HERE as literals: `agentId: "system"`, `runId: "unknown"`, `domain: "database"`,
+  `mutationType`, `target`. A future edit that drops any of them cannot be caught by the funnel normaliser or
+  by the type system (`as never` waives both), and would reach the table as a NULL identity column - the exact
+  23502 rejection RUFU-765 exists to make unreachable. Keep every row of `auditValues` complete.
   */
   await tx
     .insert(schema.project.runAuditEvents)
