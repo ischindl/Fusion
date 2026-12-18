@@ -36,6 +36,10 @@ describe("file scope overlap reporting", () => {
       [["packages/core/src/index.ts"], ["packages/core/src/index.ts"], false],
       // The exemption must not leak into non-barrel pairs sharing the same scopes.
       [["packages/core/src/index.ts", "src/a.ts"], ["packages/core/src/index.ts", "src/a.ts"], true],
+      // A shared append-only registration document alone never overlaps (RUFU-1150).
+      [["docs/run-audit.md"], ["docs/run-audit.md"], false],
+      // The exemption must not leak into non-register pairs sharing the same scopes.
+      [["docs/run-audit.md", "src/a.ts"], ["docs/run-audit.md", "src/a.ts"], true],
     ] as Array<[string[], string[], boolean]>) {
       expect(pathsOverlap(left, right)).toBe(findFileScopeOverlaps(left, right).length > 0);
       expect(pathsOverlap(left, right)).toBe(expected);
@@ -63,6 +67,48 @@ describe("file scope overlap reporting", () => {
     expect(findFileScopeOverlaps(
       ["packages/core/src/index.ts", "packages/core/src/index.gate.ts"],
       ["packages/core/src/index.ts", "packages/core/src/index.gate.ts"],
+    )).toEqual([]);
+  });
+
+  /*
+  FNXC:OverlapScheduling 2026-12-18-20:05 (RUFU-1150):
+  Register-only intersections must behave exactly like barrel-only ones at the matcher: no pair at all,
+  while every genuine code collision beside a register stays matched and every pattern side stays strict.
+  */
+  it("waives a shared append-only register entry but keeps every genuine collision matched", () => {
+    // Register-only intersection between otherwise disjoint scopes → no overlap pairs at all.
+    expect(findFileScopeOverlaps(
+      ["docs/run-audit.md", "packages/core/src/chat.ts"],
+      ["docs/run-audit.md", "packages/core/src/store.ts"],
+    )).toEqual([]);
+    // Register plus a genuinely shared code file → the code pair is listed; the register pair is not.
+    expect(findFileScopeOverlaps(
+      ["docs/run-audit.md", "packages/core/src/store.ts"],
+      ["docs/run-audit.md", "packages/core/src/store.ts", "packages/core/src/repair.ts"],
+    )).toEqual([{ path: "packages/core/src/store.ts", blockerPath: "packages/core/src/store.ts" }]);
+    // A glob covering a register path still matches — the exemption never applies to a pattern side.
+    expect(findFileScopeOverlaps(["docs/*"], ["docs/run-audit.md"])).toEqual([
+      { path: "docs/*", blockerPath: "docs/run-audit.md" },
+    ]);
+    // Two different registration documents never exempt each other: the shared run-audit entry is
+    // exempt, and the unshared architecture entry contributes no pair.
+    expect(findFileScopeOverlaps(
+      ["docs/run-audit.md"],
+      ["docs/run-audit.md", "docs/architecture.md"],
+    )).toEqual([]);
+    // Two identical concrete register pairs plus a shared code file → only the code pair remains.
+    expect(findFileScopeOverlaps(
+      ["docs/run-audit.md", "docs/architecture.md", "src/a.ts"],
+      ["docs/run-audit.md", "docs/architecture.md", "src/a.ts"],
+    )).toEqual([{ path: "src/a.ts", blockerPath: "src/a.ts" }]);
+    // A non-listed doc still serializes exactly as before.
+    expect(findFileScopeOverlaps(["docs/README.md"], ["docs/README.md"])).toEqual([
+      { path: "docs/README.md", blockerPath: "docs/README.md" },
+    ]);
+    // Both registered docs shared simultaneously → still no overlap.
+    expect(findFileScopeOverlaps(
+      ["docs/run-audit.md", "docs/architecture.md"],
+      ["docs/run-audit.md", "docs/architecture.md"],
     )).toEqual([]);
   });
 

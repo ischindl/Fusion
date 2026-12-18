@@ -288,6 +288,26 @@ describe("blockOuterDispatchWhenFileScopeLeaseHeld", () => {
     }));
   });
 
+  /*
+  FNXC:OverlapScheduling 2026-12-18-20:20 (RUFU-1150):
+  Gate-level sibling of the RUFU-226 barrel pair above: append-only registration documents are the
+  second exempt class, and the gate reaches it only through the shared scheduler matcher. The full
+  two-seam parity lives in file-scope-register-overlap-parity.test.ts; this case pins the gate's own
+  admit verdict so a future edit to the gate cannot quietly drop the class.
+  */
+  it("does not hold a candidate whose only shared entry with a WIP holder is a registration document (RUFU-1150)", async () => {
+    const holder = makeTask({ id: "FN-HOLDER", column: "in-progress", worktree: "/wt/fn-holder", autoMerge: false, createdAt: "2026-01-01T00:00:00.000Z" });
+    const candidate = makeTask({ id: "FN-CANDIDATE", createdAt: "2026-01-02T00:00:00.000Z" });
+    const store = createStore([holder, candidate], {
+      [holder.id]: ["docs/run-audit.md", "packages/core/src/store.ts"],
+      [candidate.id]: ["docs/run-audit.md", "packages/engine/src/scheduler.ts"],
+    });
+
+    await expect(blockOuterDispatchWhenFileScopeLeaseHeld({ store, getRunContextFor: () => undefined }, candidate)).resolves.toBe(false);
+    expect(store.transitionQueuedEpisode).not.toHaveBeenCalled();
+    expect(candidate.overlapBlockedBy ?? null).toBeNull();
+  });
+
   it("leaves stale overlap bookkeeping for the scheduler when no live holder overlaps", async () => {
     const holder = makeTask({ id: "FN-HOLDER", column: "in-progress" });
     const candidate = makeTask({ overlapBlockedBy: "FN-STALE" });

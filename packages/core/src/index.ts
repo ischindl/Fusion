@@ -3936,7 +3936,7 @@ export type {
   TaskQueueStanding,
 } from "./tasks/task-queue-standing.js";
 
-export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
+export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isAppendOnlyRegisterOnlyMatch, isAppendOnlyRegisterPath, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
 /*
 FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the speculative-release clause evaluator and its
 closed clause union join the shared barrels so the engine-core gate project and every consumer resolve the

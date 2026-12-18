@@ -6,6 +6,7 @@ import {
   computeBlockerFanoutMap,
   compareTasksByQueueOrder,
   fileScopeLeaseBlocksCandidate,
+  isAppendOnlyRegisterOnlyMatch,
   isSharedBarrelOnlyMatch,
   fileScopeLeaseScopeFingerprint,
   normalizeOverlapScopeForTask,
@@ -299,6 +300,15 @@ export function findFileScopeOverlaps(a: string[], b: string[]): FileScopeOverla
  */
 function entryPathsOverlap(path: string, blockerPath: string): boolean {
   if (isSharedBarrelOnlyMatch(path, blockerPath)) return false;
+  /*
+  FNXC:OverlapScheduling 2026-12-18-20:05 (RUFU-1150):
+  Append-only registration documents (docs/run-audit.md, docs/architecture.md, ...) are the second
+  exempt class: two cards appending a row to one shared register never touch the same equivalent code.
+  The sibling call below must stay beside the barrel line and consume the SAME core predicate so the
+  engine matcher, the executor dispatch gate (which imports `pathsOverlap` from here), gridlock
+  detection, self-healing, the overlap report, and core's `repairScopesOverlap` cannot drift.
+  */
+  if (isAppendOnlyRegisterOnlyMatch(path, blockerPath)) return false;
   const prefixA = path.endsWith("/*") ? path.slice(0, -1) : null;
   const prefixB = blockerPath.endsWith("/*") ? blockerPath.slice(0, -1) : null;
   const cleanA = prefixA ? path.slice(0, -2) : path;

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   fileScopeLeaseBlocksCandidate,
+  isAppendOnlyRegisterOnlyMatch,
+  isAppendOnlyRegisterPath,
   isSharedBarrelExportPath,
   isSharedBarrelOnlyMatch,
   normalizeOverlapScopeForTask,
@@ -11,6 +16,8 @@ import {
   type Task,
 } from "../index.js";
 import {
+  isAppendOnlyRegisterOnlyMatch as isAppendOnlyRegisterOnlyMatchGate,
+  isAppendOnlyRegisterPath as isAppendOnlyRegisterPathGate,
   isSharedBarrelExportPath as isSharedBarrelExportPathGate,
   isSharedBarrelOnlyMatch as isSharedBarrelOnlyMatchGate,
 } from "../index.gate.js";
@@ -328,5 +335,100 @@ describe("shared barrel export exemption predicate", () => {
     expect(isSharedBarrelExportPathGate("packages/core/src/index.ts")).toBe(true);
     expect(isSharedBarrelOnlyMatchGate("packages/core/src/index.ts", "packages/core/src/index.ts")).toBe(true);
     expect(isSharedBarrelOnlyMatchGate("packages/core/*", "packages/core/src/index.ts")).toBe(false);
+  });
+});
+
+/*
+FNXC:OverlapScheduling 2026-12-18-19:58:
+The append-only register exemption is the sibling of the barrel exemption and carries the same
+breadth risk: it suppresses queue serialization for a class of shared files. This block pins the
+closed code-owned allowlist (every entry must exist on disk so a typo cannot create a phantom
+exemption), every rejected shape (patterns, non-listed docs, `packages/`-prefixed spellings, suffix
+variants), and the hard guarantee that NO `packages/` path can ever be exempt.
+*/
+describe("append-only register overlap exemption predicate", () => {
+  const REGISTER_DOCS = [
+    "docs/run-audit.md",
+    "docs/architecture.md",
+    "docs/testing.md",
+    "docs/settings-reference.md",
+    "docs/storage.md",
+  ];
+
+  it("every allowlist entry exists on disk (no phantom exemption from a typo)", () => {
+    // Anchor to the repository root, not the package cwd: the vitest run is package-scoped.
+    const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
+    for (const entry of REGISTER_DOCS) {
+      expect(
+        existsSync(join(repoRoot, entry)),
+        `${entry} must exist so the exemption is not phantom`,
+      ).toBe(true);
+    }
+  });
+
+  it("recognizes only the listed registration documents, optionally repo-key prefixed", () => {
+    for (const path of [
+      ...REGISTER_DOCS,
+      ...REGISTER_DOCS.map((entry) => `./${entry}`),
+      ...REGISTER_DOCS.map((entry) => `repo-a/${entry}`),
+    ]) {
+      expect(isAppendOnlyRegisterPath(path)).toBe(true);
+    }
+    for (const path of [
+      "docs/",
+      "docs/*",
+      "docs/*.md",
+      "docs/README.md",
+      "docs/solutions/x/y.md",
+      "packages/docs/run-audit.md",
+      "docs/run-audit.md.orig",
+      "packages/core/src/store.ts",
+      "",
+    ]) {
+      expect(isAppendOnlyRegisterPath(path)).toBe(false);
+    }
+  });
+
+  it("exempts only an identical concrete register pair, never a pattern or a different document", () => {
+    expect(isAppendOnlyRegisterOnlyMatch("docs/run-audit.md", "docs/run-audit.md")).toBe(true);
+    expect(isAppendOnlyRegisterOnlyMatch("./docs/run-audit.md", "docs/run-audit.md")).toBe(true);
+    expect(isAppendOnlyRegisterOnlyMatch("repo-a/docs/architecture.md", "repo-a/docs/architecture.md")).toBe(true);
+    // Pattern sides are never exempt, in either position.
+    expect(isAppendOnlyRegisterOnlyMatch("docs/", "docs/run-audit.md")).toBe(false);
+    expect(isAppendOnlyRegisterOnlyMatch("docs/run-audit.md", "docs/*")).toBe(false);
+    expect(isAppendOnlyRegisterOnlyMatch("docs/*.md", "docs/run-audit.md")).toBe(false);
+    // Two DIFFERENT registration documents never exempt each other.
+    expect(isAppendOnlyRegisterOnlyMatch("docs/run-audit.md", "docs/architecture.md")).toBe(false);
+    // Non-listed and code paths never exempt.
+    expect(isAppendOnlyRegisterOnlyMatch("docs/README.md", "docs/README.md")).toBe(false);
+    expect(isAppendOnlyRegisterOnlyMatch("packages/core/src/store.ts", "packages/core/src/store.ts")).toBe(false);
+  });
+
+  it("hard-excludes every packages/ path so no future list edit can exempt code", () => {
+    // Whatever the allowlist grows to, a packages/ segment stays unrepresentable.
+    expect(isAppendOnlyRegisterPath("packages/docs/run-audit.md")).toBe(false);
+    expect(isAppendOnlyRegisterPath("packages/core/docs/run-audit.md")).toBe(false);
+    expect(isAppendOnlyRegisterPath("repo-a/packages/docs/run-audit.md")).toBe(false);
+    expect(isAppendOnlyRegisterOnlyMatch(
+      "packages/docs/run-audit.md",
+      "packages/docs/run-audit.md",
+    )).toBe(false);
+  });
+
+  it("exposes the predicate from BOTH barrels (index + index.gate stay in sync)", () => {
+    // The engine-core vitest project resolves @fusion/core through index.gate.ts, so a
+    // gate-barrel omission TypeErrors in the merge gate. Both barrels must resolve the same
+    // functions and agree on the fixture verdicts.
+    expect(typeof isAppendOnlyRegisterPath).toBe("function");
+    expect(typeof isAppendOnlyRegisterOnlyMatch).toBe("function");
+    expect(isAppendOnlyRegisterPathGate).toBe(isAppendOnlyRegisterPath);
+    expect(isAppendOnlyRegisterOnlyMatchGate).toBe(isAppendOnlyRegisterOnlyMatch);
+    expect(isAppendOnlyRegisterPathGate("docs/run-audit.md")).toBe(true);
+    expect(isAppendOnlyRegisterOnlyMatchGate("docs/run-audit.md", "docs/run-audit.md")).toBe(true);
+    expect(isAppendOnlyRegisterOnlyMatchGate("docs/*", "docs/run-audit.md")).toBe(false);
+    expect(isAppendOnlyRegisterOnlyMatchGate(
+      "packages/docs/run-audit.md",
+      "packages/docs/run-audit.md",
+    )).toBe(false);
   });
 });

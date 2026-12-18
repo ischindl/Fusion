@@ -3211,7 +3211,7 @@ export type {
   FollowUpSourceMarker,
 } from "./tasks/task-follow-up.js";
 
-export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
+export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isAppendOnlyRegisterOnlyMatch, isAppendOnlyRegisterPath, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
 /*
 FNXC:MergeGateBarrel 2026-11-26-23:41 (RUFU-1038): this module was the gate barrel's one missing overlap
 export, and engine production modules already value-import from it (`OVERLAP_DELIVERY_UNAVAILABLE_ERROR` in

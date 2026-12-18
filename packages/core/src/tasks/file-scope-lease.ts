@@ -312,6 +312,74 @@ export function isSharedBarrelOnlyMatch(rawA: string, rawB: string): boolean {
 }
 
 /*
+FNXC:OverlapScheduling 2026-12-18-19:58:
+Append-only registration documents are the second class of shared meeting point next to the shared
+package barrel. These files carry the project's registration tables (audit event catalogue, architecture
+invariants, test lanes, settings reference, storage model): the project convention is append-a-row /
+append-a-section, so two cards both editing one of them add disjoint lines and never touch the same
+equivalent code. Measured on the live board 2026-11-21: 16 027 of 42 711 open overlapping card pairs
+(38 percent) collide purely on registration documents - docs/run-audit.md (8 083 pairs) and
+docs/architecture.md (7 671) dominate - serializing cards that never touch source code, which is what
+kept the two directions the operator asked to run concurrently from running concurrently.
+
+The list is a CLOSED, code-owned constant, not a sum of caller inputs, not a `docs/` prefix, and not a
+glob: only the exact paths below are exempt. The exemption is per matched pair and requires no settings
+change; `overlapIgnorePaths` stays the operator's strictly wider superset (a `docs` entry there suppresses
+the path in EVERY consumer, including the merge-time guards) and this code exemption is not its
+replacement. Both raw entries must name the SAME concrete listed path; a pattern side (`docs/`, `docs/*`,
+`docs/*.md`) is never exempt, and two DIFFERENT registration documents never exempt each other.
+
+The `packages/` segment hard guard makes the exemption unrepresentable for code: no future edit to this
+list can exempt a `packages/**` path, so any collision on code keeps serializing without exception. A
+workspace repo-key prefix (`<repoKey>/docs/run-audit.md`) is tolerated exactly as the barrel predicate
+tolerates it. Like the barrel block above, both matcher copies (engine `entryPathsOverlap` and core
+`repairScopesOverlap`) call `isAppendOnlyRegisterOnlyMatch` so scheduler admission, the dispatch gate,
+gridlock detection, self-healing, the overlap report, and store repair cannot drift. The merge-time /
+execution-time strict matchers (merger-file-scope, merger-overlap-guard, overlap-resume-gate,
+step-session-executor) deliberately do NOT consume this class: the squash-time file-scope invariant keeps
+counting registration documents and stays the merge authority.
+*/
+const APPEND_ONLY_REGISTER_PATHS = [
+  "docs/run-audit.md",
+  "docs/architecture.md",
+  "docs/testing.md",
+  "docs/settings-reference.md",
+  "docs/storage.md",
+] as const;
+
+/**
+ * True only for a concrete append-only registration document on the closed allowlist: an exact listed
+ * path after normalization, optionally workspace-prefixed with a repo key. Normalizes internally
+ * (trim, backslash→`/`, strip leading `./`). Any path carrying a `packages/` segment is NEVER a
+ * register, so no future list edit can exempt code.
+ */
+export function isAppendOnlyRegisterPath(path: string): boolean {
+  const normalized = normalizeWorkspaceScopePath(path);
+  if (!normalized) return false;
+  if (normalized.split("/").includes("packages")) return false;
+  return APPEND_ONLY_REGISTER_PATHS.some(
+    (entry) => normalized === entry || normalized.endsWith(`/${entry}`),
+  );
+}
+
+/**
+ * Pairwise overlap-exemption test for the register class, mirroring `isSharedBarrelOnlyMatch` exactly:
+ * true when two raw scope entries name the SAME concrete listed registration document. False whenever
+ * either side is a directory/glob pattern (`x/` or `x/*`), when the normalized entries differ, or when
+ * the path carries a `packages/` segment.
+ */
+export function isAppendOnlyRegisterOnlyMatch(rawA: string, rawB: string): boolean {
+  const asPatternCandidate = (raw: string) => {
+    const slashed = raw.trim().replaceAll("\\", "/");
+    return slashed.endsWith("/") || slashed.endsWith("/*");
+  };
+  if (asPatternCandidate(rawA) || asPatternCandidate(rawB)) return false;
+  const normalizedA = normalizeWorkspaceScopePath(rawA);
+  return normalizedA === normalizeWorkspaceScopePath(rawB)
+    && isAppendOnlyRegisterPath(normalizedA);
+}
+
+/*
 FNXC:WorkspaceFileOverlap 2026-08-30-19:14:
 Workspace repository scope treats an unprefixed declaration as applying inside every configured repository,
 matching `resolveRepoDeclaredScope`'s `unprefixed-fallback` behavior. Expand overlap scope in the safe direction:

@@ -19,6 +19,7 @@ import { readFile } from "node:fs/promises";
 import type { Task, TaskDetail, TaskCreateInput, TaskAttachment, AgentLogEntry, AgentLogDetailSpill, BoardConfig, Column, ColumnId, CheckoutClaimPrecondition, MergeResult, Settings, GlobalSettings, ProjectSettings, ActivityLogEntry, ActivityEventType, AuditReadPartialResultListener, TaskDocument, TaskDocumentRevision, TaskDocumentCreateInput, TaskDocumentWithTask, Artifact, ArtifactCreateInput, ArtifactType, ArtifactWithTask, InboxTask, TaskLogEntry, RunMutationContext, RunAuditEvent, RunAuditEventInput, RunAuditEventFilter, ArchivedTaskEntry, ArchiveAgentLogMode, WorkflowStepTemplate, Agent, AutostashOrphanRecord, TaskCommitAssociation, CommitAssociationDiffBackfillReport, GithubIssueAction, MergeQueueEntry, MergeQueueEnqueueOptions, MergeQueueAcquireOptions, MergeQueueReleaseOutcome, HandoffToReviewOptions, GoalCitation, GoalCitationFilter, GoalCitationInput, GoalCitationSurface, BranchGroup, BranchGroupCreateInput, BranchGroupUpdate, TaskBranchAssignmentMode, MergeRequestRecord, MergeRequestState, MergeRequestWorkflowProjectionOptions, CompletionHandoffMarker, WorkflowWorkItem, WorkflowWorkItemDueFilter, WorkflowWorkItemKind, WorkflowWorkItemState, WorkflowWorkItemTransitionPatch, WorkflowWorkItemUpsertInput, WorkItemClaimOccupancyReadOptions, PrEntity, PrEntityCreateInput, PrEntityUpdate, PrThreadState, PrThreadOutcome, PluginActivation, PluginActivationInput, TaskStep } from "./types.js";
 import {
   fileScopeLeaseBlocksCandidate,
+  isAppendOnlyRegisterOnlyMatch,
   isSharedBarrelOnlyMatch,
     fileScopeLeaseScopeFingerprint,
   normalizeOverlapScopeForTask,
@@ -632,6 +633,16 @@ function repairScopesOverlap(a: string[], b: string[]): boolean {
       would keep reporting `scopes-still-overlap` for a marker the next scheduler tick clears.
       */
       if (isSharedBarrelOnlyMatch(rawA, rawB)) continue;
+      /*
+      FNXC:OverlapScheduling 2026-12-18-20:10 (RUFU-1150):
+      The sibling of the barrel skip above: append-only registration documents (docs/run-audit.md,
+      docs/architecture.md, ...) are append-a-row shared traffic, so a pair sharing only one of them
+      is skipped here exactly as the engine matcher skips it via the SAME core predicate
+      `isAppendOnlyRegisterOnlyMatch` (core cannot import engine). Without this line the repair would
+      keep reporting `scopes-still-overlap` for a marker admission already cleared. Pattern sides are
+      never exempt and any `packages/` path is hard-excluded inside the predicate.
+      */
+      if (isAppendOnlyRegisterOnlyMatch(rawA, rawB)) continue;
       const pb = normalizeRepairOverlapPath(rawB);
       const prefixB = repairOverlapPathPrefix(pb);
       const cleanB = prefixB ? prefixB.replace(/\/$/, "") : pb;
