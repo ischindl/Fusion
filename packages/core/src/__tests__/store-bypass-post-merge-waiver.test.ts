@@ -107,8 +107,9 @@ pgDescribe("bypassFailedPreMergeReviewStep — the post-merge waiver the door's 
     const { pre, post } = await requiredSets(before);
     expect([...post]).toEqual([POST_MERGE_ID]);
 
-    // The door refuses, on the sentence that promises the waiver.
-    expect(await getRequiredPostMergeEvidenceBlocker(h.store(), before)).toContain(POST_MERGE_ID);
+    // The door refuses, on the sentence that promises the waiver. Explicit `undefined` contract:
+    // the refusal is about the unreported gate, not the reporter board (RUFU-458 sweep).
+    expect(await getRequiredPostMergeEvidenceBlocker(h.store(), before, undefined)).toContain(POST_MERGE_ID);
 
     // The derivation the dashboard hydrates names the gate that sentence describes.
     expect(deriveReviewBypassTarget(before, pre, new Set(["in-review"]), post))
@@ -136,8 +137,8 @@ pgDescribe("bypassFailedPreMergeReviewStep — the post-merge waiver the door's 
     expect(after.workflowStepResults?.filter((row) => row.workflowStepId !== POST_MERGE_ID))
       .toEqual(approvedPreMergeRows());
 
-    // And the door the merge consults now opens.
-    expect(await getRequiredPostMergeEvidenceBlocker(h.store(), after)).toBeUndefined();
+    // And the door the merge consults now opens. Explicit `undefined`: the waiver opens it regardless.
+    expect(await getRequiredPostMergeEvidenceBlocker(h.store(), after, undefined)).toBeUndefined();
 
     // One bypass is one decision: the waived row is this gate's terminal state, not a re-offer.
     await expect(h.store().bypassFailedPreMergeReviewStep("FN-599-001", {

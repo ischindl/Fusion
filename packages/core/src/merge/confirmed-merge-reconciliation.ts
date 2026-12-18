@@ -192,11 +192,27 @@ export interface PostMergeEvidenceGateStatus {
   notApplicableReason?: PostMergeEvidenceNotApplicableReason;
 }
 
+/*
+FNXC:PostMergeEvidenceContractRequired 2026-12-18-13:10 (RUFU-458):
+`contract` is a REQUIRED argument (value type: contract-or-undefined) on all three gate readers below.
+The omission is now a compile error, because an omitted contract used to read as the exemption: RUFU-306
+was merged and reverted for exactly that hole, and upstream's completed-lane shape treats an absent
+contract as exempt. The two meanings must stay distinguishable at every call site:
+  - a RESOLVED contract whose provider is `none` is the ONLY thing that exempts a CI-shaped gate
+    (`isPostMergeEvidenceUnreportable`); no hostname-shaped or provider-name-shaped exemption may exist;
+  - `undefined` means UNOBSERVED and stays fail-closed: the engine resolver answers undefined when the
+    project root cannot be determined, and inventing a contract there would fabricate evidence.
+Third fact that makes omission never neutral: `resolvePostMergeEvidenceKind`
+(builtin-post-merge-group.ts) resolves the historical `github-actions-full-suite` default for an undefined
+provider, so an unresolved read silently re-derives the GitHub default instead of exempting anything.
+A required argument that still carries `undefined` is the sanctioned shape (the reseed options use it);
+silence is not.
+*/
 /** Per-gate evidence state for every required post-merge gate, in IR order. */
 export function getPostMergeEvidenceGateStatuses(
   task: Pick<Task, "enabledWorkflowSteps" | "workflowStepResults" | "workspaceWorktrees">,
   ir: WorkflowIr,
-  contract?: PostMergeEvidenceContract,
+  contract: PostMergeEvidenceContract | undefined,
   producerSurface?: PostMergeProducerSurfaceObservation,
 ): PostMergeEvidenceGateStatus[] {
   const workspaceShaped = isWorkspaceTask(task);
@@ -329,7 +345,8 @@ for it would resurrect the waiver-per-landing defect on every board that has no 
 export async function getRequiredPostMergeEvidenceDecision(
   store: WorkflowIrResolverStore,
   task: Pick<Task, "id" | "enabledWorkflowSteps" | "workflowStepResults" | "workspaceWorktrees">,
-  contract?: PostMergeEvidenceContract,
+  // Required-but-explicit; see the FNXC:PostMergeEvidenceContractRequired block at the first reader.
+  contract: PostMergeEvidenceContract | undefined,
   producerSurface?: PostMergeProducerSurfaceObservation,
 ): Promise<RequiredPostMergeEvidenceDecision> {
   const reader = store as Partial<WorkflowIrResolverStore>;
@@ -381,7 +398,8 @@ per-board contract must pass it or the sentence describes the GitHub-Actions def
 export async function getRequiredPostMergeEvidenceBlocker(
   store: WorkflowIrResolverStore,
   task: Pick<Task, "id" | "enabledWorkflowSteps" | "workflowStepResults" | "workspaceWorktrees">,
-  contract?: PostMergeEvidenceContract,
+  // Required-but-explicit; see the FNXC:PostMergeEvidenceContractRequired block at the first reader.
+  contract: PostMergeEvidenceContract | undefined,
   producerSurface?: PostMergeProducerSurfaceObservation,
 ): Promise<string | undefined> {
   const decision = await getRequiredPostMergeEvidenceDecision(store, task, contract, producerSurface);

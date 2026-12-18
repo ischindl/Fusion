@@ -54,7 +54,9 @@ describe("required post-merge evidence", () => {
       id: "FN-PM",
       enabledWorkflowSteps: ["post-merge-verification"],
       workflowStepResults: result ? [{ workflowStepId: "post-merge-verification", ...result }] : [],
-    } as never)).resolves.toContain(expected);
+      // Explicit `undefined`: this case classifies gate ROWS; the unresolved contract keeps the
+      // historical reading and is not the exemption (RUFU-458 required-argument sweep).
+    } as never, undefined)).resolves.toContain(expected);
   });
 
   it.each([
@@ -72,7 +74,8 @@ describe("required post-merge evidence", () => {
       id: "FN-PM-decision",
       enabledWorkflowSteps: ["post-merge-verification"],
       workflowStepResults,
-    } as never)).resolves.toEqual(expected);
+      // Explicit `undefined`: row-classification cases; unresolved contract is fail-closed, never exempt.
+    } as never, undefined)).resolves.toEqual(expected);
   });
 
   it("treats duplicate gate evidence as an ambiguity rather than resuming or approving", async () => {
@@ -83,7 +86,8 @@ describe("required post-merge evidence", () => {
         { workflowStepId: "post-merge-verification", status: "passed", verdict: "APPROVE" },
         { workflowStepId: "post-merge-verification", status: "passed", verdict: "APPROVE" },
       ],
-    } as never)).resolves.toEqual({ outcome: "blocked", gateId: "post-merge-verification", reason: "duplicate" });
+      // Explicit `undefined`: duplicate-row ambiguity is contract-independent.
+    } as never, undefined)).resolves.toEqual({ outcome: "blocked", gateId: "post-merge-verification", reason: "duplicate" });
   });
 
   it("accepts durable approval and preserves explicit disablement", async () => {
@@ -91,12 +95,14 @@ describe("required post-merge evidence", () => {
       id: "FN-PM",
       enabledWorkflowSteps: ["post-merge-verification"],
       workflowStepResults: [{ workflowStepId: "post-merge-verification", status: "passed", verdict: "APPROVE_WITH_NOTES" }],
-    } as never)).resolves.toBeUndefined();
+      // Explicit `undefined`: approval classification is contract-independent.
+    } as never, undefined)).resolves.toBeUndefined();
     await expect(getRequiredPostMergeEvidenceBlocker(store as never, {
       id: "FN-PM-disabled",
       enabledWorkflowSteps: [],
       workflowStepResults: [],
-    } as never)).resolves.toBeUndefined();
+      // Explicit `undefined`: an empty enabled set owes nothing regardless of the contract.
+    } as never, undefined)).resolves.toBeUndefined();
   });
 });
 

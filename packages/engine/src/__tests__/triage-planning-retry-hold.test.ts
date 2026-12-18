@@ -135,6 +135,16 @@ describe("planning retry hold safety gate (FN-9260)", () => {
       reason: "needs-replan",
     });
 
+    /*
+     * FNXC:TriagePlanningRetryHold 2026-12-18-14:34:
+     * The retry hold above stamps a future `nextRecoveryAt` backoff, and the live-row admission
+     * chokepoint (RUFU-752 family) refuses a second specifyTask while that backoff is alive — so a
+     * back-to-back second pass would be refused and the re-plan below would never run. Clear the
+     * backoff on the persisted row to model its elapse, then re-plan with the valid plan. Both
+     * upstream expectations (needs-replan hold, then awaiting-approval on a valid re-plan) are the
+     * fork's own contract and stay asserted unchanged.
+     */
+    task.nextRecoveryAt = null;
     mockPromptWithFallback.mockImplementationOnce(async () => {
       await writeFile(promptPath, VALID_PLAN, "utf8");
     });

@@ -153,7 +153,7 @@ describe("flushSinkHealthWindow", () => {
 
 describe("quiet period after a degraded window", () => {
   /*
-  FNXC:RunAuditSinkHealth 2026-12-12-24:02 (RUFU-576):
+  FNXC:RunAuditSinkHealth 2026-12-12-23:02 (RUFU-576):
   The silence after a degraded summary IS the recovery signal. A window only opens on a degradation
   event, so a "clean window close" is unrepresentable in this module and no recovery note is shipped;
   what IS pinned is that quiet traffic produces neither a summary nor any health claim.

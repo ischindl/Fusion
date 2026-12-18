@@ -31898,10 +31898,51 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       is that this fence cannot tell.
       */
       if (task.column === completeLane && task.mergeDetails?.mergeConfirmed) {
+        /*
+        FNXC:PostMergeEvidenceContractRequired 2026-12-18-13:10 (RUFU-458):
+        This arm used to reach the blocker reader with an explicit `undefined` contract, so it could not
+        tell the two boards apart: `resolvePostMergeEvidenceKind` resolves the historical
+        `github-actions-full-suite` default for an undefined provider, and a no-remote board's card was
+        answered `ineligible: complete-lane-gate-evidence` for evidence it can never produce. The contract
+        is now resolved and threaded exactly like the adjacent arms (:7637, :7787, :8189), and the arm's
+        answers follow the decision:
+          - `finalizable` (nothing owed) is the only path to `already-complete`. On a CI-shaped gate the
+            ONLY way nothing can be owed is the unreportable predicate (`isPostMergeEvidenceUnreportable`,
+            provider `none`) folding the gate to `not-applicable` inside the core reader — an unresolved
+            contract is fail-closed and never exempts, so a reporter board with a satisfied gate is
+            finalizable on its own merits, not by exemption.
+          - `resumable` (a required gate is genuinely missing) routes through the SINGLE reseed mechanism,
+            never a silent finalize; a spent budget or a terminal refusal surfaces as the named raced
+            reason rather than completion.
+          - `blocked` keeps RUFU-349's named refusal `complete-lane-gate-evidence` unchanged: lifecycle
+            containment forbids an automatic backward move out of a terminal lane, and RUFU-450's
+            producer-surface observation is threaded through every read above untouched.
+        */
+        const contract = await resolvePostMergeEvidenceContract(this.store, { auditHost: this.store });
         const producerSurface = await resolvePostMergeProducerSurface(this.store, task);
-        const owed = await getRequiredPostMergeEvidenceBlocker(this.store, task, undefined, producerSurface);
-        if (owed) return { outcome: "ineligible", reason: "complete-lane-gate-evidence" };
-        return { outcome: "already-complete" };
+        const decision = await getRequiredPostMergeEvidenceDecision(this.store, task, contract, producerSurface);
+        if (decision.outcome === "finalizable") return { outcome: "already-complete" };
+        if (decision.outcome === "resumable") {
+          const resumed = await resumeMissingPostMergeGate(this.store, task, {
+            source: "manual-reconcile",
+            contract,
+            producerSurface,
+          });
+          if (resumed.outcome === "seeded") {
+            return {
+              outcome: "resumed",
+              gateId: resumed.workflowStepId ?? decision.gateId,
+              attempt: (resumed.priorAttemptCount ?? 0) + 1,
+            };
+          }
+          return {
+            outcome: "raced",
+            reason: resumed.reason === "active-continuation"
+              ? "post-merge-continuation-not-idle"
+              : `post-merge-resume-${resumed.reason}`,
+          };
+        }
+        return { outcome: "ineligible", reason: "complete-lane-gate-evidence" };
       }
       return { outcome: "ineligible", reason: "not-in-review" };
     }

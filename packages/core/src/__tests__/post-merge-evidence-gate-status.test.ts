@@ -82,16 +82,19 @@ describe("post-merge evidence gate states", () => {
     `not-applicable` gained a second cause, so the status now names which one. The workspace exemption this
     test guards is unchanged in behavior — the added field is `delivery-shape`, RUFU-429's own fact.
     */
-    expect(getPostMergeEvidenceGateStatuses(workspaceTask, ir))
+    /* Explicit `undefined` contract (RUFU-458 required-argument sweep): every case below classifies the
+       gate ROW or delivery shape; the unresolved contract keeps the historical reading and is fail-closed,
+       never the exemption. */
+    expect(getPostMergeEvidenceGateStatuses(workspaceTask, ir, undefined))
       .toEqual([{ gateId: GATE_ID, state: "not-applicable", notApplicableReason: "delivery-shape" }]);
     // No blocker sentence means the finalizer completes instead of parking on
     // `[post-merge gate unreachable: workspace]`, which is what the waiver stream existed for.
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, workspaceTask)).toBeUndefined();
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, workspaceTask, undefined)).toBeUndefined();
 
     // The same gate on a singular-delivery card is still owed.
-    expect(getPostMergeEvidenceGateStatuses(taskWith([GATE_ID]), ir))
+    expect(getPostMergeEvidenceGateStatuses(taskWith([GATE_ID]), ir, undefined))
       .toEqual([{ gateId: GATE_ID, state: "missing" }]);
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, taskWith([GATE_ID])))
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, taskWith([GATE_ID]), undefined))
       .toBe(`required post-merge evidence gate '${GATE_ID}' has not reported`);
   });
 
@@ -104,9 +107,9 @@ describe("post-merge evidence gate states", () => {
       workflowStepResults: [{ workflowStepId: GATE_ID, status: "failed", phase: "post-merge" }],
     } as never;
 
-    expect(getPostMergeEvidenceGateStatuses(workspaceTask, ir))
+    expect(getPostMergeEvidenceGateStatuses(workspaceTask, ir, undefined))
       .toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, workspaceTask))
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, workspaceTask, undefined))
       .toBe(`required post-merge evidence gate '${GATE_ID}' is not approved`);
   });
 
@@ -127,8 +130,8 @@ describe("post-merge evidence gate states", () => {
     const ir = irWithPostMergeGate(true);
     const task = taskWith([GATE_ID]);
 
-    expect(getPostMergeEvidenceGateStatuses(task, ir)).toEqual([{ gateId: GATE_ID, state: "missing" }]);
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, task))
+    expect(getPostMergeEvidenceGateStatuses(task, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "missing" }]);
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, task, undefined))
       .toBe(`required post-merge evidence gate '${GATE_ID}' has not reported`);
   });
 
@@ -139,7 +142,7 @@ describe("post-merge evidence gate states", () => {
       workflowStepResults: [{ workflowStepId: GATE_ID, status: "passed", verdict: "REVISE" }],
     } as never;
 
-    expect(getPostMergeEvidenceGateStatuses(task, ir)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
+    expect(getPostMergeEvidenceGateStatuses(task, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
   });
 
   it("clears once the gate reports an approving verdict", async () => {
@@ -149,8 +152,8 @@ describe("post-merge evidence gate states", () => {
       workflowStepResults: [{ workflowStepId: GATE_ID, status: "passed", verdict: "APPROVE" }],
     } as never;
 
-    expect(getPostMergeEvidenceGateStatuses(task, ir)).toEqual([]);
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, task)).toBeUndefined();
+    expect(getPostMergeEvidenceGateStatuses(task, ir, undefined)).toEqual([]);
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, task, undefined)).toBeUndefined();
   });
 
   /*
@@ -184,8 +187,8 @@ describe("post-merge evidence gate states", () => {
       }],
     } as never;
 
-    expect(getPostMergeEvidenceGateStatuses(task, ir)).toEqual([]);
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, task)).toBeUndefined();
+    expect(getPostMergeEvidenceGateStatuses(task, ir, undefined)).toEqual([]);
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, task, undefined)).toBeUndefined();
   });
 
   it("refuses a skipped row that carries no waiver metadata (an automated skip is not a human decision)", () => {
@@ -195,7 +198,7 @@ describe("post-merge evidence gate states", () => {
       workflowStepResults: [{ workflowStepId: GATE_ID, phase: "post-merge", status: "skipped" }],
     } as never;
 
-    expect(getPostMergeEvidenceGateStatuses(task, ir)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
+    expect(getPostMergeEvidenceGateStatuses(task, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
   });
 
   /*
@@ -262,7 +265,7 @@ describe("post-merge evidence gate states", () => {
       ];
       for (const task of shapes) {
         expect(getPostMergeEvidenceGateStatuses(task, ir, githubContract)).toEqual(
-          getPostMergeEvidenceGateStatuses(task, ir),
+          getPostMergeEvidenceGateStatuses(task, ir, undefined),
         );
       }
     });
@@ -370,7 +373,7 @@ describe("post-merge evidence gate states", () => {
       }],
     } as never;
 
-    expect(getPostMergeEvidenceGateStatuses(task, ir)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
+    expect(getPostMergeEvidenceGateStatuses(task, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
   });
 });
 
@@ -405,12 +408,12 @@ describe("a post-merge row that records an honest not-run cause is judged as an 
     expect(isNotRunPostMergeEvidence(notRunRow as never)).toBe(true);
     // The claim stated as parity: a refused-to-run gate may never carry a stricter status than one that was
     // never given the chance, or the operator's remedy stops matching the card's real state.
-    expect(getPostMergeEvidenceGateStatuses(refused, ir))
-      .toEqual(getPostMergeEvidenceGateStatuses(neverReported, ir));
-    expect(getPostMergeEvidenceGateStatuses(refused, ir)).toEqual([{ gateId: GATE_ID, state: "missing" }]);
-    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, refused))
+    expect(getPostMergeEvidenceGateStatuses(refused, ir, undefined))
+      .toEqual(getPostMergeEvidenceGateStatuses(neverReported, ir, undefined));
+    expect(getPostMergeEvidenceGateStatuses(refused, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "missing" }]);
+    expect(await getRequiredPostMergeEvidenceBlocker(storeFor(ir) as never, refused, undefined))
       .toBe(`required post-merge evidence gate '${GATE_ID}' has not reported`);
-    expect(await getRequiredPostMergeEvidenceDecision(storeFor(ir) as never, refused))
+    expect(await getRequiredPostMergeEvidenceDecision(storeFor(ir) as never, refused, undefined))
       .toEqual({ outcome: "resumable", gateId: GATE_ID });
   });
 
@@ -439,8 +442,8 @@ describe("a post-merge row that records an honest not-run cause is judged as an 
 
     for (const [name, row] of Object.entries(carriers)) {
       expect(isNotRunPostMergeEvidence(row as never), name).toBe(false);
-      const statuses = getPostMergeEvidenceGateStatuses(taskWithRow(row), ir);
-      const decision = await getRequiredPostMergeEvidenceDecision(storeFor(ir) as never, taskWithRow(row));
+      const statuses = getPostMergeEvidenceGateStatuses(taskWithRow(row), ir, undefined);
+      const decision = await getRequiredPostMergeEvidenceDecision(storeFor(ir) as never, taskWithRow(row), undefined);
       if (name === "auditedWaiver") {
         expect([statuses, decision], name).toEqual([[], { outcome: "finalizable" }]);
         continue;
@@ -463,7 +466,7 @@ describe("a post-merge row that records an honest not-run cause is judged as an 
     expect(getPostMergeEvidenceGateStatuses({
       ...taskWithRow(notRunRow),
       workspaceWorktrees: { app: { path: "/repo/.worktrees/app" } },
-    } as never, ir)).toEqual([{ gateId: GATE_ID, state: "not-applicable", notApplicableReason: "delivery-shape" }]);
+    } as never, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "not-applicable", notApplicableReason: "delivery-shape" }]);
     expect(getPostMergeEvidenceGateStatuses(taskWithRow(notRunRow) as never, ir, unreportable))
       .toEqual([{ gateId: GATE_ID, state: "not-applicable", notApplicableReason: "no-evidence-reporter" }]);
   });

@@ -454,7 +454,9 @@ pgDescribe("TaskStore.bypassFailedPreMergeReviewStep", () => {
     });
 
     const before = await store().getTask("FN-BYP-POSTMERGE");
-    expect(await getRequiredPostMergeEvidenceBlocker(store(), before))
+    // Explicit `undefined` contract: this case is about the operator waiver, not the reporter board
+    // (RUFU-458 required-argument sweep; an unresolved contract is fail-closed, never the exemption).
+    expect(await getRequiredPostMergeEvidenceBlocker(store(), before, undefined))
       .toBe("required post-merge evidence gate 'post-merge-verification' has not reported");
 
     await store().bypassFailedPreMergeReviewStep("FN-BYP-POSTMERGE", {
@@ -470,7 +472,8 @@ pgDescribe("TaskStore.bypassFailedPreMergeReviewStep", () => {
     expect(waived?.bypassedFromStatus).toBe("absent");
     // A waiver is a human decision recorded against the gate, never a reviewer approval.
     expect(waived?.verdict).toBeUndefined();
-    expect(await getRequiredPostMergeEvidenceBlocker(store(), after)).toBeUndefined();
+    // Explicit `undefined`: the recorded waiver makes the gate not-applicable regardless of contract.
+    expect(await getRequiredPostMergeEvidenceBlocker(store(), after, undefined)).toBeUndefined();
   });
 
   /*
@@ -492,7 +495,8 @@ pgDescribe("TaskStore.bypassFailedPreMergeReviewStep", () => {
     expect(updated.workflowStepResults?.map((entry) => entry.workflowStepId)).toEqual(["plan-review"]);
 
     // And the post-merge gate is NOT quietly waived as a side effect of that bypass.
-    expect(await getRequiredPostMergeEvidenceBlocker(store(), await store().getTask("FN-BYP-POSTMERGE-ORDER")))
+    // Explicit `undefined`: gate-ordering precedence is contract-independent.
+    expect(await getRequiredPostMergeEvidenceBlocker(store(), await store().getTask("FN-BYP-POSTMERGE-ORDER"), undefined))
       .toBe("required post-merge evidence gate 'post-merge-verification' has not reported");
   });
 

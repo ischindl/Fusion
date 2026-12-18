@@ -384,7 +384,7 @@ export function resolveCompleteColumnGateEvidence(args: {
   deliberately not resolved here (it is async and provider-aware); the cost is that a CI-shaped gate on a
   reporter-less board reads `missing` instead of `not-applicable`, and `missing` never refuses.
   */
-  const postMergeStatuses = getPostMergeEvidenceGateStatuses(task, ir);
+  const postMergeStatuses = getPostMergeEvidenceGateStatuses(task, ir, /* FNXC:PostMergeEvidenceContractRequired 2026-12-18-13:10 (RUFU-458): the contract argument is REQUIRED; this consumer is the tree's one deliberate unresolved read — the engine-side resolver is async and provider-aware and deliberately not reached from this synchronous core reader, so the explicit `undefined` states the fail-closed intent the FNXC block above describes. An upstream-shaped contract-less call is now a compile error. */ undefined);
   for (const status of postMergeStatuses) {
     if (status.state === "not-approved") findings.push({ gateId: status.gateId, lane: "post-merge", state: "not-approved" });
   }

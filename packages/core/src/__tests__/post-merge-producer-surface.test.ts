@@ -249,9 +249,11 @@ describe("post-merge evidence requirement under the producer-surface observation
       .toEqual({ outcome: "finalizable" });
   });
 
-  it("compiles and behaves unchanged for the consumer that passes neither contract nor observation", () => {
-    // `complete-column-gate-evidence.ts` calls the reader with two arguments; the new arm must not fire there.
-    expect(getPostMergeEvidenceGateStatuses(taskWithRows([]), ir)).toEqual([{ gateId: GATE_ID, state: "missing" }]);
+  it("behaves unchanged for the consumer that resolves neither contract nor observation", () => {
+    // RUFU-458 made the contract argument REQUIRED, so `complete-column-gate-evidence.ts` — the tree's one
+    // deliberate unresolved read — now passes an explicit `undefined` instead of omitting it; the arm must
+    // not fire there either way.
+    expect(getPostMergeEvidenceGateStatuses(taskWithRows([]), ir, undefined)).toEqual([{ gateId: GATE_ID, state: "missing" }]);
   });
 
   it("keeps the blocking flag of a missing row unchanged while an exemption carries no status entry", () => {
