@@ -113,7 +113,7 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   isStaleContentApprovalBlocker, isPreMergeStepsNotRunBlocker, isPreMergeGateFailedBlocker,
   /* FNXC:ReviewRevisionWait 2026-09-29-14:12 (RUFU-280): the stall ladder and the bounded park repair
      both consume the authored-REVISE-with-pending-remediation predicate from its single core seam. */
-  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, findUnrunRequiredPreMergeStepIds, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, censusStoredText, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
+  isAwaitingReviewRevision, findAwaitingReviewRevisionGate, parsePreMergeGateApprovalBlocker, parseEmbeddedPreMergeGateApprovalBlocker, findVerdictLessFailedRequiredGates, findUnrunRequiredPreMergeStepIds, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, namesVerdictLessFailedGate, hasFailedPreMergeWorkflowStepRow, isEphemeralAgent, isMergeRequestContractShadowEnabled, isWorkspaceTask, isSharedBranchGroupMemberIntegration, isLiveSharedBranchGroupMemberIntegration, isNearDuplicateCanonicalInactive, resolveExplicitDuplicateMarker, flagTriageDuplicate, isTriageDuplicateKeepAcknowledged, resolveMaxAutoMergeRetries, resolveOptionalStepRevisionBudget, resolveOptionalReviewRevisionBudget, getBuiltinWorkflow, isBuiltinWorkflowId, resolveWorkflowIrForTask, resolveWorkflowIrForTaskWithProvenance, resolveRequiredPreMergeStepIds, resolveReboundTarget, columnsWithFlag, resolveLifecycleColumns, resolveTaskLifecycleColumns, isWipColumnRole, isReviewColumnRole, isTerminalColumnRole, workflowHasColumn, planLegacyAdoption, resolveOrphanedPendingStepResults, censusStoredText, classifyReviewLease, resolveUnprovenReviewApproval, evaluateWorkspaceCarrierVerdict, PLAN_REVIEW_LEASE_STALENESS_MS, DEFAULT_MAX_POST_REVIEW_FIXES, ACTIVE_WORKFLOW_WORK_ITEM_STATES, AWAITING_APPROVAL_PAUSE_REASON, /* FNXC:ApprovalHoldMoveClear 2026-09-25-11:12 (RUFU-297): the drifted-hold sweep consumes the single hold authority + honest pause accounting. */ isTaskBlockedOnApproval, computePauseAccountingPatch, /* FNXC:PlanningAdmissionStall 2026-09-25-19:31 (RUFU-273 Step 3): the sweep reads/writes the planning-admission episode through the SAME core helpers triage uses, and reads RUFU-246's premise episode to stand down in front of it. */ PLAN_ADMISSION_STALL_METADATA_KEY, PLAN_PREMISE_REJECTION_METADATA_KEY, /* FNXC:StaleParkPlanningStall 2026-12-17-14:32 (RUFU-700): the family refresh floor bounds the naming mirror's History window, the same window RUFU-382's throttle mirror reuses, so the card's History and its stall chip age at one rate. */ PLAN_ADMISSION_STALL_REFRESH_FLOOR_MS, planAdmissionStallWrite, readPlanAdmissionStallEpisode, type Agent, type AgentStore, type ChatStore, type MessageStore, type TaskStore, type MoveTaskOptions, type Settings, type Task, type MergeDetails, type MergeResult, type PreMergeApprovalState, type WorkflowStepResult, type WorkflowIr, type WorkflowIrV2, type ChatInFlightGenerationState, type WorkspaceLeaseHandle,
   resolveNearDuplicateCanonicalFlags,
   LEGACY_COLUMN_IDS_BY_ROLE,
   TERMINAL_ROLES,
@@ -172,6 +172,15 @@ import { PRE_MERGE_STEPS_NOT_RUN_BLOCKER, loadWorkspaceConfig, type TaskMoveLane
   */
   hasQueuedWaitReceipt,
   isStallStatusOwnedByWriter,
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:30 (RUFU-700): the park classification and the stored-failure
+  presence helper are imported from the SAME core module the badge authority reads, never restated here:
+  the sweep computes `errorPresent` through `carriesStoredFailure` and classifies park candidacy through
+  `isPlanningLaneStaleParkStatus`, so the sweep, the derivation, and the marker-clearing pass cannot drift
+  about who is a candidate and what is true of them.
+  */
+  carriesStoredFailure,
+  isPlanningLaneStaleParkStatus,
   /*
   FNXC:UnownedQueuedMarker 2026-11-26-22:30 (RUFU-892): the two episode readers and the release sweep's own
   refresh floor, imported rather than restated: this pass refuses a card another lane stamped, so it must ask
@@ -834,6 +843,13 @@ import {
   PLANNING_ADMISSION_STALL_MAX_CANDIDATES,
   PLANNING_ADMISSION_STALL_SWEEP_SIGNATURE_PREFIX,
   PLANNING_ADMISSION_STALL_TRIAGE_OWNERSHIP_MS,
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:32 (RUFU-700): the declined-residual narration pair — the FIXED
+  sentence and its 7-day window — live with the ladder that decides the decline, never assembled at the call
+  site, so the sentence cannot drift from the gate that withholds it.
+  */
+  PLANNING_ADMISSION_STALL_DECLINED_SENTENCE,
+  PLANNING_ADMISSION_STALL_DECLINED_HISTORY_WINDOW_MS,
   decidePlanningAdmissionStall,
   isPlanningLaneIneligible,
   isSweepOwnedPlanningAdmissionEpisode,
@@ -25732,8 +25748,19 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         half of that disagreement is a card that shows a chip nobody repairs, or a repair that contradicts
         a blank card face. The `blockedBy` guard below stays: a dependency edge is named LIVE by the
         derivation and so outranks this family even when the marker carries no receipt of its own.
+
+        FNXC:StaleParkPlanningStall 2026-12-17-14:30 (RUFU-700):
+        The arm fact. This filter asks "has anything decided about this card recently?", the SAME question
+        `derivePlanningAdmissionStall` asks, so it passes the SAME arm fact (`staleParkMarkersUnowned: true`):
+        a stale terminal park (`failed`, `needs-replan`, `error`) is a marker left by a lane that then stopped
+        acting, not a live owner, so an aged park becomes a candidate here exactly as it does in the badge.
+        A live transient (`planning`, `awaiting-approval`, receipted `queued`, ...) still suppresses
+        byte-identically, and the OTHER two consumers of the predicate — `deriveWipAdmissionStall` and
+        `reconcileUnownedQueuedMarkers` — keep passing NOTHING and keep today's answer, because they ask the
+        different question ("does this marker name its clearer?"). The age floor below stays the second gate,
+        so a freshly-parked card is never named instantly.
         */
-        if (isStallStatusOwnedByWriter(task)) return false;
+        if (isStallStatusOwnedByWriter(task, { staleParkMarkersUnowned: true })) return false;
         // A live dependency edge is named LIVE by the derivation, so it is never an admission stall.
         if (typeof task.blockedBy === "string" && task.blockedBy.trim() !== "") return false;
         /*
@@ -25990,6 +26017,18 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       }
     }
 
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:31 (RUFU-700):
+    The two row facts the ladder now consumes. `errorPresent` goes through core's shared
+    `carriesStoredFailure` — presence only, never content — and gates the residual's absolute claim.
+    `observedParkedStatus` is the closed park set applied to the row's status; it is recorded evidence
+    (episode, audit metadata, History), never a decision input beyond candidacy, which the population
+    filter already decided through the SAME shared predicate. The emit helper strips undefined values,
+    so a card with no observed park simply carries no `parkedStatus` key.
+    */
+    const errorPresent = carriesStoredFailure(task);
+    const observedParkedStatus = isPlanningLaneStaleParkStatus(task.status) ? task.status : undefined;
+
     const decision = decidePlanningAdmissionStall({
       ageMs,
       premiseEpisodePresent: task.sourceMetadata?.[PLAN_PREMISE_REJECTION_METADATA_KEY] != null,
@@ -25998,6 +26037,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       laneIneligible,
       branch,
       episode: readPlanAdmissionStallEpisode(task.sourceMetadata),
+      errorPresent,
     }, ctx.now);
 
     if (decision.outcome === "skip") {
@@ -26006,7 +26046,22 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         outcome: decision.reason,
         ageMs,
         scannedCount: 1,
+        parkedStatus: observedParkedStatus,
       });
+      /*
+      FNXC:StaleParkPlanningStall 2026-12-17-14:31 (RUFU-700):
+      The declined-residual class narrates itself on the card (RUFU-351: a decline invisible where the
+      operator reads is a bug; the audit row has no board surface). The line is the exported FIXED
+      sentence — no `task.error` prose, no id interpolation — deduped per (card, park status) over a
+      7-day window on the same duck-typed `logEntryOnce` seam as RUFU-382's throttle mirror, with a
+      `logEntry` fallback and a swallow-everything guard: the decline is already decided and recorded in
+      the audit row, so a throwing or missing log sink must never fail the pass. The suppression boundary
+      is why the line exists: the failure alert renders only when `status === "failed"`, so this is the
+      ONLY narration a `needs-replan`/`error` park carrying a stored failure sentence gets.
+      */
+      if (decision.reason === "error-names-reason") {
+        await this.narrateDeclinedPlanningStall(task, observedParkedStatus).catch(() => undefined);
+      }
       return PLANNING_ADMISSION_PASS_NOOP;
     }
 
@@ -26040,6 +26095,8 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         signature: `${PLANNING_ADMISSION_STALL_SWEEP_SIGNATURE_PREFIX}${decision.code}`,
         ageMs: ageMsToStamp,
         uniqueCommitCount: decision.uniqueCommitCount,
+        // RUFU-700: the observed park rides the episode; a refresh that observes none preserves the stored one.
+        parkedStatus: observedParkedStatus,
       },
       ctx.now,
     );
@@ -26050,6 +26107,7 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
         outcome: "already-named",
         ageMs,
         scannedCount: 1,
+        parkedStatus: observedParkedStatus,
       });
       return PLANNING_ADMISSION_PASS_NOOP;
     }
@@ -26066,11 +26124,63 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
       staleBranchCommitCount: decision.uniqueCommitCount,
       outcome: "named",
       scannedCount: 1,
+      parkedStatus: observedParkedStatus,
     });
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:33 (RUFU-700):
+    Mirror the naming onto the card's History once per episode identity (RUFU-382's mirrored-notice shape):
+    run-audit has no board surface, so the operator reads the naming here. Dedupe is over episode
+    signature + code + parked status with the refresh floor as the window, so a same-code refresh (which
+    the write decider already refuses inside the floor) can never re-log the sentence; a DIFFERENT code or
+    a newly observed park is a new episode identity and announces itself. The action carries only the
+    closed code enum, the observed closed park status, and the numeric age - no error prose, no ids in
+    prose. The duck-typed seam and the swallow-everything guard match the declined-class narration: the
+    audit row stays the durable record and a throwing or missing log sink must never fail the pass.
+    */
+    const namedHistoryKey = `plan-admission-stall-named:${episode.signature}:${episode.code}:${observedParkedStatus ?? "unparked"}`;
+    try {
+      if (typeof this.store.logEntryOnce === "function") {
+        await this.store.logEntryOnce(task.id, {
+          action: `Planning diagnostic named this card's planning-admission stall as ${episode.code}${observedParkedStatus ? ` (park status: ${observedParkedStatus})` : ""}, age ${hours(ageMs)}h. The card has been waiting without an admission decision.`,
+          outcome: "named",
+          dedupeKey: namedHistoryKey,
+          windowMs: PLAN_ADMISSION_STALL_REFRESH_FLOOR_MS,
+        });
+      } else {
+        await this.store.logEntry(task.id, `Planning diagnostic named this card's planning-admission stall as ${episode.code}, age ${hours(ageMs)}h.`);
+      }
+    } catch {
+      // Bounded telemetry beside the audit row; a refused History write changes no disposition.
+    }
     log.warn(
       `Aged planning card ${task.id} named ${decision.code} (age ${hours(ageMs)}h, threshold ${hours(thresholdMs)}h)`,
     );
     return { named: 1, retracted: 0 };
+  }
+
+  /**
+   * FNXC:StaleParkPlanningStall 2026-12-17-14:33 (RUFU-700):
+   * One windowed History line for the declined-residual class, using the exported FIXED sentence only.
+   * Dedupe is per (card, park status) over the 7-day window; `logEntryOnce` is duck-typed (an older store
+   * may lack it), the whole seam swallows every throw, and the caller additionally `.catch`es: the
+   * decline is already decided and recorded in the audit row, so no log sink may fail the pass.
+   */
+  private async narrateDeclinedPlanningStall(task: Task, parkedStatus: Task["status"] | undefined): Promise<void> {
+    const dedupeKey = `planning-admission-stall-declined:${parkedStatus ?? "unparked"}`;
+    try {
+      if (typeof this.store.logEntryOnce === "function") {
+        await this.store.logEntryOnce(task.id, {
+          action: PLANNING_ADMISSION_STALL_DECLINED_SENTENCE,
+          outcome: "declined (error-names-reason)",
+          dedupeKey,
+          windowMs: PLANNING_ADMISSION_STALL_DECLINED_HISTORY_WINDOW_MS,
+        });
+        return;
+      }
+      await this.store.logEntry(task.id, PLANNING_ADMISSION_STALL_DECLINED_SENTENCE);
+    } catch {
+      // Bounded telemetry on a decided decline; the audit row is the durable record.
+    }
   }
 
   /**

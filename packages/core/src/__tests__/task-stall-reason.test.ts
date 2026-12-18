@@ -42,6 +42,21 @@ import {
   */
   hasQueuedWaitReceipt,
   isStallStatusOwnedByWriter,
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  The park classification and the stored-failure presence helper are imported from the module that OWNS
+  them, so the arm matrix below asserts the shipped predicate rather than a restatement of it.
+  */
+  PLANNING_LANE_STALE_PARK_STATUSES,
+  isPlanningLaneStaleParkStatus,
+  carriesStoredFailure,
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:23 (RUFU-700):
+  The write decider is imported from its owner so the parkedStatus carry rule is asserted through the
+  shipped function, not a fixture that happens to match it. The engine's sweep and triage both write
+  through this one decider; a re-typed episode here would keep passing after the copy changed.
+  */
+  planAdmissionStallWrite,
   type TaskStallReasonContext,
 } from "../tasks/task-stall-reason.js";
 /*
@@ -715,12 +730,15 @@ describe("deriveTaskStallReason — planning admission lane", () => {
   own the card's explanation, so the shared predicate returns "owned" for all of them and the planning arm
   defers exactly as it always did. Enumerated rather than negated, because a predicate that defers by
   default silently stops naming the day somebody adds a status.
+
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  Split by arm: `needs-replan` and `failed` left this silent set for the naming set below — they are stale
+  terminal parks, not ownership claims, and the planning arm now names them. Everything here keeps
+  deferring, parks and transients alike.
   */
   it.each([
     "planning",
     "awaiting-approval",
-    "needs-replan",
-    "failed",
     "in-progress",
     "executing",
     "merging",
@@ -740,12 +758,70 @@ describe("deriveTaskStallReason — planning admission lane", () => {
     },
   );
 
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  The naming counterpart: an aged planning-lane card parked on a stale terminal marker is a candidate, and
+  the persisted episode's code is what it derives. The three park statuses leave the silent set above and
+  join here; a park whose row carries a stored failure is the declined class proven in the cases below.
+  */
+  it.each(["failed", "needs-replan", "error"] as const)(
+    "an aged planning card parked at %s is named from its persisted episode (RUFU-700)",
+    async (status) => {
+      const stall = await deriveTaskStallReason(
+        planningTask({ status: status as Task["status"], sourceMetadata: episode({ code: "plan-no-admission" }) }),
+        planningCtx(),
+      );
+      expect(stall).toEqual({ code: "plan-no-admission", reason: PLAN_NO_ADMISSION_STALL_REASON, observedAt: isoNow });
+    },
+  );
+
   it("an empty status is treated as absent, not as a live status", async () => {
     const stall = await deriveTaskStallReason(
       planningTask({ status: "" as Task["status"], sourceMetadata: episode({ code: "plan-no-admission" }) }),
       planningCtx(),
     );
     expect(stall?.code).toBe("plan-no-admission");
+  });
+
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  The residual's absolute claim is gated by stored-failure PRESENCE, never by its content: a park whose
+  row already names a refusal is never claimed by `plan-no-admission`, while every other episode code — a
+  positive gate a stored failure does not contradict — still derives.
+  */
+  it("a park carrying a stored failure is never claimed by the residual, but other episode codes still derive", async () => {
+    await expect(
+      deriveTaskStallReason(
+        planningTask({ status: "failed", error: "PLANNING_RESEED_CYCLE_EXHAUSTED: reseed cycles exhausted", sourceMetadata: episode({ code: "plan-no-admission" }) }),
+        planningCtx(),
+      ),
+    ).resolves.toBeUndefined();
+    // The same row's throttled episode is a positive gate, and the stored failure does not contradict it.
+    const stall = await deriveTaskStallReason(
+      planningTask({ status: "failed", error: "PLANNING_RESEED_CYCLE_EXHAUSTED: reseed cycles exhausted", sourceMetadata: episode({ code: "plan-admission-throttled" }) }),
+      planningCtx(),
+    );
+    expect(stall?.code).toBe("plan-admission-throttled");
+    // A whitespace-only error is absence: the residual is claimable.
+    const whitespace = await deriveTaskStallReason(
+      planningTask({ status: "needs-replan", error: "   ", sourceMetadata: episode({ code: "plan-no-admission" }) }),
+      planningCtx(),
+    );
+    expect(whitespace?.code).toBe("plan-no-admission");
+  });
+
+  it("suppressing the residual falls through to a live recovery backoff instead of swallowing it", async () => {
+    // The suppression suppresses the residual's OWN return only: the rung after the episode branch still names.
+    const stall = await deriveTaskStallReason(
+      planningTask({
+        status: "failed",
+        error: "DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED: two identical refusals",
+        nextRecoveryAt: new Date(NOW + 600_000).toISOString(),
+        sourceMetadata: episode({ code: "plan-no-admission" }),
+      }),
+      planningCtx(),
+    );
+    expect(stall).toEqual({ code: "plan-recovery-backoff", reason: PLAN_RECOVERY_BACKOFF_STALL_REASON, observedAt: isoNow });
   });
 
   it("a card outside its workflow's planning lane receives no planning code", async () => {
@@ -834,6 +910,108 @@ describe("deriveTaskStallReason — planning admission lane", () => {
   it("readPlanAdmissionStallEpisode reads no episode from absent or unrelated metadata", () => {
     expect(readPlanAdmissionStallEpisode(undefined)).toBeUndefined();
     expect(readPlanAdmissionStallEpisode({ duplicateOfTaskIds: ["A-1"] })).toBeUndefined();
+  });
+
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:23 (RUFU-700):
+  The parkedStatus carry rule, asserted through the shipped write decider and reader. The rule has three
+  arms and each has a distinct failure if it regresses: an observation-supplied park must WIN (otherwise
+  the sweep never records the park it found), an omitted one must PRESERVE the stored value (otherwise a
+  triage refresh erases the sweep's finding), and a pre-existing episode WITHOUT the field must still
+  validate (otherwise every stored row from before this card fails closed and loses its badge).
+  */
+  describe("parkedStatus episode carry rule (RUFU-700)", () => {
+    it("a write-then-read round trip keeps the observed park status", () => {
+      const written = planAdmissionStallWrite(
+        undefined,
+        { code: "plan-no-admission", signature: "sweep:park", ageMs: 900_000, parkedStatus: "needs-replan" },
+        NOW,
+      );
+      expect(written?.parkedStatus).toBe("needs-replan");
+      const read = readPlanAdmissionStallEpisode({ planAdmissionStall: written });
+      expect(read?.code).toBe("plan-no-admission");
+      expect(read?.parkedStatus).toBe("needs-replan");
+    });
+
+    it("a legacy episode without the field still validates and never synthesizes one", () => {
+      const read = readPlanAdmissionStallEpisode(episode({ code: "plan-admission-throttled" }));
+      expect(read?.code).toBe("plan-admission-throttled");
+      expect(read?.parkedStatus).toBeUndefined();
+    });
+
+    it("a same-code refresh preserves firstAt and a prior parkedStatus when the observation supplies none", () => {
+      const existing = {
+        code: "plan-no-admission" as const,
+        lastAt: new Date(NOW - 20 * 60_000).toISOString(),
+        firstAt: new Date(NOW - 86_400_000).toISOString(),
+        stallCount: 2,
+        parkedStatus: "failed" as const,
+      };
+      const refreshed = planAdmissionStallWrite(existing, { code: "plan-no-admission" }, NOW);
+      expect(refreshed?.firstAt).toBe(existing.firstAt);
+      expect(refreshed?.stallCount).toBe(3);
+      expect(refreshed?.parkedStatus).toBe("failed");
+    });
+
+    it("an observation-supplied parkedStatus wins over the stored value on a same-code refresh", () => {
+      const existing = {
+        code: "plan-no-admission" as const,
+        lastAt: new Date(NOW - 20 * 60_000).toISOString(),
+        firstAt: new Date(NOW - 86_400_000).toISOString(),
+        stallCount: 2,
+        parkedStatus: "failed" as const,
+      };
+      const refreshed = planAdmissionStallWrite(existing, { code: "plan-no-admission", parkedStatus: "error" }, NOW);
+      expect(refreshed?.parkedStatus).toBe("error");
+      expect(refreshed?.firstAt).toBe(existing.firstAt);
+    });
+
+    it("a different-code restart carries the stored park forward when the new observation names none", () => {
+      const existing = {
+        code: "plan-admission-throttled" as const,
+        lastAt: new Date(NOW - 60_000).toISOString(),
+        firstAt: new Date(NOW - 86_400_000).toISOString(),
+        stallCount: 4,
+        parkedStatus: "needs-replan" as const,
+      };
+      const restarted = planAdmissionStallWrite(existing, { code: "plan-no-admission", signature: "sweep:park" }, NOW);
+      expect(restarted?.firstAt).toBe(new Date(NOW).toISOString());
+      expect(restarted?.stallCount).toBe(1);
+      expect(restarted?.parkedStatus).toBe("needs-replan");
+    });
+
+    it("a fresh episode with no observed park stays absent — the field is never invented", () => {
+      const written = planAdmissionStallWrite(undefined, { code: "plan-lane-ineligible" }, NOW);
+      expect(written).toBeDefined();
+      expect(written && "parkedStatus" in written).toBe(false);
+    });
+
+    it("a reader does not reject an episode carrying parkedStatus alongside every required field", () => {
+      const read = readPlanAdmissionStallEpisode({
+        planAdmissionStall: {
+          code: "plan-no-admission",
+          lastAt: new Date(NOW - 60_000).toISOString(),
+          firstAt: new Date(NOW - 86_400_000).toISOString(),
+          stallCount: 1,
+          parkedStatus: "error",
+        },
+      });
+      expect(read?.parkedStatus).toBe("error");
+    });
+
+    it("a reader drops a corrupt parkedStatus without rejecting the episode", () => {
+      const read = readPlanAdmissionStallEpisode({
+        planAdmissionStall: {
+          code: "plan-no-admission",
+          lastAt: new Date(NOW - 60_000).toISOString(),
+          firstAt: new Date(NOW - 86_400_000).toISOString(),
+          stallCount: 1,
+          parkedStatus: { not: "a status" },
+        },
+      });
+      expect(read?.code).toBe("plan-no-admission");
+      expect(read && "parkedStatus" in read).toBe(false);
+    });
   });
 
   /*
@@ -1358,11 +1536,72 @@ describe("deriveTaskStallReason - a queued marker with no receipt is owned by no
       expect(isStallStatusOwnedByWriter({ ...receipted, status: "" as Task["status"] })).toBe(false);
     });
 
-    it("reads every other status as owned, receipts or none", () => {
+    it("reads every other status as owned, receipts or none, when no arm fact is passed", () => {
+      // RUFU-700's non-regression half: the DEFAULT answer is byte-identical to RUFU-892's landing.
       for (const status of ["planning", "failed", "needs-replan", "awaiting-approval"]) {
         expect(isStallStatusOwnedByWriter({ blockedBy: undefined, overlapBlockedBy: undefined, status })).toBe(true);
         expect(isStallStatusOwnedByWriter({ blockedBy: "RUFU-405", overlapBlockedBy: "RUFU-405", status })).toBe(true);
       }
+    });
+
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+    The arm matrix, split by arm deliberately. The planning-admission arm passes `staleParkMarkersUnowned`,
+    and ONLY the three park statuses change answer; every transient and lane-owned status still defers,
+    and the `queued` receipt matrix is untouched in both arms.
+    */
+    it("un-owns the stale parks for the planning arm and nothing else (RUFU-700)", () => {
+      for (const status of PLANNING_LANE_STALE_PARK_STATUSES) {
+        expect(isStallStatusOwnedByWriter(
+          { blockedBy: undefined, overlapBlockedBy: undefined, status },
+          { staleParkMarkersUnowned: true },
+        )).toBe(false);
+        // A receipt does not resurrect ownership of a park for this arm either.
+        expect(isStallStatusOwnedByWriter(
+          { blockedBy: "RUFU-405", overlapBlockedBy: "RUFU-405", status },
+          { staleParkMarkersUnowned: true },
+        )).toBe(false);
+      }
+      for (const status of ["planning", "awaiting-approval", "blocked", "merging", "stuck-killed", "mission-validation"]) {
+        expect(isStallStatusOwnedByWriter(
+          { blockedBy: undefined, overlapBlockedBy: undefined, status },
+          { staleParkMarkersUnowned: true },
+        )).toBe(true);
+      }
+      // The receipt matrix is identical under the arm fact: queued classifies by its receipt, never by the park set.
+      expect(isStallStatusOwnedByWriter(
+        { blockedBy: undefined, overlapBlockedBy: undefined, status: "queued" },
+        { staleParkMarkersUnowned: true },
+      )).toBe(false);
+      expect(isStallStatusOwnedByWriter(
+        { blockedBy: "RUFU-405", overlapBlockedBy: undefined, status: "queued" },
+        { staleParkMarkersUnowned: true },
+      )).toBe(true);
+    });
+
+    it("classifies the park set by status identity, with a conservative default (RUFU-700)", () => {
+      expect(isPlanningLaneStaleParkStatus("failed")).toBe(true);
+      expect(isPlanningLaneStaleParkStatus("needs-replan")).toBe(true);
+      expect(isPlanningLaneStaleParkStatus("error")).toBe(true);
+      // Empty/absent is a candidate for the OTHER gates, never a park.
+      expect(isPlanningLaneStaleParkStatus("")).toBe(false);
+      expect(isPlanningLaneStaleParkStatus(undefined)).toBe(false);
+      expect(isPlanningLaneStaleParkStatus(null)).toBe(false);
+      // Every live transient and lane-owned status is NOT a park.
+      for (const status of ["queued", "planning", "specifying", "blocked", "merging", "merging-pr", "mission-validation", "stuck-killed", "awaiting-inspection", "awaiting-user-review", "awaiting-approval"]) {
+        expect(isPlanningLaneStaleParkStatus(status)).toBe(false);
+      }
+      // An unknown or future status stays silent until deliberately classified.
+      expect(isPlanningLaneStaleParkStatus("brand-new-status")).toBe(false);
+    });
+
+    it("carriesStoredFailure reads presence only: absent, empty, and whitespace are all absence (RUFU-700)", () => {
+      expect(carriesStoredFailure({ error: undefined })).toBe(false);
+      expect(carriesStoredFailure({ error: "" })).toBe(false);
+      expect(carriesStoredFailure({ error: "   " })).toBe(false);
+      expect(carriesStoredFailure({ error: "\n\t " })).toBe(false);
+      expect(carriesStoredFailure({ error: "PLANNING_RESEED_CYCLE_EXHAUSTED: reseed cycles exhausted" })).toBe(true);
+      expect(carriesStoredFailure({ error: "x" })).toBe(true);
     });
 
     it("reads a receiptless queued marker as unowned and a receipted one as owned", () => {

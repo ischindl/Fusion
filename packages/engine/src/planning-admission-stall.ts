@@ -192,6 +192,21 @@ export const PLANNING_ADMISSION_STALL_MAX_BRANCH_PROBES = 12;
  */
 export const PLANNING_ADMISSION_STALL_MAX_CANDIDATES = 200;
 
+/*
+FNXC:StaleParkPlanningStall 2026-12-17-14:29 (RUFU-700):
+The fixed sentence for the declined-residual History line. It is a CONSTANT, never assembled at the call
+site: no `task.error` prose, no id interpolation, no per-card wording. RUFU-351's rule is why the line
+exists at all — a decline invisible where the operator reads (the card's History) is a bug, because the
+audit row has no board surface. The suppression boundary is named in the sentence: the failure alert
+renders only when `status === "failed"`, so this line is the ONLY narration a `needs-replan`/`error` park
+carrying a stored failure sentence gets.
+*/
+export const PLANNING_ADMISSION_STALL_DECLINED_SENTENCE =
+  "Planning diagnostic declined to claim a stall reason: the card's stored failure already names its own refusal, so the residual 'no admission' claim would contradict it. The card's failure alert is the answer; nothing here decides anything about the card.";
+
+/** History dedupe window for the declined-residual class: one line per (card, park status) per week. */
+export const PLANNING_ADMISSION_STALL_DECLINED_HISTORY_WINDOW_MS = 7 * 24 * 60 * 60_000;
+
 /**
  * What one aged card's classification pass did to its row (RUFU-273 Step 3).
  *
@@ -339,6 +354,18 @@ export interface PlanningAdmissionEvidence {
   branch: PlanningAdmissionBranchEvidence;
   /** The persisted planning-admission episode, if any. */
   episode?: TaskPlanAdmissionStallEpisode;
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:29 (RUFU-700):
+  The row carries a stored failure sentence (`task.error`, presence only — never content, computed by the
+  sweep through core's shared `carriesStoredFailure`). The residual `plan-no-admission` claims "no gate
+  that refuses it can be named"; that claim is ABSOLUTE, so it may be asserted only while the row cannot
+  name a refusal itself. A park whose stored error already says `PLANNING_RESEED_CYCLE_EXHAUSTED:` or
+  `DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED:` renders a failure alert in the same modal the chip lives in
+  (`TaskDetailModal.tsx`, `shouldShowTaskFailureAlert`), and a chip contradicting that alert is the lie
+  this gate exists to prevent. The positive rungs (spec-unreadable, lane-ineligible, recoverable-work)
+  name gates a stored failure does not contradict, so they stay writable for an error-bearing park.
+  */
+  errorPresent: boolean;
 }
 
 /**
@@ -349,7 +376,7 @@ export interface PlanningAdmissionEvidence {
  */
 export type PlanningAdmissionDecision =
   | { outcome: "write"; code: TaskPlanAdmissionStallCode; uniqueCommitCount?: number }
-  | { outcome: "skip"; reason: "already-named" | "premise-held" | "recovery-backoff" | "triage-owned" };
+  | { outcome: "skip"; reason: "already-named" | "premise-held" | "recovery-backoff" | "triage-owned" | "error-names-reason" };
 
 /**
  * Classify an aged planning-lane card into the stall code it should name, or into a skip.
@@ -367,6 +394,12 @@ export type PlanningAdmissionDecision =
  * 6. A triage-owned throttle episode — triage is still reporting the live gate; see the ownership doc.
  * 7. Otherwise the residual `plan-no-admission`, which means "the loop should have admitted this and
  *    nothing explains why it did not", and stays strictly last because every other code is truer.
+ *
+ * RESIDUAL HONESTY (RUFU-700). The residual is an ABSOLUTE claim ("no gate that refuses it can be
+ * named"), so BOTH of its write arms — the stale-episode correction and the terminal fallthrough — are
+ * gated on `!errorPresent`: a row whose stored `error` already names a refusal is skipped with
+ * `error-names-reason` instead. Every other rung names a POSITIVE gate a stored failure does not
+ * contradict, so rungs 1-6 are untouched and stay writable for an error-bearing park.
  *
  * A card that already names exactly the code the ladder reached is left untouched rather than
  * re-stamped: a badge that is already right needs no refresh, and re-writing it every pass would make
@@ -419,9 +452,13 @@ export function decidePlanningAdmissionStall(
         reason: episode.code === "plan-admission-throttled" ? "triage-owned" : "already-named",
       };
     }
+    // RUFU-700: correcting a stale episode TO the residual is still a residual claim, so it carries the gate.
+    if (evidence.errorPresent) return { outcome: "skip", reason: "error-names-reason" };
     return { outcome: "write", code: "plan-no-admission" };
   }
 
+  // RUFU-700: the terminal fallthrough carries the same gate — the residual may never out-claim the row.
+  if (evidence.errorPresent) return { outcome: "skip", reason: "error-names-reason" };
   return { outcome: "write", code: "plan-no-admission" };
 }
 

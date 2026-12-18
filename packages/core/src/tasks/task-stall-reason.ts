@@ -696,6 +696,19 @@ export function readPlanAdmissionStallEpisode(
   if (!isPlanAdmissionEpisodeCode(candidate.code)) return undefined;
   if (typeof candidate.lastAt !== "string" || typeof candidate.firstAt !== "string") return undefined;
   if (typeof candidate.stallCount !== "number" || !Number.isFinite(candidate.stallCount)) return undefined;
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:31 (RUFU-700):
+  A present-but-invalid `parkedStatus` is DROPPED, not rejected: the episode still validates and every
+  other field survives, because this field is recorded evidence (audit metadata, History), never a
+  decision input — but a hand-edited or corrupt value must never ride through into a downstream audit row.
+  A stored failure is read for presence only, and the same discipline applies here: a non-string is not a
+  closed status value, so it does not get to travel.
+  */
+  if (candidate.parkedStatus !== undefined && (typeof candidate.parkedStatus !== "string" || candidate.parkedStatus === "")) {
+    const { parkedStatus: _dropped, ...rest } = candidate as TaskPlanAdmissionStallEpisode;
+    void _dropped;
+    return rest;
+  }
   return candidate as TaskPlanAdmissionStallEpisode;
 }
 
@@ -729,6 +742,13 @@ export interface PlanAdmissionStallObservation {
   signature?: string;
   ageMs?: number;
   uniqueCommitCount?: number;
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  The stale terminal park status observed on the row at this observation, when the writer saw one. The
+  write decider takes it when supplied and otherwise PRESERVES the stored value, so a writer that does not
+  know the concept (triage) neither erases it nor invents it.
+  */
+  parkedStatus?: Task["status"];
 }
 
 /**
@@ -759,6 +779,8 @@ export function planAdmissionStallWrite(
       ...(observation.signature !== undefined ? { signature: observation.signature } : {}),
       ...(observation.ageMs !== undefined ? { ageMs: observation.ageMs } : {}),
       ...(observation.uniqueCommitCount !== undefined ? { uniqueCommitCount: observation.uniqueCommitCount } : {}),
+      // RUFU-700: the observed park wins; a writer that supplies none preserves the stored value.
+      ...(parkedStatusForWrite(observation, existing) !== undefined ? { parkedStatus: parkedStatusForWrite(observation, existing) } : {}),
     };
   }
 
@@ -782,7 +804,23 @@ export function planAdmissionStallWrite(
     ...(observation.signature !== undefined ? { signature: observation.signature } : existing?.signature !== undefined ? { signature: existing.signature } : {}),
     ...(observation.ageMs !== undefined ? { ageMs: observation.ageMs } : {}),
     ...(observation.uniqueCommitCount !== undefined ? { uniqueCommitCount: observation.uniqueCommitCount } : {}),
+    // RUFU-700: same rule on the refresh and new-episode arms — observed wins, stored is preserved.
+    ...(parkedStatusForWrite(observation, existing) !== undefined ? { parkedStatus: parkedStatusForWrite(observation, existing) } : {}),
   };
+}
+
+/*
+FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+The parkedStatus carry rule in one place: a supplied observation value wins, an omitted one preserves the
+stored value, and an absent stored value stays absent. An unlisted key is silently dropped on the next
+refresh by this function's own copy-forward lists, which is exactly why the rule lives here rather than at
+each call site.
+*/
+function parkedStatusForWrite(
+  observation: PlanAdmissionStallObservation,
+  existing: TaskPlanAdmissionStallEpisode | undefined,
+): Task["status"] | undefined {
+  return observation.parkedStatus !== undefined ? observation.parkedStatus : existing?.parkedStatus;
 }
 
 /**
@@ -976,12 +1014,18 @@ and how the planning-lane half of the same class stayed invisible after RUFU-105
 
 One predicate, two honest arms, because the arms genuinely ask different questions and the difference is
 now an ARGUMENT rather than two divergent literals:
-- the PLANNING arm asks "does a receipt name who must clear this marker?" — if it does, the dependency or
-  overlap family owns the card and already names its wait (RUFU-273's candidate comment says exactly
-  this), so the planning badge stays silent;
+- the PLANNING arm asks "has anything decided about this card recently?" — a receipt names who must clear
+  a `queued` marker (RUFU-273's candidate comment says exactly this), and since RUFU-700 it ALSO classifies
+  the stale terminal parks (`failed`, `needs-replan`, `error`) as unowned, because a park marker left by a
+  lane that then stopped acting is the answer "nothing decided this recently" — the arm passes
+  `staleParkMarkersUnowned: true` for that question and nothing else changes;
 - the EXECUTION arm passes `queuedAuthoredByEpisodeWriter`, because the episode it reads is written by the
   same refusing gate that authors the marker, so for that arm a receipt never transfers ownership — the
   landed RUFU-1059 exemption, preserved byte-for-byte in behavior and now expressed through this call.
+The EXECUTION arm and the marker-clearing pass (`reconcileUnownedQueuedMarkers`) pass NEITHER fact, so
+their answers are byte-identical to RUFU-892's landing: every other non-empty status — `planning`,
+`awaiting-approval`, the merge-pipeline statuses, AND the parks `needs-replan`/`failed` — is still an
+ownership claim for them.
 
 Deliberately NOT threaded into `TaskStallReasonContext`: `pendingOverlapWait` costs a store read, and the
 four hydration call sites in `task-store/reads.ts` are contractually read-free per row. The row's own
@@ -1017,12 +1061,78 @@ export function hasQueuedWaitReceipt(
     || facts.pendingOverlapWait === true;
 }
 
+/*
+FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+The park classification, ONE named set consumed by the shared predicate's arm fact rather than a local list
+at any call site (RUFU-308, RUFU-288 and FN-8923 all reason about parks, and a per-call literal would let
+them disagree). These three statuses are not ownership claims: they are PARK MARKERS left by a lane that
+then stopped acting — `failed` is the terminal failure park and `error` the durable error park in
+`LEGACY_STATUS_ADOPTION` (`packages/core/src/db/legacy-adoption.ts`), and `needs-replan` is the graph's
+replan signal whose only automatic consumer is a claimant that may never come. An aged card parked on one
+of them is exactly the population this arm exists to name, so the planning-admission arm asks the predicate
+with `staleParkMarkersUnowned: true` and these become candidates.
+
+The complement is the suppressing set, and each member names its owning lane from `LEGACY_STATUS_ADOPTION`:
+- `queued` -> RUFU-892's receipt arm owns it (never a park here; the receipt matrix is unchanged);
+- `blocked` -> the dependency family names it;
+- `planning` / `specifying` -> triage;
+- `merging` / `merging-pr` -> merger;
+- `mission-validation` -> the mission-validation recovery/grace path;
+- `stuck-killed` -> restart-recovery-coordinator;
+- `awaiting-inspection` / `awaiting-user-review` / `awaiting-approval` -> already an operator-visible
+  named state.
+
+DEFAULT-SUPPRESS RULE: an unknown or future status stays silent until deliberately classified here, so a
+new status can never produce a false badge. Empty or absent status is NOT a park (it is a candidate for the
+other gates, decided elsewhere) and classifies `false`.
+*/
+
+/** Terminal park markers: a lane parked the card here and then stopped acting. Closed set, typed. */
+export const PLANNING_LANE_STALE_PARK_STATUSES = ["failed", "needs-replan", "error"] as const;
+
+/** One of the closed park set. */
+export type PlanningLaneStaleParkStatus = (typeof PLANNING_LANE_STALE_PARK_STATUSES)[number];
+
+/**
+ * Whether `status` is a stale terminal park rather than a live transient or a lane-owned state.
+ *
+ * Empty/absent status is never a park: it means the row carries no claim, and the other gates decide.
+ */
+export function isPlanningLaneStaleParkStatus(
+  status: string | null | undefined,
+): status is PlanningLaneStaleParkStatus {
+  if (typeof status !== "string" || status.length === 0) return false;
+  return (PLANNING_LANE_STALE_PARK_STATUSES as readonly string[]).includes(status);
+}
+
+/*
+FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+The stored-failure presence predicate, shared so the derivation gate and the sweep's evidence field cannot
+drift. CONTRACT: a stored failure sentence is a NAMED REFUSAL written by some lane (RUFU-768's
+`PLANNING_RESEED_CYCLE_EXHAUSTED:`, RUFU-485's `DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED:`), so no absolute
+"nothing refuses it" claim may be asserted while one is present. The predicate reads PRESENCE ONLY, never
+content: no decision, episode, metadata key, or History line may match, store, or interpolate the prose.
+Whitespace-only is absence.
+*/
+
+/** Whether the row carries a stored failure sentence (trimmed non-empty `error`). Presence, never content. */
+export function carriesStoredFailure(task: Pick<Task, "error">): boolean {
+  return typeof task.error === "string" && task.error.trim() !== "";
+}
+
 /**
  * Whether a non-empty `task.status` is its writer's claim that it owns this card's explanation.
  *
  * True means every stall arm must defer, exactly as the bare non-empty-status bail always did. The one
  * behavior the shared predicate changes is `"queued"`: it stops being an ownership claim unless a receipt
  * names a clearer, and it is never an ownership claim for the arm whose own episode wrote it.
+ *
+ * RUFU-700 adds ONE arm fact, `staleParkMarkersUnowned`, and it changes nothing for callers that omit it:
+ * the PLANNING-admission arm passes it because it asks "has anything decided about this card recently?",
+ * and a stale park is the answer NO (a park marker left by a lane that stopped acting, RUFU-700's class);
+ * the EXECUTION arm and the marker-clearing pass ask "does this marker name its clearer?" and pass nothing,
+ * so their answers stay byte-identical. The park test runs BEFORE the `queued` receipt logic and never
+ * touches it: `queued` is never a park here, in any arm.
  */
 export function isStallStatusOwnedByWriter(
   task: Pick<Task, "status" | "blockedBy" | "overlapBlockedBy">,
@@ -1033,10 +1143,20 @@ export function isStallStatusOwnedByWriter(
      * ownership of a marker the answerer itself wrote.
      */
     queuedAuthoredByEpisodeWriter?: boolean;
+    /**
+     * True when the asking arm classifies stale terminal parks (`failed`, `needs-replan`, `error`) as
+     * UNOWNED (RUFU-700's planning-admission arm). Omitted (or false) everywhere else, where a park stays
+     * an ownership claim byte-identically: the execution arm's invariant and the marker-clearing pass's
+     * admission answer both depend on that.
+     */
+    staleParkMarkersUnowned?: boolean;
   } = {},
 ): boolean {
   if (typeof task.status !== "string" || task.status.length === 0) return false;
-  if (task.status !== "queued") return true;
+  if (task.status !== "queued") {
+    if (facts.staleParkMarkersUnowned === true && isPlanningLaneStaleParkStatus(task.status)) return false;
+    return true;
+  }
   if (facts.queuedAuthoredByEpisodeWriter === true) return false;
   return hasQueuedWaitReceipt(task, facts);
 }
@@ -1335,8 +1455,9 @@ Evidence precedence is deliberate and mirrors "the most specific proven answer w
    though no episode was written.
 
 The population guards are the definition of the silent set, not decoration: a paused or user-paused card
-is owned by the pause family (which writes its own badge), a non-empty `status` is owned by whatever wrote
-it, and a card outside its workflow's planning lane has nothing to say.
+is owned by the pause family (which writes its own badge), a status is owned per the shared predicate's
+classification (RUFU-700's arm fact: live transients and lane-owned statuses defer, stale terminal parks
+do not), and a card outside its workflow's planning lane has nothing to say.
 
 FNXC:UnownedQueuedMarker 2026-11-26-19:48 (RUFU-892):
 The `status` guard used to read "any non-empty status defers", and the sentence above named `"queued"` as
@@ -1345,11 +1466,18 @@ dispatched. That reasoning holds for `planning`, `executing` and `merging`, and 
 four scheduler paths stamp the marker with no `blockedBy` and no `overlapBlockedBy`, and the only clear for
 it (`clearBlockedStatusOnly`) fires on the BLOCKER'S movement, so a receiptless marker has no clearing
 authority and no claimant — measured silent 42 days on a card whose plan-review row had already `passed`.
-The guard now defers for every status EXCEPT a `queued` marker that names no receipt, via
-`isStallStatusOwnedByWriter`, and that cannot chip a card mid-dispatch for two independent reasons: a card
-actually running carries `in-progress`, not `queued`; and this arm renders only when an admission episode
-or a scheduled `nextRecoveryAt` already exists, so a freshly-queued card with no episode still renders
-nothing. RUFU-1059 landed the same argument for the WIP arm on 2026-11-19; this is the planning half.
+
+FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+The guard now defers per the shared predicate's arm classification, via
+`isStallStatusOwnedByWriter(task, { staleParkMarkersUnowned: true })`: a receipted `queued` marker and
+every live transient still defer, but a stale terminal park (`failed`, `needs-replan`, `error`) is NOT an
+ownership claim for this arm — it is a marker left by a lane that then stopped acting, which is exactly
+the population this family exists to name. The guard cannot chip a card mid-dispatch for three independent
+reasons: a card actually running carries `in-progress`, not `queued` or a park; a freshly parked card is
+still gated by the age floor the sweep's own episode carries; and this arm renders only when an admission
+episode or a scheduled `nextRecoveryAt` already exists, so a freshly-queued or freshly-parked card with no
+episode still renders nothing. The EXECUTION arm and the marker-clearing pass keep RUFU-892's answer
+byte-identically — they pass no arm fact.
 */
 function derivePlanningAdmissionStall(
   task: StallableTask,
@@ -1359,7 +1487,14 @@ function derivePlanningAdmissionStall(
   const planningColumns = context.planningColumns;
   if (!planningColumns?.size || !planningColumns.has(task.column)) return undefined;
   if (task.paused === true || task.userPaused === true) return undefined;
-  if (isStallStatusOwnedByWriter(task)) return undefined;
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  The planning arm asks the shared predicate WITH the park fact: stale terminal parks are unowned here
+  (the arm asks "has anything decided about this card recently?"), while every live transient and
+  lane-owned status still defers and the `queued` receipt matrix is untouched. The execution arm and the
+  marker-clearing pass call the same predicate without the fact and keep RUFU-892's answer byte-identically.
+  */
+  if (isStallStatusOwnedByWriter(task, { staleParkMarkersUnowned: true })) return undefined;
 
   const metadata = task.sourceMetadata;
   /*
@@ -1403,7 +1538,25 @@ function derivePlanningAdmissionStall(
 
   const episode = readPlanAdmissionStallEpisode(metadata);
   if (episode) {
-    return { code: episode.code, reason: PLAN_ADMISSION_STALL_SENTENCES[episode.code], observedAt };
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+    The residual's claim is ABSOLUTE ("no gate that refuses it can be named"), so it may be asserted only
+    while the row cannot name a refusal itself: a stored failure sentence IS a named refusal (RUFU-768's
+    `PLANNING_RESEED_CYCLE_EXHAUSTED:`, RUFU-485's `DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED:`), and the
+    detail modal renders it as a failure alert in the same surface that would render this chip. A lying
+    reason is worse than a missing one. The gate suppresses the residual's OWN return only — control falls
+    through to the `nextRecoveryAt` rung below, because a live recovery backoff is a specific, provable
+    gate that sits after this branch and suppressing the residual must never destroy a truer reason.
+    Every other episode code is a positive gate a stored failure does not contradict and stays returned.
+    Deliberate non-goal: a legacy `plan-no-admission` episode on a row that later gained a stored failure
+    is SILENCED here, not retracted — retracting a claim is owned by the sweep's candidate rules, and
+    widening that authority inside a read path is scope creep.
+    */
+    if (episode.code === "plan-no-admission" && carriesStoredFailure(task)) {
+      // Fall through to the nextRecoveryAt rung; nothing else names the card and the answer is silence.
+    } else {
+      return { code: episode.code, reason: PLAN_ADMISSION_STALL_SENTENCES[episode.code], observedAt };
+    }
   }
 
   if (typeof task.nextRecoveryAt === "string" && task.nextRecoveryAt.length > 0) {

@@ -384,8 +384,15 @@ export function describeTaskWedge(task: Task): TaskWedgeDescriptor | null {
   `needs-replan` and a nulled `nextRecoveryAt`, which leaves triage's next admission pass as the ONLY
   claimant. Whether that pass is coming is exactly what the settle window measures: a re-admitted card
   moves to `planning`, which is progressing again, and the pending episode is cleared before it delivers.
-  A card still in its stranded status after the window has no claimant, and no badge covers it either -
-  `derivePlanningAdmissionStall` returns undefined for any non-empty status.
+  A card still in its stranded status after the window has no claimant. The badge story is qualified by
+  RUFU-700: an aged planning-lane park (`failed`/`needs-replan`/`error`) can NOW carry a planning
+  admission badge, because `derivePlanningAdmissionStall` classifies those stale terminal parks as
+  unowned for the planning arm. What still keeps the two surfaces from double-announcing is this wedge
+  arm's own non-empty-status bail — `describeTaskWedgeFromStallReason` returns null for any non-empty
+  `task.status` (the guard at its head), so the stall-reason wedge path never fires on a card that
+  carries a park marker, and the stranded-wedge arm above stays the single announcer for this
+  population. The planning badge and this wedge alert describe the same park from two surfaces without
+  contradicting each other.
 
   The recovery-owner veto is preserved exactly as those arms have it: a card whose scheduled retry still
   owns the next attempt stays silent, and an exhausted park nulls both counters precisely so this alert

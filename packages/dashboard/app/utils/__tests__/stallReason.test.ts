@@ -1862,6 +1862,29 @@ describe("stallReasonVisibleOnFace — exhaustive per-code matrix", () => {
       expect(stallReasonVisibleOnFace(parked, makeStall(code), { allowDetailOnlyCodes: true }), code).toBe(false);
     }
   });
+
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:43 (RUFU-700):
+  The planning family's chip visibility never reads `status`: `stallReasonVisibleOnFace` returns true for
+  every planning code via `isPlanningAdmissionStallCode` and consults only the RUFU-648 fence. RUFU-700
+  made aged `failed`/`needs-replan` parks CANDIDATES for those codes, so this pins the other half of the
+  composition: a park-status subject still renders the chip (the sweep can now name the card, and the
+  face shows the name), while the external-block fence still suppresses every code. No production
+  dashboard change is expected or made — this is the verification the spec's Frontend UX section asks for.
+  */
+  it("keeps the planning chip visible for a failed/needs-replan park subject, and suppressed only by the fence", () => {
+    for (const code of ["plan-no-admission", "plan-admission-throttled"] as const) {
+      for (const status of ["failed", "needs-replan"] as const) {
+        expect(stallReasonVisibleOnFace(subject({ column: "todo", status }), makeStall(code)), `${code} on ${status}`).toBe(true);
+      }
+      // The fence is the ONLY suppressor: an externally blocked subject hides the chip like every other
+      // code. The fence predicate is a conjunction (`status === "blocked"` + a standing fence), so the
+      // blocked shape is the one that proves suppression here — the park statuses above prove the chip
+      // survives a status the visibility rule never reads.
+      const blocked = subject({ column: "todo", status: "blocked", externalBlock: fullExternalBlock() });
+      expect(stallReasonVisibleOnFace(blocked, makeStall(code)), `${code} fence`).toBe(false);
+    }
+  });
 });
 
 /*

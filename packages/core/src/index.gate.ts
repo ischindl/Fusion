@@ -2383,6 +2383,16 @@ export {
   hasQueuedWaitReceipt,
   isStallStatusOwnedByWriter,
   /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700): mirrored in the GATE barrel too, for the reason
+  RUFU-547 states for any shared name: the engine's planning-admission sweep imports the park set and the
+  stored-failure presence helper from here, and a gate slice that could not would restate the vocabulary
+  and drift from the badge authority.
+  */
+  PLANNING_LANE_STALE_PARK_STATUSES,
+  isPlanningLaneStaleParkStatus,
+  carriesStoredFailure,
+  type PlanningLaneStaleParkStatus,
+  /*
   FNXC:WithheldAdmissionLiveness 2026-12-03-10:32 (RUFU-1203 Step 1):
   The single liveness decider for all three withheld-admission episodes, exported into the gate barrel for
   the reason RUFU-807 gives for its own pair: the engine's admission lanes WRITE these episodes and the

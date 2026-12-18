@@ -163,6 +163,13 @@ function evidenceOf(over: Partial<PlanningAdmissionEvidence> = {}): PlanningAdmi
     specUnreadable: false,
     laneIneligible: false,
     branch: { branchClaimed: false, worktreeUsable: true, uniqueCommitCount: undefined },
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:35 (RUFU-700):
+    The residual-honesty fact, stated explicitly by every fixture: the default evidence row carries NO
+    stored failure, so the residual stays writable unless a case supplies `errorPresent: true` itself.
+    A defaulted `true` would silently void the residual cases; a missing key would not compile.
+    */
+    errorPresent: false,
     ...over,
   };
 }
@@ -175,6 +182,14 @@ interface Harness {
   manager: SelfHealingManager;
   updates: Array<{ taskId: string; patch: Record<string, unknown> }>;
   audit: RunAuditEventInput[];
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:38 (RUFU-700):
+  The History mirror the sweep writes beside its audit rows. The fake records every `logEntryOnce` call
+  without implementing the store's window dedupe (that is the store's own tested contract), so a test
+  counts CALLS per pass; "exactly one line per window" is then one call per pass, which is what the
+  dedupe collapses in production.
+  */
+  historyLines: Array<{ taskId: string; action: string; outcome?: string; dedupeKey?: string; windowMs?: number }>;
 }
 
 function harness(
@@ -184,6 +199,7 @@ function harness(
 ): Harness {
   const updates: Harness["updates"] = [];
   const audit: RunAuditEventInput[] = [];
+  const historyLines: Harness["historyLines"] = [];
   const store = {
     tasksDir: join(rootDir, ".fusion", "tasks"),
     getSettings: async () => ({
@@ -240,6 +256,16 @@ function harness(
     recordRunAuditEvent: async (event: RunAuditEventInput) => {
       audit.push(event);
     },
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:38 (RUFU-700):
+    The duck-typed once-seam the naming mirror and the declined-residual narration prefer. Recorded, not
+    deduped: the window contract is the store's, tested at the store, and this fake's job is to prove the
+    sweep CALLS the seam with the right sentence, identity, and window.
+    */
+    logEntryOnce: async (taskId: string, input: { action: string; outcome?: string; dedupeKey: string; windowMs: number }) => {
+      historyLines.push({ taskId, ...input });
+      return true;
+    },
     getTaskWorkflowSelection: () => ({ workflowId: "wf-test" }),
     getWorkflowDefinition: async (id: string) =>
       id === "wf-test" && ir !== "missing-definition" ? { ir } : undefined,
@@ -255,7 +281,7 @@ function harness(
     rootDir,
     enableWorktreeMaintenance: false,
   });
-  return { manager, updates, audit };
+  return { manager, updates, audit, historyLines };
 }
 
 /*
@@ -767,10 +793,12 @@ describe("reconcilePlanningAdmissionStalls — population and lane membership", 
   it("names a held card whose lane has no planning node lane-ineligible rather than silently skipping it", async () => {
     /*
     A `hold` column with no planning node is its own honest diagnosis, and skipping it would be the
-    silence this task is removing: 48 h of null-status stillness in a lane where no planning node will
-    ever run means the workflow does not plan cards here — the operator needs that sentence, not a shrug.
+    silence this task is removing: 48 h of stillness in a lane where no planning node will ever run
+    means the workflow does not plan cards here — the operator needs that sentence, not a shrug.
     (The alternative reading — "it is waiting to be released, then something else plans it" — is already
-    named by the board: a release-pending card carries a status, and a non-empty status is a prefilter skip.)
+    named by the board: a release-pending card carries a LIVE status such as `queued` with a receipt or
+    `planning`, and since RUFU-700 the prefilter suppresses those live transients by arm classification,
+    while only stale terminal parks remain candidates.)
     */
     const held = agedTask({ column: "hold-lane" });
     const h = harness([held], planningIr());
@@ -1453,18 +1481,33 @@ describe("reconcilePlanningAdmissionStalls — audit and lifecycle safety", () =
   it("records one row per examined card with ids/counts/fixed codes and no prose", async () => {
     const named = agedTask();
     const skipped = agedTask({ sourceMetadata: { [PLAN_PREMISE_REJECTION_METADATA_KEY]: { lastAt: FRESH_ISO } } });
+    /*
+    FNXC:StaleParkPlanningStall 2026-12-17-14:40 (RUFU-700):
+    The park candidate, deliberately grown into the closed set: a row whose candidate carried a park
+    status gains exactly ONE more key, `parkedStatus`, and its value is the closed enum member — a status
+    is a fixed code, never prose. The expectation stays an EXACT key list, not a `toContain`: a new key
+    anywhere in this family must be declared here, which is the point of pinning it.
+    */
+    const parked = agedTask({ status: "failed" });
     writeSpec(named.id);
-    const h = harness([named, skipped], planningIr());
+    writeSpec(parked.id);
+    const h = harness([named, skipped, parked], planningIr());
 
     await h.manager.reconcilePlanningAdmissionStalls();
-    expect(h.audit).toHaveLength(2);
+    expect(h.audit).toHaveLength(3);
     for (const event of h.audit) {
       expect(event.agentId).toBe("self-healing");
       expect(event.domain).toBe("database");
+      const isNamedPark = event.taskId === parked.id;
       expect(Object.keys(event.metadata ?? {}).sort()).toEqual(
-        ["ageMs", "column", "outcome", "scannedCount"].concat(event.mutationType === "task:planning-admission-stalled" ? ["code"] : []).sort(),
+        ["ageMs", "column", "outcome", "scannedCount"]
+          .concat(event.mutationType === "task:planning-admission-stalled" ? ["code"] : [])
+          .concat(isNamedPark ? ["parkedStatus"] : [])
+          .sort(),
       );
     }
+    const parkedRow = h.audit.find((event) => event.taskId === parked.id);
+    expect(parkedRow?.metadata).toMatchObject({ parkedStatus: "failed" });
     const values = JSON.stringify(h.audit.map((event) => event.metadata));
     expect(values).not.toMatch(/# spec|SECRET|prompt/i);
   });
@@ -1486,6 +1529,154 @@ describe("reconcilePlanningAdmissionStalls — audit and lifecycle safety", () =
       },
     } as never;
     await expect(h.manager.reconcilePlanningAdmissionStalls()).resolves.toBeLessThanOrEqual(1);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* RUFU-700 — stale parks are candidates; the residual never out-claims the row */
+/* -------------------------------------------------------------------------- */
+
+/*
+FNXC:StaleParkPlanningStall 2026-12-17-14:38 (RUFU-700):
+The reported class: cards parked `failed`/`needs-replan` by a lane that then stopped acting were invisible
+ to BOTH authorities — the badge derivation and this sweep — because the shared status guard read any
+ non-empty status as ownership. The planning arm now classifies the closed park set as unowned, so an aged
+ park becomes a candidate; the ladder gains one more honesty gate (the residual may not be asserted while
+ the row names a refusal of its own); and the naming is recorded in the episode, the audit row, and the
+ card's History. The non-regression halves are here too: a live transient and a receipted `queued` marker
+ stay silent at the same age, and a receiptless `queued` marker stays named (RUFU-892's landed behavior).
+*/
+describe("RUFU-700 — stale parks, residual honesty, and the recorded park status", () => {
+  it("the ladder declines the residual whenever the row carries a stored failure, on both write arms", () => {
+    // Terminal fallthrough: no episode, error present — the residual is the ONLY writable code, and it is gated.
+    expect(decidePlanningAdmissionStall(evidenceOf({ errorPresent: true }))).toEqual({
+      outcome: "skip",
+      reason: "error-names-reason",
+    });
+    // Stale-episode correction arm: a stale foreign episode would be corrected TO the residual — same gate.
+    expect(decidePlanningAdmissionStall(evidenceOf({
+      errorPresent: true,
+      episode: episodeOf({ code: "plan-admission-throttled", lastAt: new Date(NOW - PLANNING_ADMISSION_STALL_TRIAGE_OWNERSHIP_MS - HOUR).toISOString() }),
+    }))).toEqual({ outcome: "skip", reason: "error-names-reason" });
+    // The gate is residual-ONLY: a row that already names the residual is still `already-named`, not a new reason.
+    expect(decidePlanningAdmissionStall(evidenceOf({
+      errorPresent: true,
+      episode: episodeOf({ code: "plan-no-admission", lastAt: new Date(NOW - 10 * HOUR).toISOString() }),
+    }))).toEqual({ outcome: "skip", reason: "already-named" });
+    // Without a stored failure the same evidence still writes the residual.
+    expect(decidePlanningAdmissionStall(evidenceOf({ errorPresent: false }))).toEqual({
+      outcome: "write",
+      code: "plan-no-admission",
+    });
+  });
+
+  it("the positive rungs stay writable for an error-bearing park — the gate suppressed only the residual", () => {
+    expect(decidePlanningAdmissionStall(evidenceOf({ errorPresent: true, specUnreadable: true }))).toEqual({
+      outcome: "write",
+      code: "plan-spec-unreadable",
+    });
+    expect(decidePlanningAdmissionStall(evidenceOf({ errorPresent: true, laneIneligible: true }))).toEqual({
+      outcome: "write",
+      code: "plan-lane-ineligible",
+    });
+    expect(decidePlanningAdmissionStall(evidenceOf({
+      errorPresent: true,
+      branch: { branchClaimed: true, worktreeUsable: false, uniqueCommitCount: 3 },
+    }))).toEqual({ outcome: "write", code: "recoverable-work", uniqueCommitCount: 3 });
+  });
+
+  it.each(["failed", "needs-replan"] as const)("names an aged %s park with its status in the episode, the audit row, and the History", async (parkStatus) => {
+    const task = agedTask({ status: parkStatus });
+    writeSpec(task.id);
+    const h = harness([task], planningIr());
+
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(1);
+    const episode = episodeWritten(h, task.id);
+    expect(episode).toMatchObject({ code: "plan-no-admission", parkedStatus: parkStatus });
+    expect(auditFor(h, task.id)?.mutationType).toBe("task:planning-admission-stalled");
+    expect(auditFor(h, task.id)?.metadata).toMatchObject({ outcome: "named", code: "plan-no-admission", parkedStatus: parkStatus });
+    // The card's History mirrors the naming once per episode identity (RUFU-382's shape).
+    const named = h.historyLines.filter((line) => line.taskId === task.id);
+    expect(named).toHaveLength(1);
+    expect(named[0]!.dedupeKey).toContain(parkStatus);
+    // The patch touched ONLY the episode key: no lifecycle field anywhere.
+    expect(Object.keys(h.updates[0]!.patch)).toEqual(["sourceMetadataPatch"]);
+  });
+
+  it("an aged planning, awaiting-approval, or receipted-queued card names nothing at the same age", async () => {
+    const livePlanning = agedTask({ status: "planning" });
+    const awaiting = agedTask({ status: "awaiting-approval" });
+    const receipted = agedTask({ status: "queued", blockedBy: "RUFU-900" });
+    const h = harness([livePlanning, awaiting, receipted], planningIr());
+
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(0);
+    expect(h.updates).toHaveLength(0);
+    expect(h.historyLines).toHaveLength(0);
+  });
+
+  it("a just-named park is not retracted or re-stamped on the next pass (no RUFU-350 regression)", async () => {
+    const task = agedTask({ status: "failed" });
+    writeSpec(task.id);
+    const h = harness([task], planningIr());
+
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(1);
+    expect(episodeWritten(h, task.id)?.parkedStatus).toBe("failed");
+
+    // Pass 2: the row now carries the sweep's own episode and a fresh updatedAt. The membership filter
+    // reads RAW parseability (RUFU-350), the card stays a candidate, the ladder refuses a re-stamp
+    // (`already-named`), and nothing retracts.
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(0);
+    expect(episodeWritten(h, task.id)?.parkedStatus).toBe("failed");
+    const second = h.audit.filter((event) => event.taskId === task.id).at(-1);
+    expect(second?.metadata).toMatchObject({ outcome: "already-named", parkedStatus: "failed" });
+    // The History mirror fired ONCE across both passes: the dedupe identity did not move.
+    expect(h.historyLines.filter((line) => line.taskId === task.id)).toHaveLength(1);
+  });
+
+  it("an aged park carrying a stored failure is declined: no episode, one no-action row, one History line, no lifecycle write", async () => {
+    const task = agedTask({ status: "needs-replan", error: "PLANNING_RESEED_CYCLE_EXHAUSTED: budget spent" });
+    writeSpec(task.id);
+    const h = harness([task], planningIr());
+
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(0);
+    // No episode was written anywhere in the patch.
+    expect(h.updates).toHaveLength(0);
+    // One declined no-action row with the fixed outcome and the observed park status.
+    const rows = h.audit.filter((event) => event.taskId === task.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.mutationType).toBe("task:planning-admission-stalled-no-action");
+    expect(rows[0]!.metadata).toMatchObject({ outcome: "error-names-reason", parkedStatus: "needs-replan" });
+    // Exactly one History line, the FIXED sentence, deduped per (card, park status) over the 7-day window.
+    const declined = h.historyLines.filter((line) => line.taskId === task.id);
+    expect(declined).toHaveLength(1);
+    expect(declined[0]!.windowMs).toBe(7 * 24 * 60 * 60_000);
+    expect(declined[0]!.dedupeKey).toContain("needs-replan");
+    // The stored failure prose never travels: the sentence is the exported constant, and the metadata
+    // carries no error content.
+    expect(JSON.stringify(declined[0]!.action)).not.toContain("PLANNING_RESEED_CYCLE_EXHAUSTED");
+    expect(JSON.stringify(rows[0]!.metadata)).not.toContain("PLANNING_RESEED_CYCLE_EXHAUSTED");
+  });
+
+  it("the same error-bearing park in the lost-work shape still gets recoverable-work", async () => {
+    // The gate suppressed ONLY the residual: the positive lost-work rung is unaffected (ladder-level
+    // proof above) and still fires end to end through the sweep.
+    const task = agedTask({ status: "failed", error: "DETERMINISTIC_SPEC_VALIDATION_EXHAUSTED: same refusal twice", branch: "feature" });
+    writeSpec(task.id);
+    const h = harness([task], planningIr());
+
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(1);
+    expect(episodeWritten(h, task.id)).toMatchObject({ code: "recoverable-work", parkedStatus: "failed" });
+    expect(auditFor(h, task.id)?.metadata).toMatchObject({ outcome: "named", code: "recoverable-work", parkedStatus: "failed" });
+  });
+
+  it("a named aged card carries NO parkedStatus key — the metadata grows only where a park was observed", async () => {
+    const unparked = agedTask();
+    writeSpec(unparked.id);
+    const h = harness([unparked], planningIr());
+
+    expect(await h.manager.reconcilePlanningAdmissionStalls()).toBe(1);
+    expect(auditFor(h, unparked.id)?.metadata).not.toHaveProperty("parkedStatus");
+    expect(episodeWritten(h, unparked.id)).not.toHaveProperty("parkedStatus");
   });
 });
 

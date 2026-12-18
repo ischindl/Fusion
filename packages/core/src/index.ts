@@ -3034,6 +3034,17 @@ export {
   hasQueuedWaitReceipt,
   isStallStatusOwnedByWriter,
   /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700): the park classification and the stored-failure
+  presence predicate, in BOTH barrels for RUFU-547's reason. The engine's reconciliation sweep computes
+  `errorPresent` through the shared `carriesStoredFailure` helper and classifies park candidacy through the
+  shared set, so a gate slice that could not import them would restate the vocabulary and drift from the
+  badge authority it is supposed to explain.
+  */
+  PLANNING_LANE_STALE_PARK_STATUSES,
+  isPlanningLaneStaleParkStatus,
+  carriesStoredFailure,
+  type PlanningLaneStaleParkStatus,
+  /*
   FNXC:WithheldAdmissionLiveness 2026-12-03-10:32 (RUFU-1203 Step 1):
   The single liveness decider for all three withheld-admission episodes, exported because BOTH halves of
   RUFU-1203 consume it from DIFFERENT packages (the dashboard lane's notification service and the engine

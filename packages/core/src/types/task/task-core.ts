@@ -798,6 +798,17 @@ export interface TaskPlanAdmissionStallEpisode {
   /** Commits on the claimed branch that are absent from the default branch. Present ONLY for
    *  `recoverable-work`; counts, never a tip SHA. */
   uniqueCommitCount?: number;
+  /*
+  FNXC:StaleParkPlanningStall 2026-12-17-14:07 (RUFU-700):
+  The terminal park status the card was observed carrying at the observation that wrote this episode
+  (`failed`, `needs-replan`, `error` — the closed `PLANNING_LANE_STALE_PARK_STATUSES` set), so "why is
+  this card dead" is answerable from the row itself: the age and the park state together. A closed status
+  value in audit/episode metadata is already established shape — `task:review-empty-content-parked` carries
+  a `parkedStatus` metadata key with the value `"failed"` — not a new category. Absent for every
+  observation that did not see a park, and a writer that does not know the concept (triage) neither erases
+  a stored value nor invents one: `planAdmissionStallWrite` preserves it when the observation omits it.
+  */
+  parkedStatus?: Task["status"];
 }
 
 /*
