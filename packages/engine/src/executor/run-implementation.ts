@@ -2493,6 +2493,14 @@ export async function runImplementation(
                 agentId: identityAgent.id,
                 agentName: identityAgent.name,
                 memory: identityAgent.memory,
+                /*
+                FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+                The declaration names the SAME principal the parts resolver above consumed, so the write
+                target can never diverge from the inlined memory identity: the append seam refuses any
+                target that differs from this value.
+                */
+                declaredPromptAgentId: identityAgent.id,
+                declaredPromptProvenance: "executor-lane",
               },
             }
             : {}),
@@ -2690,13 +2698,27 @@ export async function runImplementation(
         The persona half is the per-card choice of which agent the session speaks as, so it belongs to the
         request; the role's own instruction file stays in the head. Memory bodies and the rating summary
         are runtime-mutable and travel with the request too.
+
+        FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+        The session's principal (identityAgent above) is now threaded into the parts resolver, so the
+        memory/feedback halves render from the SAME agent the createMemoryTools write seam below targets:
+        a column-agent-governed session gets its OWN agent's memory instead of empty halves, and an
+        unbound session gets none instead of a pool stranger's. `configTime` keeps its RUFU-267 shape
+        byte-for-byte: pool-derived with no persona governing, "" under one.
         */
-        const executorRoleParts = columnAgentPersona
-          ? { configTime: "", memorySection: "", performanceFeedback: "" }
-          : await deps.resolveInstructionPartsForRole("executor", settings);
-        const executorConfigInstructions = executorRoleParts.configTime;
+        const executorRoleParts = await deps.resolveInstructionPartsForRole("executor", settings, identityAgent ?? null);
+        const executorConfigInstructions = columnAgentPersona ? "" : executorRoleParts.configTime;
         const executorMemorySection = executorRoleParts.memorySection;
         const executorPerformanceFeedback = executorRoleParts.performanceFeedback;
+        if (
+          identityAgent &&
+          executorRoleParts.poolFallbackAgentId &&
+          executorRoleParts.poolFallbackAgentId !== identityAgent.id
+        ) {
+          executorLog.warn(
+            `${task.id}: executor memory identity is ${identityAgent.id} while the executor role pool picks ${executorRoleParts.poolFallbackAgentId} for config-time instructions; the memory halves resolve to ${identityAgent.id} only`,
+          );
+        }
 
         // Build structured layers for cross-session prompt caching.
         const executorPluginContributions = await buildPluginPromptSection(

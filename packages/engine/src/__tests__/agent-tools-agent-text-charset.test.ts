@@ -534,7 +534,7 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
     for (const scope of ["project", "agent"] as const) {
       it(`${scope} scope: refuses dirty content and writes no memory file`, async () => {
         const root = await tempRoot();
-        const options = scope === "agent" ? { agentMemory: { agentId: "agent-1", agentName: "A" } } : undefined;
+        const options = scope === "agent" ? { agentMemory: { agentId: "agent-1", agentName: "A", declaredPromptAgentId: "agent-1" } } : undefined;
         const result = await createMemoryAppendTool(root, undefined, options).execute("c", {
           scope,
           layer: "long-term",
@@ -549,7 +549,7 @@ describe("RUFU-307 agent text charset guard (engine surfaces)", () => {
       for (const [payloadLabel, payload] of PAYLOADS) {
         it(`${scope} scope: appends ${payloadLabel} prose and writes those exact bytes to the memory file`, async () => {
           const root = await tempRoot();
-          const options = scope === "agent" ? { agentMemory: { agentId: "agent-1", agentName: "A" } } : undefined;
+          const options = scope === "agent" ? { agentMemory: { agentId: "agent-1", agentName: "A", declaredPromptAgentId: "agent-1" } } : undefined;
           const result = await createMemoryAppendTool(root, undefined, options).execute("c", {
             scope,
             layer: "long-term",

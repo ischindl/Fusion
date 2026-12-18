@@ -1330,7 +1330,15 @@ CRITICAL SCOPING RULES — read before doing anything else:
       cache each time. Only the agent's config-time instructions and the language directive stay in the
       step's system prompt; the memory and rating halves ride the step request instead.
       */
-      const stepInstructionParts = await deps.resolveInstructionPartsForRole("executor", settings);
+      /*
+      FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+      The step session's memory principal resolves BEFORE the read: the routed workflow principal when
+      the graph admission fence named one, else the card's authoritative assigned agent. The session's
+      memory is its own card's agent, never a role-pool stranger (the pre-RUFU-1178 shape read the pool
+      pick's memory with no write seam at all - a foreign read the agent could neither verify nor fix).
+      */
+      const workflowAgent = workflowPrincipal ?? await deps.getAuthoritativeAssignedAgent(task.assignedAgentId);
+      const stepInstructionParts = await deps.resolveInstructionPartsForRole("executor", settings, workflowAgent ?? null);
       /*
       FNXC:OperatorLanguage 2026-09-16-13:05:
       RUFU PR review: workflow-step sessions (review gates, completion-summary nodes) author the
@@ -1382,7 +1390,8 @@ CRITICAL SCOPING RULES — read before doing anything else:
         pluginRunner: deps.options.pluginRunner,
       });
 
-      const workflowAgent = workflowPrincipal ?? await deps.getAuthoritativeAssignedAgent(task.assignedAgentId);
+      // FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178): `workflowAgent` is resolved above, before
+      // the instruction-parts read, so the memory principal and the runtime hint share ONE identity.
       const workflowRuntimeHint = extractRuntimeHint(workflowAgent?.runtimeConfig);
       // Signal to skills running in this step (e.g. compound-engineering ce-plan /
       // ce-work) that they are inside a Fusion autonomous workflow step, NOT an

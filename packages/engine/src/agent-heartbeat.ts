@@ -146,6 +146,7 @@ import {
   type InstructionFileClampReport,
   type PerformanceFeedbackClampReport,
 } from "./agents/agent-instructions.js";
+import { resolveSessionMemoryIdentity } from "./agents/session-memory-identity.js";
 import { resolveHeartbeatPromptTemplate, resolveHeartbeatScopeDisciplineMode, selectHeartbeatProcedure } from "./agents/heartbeat-procedure-resolver.js";
 import { buildPromptLayers, collapsePromptLayers, buildRequestVolatileContext, appendRequestVolatileContext, type RequestVolatileInput } from "./execution/prompt-layers.js";
 import { resolveAndEmitGoalContext } from "./goals/goal-injection-diagnostics.js";
@@ -6683,11 +6684,27 @@ export class HeartbeatMonitor {
         let memorySettings: Settings | undefined;
         try {
           memorySettings = await getHeartbeatMemorySettings(taskStore);
+          /*
+          FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+          The heartbeat lane already reads and writes through the SAME waking agent, so its declared
+          identity is produced the same way every other lane produces it: resolveSessionMemoryIdentity
+          over that agent as principal. The prompt bytes are unchanged - this only names the write
+          target the append seam validates against.
+          */
+          const heartbeatMemoryIdentity = await resolveSessionMemoryIdentity({
+            rootDir,
+            agentStore: this.store as never,
+            settings: memorySettings,
+            principalAgent: agent,
+            provenance: "heartbeat-lane",
+          });
           heartbeatTools.push(...createMemoryTools(rootDir, memorySettings, {
             agentMemory: {
               agentId: agent.id,
               agentName: agent.name,
               memory: agent.memory,
+              declaredPromptAgentId: heartbeatMemoryIdentity.agentId,
+              declaredPromptProvenance: "heartbeat-lane",
             },
             // FNXC:MemoryFocusEngine 2026-08-13-15:57 (RUFU-068): agent heartbeat
             // lanes are agent-scoped, not conversation-scoped; no /focus topic →

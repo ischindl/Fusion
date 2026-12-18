@@ -355,6 +355,7 @@ import {
   resolveAgentInstructionPartsWithRatings,
   buildPluginPromptSection,
 } from "./agents/agent-instructions.js";
+import { resolveSessionMemoryIdentity } from "./agents/session-memory-identity.js";
 import { buildPromptLayers, collapsePromptLayers, buildRequestVolatileContext, appendRequestVolatileContext, type RequestVolatileInput, type SystemPromptLayers } from "./execution/prompt-layers.js";
 import { createFallbackModelObserver } from "./auth/fallback-model-observer.js";
 import { planLog, formatError } from "./logger.js";
@@ -4817,6 +4818,20 @@ export class TriageProcessor {
         FNXC:TriagePromptPersistence 2026-07-21-16:30:
         Planning sessions keep readonly built-in tools so they cannot mutate repository files, while the narrow TaskStore-backed prompt writer remains available as the only durable PROMPT.md creation and repair path.
         */
+        /*
+        FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+        The declared memory identity for this planning session, produced by the shared resolver over
+        the assigned agent (the same agent the read path inlines). Consumed by the createMemoryTools
+        declaration below; an unassigned planning session declares nothing and gets no agent-scope
+        write seam.
+        */
+        const triageMemoryIdentity = await resolveSessionMemoryIdentity({
+          rootDir: this.rootDir,
+          agentStore: this.options.agentStore ?? null,
+          settings,
+          principalAgent: assignedAgent ?? null,
+          provenance: "triage-lane",
+        });
         const customTools = [
           ...this.createTriageTools({ parentTaskId: task.id }),
           createTaskDocumentWriteTool(this.store, task.id),
@@ -4862,6 +4877,15 @@ export class TriageProcessor {
                   agentId: assignedAgent.id,
                   agentName: assignedAgent.name,
                   memory: assignedAgent.memory,
+                  /*
+                  FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+                  The triage lane already reads and writes through the SAME assigned agent, so its
+                  declared identity is produced the same way every other lane produces it:
+                  resolveSessionMemoryIdentity over that agent as principal. The prompt bytes are
+                  unchanged - this only names the write target the append seam validates against.
+                  */
+                  declaredPromptAgentId: triageMemoryIdentity.agentId,
+                  declaredPromptProvenance: "triage-lane",
                 },
               }
               : {}),

@@ -1020,6 +1020,18 @@ type AgentMemoryContext = {
   agentId: string;
   agentName?: string;
   memory?: string | null;
+  /*
+  FNXC:AgentMemoryIdentity 2026-12-18-11:50 (RUFU-1178):
+  The agent id this session's prompt actually inlined under `## Agent Memory`, produced by
+  resolveSessionMemoryIdentity and carried here by every lane that passes agentMemory. The append seam
+  refuses any write whose target differs from (or lacks) this declaration, naming both ids and both
+  memory file paths, so a silent cross-agent write is unreachable. Optional at the type level because
+  read-only lanes (chat) construct this context structurally and never reach the append tool; the
+  runtime check below is the fail-closed enforcement.
+  */
+  declaredPromptAgentId?: string | null;
+  /** Caller tag naming where the declaration was resolved (executor lane, heartbeat, triage, ...). */
+  declaredPromptProvenance?: string;
 };
 
 type MemoryToolOptions = {
@@ -1165,6 +1177,15 @@ export function sanitizeAgentMemoryId(agentId: string): string {
 
 export function agentMemoryDisplayPath(agentId: string): string {
   return `${AGENT_MEMORY_ROOT}/${sanitizeAgentMemoryId(agentId)}/${AGENT_MEMORY_FILENAME}`;
+}
+
+/*
+FNXC:AgentMemoryIdentity 2026-12-18-11:55 (RUFU-1178):
+The append confirmation now names the resolved target file, so the daily layer gets the same display
+shape as the long-term one. Mirrors agentDailyFilePath's date key (UTC calendar day).
+*/
+function agentDailyDisplayPath(agentId: string, date = new Date()): string {
+  return `${AGENT_MEMORY_ROOT}/${sanitizeAgentMemoryId(agentId)}/${date.toISOString().slice(0, 10)}.md`;
 }
 
 function agentDreamsDisplayPath(agentId: string): string {
@@ -8388,8 +8409,15 @@ async function memoryAppendConfirmation(params: {
   agentId?: string;
   layer: string;
   appendedBytes: number;
+  /**
+   * FNXC:AgentMemoryIdentity 2026-12-18-12:02 (RUFU-1178): the resolved target file, named in the
+   * confirmation so the author sees where bytes landed. Agent-scope only; the project sentences keep
+   * their RUFU-279 byte-for-byte shape.
+   */
+  targetDisplayPath?: string;
 }): Promise<string> {
-  if (params.layer !== "long-term") return `Appended to ${params.scopeLabel} memory.`;
+  const targetClause = params.targetDisplayPath ? ` Target: ${params.targetDisplayPath}` : "";
+  if (params.layer !== "long-term") return `Appended to ${params.scopeLabel} memory.${targetClause}`;
   try {
     const content = await readFile(params.targetPath, "utf-8");
     const report = measureLongTermMemory({
@@ -8401,9 +8429,9 @@ async function memoryAppendConfirmation(params: {
       scopeLabel: params.scopeLabel,
       appendedBytes: params.appendedBytes,
       report,
-    });
+    }) + targetClause;
   } catch {
-    return `Appended to ${params.scopeLabel} memory (${formatMemorySize(params.appendedBytes)} appended; size measurement unavailable).`;
+    return `Appended to ${params.scopeLabel} memory (${formatMemorySize(params.appendedBytes)} appended; size measurement unavailable).${targetClause}`;
   }
 }
 
@@ -8546,10 +8574,42 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
           return { content: [{ type: "text" as const, text: "ERROR: agent memory is not available in this session" }], details: {} };
         }
         const agentMemory = options.agentMemory;
+        /*
+        FNXC:AgentMemoryIdentity 2026-12-18-11:58 (RUFU-1178):
+        Fail-closed identity check BEFORE syncAgentMemoryFile and before either appendFile: a session
+        may only append to the memory its own prompt inlined. An undeclared declaration (the lane did
+        not resolve an identity) or a declaration that differs from the write target is refused with
+        both agent ids and both `.fusion/agent-memory/<id>/MEMORY.md` paths, so no silent cross-agent
+        write stays reachable and a refused write creates no foreign tree. The charset refusal above
+        stays FIRST so the two messages remain distinguishable.
+        */
+        const declaredPromptAgentId = agentMemory.declaredPromptAgentId ?? null;
+        if (!declaredPromptAgentId || declaredPromptAgentId !== agentMemory.agentId) {
+          const targetDisplay = agentMemoryDisplayPath(agentMemory.agentId);
+          const declaredDisplay = declaredPromptAgentId ? agentMemoryDisplayPath(declaredPromptAgentId) : "none";
+          const reason = declaredPromptAgentId
+            ? `this session's prompt declares agent "${declaredPromptAgentId}" (${declaredDisplay}) while the append target is agent "${agentMemory.agentId}" (${targetDisplay})`
+            : `this session's prompt declares no agent memory identity (provenance: ${agentMemory.declaredPromptProvenance ?? "unset"}) while the append target is agent "${agentMemory.agentId}" (${targetDisplay})`;
+          return {
+            content: [{
+              type: "text" as const,
+              text: `ERROR: agent memory write refused: ${reason}. A session may only append to the memory its own prompt inlined. No bytes were written.`,
+            }],
+            details: {
+              code: "MEMORY_IDENTITY_MISMATCH",
+              declaredPromptAgentId,
+              targetAgentId: agentMemory.agentId,
+            },
+            isError: true as const,
+          };
+        }
         await syncAgentMemoryFile(rootDir, agentMemory);
         const targetPath = params.layer === "long-term"
           ? agentMemoryFilePath(rootDir, agentMemory.agentId)
           : agentDailyFilePath(rootDir, agentMemory.agentId);
+        const targetDisplayPath = params.layer === "long-term"
+          ? agentMemoryDisplayPath(agentMemory.agentId)
+          : agentDailyDisplayPath(agentMemory.agentId);
         const written = `\n${content}\n`;
         if (params.layer === "long-term") {
           const ceilingRefusal = await refuseLongTermMemoryAppend({
@@ -8590,6 +8650,7 @@ export function createMemoryAppendTool(rootDir: string, settings?: MemoryToolSet
               agentId: agentMemory.agentId,
               layer: params.layer,
               appendedBytes: Buffer.byteLength(written, "utf8"),
+              targetDisplayPath,
             }),
           }],
           details: { scope, layer: params.layer },

@@ -48,7 +48,7 @@ const LANDING_DAY = "2026-11-22";
 async function append(
   root: string,
   params: { scope?: "project" | "agent"; layer: "long-term" | "daily"; content: string },
-  options?: { agentMemory?: { agentId: string; agentName?: string; memory?: string }; now?: () => Date },
+  options?: { agentMemory?: { agentId: string; agentName?: string; memory?: string; declaredPromptAgentId?: string | null }; now?: () => Date },
 ): Promise<string> {
   const tool = createMemoryAppendTool(root, undefined, { now: RUN_CLOCK, ...options });
   const result = await tool.execute("call-1", params as never);
@@ -58,7 +58,7 @@ async function append(
 async function appendResult(
   root: string,
   params: { scope?: "project" | "agent"; layer: "long-term" | "daily"; content: string },
-  options?: { agentMemory?: { agentId: string; agentName?: string; memory?: string }; now?: () => Date },
+  options?: { agentMemory?: { agentId: string; agentName?: string; memory?: string; declaredPromptAgentId?: string | null }; now?: () => Date },
 ) {
   const tool = createMemoryAppendTool(root, undefined, { now: RUN_CLOCK, ...options });
   return tool.execute("call-1", params as never);
@@ -160,7 +160,7 @@ describe("fn_memory_append long-term reporting", () => {
     const result = await appendResult(
       root,
       { scope: "agent", layer: "long-term", content: note },
-      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "" } },
+      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "", declaredPromptAgentId: "agent-t" } },
     );
 
     const text = (result.content[0] as { text: string }).text;
@@ -221,7 +221,7 @@ describe("fn_memory_append long-term reporting", () => {
     const result = await appendResult(
       root,
       { scope: "agent", layer: "long-term", content: note },
-      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "" } },
+      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "", declaredPromptAgentId: "agent-t" } },
     );
 
     const text = (result.content[0] as { text: string }).text;
@@ -259,7 +259,7 @@ describe("fn_memory_append long-term reporting", () => {
     // written before it decided.
     const root = await tempProject();
     const text = await append(root, { scope: "agent", layer: "long-term", content: "## Note\nsmall" },
-      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "" } });
+      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "", declaredPromptAgentId: "agent-t" } });
     expect(text).toContain("Appended to agent long-term memory");
     expect(existsSync(join(root, ".fusion", "agent-memory", "agent-t", `${LANDING_DAY}.md`))).toBe(false);
   });
@@ -271,11 +271,18 @@ describe("fn_memory_append long-term reporting", () => {
     const text = await append(
       root,
       { scope: "agent", layer: "long-term", content: "## Pitfall\ncommit at step boundaries" },
-      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "" } },
+      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "", declaredPromptAgentId: "agent-t" } },
     );
 
     expect(text).toMatch(/^Appended to agent long-term memory \(\d+ B appended; /);
     expect(text).toContain("of 32 KB budget");
+    /*
+    FNXC:AgentMemoryIdentity 2026-12-18-12:06 (RUFU-1178):
+    The confirmation now names the resolved target file as a trailing clause, so the author sees where
+    bytes landed. The anchored budget regex above keeps its exactness; this assertion pins the new
+    trailing shape.
+    */
+    expect(text).toContain("Target: .fusion/agent-memory/agent-t/MEMORY.md");
     expect(await readFile(memoryPath, "utf8")).toContain("## Pitfall");
   });
 
@@ -301,13 +308,87 @@ describe("fn_memory_append daily reporting", () => {
     expect(await append(root, { layer: "daily", content: "## Loop\nfix the flake" })).toBe("Appended to daily memory.");
   });
 
-  it("keeps the agent daily sentence unchanged", async () => {
+  it("keeps the agent daily sentence and names its target file", async () => {
     const root = await tempProject();
+    /*
+    FNXC:AgentMemoryIdentity 2026-12-18-12:08 (RUFU-1178):
+    This test used to pin the agent daily confirmation byte-for-byte at "Appended to agent daily
+    memory." RUFU-1178 changed the shape: the confirmation now carries a trailing `Target: <path>`
+    clause naming the resolved file, so the exact equality moved to the new full string. The budget
+    sentence itself is untouched; only the target clause was added.
+    */
     const text = await append(
       root,
       { scope: "agent", layer: "daily", content: "## Loop\nfix the flake" },
+      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "", declaredPromptAgentId: "agent-t" } },
+    );
+    const today = new Date().toISOString().slice(0, 10);
+    expect(text).toBe(`Appended to agent daily memory. Target: .fusion/agent-memory/agent-t/${today}.md`);
+  });
+});
+
+/*
+FNXC:AgentMemoryIdentity 2026-12-18-12:12 (RUFU-1178):
+The fail-closed identity seam. A session may only append to the memory its own prompt inlined; an
+undeclared declaration or a declaration that differs from the write target is refused BEFORE
+syncAgentMemoryFile and before either appendFile, naming both agent ids and both memory file paths.
+The assertions are bytes-on-disk state (target file untouched, foreign agent directory never created),
+not only the returned text.
+*/
+describe("fn_memory_append agent-scope identity refusal", () => {
+  it("refuses an undeclared prompt identity and creates no agent tree", async () => {
+    const root = await tempProject();
+
+    const result = await appendResult(
+      root,
+      { scope: "agent", layer: "long-term", content: "## Note\nshould not land" },
       { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "" } },
     );
-    expect(text).toBe("Appended to agent daily memory.");
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ code: "MEMORY_IDENTITY_MISMATCH", declaredPromptAgentId: null, targetAgentId: "agent-t" });
+    expect(text).toContain("agent memory write refused");
+    expect(text).toContain("agent-t");
+    expect(text).toContain(".fusion/agent-memory/agent-t/MEMORY.md");
+    expect(text).toContain("No bytes were written");
+    // Zero bytes on disk: the refused write seeds no tree at all.
+    expect(existsSync(join(root, ".fusion", "agent-memory"))).toBe(false);
+  });
+
+  it("refuses a mismatched prompt identity naming both ids and both paths, writing nothing", async () => {
+    const root = await tempProject();
+
+    const result = await appendResult(
+      root,
+      { scope: "agent", layer: "long-term", content: "## Note\nshould not land" },
+      { agentMemory: { agentId: "agent-t", agentName: "Tester", memory: "", declaredPromptAgentId: "agent-x" } },
+    );
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(result.isError).toBe(true);
+    expect(result.details).toMatchObject({ code: "MEMORY_IDENTITY_MISMATCH", declaredPromptAgentId: "agent-x", targetAgentId: "agent-t" });
+    // Both identities and both memory file paths are named in the refusal.
+    expect(text).toContain("agent-x");
+    expect(text).toContain("agent-t");
+    expect(text).toContain(".fusion/agent-memory/agent-x/MEMORY.md");
+    expect(text).toContain(".fusion/agent-memory/agent-t/MEMORY.md");
+    expect(text).toContain("No bytes were written");
+    // Neither the target's nor the declared agent's tree is created by a refused write.
+    expect(existsSync(join(root, ".fusion", "agent-memory"))).toBe(false);
+  });
+
+  it("keeps the step-lane refusal sentence verbatim when no agent memory seam exists", async () => {
+    const root = await tempProject();
+
+    const result = await appendResult(
+      root,
+      { scope: "agent", layer: "long-term", content: "## Note\nno seam" },
+      {},
+    );
+
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toBe("ERROR: agent memory is not available in this session");
+    expect(existsSync(join(root, ".fusion", "agent-memory"))).toBe(false);
   });
 });

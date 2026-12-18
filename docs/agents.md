@@ -949,6 +949,15 @@ Runtime behavior:
 - `fn_memory_append` supports dual scope writes:
   - `scope="agent"` for private per-agent operating context (personal playbooks/checklists, self-management notes)
   - `scope="project"` for shared repo-wide durable knowledge (architecture constraints, conventions, pitfalls)
+- **The agent-scope write target is the session's own memory identity** (RUFU-1178). One resolver,
+  `resolveSessionMemoryIdentity` (`packages/engine/src/agents/session-memory-identity.ts`), names the
+  durable agent whose `MEMORY.md` the session's prompt inlined, and BOTH the inlined memory section and
+  the append target consume that single value. A lane with no durable principal (ephemeral or
+  unassigned) gets no agent memory in its prompt and no agent-scope write seam at all. When the
+  declared prompt identity is absent, or differs from the append target, the append is refused before
+  any byte lands: an `isError` tool result naming both agent ids and both
+  `.fusion/agent-memory/<id>/MEMORY.md` paths, so no silent cross-agent write stays reachable. The
+  append confirmation names the resolved target file as a trailing `Target:` clause.
 - `fn_memory_search` can surface snippets from:
   - `.fusion/agent-memory/{agentId}/MEMORY.md` (long-term)
   - `.fusion/agent-memory/{agentId}/DREAMS.md` (synthesized patterns)
@@ -968,9 +977,42 @@ Runtime behavior:
   1. Inline `agent.memory` (highest priority)
   2. `.fusion/agent-memory/{agentId}/MEMORY.md` (fallback when inline is empty, and supplemental long-term section when inline is present)
   3. Additional `.fusion/agent-memory/{agentId}/DREAMS.md` and daily files surfaced via `fn_memory_search`/`fn_memory_get`
+  - `{agentId}` above is the session's single durable memory identity: for the executor lane it is the
+    card's principal agent (`routedPrincipalAgent ?? columnAgentSeam?.agent ?? assignedAgent`), never a
+    role-pool pick, and it is the same id the agent-scope append seam writes under (RUFU-1178). A
+    durable principal's memory halves come only from that principal; a pool agent different from the
+    identity is logged as a warning, never inlined.
 - Empty inline `agent.memory` does **not** disable search/read of existing workspace files once the agent-memory workspace exists.
 
 This layered behavior is shared by heartbeat agents and task-scoped sessions that inherit agent identity.
+
+### Read identity equals write identity (RUFU-1178)
+
+The agent whose memory is inlined into a session prompt is the same agent `fn_memory_append(scope="agent")`
+writes to. Every lane that builds memory tools declares its prompt identity
+(`declaredPromptAgentId`, produced by `resolveSessionMemoryIdentity` over the lane's durable principal), and
+the append seam validates the declaration **before any byte is written**:
+
+- A missing or differing declaration refuses with `code: "MEMORY_IDENTITY_MISMATCH"`, naming both agent ids
+  and both `.fusion/agent-memory/<id>/MEMORY.md` paths, plus the sentence "No bytes were written". The
+  charset refusal (`agentTextRefusal`) stays ahead of the identity check so the two messages remain
+  distinguishable.
+- Executor lane: the identity is `routedPrincipalAgent ?? columnAgent ?? assignedAgent` - the same agent the
+  instruction-parts read resolves against (a pool divergence logs one `executorLog.warn` but never feeds a
+  stranger's memory bodies into the write target).
+- Workflow step sessions pass no `agentMemory` seam at all, so their agent-scope appends keep answering the
+  standing "agent memory is not available in this session" sentence - a step session has no durable write
+  target, and that stays the truth.
+- Heartbeat declares the waking agent; triage declares the assigned planning agent; dashboard chat filters
+  `fn_memory_append` out of its tool set entirely.
+- The accepted agent-scope append confirmation ends with a ` Target: <display path>` clause so the author
+  sees where bytes landed.
+
+Motivating incident (RUFU-705): an executor session's prompt inlined the Workflow Executor's memory while
+its `fn_memory_append(scope="agent")` wrote the Audit Executor's file, because the role resolver returned
+the first pool agent's bodies and the write seam never asked who the session was. The invariant is pinned by
+`packages/engine/src/__tests__/agent-memory-identity-invariant.test.ts` and the call-site ratchet
+`agent-memory-identity-callsites.test.ts`.
 
 ### Memory retrieval: one word rule, non-overlapping windows, three empty answers
 
