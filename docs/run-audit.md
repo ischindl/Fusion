@@ -3373,12 +3373,32 @@ either row.
 
 `reason` is a closed vocabulary, and it is the whole diagnostic: `live-session` (one FN-8492 triple leg is
 positive, so the card is running), `abort-unproven` (the turn could not be proven cancelled, so nothing was
-cleared), `finalize-in-flight` (a Plan Review or finalize handoff owns the card — FN-1312),
-`triage-owned-unpinned` (aged but unclaimed, so triage's own poll sweep owns it within one poll),
+cleared), `finalize-in-flight` (a Plan Review or finalize handoff owns the card — FN-1312; since RUFU-1253
+this refusal fires only while the handoff's OWNING TURN is present — a retained subagent handle whose turn
+is gone is the leak the reclaim disposes, not a handoff to preserve),
+`triage-owned-unpinned` (since RUFU-1253 this is a decision made from a MEASUREMENT, never from the absence
+of one: the claim-age reader enumerates every arm that can name a card — `processingSince`, `finalizingSince`,
+`subagentClaimSince` — so an absent answer says no planner claim exists on this card, and the owner of that
+shape really is triage's poll sweep, which clears aged `planning` statuses for claim-less cards and is not
+suppressed for them. Before RUFU-1253 the reader answered `processingSince` alone, the subagent arm stamped
+nothing, and this refusal swept the exact population the sweep existed for — 28 refusals in 12 h on the
+measured project, all `triage-owned-unpinned`, while the capacity read counted the same cards as live
+planners and held `claimed == maxConcurrent`),
 `continuation-active` (the graph owns the next move), `paused`, `human-review-deferred`, `premise-held`
 (the lane or one of the two bounds could not be measured), and `race-lost` (another writer moved the card
 under the lock). Refusals dedupe per `(taskId, reason)` for the life of the process and re-arm on a
 successful reclaim, so a sustained refusal stays countable without re-announcing every pass.
+
+The capacity consequence (RUFU-1253) is the other half of the same story, and it lives in prose here because
+no row of this pair records it: the planning-claim producer (`TriageProcessor.getPlanningTaskIds()`) is now
+the single authority's mouth — every arm that can name a card stamps its acquisition, and every arm answers
+the same bounded proof (`planningClaimIsLive` over `planningClaimEvidence`) before it names. A retained Plan
+Review subagent handle whose owning turn is gone is named by nothing, so the capacity enrichment stops
+charging it a `planning-live-probe` slot in `task:plan-admission-throttled`'s `claimed`/`holderReasons`, and
+the same stamp gives the reclaim pass an age to measure — the two lanes can no longer disagree about the
+same row. A live planner (a registered, non-stuck-aborted handle, or a finalize handoff inside its bound)
+keeps its slot exactly as before; the six-arm vocabulary, `holderReasons`, and the narrow `waitReason` enum
+are unchanged.
 
 Both arms go through the FN-9175 bounded seam (`emitBoundedRunAudit`, never `createRunAuditor`), so
  telemetry can never become the reclaim's lifecycle dependency: an absent, throwing, rejecting, or hanging

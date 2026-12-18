@@ -7902,11 +7902,14 @@ describe("evictStaleProcessing", () => {
     const evicted = processor.evictStaleProcessing();
 
     expect(evicted.size).toBe(0);
-    expect(processor.getProcessingTaskIds()).toEqual(new Set([
-      "FN-no-session",
-      "FN-live",
-      "FN-stuck-aborted",
-    ]));
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-22:30 (RUFU-1253):
+    The named set is no longer raw membership. Only a claim carrying a proof of life is named:
+    FN-live (a registered, non-stuck-aborted handle). FN-no-session carries no handle and
+    FN-stuck-aborted's handle is a zombie (stuckAborted marks the turn dead) — neither is a live
+    planner, so the capacity read must not charge a slot for them.
+    */
+    expect(processor.getProcessingTaskIds()).toEqual(new Set(["FN-live"]));
   });
 
   it("cleans up activeSessions and stuckAborted when evicting", () => {
@@ -7935,6 +7938,12 @@ describe("evictStaleProcessing", () => {
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
     (processor as any).processing.add("FN-001");
     (processor as any).processingSince.set("FN-001", Date.now());
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-22:30 (RUFU-1253):
+    A fresh claim in production carries its session handle with it (the specify path registers both),
+    and the bounded naming reads the handle. The fixture states that intent explicitly.
+    */
+    (processor as any).activeSessions.set("FN-001", { dispose: vi.fn() });
 
     // Only 5 minutes — well within threshold
     vi.setSystemTime(new Date("2026-01-01T00:05:00.000Z"));
@@ -7956,6 +7965,13 @@ describe("evictStaleProcessing", () => {
     vi.setSystemTime(new Date("2026-01-01T00:15:00.000Z"));
     (processor as any).processing.add("FN-002");
     (processor as any).processingSince.set("FN-002", Date.now());
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-22:30 (RUFU-1253):
+    FN-002 is the fresh LIVE claim: production pairs the claim with its session handle, and the
+    bounded naming reads the handle. FN-001 keeps no handle on purpose — it is the hung-promise
+    shape eviction exists for.
+    */
+    (processor as any).activeSessions.set("FN-002", { dispose: vi.fn() });
 
     // FN-001 entered at 00:00, FN-002 at 00:15
     vi.setSystemTime(new Date("2026-01-01T00:35:00.000Z"));
@@ -7974,7 +7990,16 @@ describe("evictStaleProcessing", () => {
   subagent and finalize is mid-handoff. Eviction at the 30m threshold must not drop
   those cards or self-healing/poll will start a concurrent planner.
   */
-  it("retains stuck-aborted tasks that still have a live Plan Review subagent", () => {
+  /*
+  FNXC:TriageStuckKill 2026-07-18-21:05 → FNXC:PlanningClaimAuthority 2026-12-17-22:30 (RUFU-1253):
+  FN-1312's protection stays where its harm is: a finalize handoff in flight (the next test). A
+  stuck-aborted card whose ONLY remaining claim is a retained subagent handle with no owning turn
+  is the leak RUFU-1253 measures — the handle streams a verdict for a dead turn, so eviction may
+  drop the claim and the reclaim lane disposes the handle before it signals. Retaining this shape
+  is what pinned a capacity slot for a planner that no longer exists (27 dead claims holding a
+  27-slot cap, measured 2026-11-29).
+  */
+  it("evicts a stuck-aborted task whose retained subagent has no owning turn — the leak shape", () => {
     const store = createMockStore();
     const processor = new TriageProcessor(store, "/tmp/root");
 
@@ -7988,8 +8013,10 @@ describe("evictStaleProcessing", () => {
 
     const evicted = processor.evictStaleProcessing();
 
-    expect(evicted).toEqual(new Set());
-    expect(processor.getProcessingTaskIds().has("FN-1312")).toBe(true);
+    expect(evicted).toEqual(new Set(["FN-1312"]));
+    // The leak is no longer named by the capacity read, and its handle stays for the reclaim lane
+    // to dispose (eviction never disposes a handle it did not prove dead).
+    expect(processor.getProcessingTaskIds().has("FN-1312")).toBe(false);
   });
 
   it("retains stuck-aborted tasks currently inside finalizeApprovedTask", () => {
@@ -8183,6 +8210,12 @@ describe("evictStaleProcessing", () => {
     (processor as any).finalizing.add("FN-finalizing");
     (processor as any).finalizingSince.set("FN-finalizing", Date.now());
     (processor as any).activeSubagentSessions.set("FN-subagent", new Set([{ dispose: vi.fn() }]));
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-22:30 (RUFU-1253):
+    The subagent arm names only with a proof of life: the owning turn must be present. A retained
+    handle whose turn is gone is the leak the reclaim lane owns, not a claim.
+    */
+    (processor as any).activeSessions.set("FN-subagent", { dispose: vi.fn() });
 
     const ids = processor.getProcessingTaskIds();
     expect(ids.has("FN-finalizing")).toBe(true);

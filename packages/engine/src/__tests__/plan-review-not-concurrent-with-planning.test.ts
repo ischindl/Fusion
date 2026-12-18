@@ -350,21 +350,40 @@ describe("Plan Review cannot overlap a live planning session", () => {
     expect(second.dispatched).toEqual([]);
   });
 
-  it("evicts a stale owner with no live session so planner deferral remains bounded", () => {
+  it("deferral stays bounded: a live claim is skipped by the drain, an ownerless stale claim is evicted", () => {
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-22:30 (RUFU-1253):
+    The drain skips a card only while a PROOF OF LIFE names it, so the two shapes are tested as the
+    two shapes they are: a live claim (registered handle) is skipped by the drain until its turn
+    ends, and a stale claim with no live session is never named — the deferral is bounded without
+    waiting for eviction, and eviction clears the bookkeeping.
+    */
     const processor = new TriageProcessor({ on: vi.fn(), off: vi.fn() } as unknown as TaskStore, "/repo");
     const internals = processor as unknown as {
       processing: Set<string>;
       processingSince: Map<string, number>;
+      activeSessions: Map<string, unknown>;
     };
+
+    // Shape 1: a LIVE claim — the drain refuses to dispatch while the planner's turn is registered.
+    internals.processing.add("FN-299-LIVE");
+    internals.processingSince.set("FN-299-LIVE", Date.now() - 31 * 60_000);
+    internals.activeSessions.set("FN-299-LIVE", { dispose: vi.fn() });
+    const liveItem = planItem({ taskId: "FN-299-LIVE", state: "runnable" });
+    expect(processor.getPlanningTaskIds()).toContain("FN-299-LIVE");
+    expect(resolvePlanningContinuationCandidate(liveItem, task({ id: "FN-299-LIVE" }), {
+      plannerLive: processor.getPlanningTaskIds().has("FN-299-LIVE"),
+    })).toMatchObject({ kind: "skip", reason: "planner-live" });
+
+    // Shape 2: the stale ownerless claim — no proof of life, so no slot, no skip, bounded by construction.
     internals.processing.add("FN-299-STALE");
     internals.processingSince.set("FN-299-STALE", Date.now() - 31 * 60_000);
     const item = planItem({ taskId: "FN-299-STALE", state: "runnable" });
     const staleTask = task({ id: "FN-299-STALE" });
-
-    expect(processor.getPlanningTaskIds()).toContain("FN-299-STALE");
+    expect(processor.getPlanningTaskIds()).not.toContain("FN-299-STALE");
     expect(resolvePlanningContinuationCandidate(item, staleTask, {
       plannerLive: processor.getPlanningTaskIds().has("FN-299-STALE"),
-    })).toMatchObject({ kind: "skip", reason: "planner-live" });
+    })).toMatchObject({ kind: "actionable" });
 
     expect(processor.evictStaleProcessing()).toEqual(new Set(["FN-299-STALE"]));
     expect(processor.getPlanningTaskIds()).not.toContain("FN-299-STALE");

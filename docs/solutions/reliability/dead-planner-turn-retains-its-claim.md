@@ -77,8 +77,53 @@ measured from the record's own clock (`processingSince`, the agent-log row times
 `task.updatedAt`, which every writer on the card bumps and which had already advanced 12 minutes *after* the
 planner's last session row on the broken card.
 
-And the canonical triple still refuses absolutely, as do `finalizing` and non-empty
-`activeSubagentSessions`: those legs hold authority over the card and are not this seam's to terminate.
+And the canonical triple still refuses absolutely, as do `finalizing` and a retained Plan Review subagent
+**while its owning turn is present**. FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253): a retained
+subagent handle whose owning turn is GONE is no longer an absolute refusal — it is the leak described in the
+second half below, and the seam disposes it before releasing the claim.
+
+## The second half: the unstamped arm starved the cap and refused its own owner (RUFU-1253)
+
+RUFU-470 fixed the reclaim. It did not fix the PRODUCER the capacity read consumes, and the gap between the
+two instruments is a second, larger starvation (measured 2026-11-29, project `proj_9326d74a133b421a`).
+`TriageProcessor.getPlanningTaskIds()` unions three arms, and only two of them carried a timestamp: the
+stamped `processing` claim and the stamped `finalizing` handoff — while the per-card Plan Review subagent arm
+named a card from **raw membership alone**, never stamped, never evicted. Two consequences compounded:
+
+1. **The capacity end counted dead claims forever.** The registry probe answers from that raw union, so a
+   retained subagent handle whose owning turn was gone kept the `planning-live-probe` arm positive — 12–16
+   cards of a 27-slot cap, claims 2 hours to 24 days old, `claimed == maxConcurrent`, queue head never
+   dispatched. The same unbounded answer also fed the drain's `planner-live` skip, so the leak starved the
+   armed-continuation path too.
+2. **The recovery end refused the very population it existed for.** `getPlanningClaimStartedAt()` read
+   `processingSince` alone, so a subagent-arm claim had NO measurable age, and
+   `reconcileAbandonedPlanningSessions` declined all 28 candidates with `triage-owned-unpinned` — a label
+   that claimed triage's poll sweep owned the shape within one poll. It did not: poll suppression keys on
+   the `processing` claim, which these cards did not hold in a way the poll could clear.
+
+The defect was not a missing sweep — three sweeps existed and ran — it was **two instruments measuring the
+same row with opposite verdicts**. The repair is one authority, not a fourth owner:
+
+- **Every arm stamps its acquisition.** `subagentClaimSince` is the third arm clock, stamped at first
+  acquisition (exactly where the arm's set is created) and cleared exactly where the arm entry is cleared
+  (`unregisterSubagentSession` on empty set, `disposeSubagentsForTask` on entry removal).
+- **The age reader returns the earliest stamp across arms**, so every card any arm names carries an age and
+  `triage-owned-unpinned` becomes a decision from a MEASUREMENT (no planner claim exists) instead of from
+  an absence of one. The structural ratchet — no named card may lack an age — is pinned by
+  `planning-claim-liveness-authority.test.ts`.
+- **The producer passes every arm through the same bounded proof** (`planningClaimIsLive` over
+  `planningClaimEvidence`): a retained subagent handle is a proof of life only while its OWNING TURN is
+  present, because the subagent streams a verdict FOR that turn. The FN-1312 ordering extends to the third
+  arm: the release seam disposes the leak BEFORE releasing the claim (terminate → release → signal), and
+  the `finalize-in-flight` refusal stays ABSOLUTE while the owning turn runs.
+- **Neither clock may be merged.** A lease renewal is never liveness evidence, and the agent-log silence
+  floor stays a separate measurement the sweep reads from the log.
+
+The lesson generalizes past this arm: **a claim that can be named but not aged is a claim that can never be
+reclaimed, and a liveness answer that no cleanup instrument can measure is a slot that can never be
+released.** When one producer feeds two consumers with opposite safety needs (capacity releases on
+uncertainty, reclaim refuses on it), the answer must be ONE bounded proof each consumer reads by name —
+not two vocabularies over the same set membership.
 
 ## Placement and vocabulary gotchas
 

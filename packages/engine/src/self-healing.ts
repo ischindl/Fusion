@@ -19091,14 +19091,26 @@ durable record of "the automatic revival was spent here" stays distinguishable f
    * - the FN-8492 canonical triple (`active-session`, `executing-lock`, `task-active`) is ABSOLUTE.
    *   A planner with no worktree registers none of them (FN-299), which is why agent-log silence is
    *   consulted at all — but a card with any leg positive is running, not abandoned.
-   * - `finalizing` and a non-empty `activeSubagentSessions` are NEVER ours: a Plan Review / finalize
-   *   handoff in flight owns the card, and a stuck-kill mid-finalize destroyed an already-approved
-   *   plan once (FN-1312).
+   * - `finalizing` and a non-empty `activeSubagentSessions` are NEVER ours WHILE THEIR OWNING TURN IS
+   *   PRESENT: a Plan Review / finalize handoff in flight owns the card, and a stuck-kill mid-finalize
+   *   destroyed an already-approved plan once (FN-1312). FNXC:PlanningClaimAuthority 2026-12-17-21:40
+   *   (RUFU-1253): a retained subagent handle whose owning turn is GONE is the leak this sweep exists
+   *   for — the producer stops naming it, its stamp gives it an age, and the release seam disposes it
+   *   before releasing the claim. That shape is no longer refused as untouchable.
    * - the main planner claim is BOUNDED evidence that lapses only when its turn is provably silenced
    *   AND its handle provably cancelled AND the claim is older than the ceiling.
    * - `column` and `status:"planning"` are NEVER liveness evidence, in either direction.
-   * - an UNPINNED aged card is refused as `triage-owned-unpinned`, which is what keeps ownership
-   *   singular: triage's own poll sweep clears that shape within one poll.
+   * - a card NO claim arm stamps is refused as `triage-owned-unpinned`. FNXC:PlanningClaimAuthority
+   *   2026-12-17-21:40 (RUFU-1253): that refusal is now a decision made from a MEASUREMENT, never
+   *   from an absence of one. Before this change the age reader answered `undefined` for every
+   *   subagent-arm and finalizing-arm claim, so the refusal swept the exact population this sweep
+   *   existed for — 28 refusals in 12 h on the measured project, all `triage-owned-unpinned`, while
+   *   the capacity read counted the same cards as live planners. Every arm the producer can name now
+   *   stamps its acquisition (RUFU-1253), so `undefined` means "no planner claim exists on this card"
+   *   — a measured fact whose owner really is triage's poll sweep, which clears aged `planning`
+   *   statuses for claim-less cards and is NOT suppressed for them (suppression keys on the `processing`
+   *   claim, which a claim-less card does not hold). The structural ratchet in
+   *   `planning-claim-liveness-authority.test.ts` pins that no named card can ever lack an age again.
    *
    * THE REPAIR IS THREE ORDERED HALVES, never a subset: terminate the dead turn, release its claim,
    * then signal `needs-replan`. Signal-without-release is decorative (defect (2) above); release
@@ -19137,10 +19149,12 @@ durable record of "the automatic revival was spent here" stays distinguishable f
         });
 
       /*
-      The claim-age clock is `processingSince`, written and cleared together with `processing` and the
-      only per-card planner clock the processor exposes. Session silence comes from the planner-lane
-      agent log. BOTH must be provable: an unmeasurable age is never a candidate (RUFU-144 / RUFU-350),
-      and an absent reader seam means the whole sweep declines rather than guesses.
+      FNXC:PlanningClaimAuthority 2026-12-17-22:20 (RUFU-1253):
+      The claim-age clock is the processor's earliest stamp across EVERY arm that can name a card
+      (`processingSince`, `finalizingSince`, `subagentClaimSince` - RUFU-1253 widened the reader so the
+      subagent arm stopped being invisible to it). Session silence comes from the planner-lane agent
+      log. BOTH must be provable: an unmeasurable age is never a candidate (RUFU-144 / RUFU-350), and
+      an absent reader seam means the whole sweep declines rather than guesses.
       */
       if (typeof this.options.getPlanningClaimStartedAt !== "function") return 0;
       const claimAgeMs = (taskId: string): number | undefined => {
@@ -19232,8 +19246,15 @@ durable record of "the automatic revival was spent here" stays distinguishable f
     if (task.status !== "planning") return false;
 
     const claimAge = deps.claimAgeMs(task.id);
-    // An UNPINNED aged card is triage's, not ours: its own poll sweep clears it within one poll.
-    // Refusing here is what keeps ownership singular instead of adding a second writer.
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+    `undefined` now means a MEASURED fact: the claim-age reader enumerates every arm that can name the
+    card (processing, finalizing, subagent — RUFU-1253 widened it), so an absent answer says no planner
+    claim exists, not "the measurement failed". Triage's poll sweep owns exactly that shape (it clears
+    aged `planning` statuses for claim-less cards and its suppression keys on the `processing` claim,
+    which this card does not hold). A card any arm names always carries an age, so this refusal is
+    unreachable from an unstamped arm — the ratchet test proves it.
+    */
     if (claimAge === undefined) {
       await this.auditAbandonedPlanning(task, deps, { outcome: "refused", reason: "triage-owned-unpinned" });
       return false;
@@ -19324,6 +19345,13 @@ durable record of "the automatic revival was spent here" stays distinguishable f
 
       const verdict = await deps.release(task.id, { liveness: freshSignal });
       if (verdict.verdict === "not-claimed") {
+        /*
+        FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+        The release seam counts the subagent arm as a claim, so `not-claimed` here means the card
+        genuinely carries NO planner claim any more (the race-lost shape: the claim was released
+        between the scan and the locked re-read). The refusal label stays; its meaning is now the
+        measured one — no pin exists, triage's poll sweep owns the aged status.
+        */
         await this.auditAbandonedPlanning(fresh, deps, { ...auditFields, outcome: "refused", reason: "triage-owned-unpinned" });
         return false;
       }

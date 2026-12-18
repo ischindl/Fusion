@@ -1211,6 +1211,33 @@ export class TriageProcessor {
   Written and cleared with `finalizing` at the two helpers below, exactly like the `processing` pair.
   */
   private finalizingSince = new Map<string, number>();
+  /*
+  FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+  THE CONTRADICTION THIS MAP CLOSES. The planning-claim producer (`getPlanningTaskIds`) used to union
+  three arms, and only two of them carried a timestamp: `processing` (stamped `processingSince`) and
+  `finalizing` (stamped `finalizingSince`), while the per-card Plan Review subagent arm named a card
+  from RAW membership alone. The capacity read answered "live planner" for that arm forever, while the
+  claim-age reader (`getPlanningClaimStartedAt`, then `processingSince` only) answered NOTHING for the
+  same cards, so `reconcileAbandonedPlanningSessions` refused every one as `triage-owned-unpinned`.
+  Measured consequence (2026-11-29, project proj_9326d74a133b421a): `task:plan-admission-throttled`
+  with `claimed == maxConcurrent` and `holderReasons.planning-live-probe` naming cards whose only claim
+  was a retained subagent handle whose owning turn was gone — 27 slots of a 27-slot cap, the oldest
+  claim 24 days old, and the queue head never dispatched. The owner of the cleanup refused the very
+  cards it existed for, because it could not measure an age for them.
+
+  THE RULE: every arm that can make the producer name a card stamps its acquisition here, and the stamp
+  is cleared exactly where the arm entry is cleared (`unregisterSubagentSession` when the set empties,
+  `disposeSubagentsForTask` when the entry is removed). A claim that cannot be aged may not be named.
+  This map is the subagent arm's clock; it is the THIRD of the three arm clocks and is read by
+  `planningClaimEvidence` (liveness) and `getPlanningClaimStartedAt` (claim age) — the same two
+  consumers the other two arm clocks feed, so no consumer can disagree about which claim a card holds.
+
+  WHAT THIS MAP IS NOT: not a heartbeat. A lease renewal is never liveness evidence (a renewal timer
+  is process-scoped and outlives the turn it renews for), and the planner-lane agent-log silence clock
+  (RUFU-470's 40-minute floor) stays a SEPARATE measurement that the reclaim sweep reads from the log,
+  never merged into this stamp.
+  */
+  private subagentClaimSince = new Map<string, number>();
   /** Tasks aborted due to globalPause (to avoid reporting as errors). */
   private pauseAborted = new Set<string>();
   /** Tasks killed by the stuck task detector (to avoid reporting as errors). */
@@ -1986,6 +2013,13 @@ export class TriageProcessor {
     if (!set) {
       set = new Set();
       this.activeSubagentSessions.set(taskId, set);
+      /*
+      FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+      The stamp is taken at FIRST acquisition of the arm, exactly where `processingSince` is taken at
+      the `processing` arm's single add site. Re-registrations of an already-stamped arm never move the
+      stamp: the claim's age is when the claim was TAKEN, not when its newest handle arrived.
+      */
+      if (!this.subagentClaimSince.has(taskId)) this.subagentClaimSince.set(taskId, Date.now());
     }
     set.add(session);
   }
@@ -2033,7 +2067,15 @@ export class TriageProcessor {
     const set = this.activeSubagentSessions.get(taskId);
     if (!set) return;
     set.delete(session);
-    if (set.size === 0) this.activeSubagentSessions.delete(taskId);
+    if (set.size === 0) {
+      this.activeSubagentSessions.delete(taskId);
+      /*
+      FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+      The stamp is cleared exactly where the arm entry is cleared — a stamp outliving its set would let
+      an unclaimed card keep answering the claim-age reader as claimed.
+      */
+      this.subagentClaimSince.delete(taskId);
+    }
   }
 
   /** Dispose all reviewer subagents for a task and remove them from the map. */
@@ -2054,6 +2096,13 @@ export class TriageProcessor {
       }
     }
     this.activeSubagentSessions.delete(taskId);
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+    Disposal removes the arm entry, so it removes the arm's clock with it. The reclaim path's leak arm
+    reaches this helper only after it has proved the owning turn is gone; a leak disposed here must
+    never leave a stamp behind that still answers the claim-age reader.
+    */
+    this.subagentClaimSince.delete(taskId);
   }
 
   /**
@@ -2074,9 +2123,19 @@ export class TriageProcessor {
   /**
    * Return tasks owned by actual planner work, excluding recovery reservations.
    * Recovery uses this narrower view when revalidating its own reserved task.
+   *
+   * FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+   * ONE AUTHORITY, ALL THREE ARMS. Every arm that can name a card now passes the same bounded proof
+   * (`planningClaimIsLive` over `planningClaimEvidence`) before it names: the stamped `processing` arm,
+   * the stamped `finalizing` arm, and the subagent arm, which used to add membership unconditionally.
+   * A retained subagent handle whose owning turn is gone no longer names the card, so the capacity read
+   * stops charging a slot for it AND the reclaim sweep can measure its age and repair it — the two
+   * lanes can no longer disagree about the same row. The raw arm union stays nowhere: the producer IS
+   * the authority's mouth, and every consumer (capacity probe, reclaim signal, drain skip) reads this
+   * one answer.
    */
   getPlanningTaskIds(): Set<string> {
-    const ids = new Set(this.processing);
+    const ids = new Set<string>();
     /*
     FNXC:PlanningClaimLiveness 2026-11-28-06:39 (RUFU-616 Step 2):
     This set is the reclaim path's planning signal (`planning-execution-liveness.ts` asks it before an
@@ -2085,28 +2144,50 @@ export class TriageProcessor {
     the SAME bounded proof the capacity read uses, which is the whole point of one shared reading — two
     lanes disagreeing about "is this claim live" is how a card ends up both unrunnable and unreclaimable.
     */
+    for (const taskId of this.processing) {
+      if (planningClaimIsLive(this.planningClaimEvidence(taskId))) ids.add(taskId);
+    }
     for (const taskId of this.finalizing) {
       if (planningClaimIsLive(this.planningClaimEvidence(taskId))) ids.add(taskId);
     }
     for (const taskId of this.activeSubagentSessions.keys()) {
       const sessions = this.activeSubagentSessions.get(taskId);
-      if (sessions && sessions.size > 0) ids.add(taskId);
+      if (!sessions || sessions.size === 0) continue;
+      if (planningClaimIsLive(this.planningClaimEvidence(taskId))) ids.add(taskId);
     }
     return ids;
   }
 
   /**
    * FNXC:AbandonedPlanningClaim 2026-11-06-04:15 (RUFU-470):
-   * Snapshot of when each `processing` claim was taken. `getPlanningTaskIds` reports WHETHER a planner
-   * claims a card; an reclaim owner that must wait for a bounded ceiling needs HOW LONG, and the two
-   * maps are written and cleared together, so this is the same claim's own clock rather than a second
-   * source of truth that could drift from it.
+   * Snapshot of when each claim was taken. `getPlanningTaskIds` reports WHETHER a planner
+   * claims a card; an reclaim owner that must wait for a bounded ceiling needs HOW LONG, and the
+   * arm maps are written and cleared together, so this is the same claim's own clock rather than a
+   * second source of truth that could drift from it.
+   *
+   * FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+   * The snapshot now carries the EARLIEST stamp across EVERY arm that can name the card
+   * (`processingSince`, `finalizingSince`, `subagentClaimSince`), not `processingSince` alone. Before
+   * this the reader could not age a subagent-arm or finalizing-arm claim at all, so the reclaim sweep
+   * refused exactly the population it existed for with `triage-owned-unpinned` while the capacity read
+   * counted the same cards as live planners. The structural ratchet in
+   * `planning-claim-liveness-authority.test.ts` pins the invariant this serves: every card the
+   * producer names carries an age, so `triage-owned-unpinned` is unreachable from an unstamped arm.
    *
    * A snapshot is returned rather than the live map: a board scan spans awaits, and handing out the
    * mutable map would let one pass observe a claim it never raced.
    */
   getPlanningClaimStartedAt(): ReadonlyMap<string, number> {
-    return new Map(this.processingSince);
+    const out = new Map(this.processingSince);
+    for (const [taskId, since] of this.finalizingSince) {
+      const current = out.get(taskId);
+      if (current === undefined || since < current) out.set(taskId, since);
+    }
+    for (const [taskId, since] of this.subagentClaimSince) {
+      const current = out.get(taskId);
+      if (current === undefined || since < current) out.set(taskId, since);
+    }
+    return out;
   }
 
   /**
@@ -2148,16 +2229,27 @@ export class TriageProcessor {
    * A registered session handle counts as live only while the card is not stuck-aborted — the shipped
    * `hasLivePlanningWork` reading, which RUFU-470's abandoned-turn authority sharpens further. What a
    * stuck-aborted card DOES contribute is `killRacedHandoff`, the one handoff the bound never expires.
+   *
+   * FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+   * A RETAINED SUBAGENT HANDLE IS NOT ITSELF A PROOF OF LIFE. Before this the evidence read
+   * `(subagents?.size ?? 0) > 0` as `hasLiveHandle`, so a retained Plan Review handle whose owning
+   * turn was gone read as a live planner forever — the exact leak RUFU-1253 measures. The handle is
+   * proof only while the OWNING TURN is present (the main planning session registered and not
+   * stuck-aborted): the subagent streams a verdict FOR that turn, so a turn that is gone has no
+   * consumer for the verdict, and the handle is a leak to dispose, not a planner to protect
+   * (FN-1312's protection is the finalize refusal in the release seam, which stays absolute).
+   * `claimedSinceMs` gains the subagent stamp as the fallback for a card named by that arm alone, so
+   * every named card states WHEN its claim was taken; the finalize arm keeps its own fresh stamp so a
+   * handoff that starts after a long planning run is not aged out by the run's clock.
    */
   private planningClaimEvidence(taskId: string): PlanningClaimEvidence {
     const finalizeInFlight = this.finalizing.has(taskId);
-    const subagents = this.activeSubagentSessions.get(taskId);
+    const owningTurnPresent = this.activeSessions.has(taskId) && !this.stuckAborted.has(taskId);
     return {
       claimedSinceMs: finalizeInFlight
         ? this.finalizingSince.get(taskId)
-        : this.processingSince.get(taskId),
-      hasLiveHandle: (subagents?.size ?? 0) > 0
-        || (this.activeSessions.has(taskId) && !this.stuckAborted.has(taskId)),
+        : this.processingSince.get(taskId) ?? this.subagentClaimSince.get(taskId),
+      hasLiveHandle: owningTurnPresent,
       finalizeInFlight,
       /*
       A stuck kill that raced the handoff is the card's own evidence, not the clock's. FN-1312 fires on
@@ -2325,18 +2417,39 @@ export class TriageProcessor {
 
     /*
     FNXC:AbandonedPlanningClaim 2026-11-06-03:20 (RUFU-470):
-    A Plan Review subagent or an in-flight `finalizeApprovedTask` owns the handoff. Its liveness does
+    An in-flight `finalizeApprovedTask` owns the handoff. Its liveness does
     not surface in the planner-lane agent log, so silence cannot prove it dead and terminating it is
-    not this seam's authority.
+    not this seam's authority. This refusal stays ABSOLUTE.
+
+    FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+    A retained Plan Review subagent handle used to refuse this seam unconditionally, which is what made
+    the leak unreclaimable: the abandoned-planning sweep could name the card but the one seam allowed
+    to settle it refused the very handles it had to dispose. The refusal now distinguishes the two
+    shapes: a subagent whose OWNING TURN is still present is a handoff in flight (refuse, FN-1312);
+    a retained handle whose owning turn is gone has no consumer for its verdict — it is the leak, and
+    the terminate phase below disposes it before any claim entry is dropped.
     */
-    if (this.finalizing.has(taskId) || (this.activeSubagentSessions.get(taskId)?.size ?? 0) > 0) {
+    if (this.finalizing.has(taskId)) {
+      return { verdict: "retained-live", reason: "finalize-in-flight" };
+    }
+    const owningTurnPresent = this.activeSessions.has(taskId) && !this.stuckAborted.has(taskId);
+    if ((this.activeSubagentSessions.get(taskId)?.size ?? 0) > 0 && owningTurnPresent) {
       return { verdict: "retained-live", reason: "finalize-in-flight" };
     }
 
+    /*
+    FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+    The subagent arm counts as a claim: a card whose only remaining evidence is a retained (leaked)
+    subagent handle is still claimed, and `not-claimed` must not answer for it — that verdict would
+    route the sweep's repair into the `triage-owned-unpinned` refusal, re-creating the contradiction
+    one gate later.
+    */
     const claimed = this.processing.has(taskId)
       || this.processingSince.has(taskId)
       || this.activeSessions.has(taskId)
-      || this.coordinatorAdmittedTaskIds.has(taskId);
+      || this.coordinatorAdmittedTaskIds.has(taskId)
+      || (this.activeSubagentSessions.get(taskId)?.size ?? 0) > 0
+      || this.subagentClaimSince.has(taskId);
     if (!claimed) return { verdict: "not-claimed" };
 
     let terminatedSessionCount = 0;
@@ -2395,13 +2508,36 @@ export class TriageProcessor {
     worse than none: `coordinatorAdmittedTaskIds` alone keeps the admission coordinator from ever
     seeing the card, and a retained pre-held executor slot withholds a semaphore unit that the
     stale-excess valve cannot touch for 600s. `stuckAborted` is left marked on purpose — see the
-    method note. `activeSubagentSessions` is only dropped when already empty, which is a precondition
-    of reaching this line rather than a termination.
+    method note.
+
+    FNXC:PlanningClaimAuthority 2026-12-17-21:40 (RUFU-1253):
+    TERMINATE BEFORE RELEASE, for the subagent arm too: a retained handle whose owning turn is gone is
+    disposed HERE — after the main turn's abort settled (or with no main turn to abort) and BEFORE any
+    claim entry is dropped — so the caller's `needs-replan` signal can never land while a leaked
+    handle still exists (FN-1312 ordering: handle disposed -> claim released -> signal written). The
+    sweep reaches this seam under the shared planning lifecycle lock, so no competing claim can
+    register between the refusal read above and this disposal.
     */
+    const retainedSubagents = this.activeSubagentSessions.get(taskId);
+    if (retainedSubagents && retainedSubagents.size > 0) {
+      for (const session of retainedSubagents) {
+        this.recordTriageSessionTokenUsageSoon(taskId, session);
+        try {
+          session.dispose();
+        } catch (error) {
+          planLog.warn(`${taskId}: failed to dispose leaked planning subagent: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      terminatedSessionCount += retainedSubagents.size;
+      this.activeSubagentSessions.delete(taskId);
+      this.subagentClaimSince.delete(taskId);
+    }
+
     this.processing.delete(taskId);
     this.processingSince.delete(taskId);
     this.activeSessions.delete(taskId);
     this.clearFinalizing(taskId);
+    this.subagentClaimSince.delete(taskId);
     if (this.activeSubagentSessions.get(taskId)?.size === 0) this.activeSubagentSessions.delete(taskId);
     this.coordinatorAdmittedTaskIds.delete(taskId);
     if (dropPreHeldExecutorSlot(taskId)) this.options.semaphore?.release();
