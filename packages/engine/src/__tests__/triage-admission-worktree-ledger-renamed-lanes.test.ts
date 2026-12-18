@@ -249,7 +249,77 @@ describe("planning admission's worktree ledger on a renamed board", () => {
     const specifyTask = await pollOnce(store);
 
     // Full rows (workflow-step leases), log column dropped: see FNXC:AdmissionClaimReadLogFree in triage.ts.
-    expect(store.listTasks).toHaveBeenCalledWith({ slim: false, includeArchived: false, excludeLog: true });
+    expect(store.listTasks).toHaveBeenCalledWith({ slim: false, includeArchived: false, excludeLog: true, fields: ["workflowStepResults"] });
     expect(specifyTask).toHaveBeenCalledWith(expect.objectContaining({ id: "FN-WAITING" }));
+  });
+
+  it("does not hydrate unread comment or prompt payloads into the claim snapshot", async () => {
+    const wideComments = [{
+      id: "comment-1",
+      text: "[planner-oversight] steering history that the capacity predicate never reads",
+      author: "agent" as const,
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-01T00:00:00.000Z",
+    }];
+    const store = createStore([
+      task("FN-WAITING", "drafting", {
+        status: null,
+        summary: "unread summary",
+        workflowStepResults: [],
+        log: [{ timestamp: "2026-08-01T00:00:00.000Z", action: "unread log" }] as Task["log"],
+        comments: wideComments,
+        steeringComments: wideComments,
+      }),
+      task("FN-LIVE-REVIEW", "reviewing", {
+        status: null,
+        workflowStepResults: [{
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          phase: "pre-merge",
+          source: "optional-group",
+          status: "pending",
+          startedAt: "2026-08-01T00:00:00.000Z",
+        }],
+      }),
+    ], recorded, 1);
+    const originalListTasks = store.listTasks;
+    const claimRows: Task[] = [];
+    store.listTasks = vi.fn(async (options?: { slim?: boolean; excludeLog?: boolean; fields?: readonly string[] }) => {
+      const rows = await originalListTasks(options);
+      if (options?.slim !== false) return rows;
+      const declared = options.fields === undefined ? undefined : new Set(options.fields);
+      const projected = rows.map((row) => ({
+        ...row,
+        ...(options.excludeLog ? { log: [] } : {}),
+        ...(declared === undefined ? {} : {
+          ...(declared.has("comments") ? {} : { comments: [], steeringComments: [] }),
+          ...(declared.has("description") ? {} : { description: undefined }),
+          ...(declared.has("summary") ? {} : { summary: undefined }),
+          ...(declared.has("steps") ? {} : { steps: [] }),
+          ...(declared.has("attachments") ? {} : { attachments: [] }),
+        }),
+      })) as Task[];
+      claimRows.push(...projected);
+      return projected;
+    }) as unknown as TaskStore["listTasks"];
+
+    await pollOnce(store);
+
+    expect(claimRows.length).toBeGreaterThan(0);
+    for (const row of claimRows) {
+      /* Wide payloads are absent; the capacity consumer's scalar inputs survive. */
+      expect(row.comments ?? []).toEqual([]);
+      expect(row.steeringComments ?? []).toEqual([]);
+      expect(row.log ?? []).toEqual([]);
+      expect(row.description).toBeUndefined();
+      expect(row.summary).toBeUndefined();
+      expect(row.steps ?? []).toEqual([]);
+      expect(row.attachments ?? []).toEqual([]);
+      expect(row.id).toMatch(/^FN-/);
+      expect(row.column).toBeTruthy();
+      expect(row.status).toBeNull();
+      expect(row.workflowStepResults).toBeDefined();
+    }
+    expect(claimRows.some((row) => (row.workflowStepResults ?? []).length > 0)).toBe(true);
   });
 });

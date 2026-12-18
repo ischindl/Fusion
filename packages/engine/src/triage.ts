@@ -4184,7 +4184,16 @@ export class TriageProcessor {
           figures are read from `timing_total_ms` + `log_recent` (RUFU-615), so `excludeLog` cannot blank a
           badge even with derivation on.
           */
-          const fresh = await this.store.listTasks({ slim: false, includeArchived: false, excludeLog: true });
+          /*
+          FNXC:TriageClaimReadProjection 2026-12-18-20:50:
+          `excludeLog` was already load-bearing; this narrowing drops the unread wide payloads
+          `comments`/`steeringComments`, `description`, `summary`, `steps`, and `attachments`. The capacity
+          chain still needs `id`, `column`, `status`, pause fields, and `workflowStepResults` (including a
+          pending optional-step lease); the store always selects the scalar identity/lane/status fields, while
+          declaring `workflowStepResults` keeps that lease signal. Do not hydrate every card's unbounded
+          comment history on each poll.
+          */
+          const fresh = await this.store.listTasks({ slim: false, includeArchived: false, excludeLog: true, fields: ["workflowStepResults"] });
           let pending = 0;
           for (const id of this.processing) {
             const row = fresh.find((task) => task.id === id);
