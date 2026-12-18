@@ -50,6 +50,7 @@ vi.mock("../merge/merger-squash-audit.js", async (importOriginal) => {
       duplicateSubjects: [],
       touchedFiles: [],
       touchedFileOverlaps: [],
+      unprovenContent: [],
       findings: [],
       issueCount: 0,
       clean: true,

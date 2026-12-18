@@ -291,6 +291,16 @@ export type GitMutationType =
   | "merge:resolve"
   | "merge:file-scope-violation"
   | "merge:file-scope-enforcement-disabled"
+  /*
+  FNXC:MergeContentProvenance 2026-12-18-09:52 (RUFU-741): the content-provenance pre-land guard
+  emits this git-domain event beside merge:file-scope-violation (NOT inside the legacy-only block
+  below). Metadata is ids/counts/fixed enums only: taskId, mode, action (refused|warned), source
+  (live-land|stranded-clean-room-recovery|orphan-rehome), reason (code list), findingCount,
+  fileCount, scannedFileCount, skippedFileCount, truncated, cleanRoomReset. No diff text, no
+  block contents, no file contents — the sha256 block hashes and line ranges live in the agent
+  log and the audit report, never here.
+  */
+  | "merge:content-provenance-violation"
   // FNXC:MergerUnification 2026-08-09-12:04: Legacy-only audit events emitted
   // exclusively by soft-deprecated aiMergeTask, never by production runAiMerge.
   | "merge:auto-prerebase:applied"

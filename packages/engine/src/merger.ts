@@ -5613,9 +5613,17 @@ export function resolvePostMergeAuditAction(opts: {
     return { action: "pass", reason: "mode-warn" };
   }
 
+  /*
+  FNXC:MergeContentProvenance 2026-12-18-09:52:
+  The rebase verified-short-circuit may only pass audits whose findings are purely
+  duplicate-subject/touched-file-overlap. An `unproven-content` finding is content the merge
+  invented; deterministic tree verification says nothing about it, so the predicate must read
+  the new field and the short-circuit can never clear it (RUFU-741 Surface Enumeration).
+  */
   const overlapOnly =
     opts.findings.duplicateSubjects.length === 0
-    && opts.findings.touchedFileOverlaps.length > 0;
+    && opts.findings.touchedFileOverlaps.length > 0
+    && opts.findings.unprovenContent.length === 0;
 
   // Stage 1 short-circuit: a verified rebase tree with overlap-only findings
   // cannot have produced silent drops. Pass regardless of mode (warn/block).
@@ -5664,6 +5672,7 @@ export async function handleDirtyPostMergeAuditOutcome(opts: {
         issueCount: opts.findings.issueCount,
         duplicateSubjectCount: opts.findings.duplicateSubjects.length,
         touchedFileOverlapCount: opts.findings.touchedFileOverlaps.length,
+        unprovenContentCount: opts.findings.unprovenContent.length,
         verificationPassed: opts.verificationPassed,
         auditTargetLabel: opts.findings.auditTargetLabel,
       },
@@ -5707,6 +5716,9 @@ function buildPostMergeAuditBlockingMessage(taskId: string, findings: SquashAudi
   if (findings.touchedFileOverlaps.length > 0) {
     riskParts.push(`${findings.touchedFileOverlaps.length} touched-file overlap risk${findings.touchedFileOverlaps.length === 1 ? "" : "s"}`);
   }
+  if (findings.unprovenContent.length > 0) {
+    riskParts.push(`${findings.unprovenContent.length} unproven-content finding${findings.unprovenContent.length === 1 ? "" : "s"}`);
+  }
   const summary = riskParts.length > 0 ? riskParts.join(", ") : `${findings.issueCount} audit finding(s)`;
   const label = findings.strategy === "rebase" ? "post-rebase range audit" : "post-squash audit";
   return `${taskId}: ${label} blocked auto-completion for ${findings.auditTargetLabel.slice(0, 8)} (${summary})`;
@@ -5738,6 +5750,18 @@ function formatSquashAuditAgentLog(findings: SquashAuditFindings): string {
       lines.push(`- ${overlap.file}`);
       for (const commit of overlap.recentMainCommits) {
         lines.push(`  - ${commit.sha} ${commit.subject}`);
+      }
+    }
+  }
+  if (findings.unprovenContent.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push("Unproven landed content (the merge invented these blocks — delete the copies):");
+    for (const entry of findings.unprovenContent) {
+      lines.push(`- ${entry.file} [${entry.reason}] landed lines ${entry.landedLineStart}-${entry.landedLineEnd}, block hash ${entry.blockHash}`);
+      if (entry.baseLineStart > 0) {
+        lines.push(`  base original at lines ${entry.baseLineStart}-${entry.baseLineEnd}`);
+      } else {
+        lines.push("  no base occurrence — the text exists in neither parent");
       }
     }
   }

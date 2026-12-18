@@ -9,6 +9,7 @@ import type {
   SquashAuditDuplicateSubjectFinding,
   SquashAuditFindings,
   SquashAuditTouchedFileOverlapFinding,
+  SquashAuditUnprovenContentFinding,
 } from "../merge/merger-squash-audit.js";
 
 function overlap(file: string): SquashAuditTouchedFileOverlapFinding {
@@ -27,10 +28,12 @@ function findings(opts: {
   strategy: "squash" | "rebase";
   duplicates?: SquashAuditDuplicateSubjectFinding[];
   overlaps?: SquashAuditTouchedFileOverlapFinding[];
+  unproven?: SquashAuditUnprovenContentFinding[];
 }): SquashAuditFindings {
   const duplicates = opts.duplicates ?? [];
   const overlaps = opts.overlaps ?? [];
-  const all = [...duplicates, ...overlaps];
+  const unproven = opts.unproven ?? [];
+  const all = [...duplicates, ...overlaps, ...unproven];
   const base = {
     parentSha: "0".repeat(40),
     lookback: 30,
@@ -39,6 +42,7 @@ function findings(opts: {
     duplicateSubjects: duplicates,
     touchedFiles: overlaps.map((o) => o.file),
     touchedFileOverlaps: overlaps,
+    unprovenContent: unproven,
     findings: all,
     issueCount: all.length,
     clean: all.length === 0,

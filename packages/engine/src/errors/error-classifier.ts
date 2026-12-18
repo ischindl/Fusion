@@ -51,6 +51,17 @@ export function classifyTaskError(err: unknown): TaskErrorClassification {
     return { class: "audit-failure", recoverable: "sticky" };
   }
 
+  /*
+  FNXC:MergeContentProvenance 2026-12-18-09:52 (RUFU-741):
+  A content-provenance refusal is sticky for the same reason as SquashAuditError: a retry
+  reproduces the same squash from the same inputs, so the same invented block is refused again.
+  Auto-retry would burn the budget against a deterministic refusal; the fix is a human deleting
+  the duplicated block (or re-landing a corrected squash), never an automatic re-run.
+  */
+  if (err instanceof Error && err.name === "ContentProvenanceError") {
+    return { class: "audit-failure", recoverable: "sticky" };
+  }
+
   if (/merge conflict|CONFLICT \(/i.test(message)) {
     return { class: "merge-conflict", recoverable: "auto" };
   }

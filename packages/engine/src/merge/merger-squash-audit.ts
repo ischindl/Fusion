@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { detectUnprovenContent } from "./squash-content-provenance.js";
 
 const execFileAsync = promisify(execFile);
 export const MERGER_MAIN_OVERLAP_LOOKBACK_COMMITS = 30;
@@ -21,7 +22,35 @@ export interface SquashAuditTouchedFileOverlapFinding {
   recentMainCommits: SquashAuditRecentMainCommit[];
 }
 
-export type SquashAuditFinding = SquashAuditDuplicateSubjectFinding | SquashAuditTouchedFileOverlapFinding;
+/*
+FNXC:MergeContentProvenance 2026-12-18-09:52:
+The `unproven-content` finding is deliberately its own type, never folded into
+`duplicate-subject`: RUFU-741 requires a named finding with its own reason codes so an operator
+reading `merge:audit-failure` metadata can tell "same commit subject landed twice" from "the
+squash contains text neither parent owns". The detector that produces it runs WITHOUT a branch
+ref here (the audit input carries no source branch), so only the byte-exact
+`duplicated-base-content` rule can fire on this lane; `content-in-neither-parent` needs branch
+evidence and is evaluated on the enforcement lanes that have it (RUFU-741 Detector Contract).
+*/
+export interface SquashAuditUnprovenContentFinding {
+  type: "unproven-content";
+  file: string;
+  reason: "duplicated-base-content" | "content-in-neither-parent";
+  /** 1-based line range of the added block in the landed blob. */
+  landedLineStart: number;
+  landedLineEnd: number;
+  /** 1-based line range of the first base occurrence; 0/0 when the text exists in neither parent. */
+  baseLineStart: number;
+  baseLineEnd: number;
+  blockLineCount: number;
+  /** First 12 hex of the sha256 of the block text — forensic identity, never the text. */
+  blockHash: string;
+}
+
+export type SquashAuditFinding =
+  | SquashAuditDuplicateSubjectFinding
+  | SquashAuditTouchedFileOverlapFinding
+  | SquashAuditUnprovenContentFinding;
 
 export type PostMergeAuditStrategy = "squash" | "rebase";
 
@@ -57,6 +86,12 @@ export interface SquashAuditFindings {
   duplicateSubjects: SquashAuditDuplicateSubjectFinding[];
   touchedFiles: string[];
   touchedFileOverlaps: SquashAuditTouchedFileOverlapFinding[];
+  /**
+   * Content the landed range adds that neither parent can prove (RUFU-741). Required field:
+   * every SquashAuditFindings literal must state its provenance findings explicitly, so a
+   * producer cannot silently omit the scan.
+   */
+  unprovenContent: SquashAuditUnprovenContentFinding[];
   findings: SquashAuditFinding[];
   issueCount: number;
   clean: boolean;
@@ -86,7 +121,8 @@ export async function auditSquashMerge(input: PostMergeAuditInput): Promise<Squa
       .map((subject) => ({ type: "duplicate-subject", subject }) satisfies SquashAuditDuplicateSubjectFinding);
     const touchedFiles = normalizeLines(await git(input.rootDir, ["diff", "--name-only", input.rangeBaseSha, input.rangeHeadSha]));
     const touchedFileOverlaps = await collectTouchedFileOverlaps(input.rootDir, touchedFiles, recentMainCommits);
-    const findings: SquashAuditFinding[] = [...duplicateSubjects, ...touchedFileOverlaps];
+    const unprovenContent = await collectUnprovenContent(input.rootDir, input.rangeBaseSha, input.rangeHeadSha);
+    const findings: SquashAuditFinding[] = [...duplicateSubjects, ...touchedFileOverlaps, ...unprovenContent];
 
     return {
       strategy: "rebase",
@@ -100,6 +136,7 @@ export async function auditSquashMerge(input: PostMergeAuditInput): Promise<Squa
       duplicateSubjects,
       touchedFiles,
       touchedFileOverlaps,
+      unprovenContent,
       findings,
       issueCount: findings.length,
       clean: findings.length === 0,
@@ -122,7 +159,8 @@ export async function auditSquashMerge(input: PostMergeAuditInput): Promise<Squa
 
   const touchedFiles = normalizeLines(await git(input.rootDir, ["diff", "--name-only", parentSha, squashSha]));
   const touchedFileOverlaps = await collectTouchedFileOverlaps(input.rootDir, touchedFiles, recentMainCommits);
-  const findings: SquashAuditFinding[] = [...duplicateSubjects, ...touchedFileOverlaps];
+  const unprovenContent = await collectUnprovenContent(input.rootDir, parentSha, squashSha);
+  const findings: SquashAuditFinding[] = [...duplicateSubjects, ...touchedFileOverlaps, ...unprovenContent];
 
   return {
     strategy: "squash",
@@ -136,6 +174,7 @@ export async function auditSquashMerge(input: PostMergeAuditInput): Promise<Squa
     duplicateSubjects,
     touchedFiles,
     touchedFileOverlaps,
+    unprovenContent,
     findings,
     issueCount: findings.length,
     clean: findings.length === 0,
@@ -184,6 +223,28 @@ export function formatSquashAuditReport(findings: SquashAuditFindings): string {
     lines.push("");
   }
 
+  lines.push(`=== Unproven landed content (${findings.unprovenContent.length} finding(s)) ===`);
+  if (findings.unprovenContent.length === 0) {
+    lines.push("(none — every added block is provable from one of the parents)", "");
+  } else {
+    lines.push(
+      "WARN: the landed result adds content NEITHER parent owns. The merge invented it.",
+      "Action: in each file below, delete the copied range (keep the original).",
+      "The block hash identifies the duplicated text without printing it.",
+      "",
+    );
+    for (const entry of findings.unprovenContent) {
+      lines.push(`  ${entry.file}  [${entry.reason}]  block ${entry.blockLineCount} lines, hash ${entry.blockHash}`);
+      lines.push(`    landed lines ${entry.landedLineStart}-${entry.landedLineEnd}`);
+      if (entry.baseLineStart > 0) {
+        lines.push(`    base original at lines ${entry.baseLineStart}-${entry.baseLineEnd}`);
+      } else {
+        lines.push("    no base occurrence — the text exists in neither parent");
+      }
+    }
+    lines.push("");
+  }
+
   lines.push(`Audit complete. ${findings.issueCount} item(s) for the calling agent to review.`);
   return lines.join("\n");
 }
@@ -214,6 +275,35 @@ async function collectTouchedFileOverlaps(
   }
 
   return touchedFileOverlaps;
+}
+
+/**
+ * Run the content-provenance detector over the landed range. The audit input carries no source
+ * branch, so only the byte-exact `duplicated-base-content` rule can fire here; the enforcement
+ * lanes (which have branch evidence) evaluate the full detector. A detector failure degrades to
+ * an empty list — the provenance scan is additive to this audit and must never break it.
+ */
+async function collectUnprovenContent(
+  rootDir: string,
+  baseSha: string,
+  headSha: string,
+): Promise<SquashAuditUnprovenContentFinding[]> {
+  try {
+    const report = await detectUnprovenContent({ rootDir, baseSha, headSha });
+    return report.findings.map((finding) => ({
+      type: "unproven-content" as const,
+      file: finding.file,
+      reason: finding.reason,
+      landedLineStart: finding.landedLineStart,
+      landedLineEnd: finding.landedLineEnd,
+      baseLineStart: finding.baseLineStart,
+      baseLineEnd: finding.baseLineEnd,
+      blockLineCount: finding.blockLineCount,
+      blockHash: finding.blockHash,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 async function git(rootDir: string, args: string[]): Promise<string> {

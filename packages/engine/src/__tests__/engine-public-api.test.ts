@@ -3,8 +3,17 @@ import {
   BranchConflictError,
   MergeAbortedError,
   SquashAuditError,
+  ContentProvenanceError,
   type SquashAuditFindings,
+  type ContentProvenanceReport,
 } from "../index.js";
+
+const emptyContentProvenanceReport: ContentProvenanceReport = {
+  findings: [],
+  scannedFileCount: 0,
+  skippedFileCount: 0,
+  truncated: false,
+};
 
 const emptySquashAuditFindings: SquashAuditFindings = {
   strategy: "squash",
@@ -18,6 +27,7 @@ const emptySquashAuditFindings: SquashAuditFindings = {
   duplicateSubjects: [],
   touchedFiles: [],
   touchedFileOverlaps: [],
+  unprovenContent: [],
   findings: [],
   issueCount: 0,
   clean: true,
@@ -43,6 +53,10 @@ describe("engine public api barrel", () => {
     {
       name: "SquashAuditError",
       ctor: () => new SquashAuditError("FN-4238", "abc12345", emptySquashAuditFindings),
+    },
+    {
+      name: "ContentProvenanceError",
+      ctor: () => new ContentProvenanceError("RUFU-741", emptyContentProvenanceReport, "refused"),
     },
   ])("exports $name from ../index.js", ({ name, ctor }) => {
     expect(ctor).toBeTypeOf("function");

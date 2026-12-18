@@ -753,8 +753,19 @@ export {
   type SquashAuditFinding,
   type SquashAuditDuplicateSubjectFinding,
   type SquashAuditTouchedFileOverlapFinding,
+  type SquashAuditUnprovenContentFinding,
   type SquashAuditRecentMainCommit,
 } from "./merge/merger-squash-audit.js";
+export {
+  ContentProvenanceError,
+  formatContentProvenanceAgentLog,
+  type ContentProvenanceSource,
+} from "./merge/merger-ai-squash-gates.js";
+export {
+  detectUnprovenContent,
+  type ContentProvenanceReport,
+  type ContentProvenanceFinding,
+} from "./merge/squash-content-provenance.js";
 export { reviewStep, type ReviewType, type ReviewVerdict, type ReviewResult, type ReviewOptions } from "./execution/reviewer.js";
 export {
   inspectExternalGitCheckout,

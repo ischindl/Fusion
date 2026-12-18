@@ -7,6 +7,7 @@ import type {
   SquashAuditFindings,
   SquashAuditTouchedFileOverlapFinding,
   SquashAuditDuplicateSubjectFinding,
+  SquashAuditUnprovenContentFinding,
 } from "../merge/merger-squash-audit.js";
 
 /**
@@ -30,14 +31,36 @@ function duplicateSubject(subject: string): SquashAuditDuplicateSubjectFinding {
   return { type: "duplicate-subject", subject };
 }
 
+/*
+FNXC:MergeContentProvenance 2026-12-18-09:52:
+RUFU-741: the rebase verified-short-circuit exists because a verified rebase tree cannot have
+silently dropped branch work; it says NOTHING about content the merge invented. An
+unproven-content finding must therefore never be short-circuited away, in any mode.
+*/
+function unprovenContent(file: string): SquashAuditUnprovenContentFinding {
+  return {
+    type: "unproven-content",
+    file,
+    reason: "duplicated-base-content",
+    landedLineStart: 10,
+    landedLineEnd: 18,
+    baseLineStart: 3,
+    baseLineEnd: 11,
+    blockLineCount: 9,
+    blockHash: "0123456789ab",
+  };
+}
+
 function findings(opts: {
   strategy: "squash" | "rebase";
   duplicates?: SquashAuditDuplicateSubjectFinding[];
   overlaps?: SquashAuditTouchedFileOverlapFinding[];
+  unproven?: SquashAuditUnprovenContentFinding[];
 }): SquashAuditFindings {
   const duplicates = opts.duplicates ?? [];
   const overlaps = opts.overlaps ?? [];
-  const list = [...duplicates, ...overlaps];
+  const unproven = opts.unproven ?? [];
+  const list = [...duplicates, ...overlaps, ...unproven];
   const base = {
     parentSha: "0000000000000000000000000000000000000000",
     lookback: 30,
@@ -46,6 +69,7 @@ function findings(opts: {
     duplicateSubjects: duplicates,
     touchedFiles: overlaps.map((o) => o.file),
     touchedFileOverlaps: overlaps,
+    unprovenContent: unproven,
     findings: list,
     issueCount: list.length,
     clean: list.length === 0,
@@ -101,6 +125,22 @@ describe("resolvePostMergeAuditAction (FN-4333)", () => {
       verificationPassed: true,
     });
     expect(result).toEqual<PostMergeAuditAction>({ action: "pass", reason: "verified-short-circuit" });
+  });
+
+  it("does NOT short-circuit an unproven-content finding even when the rebase tree is verified", () => {
+    // RUFU-741: deterministic tree verification proves nothing about content the merge
+    // invented, so the verified-short-circuit must refuse to pass this finding class.
+    const result = resolvePostMergeAuditAction({
+      mode: "block",
+      strategy: "rebase",
+      findings: findings({
+        strategy: "rebase",
+        overlaps: [overlap("docs/README.md")],
+        unproven: [unprovenContent("docs/run-audit.md")],
+      }),
+      verificationPassed: true,
+    });
+    expect(result).toEqual<PostMergeAuditAction>({ action: "block", reason: "mode-block" });
   });
 
   it("does NOT short-circuit overlap-only findings when the tree was not verified", () => {

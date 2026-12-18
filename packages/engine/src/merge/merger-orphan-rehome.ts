@@ -30,6 +30,7 @@ import { resolveWorkflowIrForTask, columnsWithFlag } from "@fusion/core";
 import {
   advanceIntegrationBranchRef,
 } from "./merger-ref-update-advance.js";
+import { detectUnprovenContent, type ContentProvenanceReport } from "./squash-content-provenance.js";
 import { extractAttributedTaskId } from "../execution/branch-conflicts.js";
 
 const execFileAsync = promisify(execFile);
@@ -131,7 +132,7 @@ export type RehomeOutcome =
   | { rehomed: true; mode: "fast-forward"; previousTipSha: string; newTipSha: string }
   | {
     rehomed: false;
-    mode: "refused-non-fast-forward" | "advance-refused";
+    mode: "refused-non-fast-forward" | "advance-refused" | "refused-content-provenance";
     reason: string;
     integrationTipSha: string;
     cherryPickHint?: string;
@@ -179,6 +180,60 @@ export async function rehomeOrphanOntoIntegration(
       rehomed: false,
       mode: "refused-non-fast-forward",
       reason: `orphan ${input.orphanSha} diverges from integration tip ${integrationTipSha}; manual cherry-pick required`,
+      integrationTipSha,
+      cherryPickHint: hint,
+    };
+  }
+
+  /*
+  FNXC:MergeContentProvenance 2026-12-18-10:31 (RUFU-741):
+  The orphan rehome advance is a ref-advance route, so the same detector runs over
+  `<orphanSha>^..<orphanSha>` BEFORE `advanceIntegrationBranchRef`. Refuse-never-repair: an
+  orphan that adds content neither parent can prove is left unmoved for a human, with the same
+  manual cherry-pick hint the non-FF arm already carries. A scan that cannot run (unresolvable
+  parent, git failure) degrades to the pre-existing posture — the rehome proceeds — because an
+  unmeasurable scan is not a refusal; the detector's own truncation flag rides the audit row.
+  */
+  let provenanceReport: ContentProvenanceReport | null = null;
+  try {
+    const orphanParentSha = (await runGit(["rev-parse", "--verify", `${input.orphanSha}^`], input.rootDir)).trim();
+    if (orphanParentSha) {
+      provenanceReport = await detectUnprovenContent({
+        rootDir: input.rootDir,
+        baseSha: orphanParentSha,
+        headSha: input.orphanSha,
+      });
+    }
+  } catch {
+    provenanceReport = null;
+  }
+  if (provenanceReport && provenanceReport.findings.length > 0) {
+    const hint = `git -C ${input.projectRootDir} cherry-pick ${input.orphanSha}`;
+    try {
+      await input.audit.git({
+        type: "merge:content-provenance-violation",
+        target: input.taskId,
+        metadata: {
+          taskId: input.taskId,
+          mode: "block",
+          action: "refused",
+          source: "orphan-rehome",
+          reason: Array.from(new Set(provenanceReport.findings.map((finding) => finding.reason))),
+          findingCount: provenanceReport.findings.length,
+          fileCount: new Set(provenanceReport.findings.map((finding) => finding.file)).size,
+          scannedFileCount: provenanceReport.scannedFileCount,
+          skippedFileCount: provenanceReport.skippedFileCount,
+          truncated: provenanceReport.truncated,
+          cleanRoomReset: false,
+        },
+      });
+    } catch {
+      // The refusal is the return value; the audit row is best effort.
+    }
+    return {
+      rehomed: false,
+      mode: "refused-content-provenance",
+      reason: `orphan ${input.orphanSha} adds ${provenanceReport.findings.length} block(s) neither parent proves; manual review required before the ref advances`,
       integrationTipSha,
       cherryPickHint: hint,
     };

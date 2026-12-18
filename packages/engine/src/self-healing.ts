@@ -705,6 +705,46 @@ import { recoverMergeBoundaryEvidenceGap } from "./executor/route-graph-failure-
 import { reapExpiredFusionBrowserLeasesInProduction } from "./agent-browser-lifecycle.js";
 
 import { advanceIntegrationBranchRef } from "./merge/merger-ref-update-advance.js";
+/*
+FNXC:MergeContentProvenance 2026-12-18-10:31 (RUFU-741):
+Enforcement map for every ref-advance route in the engine, each VERIFIED by grepping the lanes for
+`advanceIntegrationBranchRef|merge --ff-only` rather than asserted:
+- GATED: the two `runAiMerge` land routes + workspace per-repo land (via enforceAiMergeSquashGates
+  in merge/merger-ai.ts), the legacy aiMergeTask step "5c" advance (covered through the
+  auditSquashMerge data-model change — that lane calls auditSquashMerge before advancing),
+  `recoverApprovedStrandedAiMergeCommit` below, and `rehomeOrphanOntoIntegration`.
+- EXEMPT, verified by grep:
+  * the push-after-merge reconciliation advance in merge/merger-ai.ts (advances the local ref to
+    the clean-room SHA a successful push of this same already-gated land just published — it
+    introduces no new content);
+  * the remote-sync fast-forward in merger.ts (`git merge --ff-only <remoteRef>` moves a local
+    branch onto already-published remote state — not a squash landing);
+  * `reconcileLandedReviewTask` / `fn task reconcile` — finalises a card whose landing is already
+    proven; grep shows it moves no ref at all (no advance primitive in its body);
+  * executor/build-foreach-worktree-deps.ts `git merge --ff-only <branchName>` — dependency
+    integration into a target branch, not a squash landing; out of scope, stated here so the
+    next reader does not re-open it.
+*/
+import { enforceAiMergeSquashGates, ContentProvenanceError } from "./merge/merger-ai-squash-gates.js";
+import { normalizePostMergeAuditMode } from "@fusion/core";
+
+/*
+FNXC:MergeContentProvenance 2026-12-18-10:31 (RUFU-741):
+Process-local fallback dedupe for stores without the `logEntryOnce` seam: a sustained refusal on
+the same stranded SHA is bounded to one History line per BOOT instead of one per sweep. Bounded by
+construction — the set clears itself at the cap, so a long-lived engine cannot accumulate keys.
+*/
+const CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEYS = new Set<string>();
+const CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEY_CAP = 500;
+
+function shouldNarrateContentProvenanceRefusalFallback(dedupeKey: string): boolean {
+  if (CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEYS.has(dedupeKey)) return false;
+  if (CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEYS.size >= CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEY_CAP) {
+    CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEYS.clear();
+  }
+  CONTENT_PROVENANCE_REFUSAL_FALLBACK_KEYS.add(dedupeKey);
+  return true;
+}
 import { isInsideConfiguredWorktreesDir, isReclaimableWorktreeCandidate, isWorktreeContainerDir, resolveAiMergeSearchRoots, resolveTaskWorktreePath, resolveWorktreesDir, resolveWorktreesDirScanRoots } from "./worktree/worktree-paths.js";
 import { removeDirectoryWithRetry } from "./worktree/worktree-removal-retry.js";
 import { canonicalFusionBranchName, resolveTaskWorkingBranch } from "./worktree/worktree-names.js";
@@ -30930,6 +30970,40 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     return paths;
   }
 
+  /**
+   * FNXC:MergeContentProvenance 2026-12-18-10:31 (RUFU-741):
+   * One deduped History line per stranded SHA for the content-provenance refusal, reporting
+   * whether THIS call wrote a fresh line — the caller gates its audit row on that answer, so a
+   * re-run on the same stranded SHA produces neither a second History line nor a second audit
+   * row. Windowed dedupe via `logEntryOnce` where the store offers it, falling back to `logEntry`
+   * plus the bounded process-local key above (RUFU-318/RUFU-371's shape).
+   */
+  private async narrateContentProvenanceRefusal(
+    taskId: string,
+    strandedSha: string,
+    error: ContentProvenanceError,
+  ): Promise<boolean> {
+    const message = `[content-provenance] Stranded clean-room commit ${strandedSha.slice(0, 8)} was not landed: the content-provenance gate found ${error.report.findings.length} unproven block(s) that neither parent can prove. The clean room and its review record were left untouched; a human must delete the duplicated blocks (the agent log names the files and both line ranges) or re-land a corrected squash.`;
+    const dedupeKey = `content-provenance-refused:${strandedSha}`;
+    try {
+      if (typeof this.store.logEntryOnce === "function") {
+        const written = await this.store.logEntryOnce(taskId, {
+          action: message,
+          outcome: "content-provenance-refused",
+          dedupeKey,
+          windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+        });
+        return written === true;
+      }
+      if (!shouldNarrateContentProvenanceRefusalFallback(dedupeKey)) return false;
+      await this.store.logEntry(taskId, message);
+      return true;
+    } catch {
+      // Narration is bounded telemetry on a refusal path; a refused write changes no disposition.
+      return false;
+    }
+  }
+
   private async recoverApprovedStrandedAiMergeCommit(task: Task, settings: Settings): Promise<boolean> {
     /* FNXC:WorkflowLifecycleColumns 2026-07-31-22:30 (self-healing cluster): an approved-but-stranded AI merge commit is recovered from the review lane. Keyed on the literal this sweep answered "no" for every card on a renamed board. */
     const strandedReviewColumns = await resolveProjectColumnsForRoles(this.store, REVIEW_ROLES);
@@ -31036,6 +31110,79 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
 
     const selected = recoverableCandidates[0];
     if (!selected) return false;
+    /*
+    FNXC:MergeContentProvenance 2026-12-18-10:31 (RUFU-741):
+    An APPROVED commit is still scanned here — approval is content-blind: the RUFU-293 repro was a
+    squash whose review had approved it while it carried a second verbatim copy of a documentation
+    section that neither parent owned. The refusal contract of THIS lane differs from the live
+    lane (Design Decision #2): the clean room is the only carrier of the reviewed candidate, so
+    `resetCleanRoomOnRefusal: false` and `clearReconciliationRecordOnRefusal: false` keep its HEAD
+    and `aiMergeReviewReconciliation` byte-identical, `clearStatusOnRefusal: false` keeps the
+    sweep from writing any lifecycle field, and the audit row is emitted by this lane only when
+    its deduped History narration reports a newly written line. Refuse-never-repair: the detector
+    cannot tell which copy is authoritative, and rewriting the commit would invalidate the
+    approval evidence bound to `reviewInputFingerprint`.
+    */
+    const resolvedAuditMode = normalizePostMergeAuditMode(settings.postMergeAuditMode);
+    try {
+      await enforceAiMergeSquashGates({
+        store: this.store,
+        task,
+        taskId: task.id,
+        mergeRoot: selected.canonicalCandidate,
+        branch: task.branch ?? "",
+        tipSha: selected.tipSha,
+        squashSha: selected.strandedSha,
+        audit: auditor,
+        /*
+        FNXC:MergeContentProvenance 2026-12-18-11:05 (RUFU-741):
+        The shared gate's block path calls its `log` callback BEFORE throwing, and the warn path
+        calls it too. In THIS lane that callback must NOT write a History line: the lane owns its
+        own deduped narration (`narrateContentProvenanceRefusal`, keyed on the stranded SHA), so
+        an undeduped write here would put a second History line on every re-run of the same
+        stranded SHA — exactly what the refusal contract forbids. The gate's appendAgentLog and
+        audit emissions still carry the file/range detail; History is narrated once, here.
+        */
+        log: async () => undefined,
+        postMergeAuditMode: resolvedAuditMode,
+        contentProvenanceSource: "stranded-clean-room-recovery",
+        resetCleanRoomOnRefusal: false,
+        clearReconciliationRecordOnRefusal: false,
+        clearStatusOnRefusal: false,
+        emitAuditRow: false,
+      });
+    } catch (error) {
+      if (error instanceof ContentProvenanceError) {
+        const narrated = await this.narrateContentProvenanceRefusal(task.id, selected.strandedSha, error);
+        if (narrated) {
+          await auditor.git({
+            type: "merge:content-provenance-violation",
+            target: task.id,
+            metadata: {
+              taskId: task.id,
+              mode: resolvedAuditMode,
+              action: "refused",
+              source: "stranded-clean-room-recovery",
+              reason: Array.from(new Set(error.report.findings.map((finding) => finding.reason))),
+              findingCount: error.report.findings.length,
+              fileCount: new Set(error.report.findings.map((finding) => finding.file)).size,
+              scannedFileCount: error.report.scannedFileCount,
+              skippedFileCount: error.report.skippedFileCount,
+              truncated: error.report.truncated,
+              cleanRoomReset: false,
+            },
+          }).catch(() => undefined);
+        }
+        return false;
+      }
+      /*
+      Any other gate refusal (file scope, gitlink) in this lane is a conservative non-advance:
+      no throw escapes the sweep, no column moves, and the candidate stays byte-identical for a
+      human. The sweep must never fail on a refusal it does not own.
+      */
+      log.warn(`recoverApprovedStrandedAiMergeCommit: ${task.id} gate refused stranded candidate ${selected.strandedSha.slice(0, 8)}: ${getErrorMessage(error)}`);
+      return false;
+    }
     if (!selected.alreadyAncestor) {
       const currentBranch = await execAsync("git rev-parse --abbrev-ref HEAD", { cwd: this.options.rootDir, timeout: 30_000 })
         .then(({ stdout }) => stdout.trim(), () => "");

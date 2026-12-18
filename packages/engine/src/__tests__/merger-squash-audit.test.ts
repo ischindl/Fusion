@@ -3,7 +3,7 @@ import { execSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { auditSquashMerge } from "../merge/merger-squash-audit.js";
+import { auditSquashMerge, formatSquashAuditReport } from "../merge/merger-squash-audit.js";
 
 const hasGit = spawnSync("git", ["--version"], { stdio: "pipe" }).status === 0;
 const describeIfGit = hasGit ? describe : describe.skip;
@@ -218,5 +218,44 @@ describeIfGit("auditSquashMerge", () => {
 
     expect(findings.duplicateSubjects).toEqual([{ type: "duplicate-subject", subject: "feat: branch overlap b" }]);
     expect(findings.duplicateSubjects).not.toContainEqual({ type: "duplicate-subject", subject: "feat: branch overlap a" });
+  });
+
+  /*
+  FNXC:MergeContentProvenance 2026-12-18-09:52:
+  RUFU-741: the audit data model must name the RUFU-293 shape (a section duplicated verbatim at a
+  non-adjacent location) as its own `unproven-content` finding on the squash arm, and the report
+  must print the file plus BOTH line ranges so the deciding operator never re-runs the audit.
+  */
+  it("names unproven-content findings on the squash arm and prints both ranges in the report", async () => {
+    const repo = setupRepo();
+    const sectionLines = ["## Section Alpha", "alpha one", "alpha two", "alpha three", "alpha four", "alpha five", "alpha six"];
+    const section = sectionLines.join("\n");
+    write(repo, "doc.md", `# Title\nintro\n\n${section}\n\n## Footer\ntrailing\n`);
+    git(repo, "git add doc.md && git commit -m 'init: base doc'");
+
+    // Squash-style commit on main repeats the section verbatim at a non-adjacent spot.
+    write(repo, "doc.md", `# Title\nintro\n\n${section}\n\n## Footer\ntrailing\n\n${section}\n`);
+    git(repo, "git add doc.md");
+    const squashSha = createSquashCommit(repo, ["feat: fabricated squash"]);
+
+    const findings = await auditSquashMerge({ rootDir: repo, strategy: "squash", squashSha, lookback: 5 });
+    expect(findings.unprovenContent).toHaveLength(1);
+    const finding = findings.unprovenContent[0]!;
+    expect(finding.type).toBe("unproven-content");
+    expect(finding.file).toBe("doc.md");
+    expect(finding.reason).toBe("duplicated-base-content");
+    // The added group is the blank separator line + the 7 section lines, exactly as the
+    // detector's own fixtures pin (RUFU-293 shape: blank line + section = blockLineCount 9).
+    expect(finding.blockLineCount).toBe(sectionLines.length + 1);
+    expect(finding.blockHash).toMatch(/^[0-9a-f]{12}$/);
+    expect(findings.findings).toContainEqual(finding);
+    expect(findings.issueCount).toBeGreaterThanOrEqual(1);
+    expect(findings.clean).toBe(false);
+
+    const report = formatSquashAuditReport(findings);
+    expect(report).toContain("=== Unproven landed content");
+    expect(report).toContain("doc.md");
+    expect(report).toContain(`landed lines ${finding.landedLineStart}-${finding.landedLineEnd}`);
+    expect(report).toContain(`base original at lines ${finding.baseLineStart}-${finding.baseLineEnd}`);
   });
 });
