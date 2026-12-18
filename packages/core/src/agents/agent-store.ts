@@ -1781,6 +1781,20 @@ export class AgentStore extends EventEmitter {
         updatedAt,
       };
 
+      /*
+      FNXC:BuiltinAgentOwnership 2026-12-18-13:53 (RUFU-1510):
+      The derived provenance mirrors always equal the derivation of the surviving `builtin_role`
+      authority column; a historical snapshot never outranks that column. `snapshotToAgentConfig`
+      deliberately does not carry `builtinRole`, so the column survived the spread above while
+      `metadata` was replaced by the snapshot's stale object — the exact silent row/column
+      disagreement RUFU-701 removed for `updateAgent`. Re-derive the three mirrors BEFORE the write
+      (and before the rollback revision's `after` snapshot is computed, so the revision diff records
+      the true post-rollback metadata). This is re-derivation, NOT the refusing guard: a legitimate
+      rollback to a pre-mirror revision must not throw. Non-mirror metadata still restores history
+      verbatim — the rollback contract is untouched.
+      */
+      restoredAgent.metadata = applyBuiltinOwnershipMirrors(restoredAgent.metadata, restoredAgent.builtinRole);
+
       await this.writeAgent(restoredAgent);
 
       const rollbackRevision = this.createConfigRevision({

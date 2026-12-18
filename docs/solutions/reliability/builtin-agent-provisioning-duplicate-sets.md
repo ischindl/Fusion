@@ -170,14 +170,14 @@ column back as authoritative with the `builtin_role` column written last over an
 | `agentToData` metadata copy | REPLACES (copy) | `async-agent-store.ts:184` | mirrors the column copy into `data` on every write |
 | `mergeAgentRow` read-back | read | `async-agent-store.ts:333` | column wins; `builtin_role` written last over `data` |
 | `AgentStore.updateAgent` | REPLACES (guarded) | `agent-store.ts:1669` | caller-supplied `metadata` replaces whole; `assertBuiltinProvenanceMirrorsUnchanged` (line 240, over the three keys at 219) refuses a CHANGE to a mirror key only, silent about every other key |
-| `AgentStore.rollbackConfig` | REPLACES (UNGUARDED) | `agent-store.ts:1755`, snapshot via `snapshotToAgentConfig` (4145) | restores the metadata object stored inside an old revision's `before` snapshot and bypasses `updateAgent`'s guard entirely; discards any key added after that revision |
+| `AgentStore.rollbackConfig` | REPLACES (mirrors re-derived) | `agent-store.ts:1755`, snapshot via `snapshotToAgentConfig` (4145) | still restores the revision's historical metadata object (rollback contract for non-mirror keys), but RUFU-1510 re-derives the three provenance mirrors from the surviving `builtin_role` column via `applyBuiltinOwnershipMirrors` before `writeAgent`, so the row can never disagree with its authority column after a rollback; regression suite `packages/core/src/agents/__tests__/rollback-config-metadata-mirrors.pg.test.ts` |
 | `AgentStore.createAgent` | new row | `agent-store.ts:1138` | `input.metadata ?? {}` on a fresh id |
 | `updateAgentState` / `assignTask` / `syncExecutionTaskLink` / `resetBudgetUsage` / `recordHeartbeat` and the one-time migrations | MERGES | `agent-store.ts:1853, 1971, 2538, 3350, 948, 1063` | each spreads a freshly read `Agent` inside the same `withLock`, so metadata rides along; `importLegacyFileAgents` (988) is create-only |
 | Provisioning re-adoption / heal writes | MERGES | `agent-store.ts:2758, 2787, 2812, 2974, 3019, 3124` | spreads the row read inside the provisioning pass and adds the mirror keys |
 | Provisioning loser demotions | deliberate strip | `agent-store.ts:2726, 2953` | strip the mirror keys on purpose under `isProvablyDemotedBuiltinWorkflowAgent` (359) plus an audit row; by design, not an accidental loss |
 | Provisioning create | new row | `agent-store.ts:2855` | `createAgent` with the mirror keys seeded |
 | `PATCH /api/agents/:id` | REPLACES (guarded) | `register-agent-core-routes.ts:745` copies `body.metadata`, `:880` calls `updateAgent` | the only HTTP writer of agent metadata |
-| Dashboard agent settings save | REPLACES (guarded, stale-read) | `AgentDetailView.tsx:4860` builds from the browser's `agent.metadata`, payload at `:5013` | round-trips a possibly stale object; keys added engine-side after page load are dropped (mirror-key case now throws a save error) |
+| Dashboard agent settings save | REPLACES (guarded, stale-read) — ACCEPTED (RUFU-1510) | `AgentDetailView.tsx:4860` builds from the browser's `agent.metadata`, payload at `:5013` | round-trips a possibly stale object; non-provenance keys added engine-side after page load are dropped, an accepted loss class (self-correcting: the engine rewrites the recovery-budget keys on its next pass; `skills` is operator-editable in the same UI). Protected: the three mirror keys cannot be silently lost — `assertBuiltinProvenanceMirrorsUnchanged` refuses the stale save as an error. Escalation door for the residual class: request optimistic-concurrency save semantics on `PATCH /api/agents/:id` (base fingerprint + 409 + client retry), the only remedy that provably closes it |
 | Other agent HTTP routes | WRITE NO METADATA | `register-agent-runtime-routes.ts:190, 223, 285, 343`; `register-approval-routes.ts:263` | permissions / instructions / soul / memory / pauseReason only |
 | `fn_agent_update`, `fn_agent_set_instructions` | WRITE NO METADATA | `agent-tools.ts:768` | the param schema has no metadata field |
 | `fn_agent_create` | new row (+1 merge) | `agent-tools.ts:9139` create; `:9153` pendingApproval write spreads the fresh created row | |
@@ -191,17 +191,23 @@ column back as authoritative with the `builtin_role` column written last over an
 
 **Could this still happen?** The provenance keys specifically: no, through `updateAgent` - the guard refuses
 any authored change to the three mirror keys, and every internal writer either spreads a fresh read or is a
-provisioning strip with an audit row. Two replacing paths survive unguarded: `rollbackConfig` (restores
-historical metadata, bypasses the guard) and the async `writeAgent` upsert itself for any caller that hands it
-an `Agent` without metadata - today only the private `AgentStore.writeAgent` reaches it, and every internal
-caller spreads a read, so the exposure is future callers, not a present defect. What a replace CAN still cost
-today is every NON-provenance key: `heartbeatErrorRecovery`, `durableErrorRecovery`, `skills`, and anything an
-operator added. The dashboard settings save is the live example: it round-trips the metadata object it loaded,
-so a key written engine-side after the page loaded is dropped on save without any error. Post-RUFU-701 a lost
-mirror key no longer creates a duplicate set (the column is the authority and the partial unique index makes a
-second owner unrepresentable), so the erasure cannot strand a role owner through key loss alone - but it can
-still desynchronize mirror-keyed readers (`agent-role-policy.ts`, `agent-effective-model.ts`, the dashboard
-badge path) and silently reset retry budgets and cooldowns.
+provisioning strip with an audit row. Both replacing paths this census once named unguarded now carry a
+named disposition (RUFU-1510): `rollbackConfig` is FIXED - it re-derives the three mirrors from the surviving
+`builtin_role` column before writing, so a historical snapshot can no longer outrank the authority column
+(regression: `rollback-config-metadata-mirrors.pg.test.ts`), and the dashboard settings save is ACCEPTED as
+documented intent - see its table row for the loss class, the protected surfaces, and the escalation door.
+The async `writeAgent` upsert itself remains a replace for any caller that hands it an `Agent` without
+metadata - today only the private `AgentStore.writeAgent` reaches it, and every internal caller spreads a
+read, so the exposure is future callers, not a present defect. What a replace CAN still cost today is every
+NON-provenance key: `heartbeatErrorRecovery`, `durableErrorRecovery`, `skills`, and anything an operator
+added. The dashboard settings save is the live example: it round-trips the metadata object it loaded, so a
+key written engine-side after the page loaded is dropped on save without any error - accepted, self-correcting,
+and covered by the escalation door above. Post-RUFU-701 a lost mirror key no longer creates a duplicate set
+(the column is the authority and the partial unique index makes a second owner unrepresentable), so the
+erasure cannot strand a role owner through key loss alone; and since RUFU-1510 no replacing path can
+desynchronize mirror-keyed readers (`agent-role-policy.ts`, `agent-effective-model.ts`, the dashboard badge
+path) through the rollback door either. What survives is the accepted class: silently reset retry budgets,
+cooldowns, and operator-added keys, recovered by the engine's next pass or by the operator in the same UI.
 
 **Forensic rule.** A metadata change made through `updateAgent` or `rollbackConfig` appends an
 `agent_config_revisions` row whose diff names the changed field; every direct `writeAgent` path - including
