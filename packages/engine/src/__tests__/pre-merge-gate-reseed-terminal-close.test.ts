@@ -133,7 +133,9 @@ describe("RUFU-1026: seed lane refuses a card whose Plan Review accepted a termi
       mergeContent: singular,
     });
 
-    expect(result).toEqual({ rerouted: false, reason: "plan-review-terminal-no-op" });
+    // The RUFU-908 evidence-witness wrapper attaches `evidenceState` to every seed-lane result;
+    // this fixture carries zero rows for the required gate, so the evidence class is `never-ran`.
+    expect(result).toEqual({ rerouted: false, reason: "plan-review-terminal-no-op", evidenceState: "never-ran" });
     // No continuation is created for a closed card.
     expect(fake.seedWorkspaceCodeReviewContinuationIfIdle).not.toHaveBeenCalled();
     // No budget is charged: the durable register stays absent.
@@ -289,7 +291,7 @@ describe("RUFU-1026: seed lane refuses a card whose Plan Review accepted a termi
     await expect(rerouteUnrunPreMergeGateToReview(fakeClose, closeAfterApprove, {
       requiredPreMergeStepIds: required,
       mergeContent: singular,
-    })).resolves.toEqual({ rerouted: false, reason: "plan-review-terminal-no-op" });
+    })).resolves.toEqual({ rerouted: false, reason: "plan-review-terminal-no-op", evidenceState: "never-ran" });
   });
 
   /*
