@@ -1682,6 +1682,60 @@ describe("fn task text commands refuse invalid argv before any write", () => {
   });
 
   /*
+  FNXC:CliOperatorIdentity 2026-12-17-19:20 (RUFU-1105):
+  The dispatcher forwards the RAW intake author and nothing else - the resolver in runTaskComment owns
+  the default. These cases pin the forwarded value at the dispatcher boundary even with the ambient
+  USER set to an OS username: a comment with no --author forwards undefined (the resolver resolves the
+  canonical operator identity), and an explicit --author forwards verbatim. Asserting the forwarded
+  value (not a username) is the point: the old dispatcher-level $USER read is gone and must not return.
+  */
+  describe("fn task comment/steer author forwarding (RUFU-1105)", () => {
+    const savedUser = process.env.USER;
+    const savedLogname = process.env.LOGNAME;
+
+    beforeEach(() => {
+      process.env.USER = "schindler";
+      process.env.LOGNAME = "schindler";
+    });
+
+    afterEach(() => {
+      if (savedUser === undefined) delete process.env.USER;
+      else process.env.USER = savedUser;
+      if (savedLogname === undefined) delete process.env.LOGNAME;
+      else process.env.LOGNAME = savedLogname;
+    });
+
+    it("forwards undefined as the author when no --author is given, even with USER set", async () => {
+      await runBin(["task", "comment", "FN-1", "operator correction"]);
+
+      expect(commandMocks.runTaskComment).toHaveBeenCalledTimes(1);
+      const call = commandMocks.runTaskComment.mock.calls[0];
+      expect(call[0]).toBe("FN-1");
+      expect(call[1]).toBe("operator correction");
+      // The 3rd parameter is the RAW intake author; the resolver (not the dispatcher) owns the default.
+      expect(call[2]).toBeUndefined();
+      // Never an OS username: that default was the defect this card removes.
+      expect(call[2]).not.toBe("schindler");
+    });
+
+    it("forwards an explicit --author verbatim, including agent and attribution values", async () => {
+      await runBin(["task", "comment", "FN-1", "note", "--author", "alex"]);
+      expect(commandMocks.runTaskComment.mock.calls[0][2]).toBe("alex");
+
+      await runBin(["task", "comment", "FN-1", "note", "--author", "agent"]);
+      expect(commandMocks.runTaskComment.mock.calls[1][2]).toBe("agent");
+    });
+
+    it("steer forwards the same raw-author intake shape", async () => {
+      await runBin(["task", "steer", "FN-1", "steer text"]);
+      expect(commandMocks.runTaskSteer.mock.calls[0][4]).toBeUndefined();
+
+      await runBin(["task", "steer", "FN-1", "steer text", "--author", "alex"]);
+      expect(commandMocks.runTaskSteer.mock.calls[1][4]).toBe("alex");
+    });
+  });
+
+  /*
   FNXC:CliTextIntake 2026-12-05-01:30 (RUFU-780):
   One case for the log/rename pair, which is the whole dispatcher-level budget this card allows itself.
   `log` had the same fail-open slice as comment and steer, so a misspelt switch became the log entry; `rename`

@@ -497,6 +497,14 @@ async function resolveAuthorizationReference(
   if (authorization.operatorCommentId) {
     const comment = (task.comments ?? []).find((entry) => entry.id === authorization.operatorCommentId);
     if (comment) {
+      /*
+      FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+      DELIBERATE DIVERGENCE from the shared strict predicate `isOperatorCommentAuthor`
+      (`tasks/comment-author.ts`). Closure authorization is security-sensitive and intentionally LOOSER:
+      it accepts the case-insensitive operator spelling AND the `source === "user"` discriminator that
+      shipped rows carry. Unifying it through the strict predicate would silently narrow an authorization
+      check, so this comparison keeps its own literal by decision, not by oversight. Do not "fix" it.
+      */
       const humanAuthored = comment.author.trim().toLowerCase() === "user" || comment.source === "user";
       if (humanAuthored) return { resolved: true, via: "comment" };
     }

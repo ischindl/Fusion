@@ -3,6 +3,8 @@
  * Domain barrel for core/tasks.
  */
 export * from "./blocker-fanout.js";
+/* FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): the strict operator-comment predicate. */
+export * from "./comment-author.js";
 export * from "./distributed-task-id.js";
 export * from "./file-scope-classification.js";
 export * from "./frontend-ux-policy.js";

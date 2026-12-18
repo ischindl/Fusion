@@ -24,6 +24,7 @@ import {resolveWorkflowIrForTask} from "../workflows/workflow-ir-resolver.js";
 import {resolveLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js";
 import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 import { assertStoredTextAllowed } from "../text-integrity/stored-text-charset.js";
+import { isOperatorCommentAuthor } from "../tasks/comment-author.js";
 
 /*
 FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
@@ -213,7 +214,7 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
     so it keeps the legacy id.
     */
     const refinementLanes = new Set<string>(["done"]);
-    if (author === "user" && !options?.skipRefinement) {
+    if (isOperatorCommentAuthor(author) && !options?.skipRefinement) {
       try {
         const ir = await resolveWorkflowIrForTask(store, id);
         if (ir && declaresAnyLifecycleTrait(ir)) {
@@ -221,7 +222,7 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
         }
       } catch { /* degraded: the legacy id */ }
     }
-    if (refinementLanes.has(task.column) && author === "user" && !options?.skipRefinement) {
+    if (refinementLanes.has(task.column) && isOperatorCommentAuthor(author) && !options?.skipRefinement) {
       try {
         await store.refineTask(id, text);
       } catch (err) {
@@ -261,7 +262,7 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
         the branch. Note `resolveLifecycleColumns` throws on a missing IR, so the null-check is
         load-bearing, not defensive decoration.
     */
-    const retriageColumns = author === "user"
+    const retriageColumns = isOperatorCommentAuthor(author)
       ? await (async () => {
         /*
         FNXC:PostCommentRetriage 2026-07-30-08:05 (PR #2612 review — greptile):

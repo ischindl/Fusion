@@ -170,7 +170,7 @@ export interface ReviewOptions {
   taskTitle?: string;
   /** Task identity used for skill selection and usage telemetry attribution. */
   task?: { assignedAgentId?: string | null; effectiveNodeId?: string | null; nodeId?: string | null };
-  /** User comments on the task (author === "user"). For spec reviews, the reviewer explicitly checks that every comment is addressed. */
+  /** User comments on the task, selected by the shared strict operator predicate `isOperatorCommentAuthor` (RUFU-1105). For spec reviews, the reviewer explicitly checks that every comment is addressed. */
   userComments?: TaskComment[];
   /** Agent prompt configuration for resolving custom reviewer prompts. */
   agentPrompts?: AgentPromptsConfig;

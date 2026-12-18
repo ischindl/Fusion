@@ -379,6 +379,14 @@ export { TASK_BOARD_READ_CAVEAT } from "./agent-tool-descriptions.js";
 export { collectTaskCommentEntries, renderTaskCommentSection, resolveAdvertisedCommentIds, MAX_COMMENT_LOOKUP_IDS } from "./tasks/task-comment-read.js";
 export type { TaskCommentEntry } from "./tasks/task-comment-read.js";
 /*
+FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+The strict operator-comment predicate is exported from BOTH barrels: the engine-core merge-gate vitest
+project resolves @fusion/core through index.gate.ts, so a one-barrel export is a TypeError inside
+triage.ts, not a typecheck failure.
+*/
+export { OPERATOR_COMMENT_AUTHOR, isOperatorCommentAuthor, describeOperatorCommentAuthor } from "./tasks/comment-author.js";
+export type { OperatorCommentAuthorClass } from "./tasks/comment-author.js";
+/*
 FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
 The canonical bounded gate/merge evidence projection, exported beside RUFU-259's comment renderer for the
 same reason: the four `fn_task_show` registrations and the CLI `fn task show` must print ONE projection,

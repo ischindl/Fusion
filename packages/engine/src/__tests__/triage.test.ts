@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Agent, TaskStore, Task, TaskDetail, Settings } from "@fusion/core";
-import { applyOriginalDescription, builtinSeamPrompt, buildBootstrapPrompt, buildRefinementSeedPrompt, computePlanApprovalFingerprint, createCurrentPlanEvidence, deriveFallbackTaskTitle, MAX_TASK_LIST_TEXT_CHARS, parseExplicitDuplicateMarker, renderTriagePolicyPlaceholders, resolveAgentPrompt, UnavailablePlanLockError } from "@fusion/core";
+import { applyOriginalDescription, builtinSeamPrompt, buildBootstrapPrompt, buildRefinementSeedPrompt, computePlanApprovalFingerprint, createCurrentPlanEvidence, deriveFallbackTaskTitle, MAX_TASK_LIST_TEXT_CHARS, parseExplicitDuplicateMarker, renderTriagePolicyPlaceholders, resolveAgentPrompt, UnavailablePlanLockError, OPERATOR_COMMENT_AUTHOR } from "@fusion/core";
 import {
   TriageProcessor,
   buildSpecificationPrompt,
@@ -972,6 +972,146 @@ describe("buildSpecificationPrompt", () => {
       );
 
       expect(prompt).not.toContain("## User Comments");
+    });
+
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-19:20 (RUFU-1105):
+    The symptom chain, second half. `commands/__tests__/task.test.ts` captures the author the CLI
+    persists under USER=schindler and asserts it equals OPERATOR_COMMENT_AUTHOR; this half feeds a row
+    carrying exactly that constant into the real prompt builder and asserts the mandatory section
+    renders. The fixture author arrives from the shared core constant, never a literal typed here -
+    a hand-built `author: "user"` fixture is blind to this bug by construction (that is how two tests
+    were passing on the original defect).
+    */
+    it("renders the mandatory section for a comment authored as the canonical operator identity", () => {
+      const taskWithOperatorComment: TaskDetail = {
+        ...baseTask,
+        comments: [
+          {
+            id: "c-cli",
+            text: "SYMCHECK-1105 operator correction",
+            author: OPERATOR_COMMENT_AUTHOR,
+            createdAt: "2026-01-02T10:00:00.000Z",
+          },
+        ],
+      };
+
+      const prompt = buildSpecificationPrompt(
+        taskWithOperatorComment,
+        ".fusion/tasks/KB-001/PROMPT.md",
+      );
+
+      expect(prompt).toContain("## User Comments");
+      expect(prompt).toContain("SYMCHECK-1105 operator correction");
+      expect(prompt).toContain("Address every comment");
+      expect(prompt).toContain("Missing comment coverage is a spec quality failure");
+      // The bullet shape pi.ts compaction parses must survive the selector swap.
+      expect(prompt).toContain("- **[2026-01-02T10:00:00.000Z]** SYMCHECK-1105 operator correction");
+    });
+
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-19:20 (RUFU-1105):
+    Regression guard across the whole non-operator author vocabulary: agent, system, a historical shell
+    username, empty, whitespace-only, and a third-party attribution author all render NO section. Each
+    author is asserted on its own so one passing row can never mask a leaking sibling.
+    */
+    it("renders no section for agent, system, shell-username, empty, and attribution authors", () => {
+      const nonOperatorAuthors = ["agent", "system", "schindler", "", "   ", "alex"];
+
+      for (const author of nonOperatorAuthors) {
+        const task: TaskDetail = {
+          ...baseTask,
+          comments: [
+            {
+              id: "c-x",
+              text: `NOTE-FOR-${JSON.stringify(author)}`,
+              author,
+              createdAt: "2026-01-02T10:00:00.000Z",
+            },
+          ],
+        };
+
+        const prompt = buildSpecificationPrompt(task, ".fusion/tasks/KB-001/PROMPT.md");
+
+        expect(prompt, `author ${JSON.stringify(author)} must not render the section`).not.toContain("## User Comments");
+      }
+    });
+
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-19:20 (RUFU-1105):
+    Steering rows are dual-written into the unified comments collection under one id
+    (addSteeringCommentImpl), so the dedupe-by-id selector must render a steering row exactly once -
+    both steering-only and present-in-both-collections shapes.
+    */
+    it("renders a steering row exactly once and dedupes a dual-written id", () => {
+      const steerText = "steering-requirement-1105";
+      const dupText = "dual-written-requirement-1105";
+      const task: TaskDetail = {
+        ...baseTask,
+        comments: [
+          { id: "dup", text: dupText, author: OPERATOR_COMMENT_AUTHOR, createdAt: "2026-01-02T10:00:00.000Z" },
+        ],
+        steeringComments: [
+          { id: "s1", text: steerText, author: OPERATOR_COMMENT_AUTHOR, createdAt: "2026-01-02T11:00:00.000Z" },
+          { id: "dup", text: dupText, author: OPERATOR_COMMENT_AUTHOR, createdAt: "2026-01-02T11:30:00.000Z" },
+        ],
+      };
+
+      const prompt = buildSpecificationPrompt(task, ".fusion/tasks/KB-001/PROMPT.md");
+
+      expect(prompt).toContain(steerText);
+      const occurrences = (prompt.match(/steering-requirement-1105/g) ?? []).length;
+      expect(occurrences).toBe(1);
+      const dupOccurrences = (prompt.match(/dual-written-requirement-1105/g) ?? []).length;
+      expect(dupOccurrences).toBe(1);
+    });
+
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-19:20 (RUFU-1105):
+    The planner's section is UNCAPPED: a card with more comments than the merger's default 20 must not
+    lose the oldest operator requirements.
+    */
+    it("renders all 25 operator comments without the merger's 20-comment cap", () => {
+      const comments = Array.from({ length: 25 }, (_, index) => ({
+        id: `c-${index}`,
+        text: `requirement-number-${index}`,
+        author: OPERATOR_COMMENT_AUTHOR,
+        createdAt: `2026-01-02T10:${String(index).padStart(2, "0")}:00.000Z`,
+      }));
+      const task: TaskDetail = { ...baseTask, comments };
+
+      const prompt = buildSpecificationPrompt(task, ".fusion/tasks/KB-001/PROMPT.md");
+
+      for (let index = 0; index < 25; index += 1) {
+        // Assert the full bullet so a prefix match (requirement-number-1 inside -10) cannot pass.
+        expect(prompt, `requirement-number-${index} must be rendered`).toContain(
+          `- **[2026-01-02T10:${String(index).padStart(2, "0")}:00.000Z]** requirement-number-${index}`,
+        );
+      }
+    });
+
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-19:20 (RUFU-1105):
+    A CRLF or embedded-newline body collapses to one bullet line: raw newlines must not inject extra
+    lines into the section or confuse the pi.ts compaction split.
+    */
+    it("collapses a CRLF body into a single bullet line", () => {
+      const task: TaskDetail = {
+        ...baseTask,
+        comments: [
+          {
+            id: "c-crlf",
+            text: "first line\r\nsecond line\tthird line",
+            author: OPERATOR_COMMENT_AUTHOR,
+            createdAt: "2026-01-02T10:00:00.000Z",
+          },
+        ],
+      };
+
+      const prompt = buildSpecificationPrompt(task, ".fusion/tasks/KB-001/PROMPT.md");
+
+      expect(prompt).toContain("- **[2026-01-02T10:00:00.000Z]** first line second line third line");
+      expect(prompt).not.toContain("first line\r\n");
     });
   });
 });

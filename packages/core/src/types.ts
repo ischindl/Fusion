@@ -2210,6 +2210,16 @@ export { PROMPT_KEY_CATALOG } from "./tasks/prompt-overrides.js";
 export { getErrorMessage } from "./process/error-message.js";
 
 /*
+FNXC:CommentPlannerContext 2026-12-17-19:40 (RUFU-1105):
+The dashboard app (TaskChatTab) value-imports the shared operator-comment predicate, and the browser
+bundle aliases `@fusion/core` to this types-only leaf (vite.config.ts). The predicate module is a
+pure leaf - no I/O, no env reads - so it is browser-safe and re-exported here rather than widened
+into the client alias, matching the getErrorMessage / column-roles pattern above.
+*/
+export { OPERATOR_COMMENT_AUTHOR, isOperatorCommentAuthor, describeOperatorCommentAuthor } from "./tasks/comment-author.js";
+export type { OperatorCommentAuthorClass } from "./tasks/comment-author.js";
+
+/*
 FNXC:ChatMemoryFocus 2026-08-24-04:21:
 Dashboard client imports resolve @fusion/core to this browser-safe leaf, so expose the pure
 experimental flag reader here. Its Settings dependency is type-only and introduces no browser runtime cycle.

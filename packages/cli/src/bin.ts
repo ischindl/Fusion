@@ -464,9 +464,9 @@ Usage:
   fn task pause <id>                  Pause a task (stops all automation)
   fn task unpause <id>                Unpause a task (resumes automation)
   fn task boost <id>                  Move a waiting task to the head of its queue (FN-509 Boost)
-  fn task comment <id> [message]      Add task comment (prompts if message omitted)
-  fn task comments <id>               List task comments
-  fn task steer <id> [message]        Add steering comment (prompts if message omitted; [--author <name>])
+  fn task comment <id> [message]      Add task comment (default author: operator identity; --author = attribution)
+  fn task comments <id>               List task comments (each row labelled with its author class)
+  fn task steer <id> [message]        Add steering comment (default author: operator identity; --author = attribution)
   fn task set-node <id> <node-name-or-id>  Set a per-task node override
   fn task clear-node <id>                Clear a per-task node override
   fn task retry <id>                  Retry a failed task (clears error, moves to todo)
@@ -2285,7 +2285,15 @@ export async function main() {
             */
             const intake = await takeTaskTextArgs("comment", args.slice(2));
             if (!intake.id) {
+              /*
+              FNXC:CliOperatorIdentity 2026-12-17-18:36 (RUFU-1105):
+              Help text states the author contract: the default author is the canonical operator identity
+              (which enters the planner's mandatory section), and --author records a third-party attribution
+              that does not. The previous wording implied --author changed nothing observable.
+              */
               console.error("Usage: fn task comment <id> [message] [--author <name>] [--replan] [--body-file <path> | --body-stdin]");
+              console.error("  Default author: the canonical operator identity - such comments enter the planner's mandatory ## User Comments section.");
+              console.error("  --author <name> records third-party attribution (e.g. a teammate or QA pass); it does NOT enter the planner's mandatory section.");
               process.exit(1);
             }
             /*
@@ -2293,6 +2301,10 @@ export async function main() {
             The RAW intake author is forwarded; the `process.env.USER` fallback this case used to build here
             is gone. The author resolver (comment-author.ts) owns every default: an operator terminal keeps
             $USER, an agent session must name its own agent author or the write is refused.
+
+            FNXC:CliOperatorIdentity 2026-12-17-19:20 (RUFU-1105): the "$USER" clause above is superseded -
+            the operator arm no longer reads USER/LOGNAME; its default is the canonical operator identity
+            (OPERATOR_COMMENT_AUTHOR). Forwarding the RAW intake author is unchanged; see comment-author.ts.
             */
             await runTaskComment(
               intake.id,
@@ -2325,7 +2337,18 @@ export async function main() {
             running executor.
             */
             const intake = await takeTaskTextArgs("steer", args.slice(2));
-            if (!intake.id) { console.error("Usage: fn task steer <id> [message] [--author <name>] [--replan] [--body-file <path> | --body-stdin]"); process.exit(1); }
+            if (!intake.id) {
+              /*
+              FNXC:CliOperatorIdentity 2026-12-17-18:36 (RUFU-1105):
+              Same author contract as `fn task comment`, stated here too: steering rows are dual-written
+              into the unified comments collection, so the default operator author reaches planning and
+              an explicit --author records attribution only.
+              */
+              console.error("Usage: fn task steer <id> [message] [--author <name>] [--replan] [--body-file <path> | --body-stdin]");
+              console.error("  Default author: the canonical operator identity - such steering reaches the planner's mandatory ## User Comments section.");
+              console.error("  --author <name> records third-party attribution; it does NOT enter the planner's mandatory section.");
+              process.exit(1);
+            }
             /*
             FNXC:CommentAuthor 2026-12-16-01:38 (RUFU-920):
             The RAW intake author is forwarded as the new TRAILING argument; runTaskSteer's 4th parameter is

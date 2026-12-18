@@ -1636,6 +1636,16 @@ task-detail comment box and Activity composer, review-address, PR address-feedba
   (`task:spec-change-reentry`, `task:spec-change-reentry-no-action`); see `docs/run-audit.md`.
 - **Text answers state the outcome.** `fn task comment`, `fn task steer`, and Planner Chat steering print the
   agent the body reached, or plainly say nobody was told. "Comment added" is not a delivery claim.
+- **Inbox routing and planner inclusion are two different facts (RUFU-1105).** The delivery line above reports
+  who was told; it is never a claim that the note reached the planner. The planner's mandatory `## User Comments`
+  section (the one carrying "Address every comment") is built by one shared strict predicate —
+  `isOperatorCommentAuthor` from `packages/core/src/tasks/comment-author.ts` — on the author actually stored:
+  only the canonical operator identity qualifies, so agent comments can never steer a spec by talking to
+  themselves. Both CLI commands state planner inclusion as their own sentence ("Planner context: yes/no …"),
+  derived from that predicate, never from the routing result. `fn task comments` labels every row's class
+  (`operator` / `agent` / `attribution`). An explicit `--author` (a teammate, a QA pass) records third-party
+  attribution: the row is stored verbatim but stays out of the mandatory section. Agents post with
+  `--author agent-<id>`; authoring the operator constant is only a deliberate on-behalf-of override.
 
 <!--
 FNXC:CliTextIntake 2026-12-05-04:03 (RUFU-780):
@@ -1658,8 +1668,9 @@ legitimate.
   `--author` only when it names an agent (`agent`, `agent-<id>`, `system`), otherwise the write is refused
   with `COMMENT_AUTHOR_UNPROVEN`, a deduped History line on the card, exit 1, and no row. An operator-shaped
   `--author` (`"user"`, a human login) is refused in an agent shell the same way. An operator terminal keeps
-  the current behavior byte for byte: `$USER` for comments, `user` for steering. The dashboard routes are
-  unchanged — the dashboard UI authors through its own resolved caller.
+  the classification behavior: its default author is the canonical operator identity (RUFU-1105 — the former
+  `$USER` default is gone, because a shell username can never satisfy the planner's operator predicate).
+  The dashboard routes are unchanged — the dashboard UI authors through its own resolved caller.
 
 What the woken agent can read back:
 

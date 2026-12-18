@@ -273,7 +273,7 @@ vi.mock("../../project-context.js", () => {
 });
 
 import { createInterface } from "node:readline/promises";
-import { TaskStore, CentralCore, deriveCreateTaskTitleFloor, extractIntentSignature, findNearDuplicates, MAX_TASK_MESSAGE_LENGTH, runDeterministicDuplicateGuard, reconcileDeterministicDuplicate, createRunAuditSinkWriter } from "@fusion/core";
+import { TaskStore, CentralCore, deriveCreateTaskTitleFloor, extractIntentSignature, findNearDuplicates, MAX_TASK_MESSAGE_LENGTH, runDeterministicDuplicateGuard, reconcileDeterministicDuplicate, createRunAuditSinkWriter, OPERATOR_COMMENT_AUTHOR } from "@fusion/core";
 import { watchFile, unwatchFile, statSync, existsSync, readFileSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2007,21 +2007,147 @@ describe("project-aware task command behavior", () => {
     expect(printed.join("\n")).toContain("COMMENT_AUTHOR_UNPROVEN");
   });
 
-  it("runTaskComment keeps the operator's name from a plain terminal even when the runner is an agent shell", async () => {
-    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-920" }));
+  /*
+  FNXC:CliOperatorIdentity 2026-12-17-19:20 (RUFU-1105):
+  This case previously asserted the REMOVED contract: that a plain terminal's $USER became the stored
+  author. That default is the defect this card deletes - a shell username can never satisfy the planner's
+  operator predicate, so the terminal comment was invisible to planning while the command still reported
+  success. The operator arm now persists the canonical operator identity regardless of USER/LOGNAME, and
+  the command answers the second fact (planner inclusion) separately from inbox routing. The fixture author
+  value is the shared core constant, never a literal typed here, so this test can never go blind to the
+  predicate change the way the old literal-"user" fixtures were blind to the $USER default.
+  */
+  it("runTaskComment persists the canonical operator author from a plain terminal and says the note reached planner context", async () => {
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" }));
     vi.mocked(resolveProject).mockResolvedValue({
       projectId: "proj_test",
       projectPath: "/test",
       projectName: "demo-project",
       isRegistered: true,
-      store: { addTaskComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-920" })) } as unknown as TaskStore,
+      store: { addTaskComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" })) } as unknown as TaskStore,
+    });
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
     });
 
-    await withShellEnv({ USER: "alex", LOGNAME: "alex" }, async () => {
-      await runTaskComment("FN-920", "hello from the operator", undefined, "demo-project");
+    try {
+      await withShellEnv({ USER: "schindler", LOGNAME: "schindler" }, async () => {
+        await runTaskComment("FN-1105", "operator correction", undefined, "demo-project");
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-1105", "operator correction", OPERATOR_COMMENT_AUTHOR);
+    expect(printed.join("\n")).toContain("Planner context: yes");
+  });
+
+  /*
+  FNXC:CommentOutputHonesty 2026-12-17-19:20 (RUFU-1105):
+  The attribution half: --author alex records a third-party attribution verbatim, and the honesty line
+  says it did NOT reach the planner's mandatory section. The inclusion sentence must not ride on the
+  delivery result; here delivery and inclusion are asserted as two separate stdout facts.
+  */
+  it("runTaskComment records an explicit --author as attribution and says it did not reach planner context", async () => {
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" })) } as unknown as TaskStore,
+    });
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
     });
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-920", "hello from the operator", "alex");
+    try {
+      await withShellEnv({ USER: "schindler", LOGNAME: "schindler" }, async () => {
+        await runTaskComment("FN-1105", "QA pass note", "alex", "demo-project");
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-1105", "QA pass note", "alex");
+    const out = printed.join("\n");
+    expect(out).toContain("Planner context: no");
+    expect(out).toContain("attribution");
+    expect(out).not.toContain("Planner context: yes");
+  });
+
+  /*
+  FNXC:CommentOutputHonesty 2026-12-17-19:20 (RUFU-1105):
+  `fn task comments` labels every row's author class from the shared predicate, so a historical
+  shell-username row reads as an attribution and an agent row reads as an agent comment - the listing
+  no longer lets a machine row pass as an operator instruction.
+  */
+  it("runTaskComments labels each row with its author class", async () => {
+    const getTask = vi.fn().mockResolvedValue(makeTask({
+      id: "FN-1105",
+      comments: [
+        { id: "c-op", text: "operator instruction", author: OPERATOR_COMMENT_AUTHOR, createdAt: "2026-01-01T00:00:00.000Z" },
+        { id: "c-agent", text: "agent note", author: "agent", createdAt: "2026-01-01T01:00:00.000Z" },
+        { id: "c-os", text: "legacy shell row", author: "schindler", createdAt: "2026-01-01T02:00:00.000Z" },
+      ],
+    }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { getTask } as unknown as TaskStore,
+    });
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
+    });
+
+    try {
+      await runTaskComments("FN-1105", "demo-project");
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    const out = printed.join("\n");
+    expect(out).toContain("c-op");
+    expect(out).toContain("(operator)");
+    expect(out).toContain("(agent)");
+    expect(out).toContain("(attribution)");
+  });
+
+  /*
+  FNXC:CliOperatorIdentity 2026-12-17-19:20 (RUFU-1105):
+  Steering reaches planning: runTaskSteer persists the canonical operator identity by default (its rows
+  are dual-written into the unified comments collection, so the planner's dedupe-by-id selector renders
+  them), and the command states planner inclusion as its own fact.
+  */
+  it("runTaskSteer persists the canonical operator author and says steering reached planner context", async () => {
+    const addSteeringComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" }));
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addSteeringComment, getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" })) } as unknown as TaskStore,
+    });
+    const printed: string[] = [];
+    const logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      printed.push(args.map(String).join(" "));
+    });
+
+    try {
+      await withShellEnv({ USER: "schindler", LOGNAME: "schindler" }, async () => {
+        await runTaskSteer("FN-1105", "steer to the plan", "demo-project");
+      });
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    expect(addSteeringComment).toHaveBeenCalledWith("FN-1105", "steer to the plan", OPERATOR_COMMENT_AUTHOR);
+    expect(printed.join("\n")).toContain("Planner context: yes");
   });
 
   /*

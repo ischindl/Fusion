@@ -17,6 +17,8 @@ import {
   resolveEffectiveAgent,
   resolveReviewColumns,
   resolveWorkflowIrForTask,
+  // FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): the shared strict operator predicate.
+  isOperatorCommentAuthor,
 } from "@fusion/core";
 import type { WorkflowIrResolverStore } from "@fusion/core";
 import { activeSessionRegistry } from "../agents/active-session-registry.js";
@@ -836,7 +838,7 @@ export function wireExecutorLifecycle(deps: WireExecutorLifecycleDeps): WireExec
           // reviewHandoffPolicy resolves from the workflow. Behavior-inert by default.
           const settings = await mergeEffectiveSettings(deps.store, task, await deps.store.getSettings());
           if (settings.reviewHandoffPolicy === "comment-triggered") {
-            const agentComments = legacyReviewHandoff.comments.filter(c => c.author !== "user");
+            const agentComments = legacyReviewHandoff.comments.filter(c => !isOperatorCommentAuthor(c.author));
             for (const comment of agentComments) {
               if (detectReviewHandoffIntent(comment.text)) {
                 executorLog.log(`Review handoff detected in ${task.id}: ${comment.text.slice(0, 50)}...`);

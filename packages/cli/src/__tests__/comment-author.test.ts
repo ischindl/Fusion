@@ -5,6 +5,7 @@ never the ambient process env - the test runner itself runs inside an agent shel
 the executor's own environment), so an unpinned row would be green on CI and red for Fusion's own agents.
 */
 import { describe, expect, it } from "vitest";
+import { OPERATOR_COMMENT_AUTHOR } from "@fusion/core";
 import {
   COMMENT_AUTHOR_UNPROVEN,
   FUSION_AGENT_SESSION_MARKER,
@@ -20,24 +21,33 @@ describe("operator-cli arm keeps today's contract", () => {
     expect(r).toEqual({ ok: true, author: "alice", callerKind: "operator-cli" });
   });
 
-  it("comment falls back to USER when no author is given", () => {
+  /*
+  FNXC:CliOperatorIdentity 2026-12-17-18:36 (RUFU-1105):
+  The RUFU-920 assertions below encoded the OLD operator default (USER, then LOGNAME, then the literal).
+  That default is the defect this card removes: a shell username can never satisfy the planner's operator
+  predicate, so the default is now the canonical operator identity REGARDLESS of USER/LOGNAME/CI. These
+  are behavior-change ownership updates, not weakenings: the explicit-author and agent-arm expectations
+  are unchanged, and the empty-env case still resolves to the same value (the constant IS "user") but
+  now compares against the imported constant.
+  */
+  it("comment resolves the canonical operator author when no author is given, even with USER set", () => {
     const r = resolveCommentAuthor({ kind: "comment", env: OPERATOR_ENV });
-    expect(r).toEqual({ ok: true, author: "schindler", callerKind: "operator-cli" });
+    expect(r).toEqual({ ok: true, author: OPERATOR_COMMENT_AUTHOR, callerKind: "operator-cli" });
   });
 
-  it("comment falls back to LOGNAME when USER is absent", () => {
+  it("comment resolves the canonical operator author when only LOGNAME is set", () => {
     const r = resolveCommentAuthor({ kind: "comment", env: { LOGNAME: "logname-user" } });
-    expect(r).toEqual({ ok: true, author: "logname-user", callerKind: "operator-cli" });
+    expect(r).toEqual({ ok: true, author: OPERATOR_COMMENT_AUTHOR, callerKind: "operator-cli" });
   });
 
-  it("comment falls back to the literal user when neither USER nor LOGNAME exists", () => {
+  it("comment resolves the canonical operator author when no env identity exists", () => {
     const r = resolveCommentAuthor({ kind: "comment", env: {} });
-    expect(r).toEqual({ ok: true, author: "user", callerKind: "operator-cli" });
+    expect(r).toEqual({ ok: true, author: OPERATOR_COMMENT_AUTHOR, callerKind: "operator-cli" });
   });
 
-  it("steer resolves the literal user with no explicit author", () => {
+  it("steer resolves the canonical operator author with no explicit author", () => {
     const r = resolveCommentAuthor({ kind: "steer", env: OPERATOR_ENV });
-    expect(r).toEqual({ ok: true, author: "user", callerKind: "operator-cli" });
+    expect(r).toEqual({ ok: true, author: OPERATOR_COMMENT_AUTHOR, callerKind: "operator-cli" });
   });
 
   it("steer never refuses on the operator arm, even for a human-named explicit author", () => {
@@ -48,7 +58,7 @@ describe("operator-cli arm keeps today's contract", () => {
   it("a CI environment without any session marker is still the operator terminal", () => {
     const env: NodeJS.ProcessEnv = { CI: "true", GITHUB_ACTIONS: "true", USER: "schindler" };
     const r = resolveCommentAuthor({ kind: "comment", env });
-    expect(r).toEqual({ ok: true, author: "schindler", callerKind: "operator-cli" });
+    expect(r).toEqual({ ok: true, author: OPERATOR_COMMENT_AUTHOR, callerKind: "operator-cli" });
   });
 });
 
@@ -117,7 +127,7 @@ describe("the agent-shell class predicate reads every marker", () => {
 
   it("a blank FUSION_AGENT_SESSION does not flip the class", () => {
     const r = resolveCommentAuthor({ kind: "comment", env: { [FUSION_AGENT_SESSION_MARKER]: " " } });
-    expect(r).toEqual({ ok: true, author: "user", callerKind: "operator-cli" });
+    expect(r).toEqual({ ok: true, author: OPERATOR_COMMENT_AUTHOR, callerKind: "operator-cli" });
   });
 
   it("accepts the exact engine-shipped value FUSION_AGENT_SESSION=1 with an agent author", () => {

@@ -12,6 +12,13 @@ itself may be an agent shell:
 (b) agent-class session + --author agent-<id> -> the persisted row carries the agent id;
 (c) no marker + USER set -> the operator terminal keeps its current behavior ($USER for comments, "user"
     for steering).
+
+FNXC:CliOperatorIdentity 2026-12-17-19:20 (RUFU-1105):
+Arm (c) above asserted the REMOVED contract: that a plain terminal's $USER became the stored comment
+author. That default is the defect this card deletes - a shell username can never satisfy the planner's
+operator predicate, so terminal comments were silently excluded from the mandatory ## User Comments
+section. Arm (c) now asserts the canonical operator identity for BOTH kinds, persisted against a real
+PostgreSQL TaskStore. Arms (a) and (b) are RUFU-920's contract and stay byte-identical.
 */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { pgDescribe } from "../../../core/src/__test-utils__/pg-test-harness.js";
@@ -24,6 +31,7 @@ vi.mock("../project-context.js", () => ({
   closeProjectStore: closeProjectStoreMock,
 }));
 
+import { OPERATOR_COMMENT_AUTHOR } from "@fusion/core";
 import { runTaskComment, runTaskSteer } from "../commands/task.js";
 
 class ExitSignal extends Error {
@@ -127,7 +135,13 @@ pgDescribe("runTaskComment / runTaskSteer author identity (RUFU-920)", () => {
     expect(last?.author).toBe("agent-bfca6568");
   });
 
-  it("(c) an operator terminal keeps its current behavior: $USER for comments, user for steering", async () => {
+  /*
+  FNXC:CliOperatorIdentity 2026-12-17-19:20 (RUFU-1105):
+  The operator arm's default is the canonical operator identity regardless of USER/LOGNAME - asserted
+  here against persisted rows, because the defect lived in what the command chose to store, not in a
+  pure helper. The fixture author is the shared core constant, never a typed literal.
+  */
+  it("(c) an operator terminal persists the canonical operator author for comments and steering", async () => {
     const id = await seedTask();
     // Scrub every agent-class marker: under a live agent session the ambient PI_SESSION_ID would
     // otherwise reclassify this arm as agent-cli and the write would be (correctly) refused.
@@ -143,9 +157,11 @@ pgDescribe("runTaskComment / runTaskSteer author identity (RUFU-920)", () => {
     h.store().taskCache.delete(id);
     const task = await h.store().getTask(id);
     const lastComment = task?.comments?.find((c) => c.text === "hello from the operator");
-    expect(lastComment?.author).toBe("schindler");
+    expect(lastComment?.author).toBe(OPERATOR_COMMENT_AUTHOR);
+    // The removed $USER default must never reappear as a stored author.
+    expect(lastComment?.author).not.toBe("schindler");
     const lastSteering = task?.steeringComments?.at(-1);
     expect(lastSteering?.text).toBe("steer from the operator");
-    expect(lastSteering?.author).toBe("user");
+    expect(lastSteering?.author).toBe(OPERATOR_COMMENT_AUTHOR);
   });
 });

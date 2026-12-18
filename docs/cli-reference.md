@@ -1351,6 +1351,15 @@ still saved, and the miss is recorded on the card and in run-audit). The CLI pro
 it never wakes anyone — the delivered inbox record is read on the recipient's next heartbeat tick. An agent that
 needs the text can read it back with `fn_task_show` `commentIds`.
 
+**Author identity and planner inclusion (RUFU-1105).** The default author of `fn task comment` and `fn task steer`
+is the canonical operator identity — such comments enter the planner's mandatory `## User Comments` section, the
+one the spec prompt must address ("Address every comment"). An explicit `--author <name>` records third-party
+attribution (a teammate, a QA pass): the row is stored with that author, labeled `attribution` by
+`fn task comments`, and does NOT enter the mandatory section. Inbox delivery and planner inclusion are two
+different facts and each command states both in its own sentence; the inclusion line is derived from the shared
+strict predicate on the stored author, never from the delivery result. From an agent-class shell the write is
+refused without an agent `--author` (`COMMENT_AUTHOR_UNPROVEN`, RUFU-920) — agents post with `--author agent-<id>`.
+
 **Spec-change intent (`--replan`, RUFU-816).** `--replan` is the operator's explicit declaration that the
 text asks for the SPEC to change — it is never inferred from the words. Under it, the body routes to the
 planning side of the card's workflow even when an executor owns the card, and when the delivery lands the card
@@ -1363,10 +1372,11 @@ identity. The CLI classifies its shell from environment markers (`PI_SESSION_ID`
 `FUSION_AGENT_SESSION`; the engine stamps the last one on every agent-injected runtime): in an agent-class
 shell, `comment` and `steer` accept `--author` only when it names an agent (`agent`, `agent-<id>`, or
 `system`) — otherwise the write is refused with `COMMENT_AUTHOR_UNPROVEN` on stderr, a deduped History line on
-the card, exit 1, and no comment row. An operator terminal (no marker) keeps the current behavior byte for
-byte: `comment` authors as `$USER` (falling back to `LOGNAME`, then `user`) and `steer` authors as `user`.
-The same refusal fires when an agent passes an operator-shaped `--author` (`"user"`, a human login): a
-recognized agent id is the only author an agent shell may claim.
+the card, exit 1, and no comment row. An operator terminal (no marker) authors as the canonical operator
+identity by default (RUFU-1105 — the former `$USER`/`LOGNAME` fallback is gone, because a shell username can
+never satisfy the planner's operator predicate); an explicit `--author` is still honored verbatim as
+attribution. The same refusal fires when an agent passes an operator-shaped `--author` (`"user"`, a human
+login): a recognized agent id is the only author an agent shell may claim.
 
 ### Completion, maintenance, and history
 

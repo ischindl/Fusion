@@ -49,6 +49,8 @@ import {
   CHAT_FOCUS_FLAG,
   deliverTaskCommentFromStore,
   describeTaskCommentDelivery,
+  isOperatorCommentAuthor,
+  OPERATOR_COMMENT_AUTHOR,
 } from "@fusion/core";
 import { EventEmitter } from "node:events";
 // Type-only: chat-project-services imports ChatManager from this module, so a value import here would
@@ -1267,7 +1269,12 @@ function createTaskPlannerSteeringTool(taskStore: TaskStore, taskId: string) {
       }
       let task;
       try {
-        task = await taskStore.addSteeringComment(taskId, text, "user");
+        /*
+        FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+        Planner Chat steering is an operator surface; it writes the canonical operator identity
+        constant, not a bare literal, so the row it appends is provably the class the planner reads.
+        */
+        task = await taskStore.addSteeringComment(taskId, text, OPERATOR_COMMENT_AUTHOR);
       } catch (err: unknown) {
         /*
         FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
@@ -1280,8 +1287,13 @@ function createTaskPlannerSteeringTool(taskStore: TaskStore, taskId: string) {
         }
         throw err;
       }
+      /*
+      FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+      The delivery-confirmation filter asks the shared strict predicate so the row it looks up is
+      classified by the same rule the planner uses, not by a literal each transport writes differently.
+      */
       const steeringComment = task.steeringComments
-        ?.filter((comment) => comment.author === "user" && comment.text === text)
+        ?.filter((comment) => isOperatorCommentAuthor(comment.author) && comment.text === text)
         .at(-1);
 
       /*
@@ -1300,7 +1312,7 @@ function createTaskPlannerSteeringTool(taskStore: TaskStore, taskId: string) {
         comment: {
           id: steeringComment?.id ?? "",
           text: steeringComment?.text ?? text,
-          author: "user",
+          author: OPERATOR_COMMENT_AUTHOR,
           createdAt: steeringComment?.createdAt,
           kind: "steering",
         },
@@ -1321,7 +1333,7 @@ function createTaskPlannerSteeringTool(taskStore: TaskStore, taskId: string) {
                 author: steeringComment.author,
                 createdAt: steeringComment.createdAt,
               }
-            : { text, author: "user" },
+            : { text, author: OPERATOR_COMMENT_AUTHOR },
         },
       };
     },

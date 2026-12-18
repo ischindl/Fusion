@@ -133,4 +133,44 @@ describe("agent user comments prompt helper", () => {
     expect(section).toContain("comment 0");
     expect(section).toContain("steering 14");
   });
+
+  /*
+  FNXC:CommentPlannerContext 2026-12-17-19:20 (RUFU-1105):
+  The selector now asks the shared strict operator predicate. Whitespace-only and `system` authors are
+  refused (the routing vocabulary used to fail those open), a whitespace-padded canonical author is
+  accepted (the predicate trims), and the merger/reviewer default cap of 20 is unchanged.
+  */
+  it("refuses whitespace-only and system authors under the shared operator predicate", () => {
+    const selected = selectUserCommentsForAgentContext({
+      comments: [
+        comment({ id: "blank", author: "   ", text: "blank author row" }),
+        comment({ id: "sys", author: "system", text: "system note row" }),
+      ],
+    });
+
+    expect(selected).toEqual([]);
+    expect(buildUserCommentsPromptSection(selected)).toBe("");
+  });
+
+  it("accepts a whitespace-padded canonical operator author", () => {
+    const selected = selectUserCommentsForAgentContext({
+      comments: [comment({ id: "padded", author: " user ", text: "padded operator row" })],
+    });
+
+    expect(selected.map((c) => c.id)).toEqual(["padded"]);
+  });
+
+  it("keeps the default merger cap at the 20 newest comments", () => {
+    const comments = Array.from({ length: 25 }, (_, index) => comment({
+      id: `cap-${index}`,
+      text: `capped ${index}`,
+      createdAt: `2026-06-21T10:${String(index).padStart(2, "0")}:00.000Z`,
+    }));
+
+    const selected = selectUserCommentsForAgentContext({ comments });
+
+    expect(selected).toHaveLength(20);
+    expect(selected[0]?.id).toBe("cap-5");
+    expect(selected.at(-1)?.id).toBe("cap-24");
+  });
 });

@@ -346,6 +346,13 @@ export type { TaskListNarrowingOptions, TaskListNarrowingResult } from "./tasks/
 export { TASK_BOARD_READ_CAVEAT } from "./agent-tool-descriptions.js";
 export { collectTaskCommentEntries, renderTaskCommentSection, resolveAdvertisedCommentIds, MAX_COMMENT_LOOKUP_IDS } from "./tasks/task-comment-read.js";
 export type { TaskCommentEntry } from "./tasks/task-comment-read.js";
+/*
+FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+Gate-barrel half of the strict operator-comment predicate export. The engine-core merge-gate vitest
+project resolves @fusion/core through this barrel; an index.ts-only export binds undefined here.
+*/
+export { OPERATOR_COMMENT_AUTHOR, isOperatorCommentAuthor, describeOperatorCommentAuthor } from "./tasks/comment-author.js";
+export type { OperatorCommentAuthorClass } from "./tasks/comment-author.js";
 export {
   taskCommentLaneRole,
   taskCommentAuthorType,

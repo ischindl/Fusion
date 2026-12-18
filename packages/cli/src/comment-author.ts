@@ -1,4 +1,4 @@
-import { taskCommentAuthorType } from "@fusion/core";
+import { taskCommentAuthorType, OPERATOR_COMMENT_AUTHOR } from "@fusion/core";
 import { isAgentShellSession } from "./move-caller.js";
 
 /*
@@ -52,11 +52,18 @@ export function resolveCommentAuthor(input: {
   env: NodeJS.ProcessEnv;
 }): CommentAuthorResolution {
   if (!isAgentShellSession(input.env)) {
-    // Operator arm: today's contract, byte-for-byte. No refusal on this arm, ever.
-    const author =
-      input.kind === "comment"
-        ? input.explicit || input.env.USER || input.env.LOGNAME || "user"
-        : input.explicit || "user";
+    /*
+    FNXC:CliOperatorIdentity 2026-12-17-18:36 (RUFU-1105):
+    The operator arm no longer consults USER/LOGNAME for the DEFAULT author. An OS account name is not an
+    identity assertion: with $USER=schindler the stored author could never satisfy the planner's operator
+    predicate (the canonical identity is OPERATOR_COMMENT_AUTHOR from core), so every terminal comment was
+    silently excluded from the mandatory ## User Comments section while the command still reported success.
+    The default is now the canonical operator identity for BOTH kinds. An explicit --author is still honored
+    verbatim (it records attribution, which describeOperatorCommentAuthor labels honestly). The agent arm,
+    the refusal vocabulary, and the session classification below are RUFU-920's merged contract and stay
+    byte-identical.
+    */
+    const author = input.explicit || OPERATOR_COMMENT_AUTHOR;
     return { ok: true, author, callerKind: "operator-cli" };
   }
 

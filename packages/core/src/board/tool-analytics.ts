@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import type { Database } from "../db/db.js";
 import type { AsyncDataLayer } from "../postgres/data-layer.js";
 import { categorizeToolName } from "../tasks/usage-events.js";
+import { isOperatorCommentAuthor } from "../tasks/comment-author.js";
 import type { SteeringComment } from "../types.js";
 
 /**
@@ -16,7 +17,8 @@ import type { SteeringComment } from "../types.js";
  *      is `created` or `approved` (a human was asked to / did approve an action),
  *      timestamped by `createdAt`.
  *   2. **User-authored steers** — entries in the `steeringComments` JSON column
- *      on the `tasks` row, filtered to `author === "user"` (agent-authored steers
+ *      on the `tasks` row, filtered by the shared strict operator predicate
+ *      `isOperatorCommentAuthor` (`tasks/comment-author.ts`, RUFU-1105) (agent-authored steers
  *      are excluded), timestamped by each comment's `createdAt`.
  *   3. **Waiting-on-input** — a task *status*, not a counted event; intentionally
  *      DROPPED here (no concrete answer event is defined).
@@ -46,7 +48,7 @@ export interface ToolCategoryCount {
 export interface InterventionBreakdown {
   /** `created`/`approved` rows in `approval_request_audit_events`. */
   approvals: number;
-  /** `steeringComments` entries with `author === "user"`. */
+  /** `steeringComments` entries the shared operator predicate accepts (RUFU-1105). */
   userSteers: number;
   /** Total human interventions (sum of the components above). */
   total: number;
@@ -135,7 +137,7 @@ export async function countInterventions(
       const parsed = row.steeringComments;
       if (!Array.isArray(parsed)) continue;
       for (const comment of parsed as SteeringComment[]) {
-        if (comment?.author !== "user") continue;
+        if (!isOperatorCommentAuthor(comment?.author)) continue;
         if (!inRange(comment.createdAt ?? "", query.from, query.to)) continue;
         userSteers += 1;
       }
@@ -184,7 +186,7 @@ export async function countInterventions(
     }
     if (!Array.isArray(parsed)) continue;
     for (const comment of parsed) {
-      if (comment?.author !== "user") continue;
+      if (!isOperatorCommentAuthor(comment?.author)) continue;
       if (!inRange(comment.createdAt ?? "", query.from, query.to)) continue;
       userSteers += 1;
     }

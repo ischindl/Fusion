@@ -969,7 +969,15 @@ The per-task detail read (`getTask`, `packages/core/src/task-store/reads.ts`) hy
   operator's identity: in an agent-class shell (`PI_SESSION_ID` / `PI_SESSION_FILE` / `FUSION_AGENT_SESSION`
   present) `fn task comment` and `fn task steer` require `--author agent-<id>` (or `agent` / `system`) and
   refuse anything else with `COMMENT_AUTHOR_UNPROVEN` — exit 1, one History line on the card, no comment row.
-  From an operator terminal the behavior is unchanged: comments author as `$USER`, steering as `user`.
+  From an operator terminal the default author is the canonical operator identity (RUFU-1105 replaced the
+  former `$USER` default, which could never satisfy the planner's operator predicate).
+- **Planner reads both collections through one predicate (RUFU-1105).** Steering rows are dual-written into
+  the unified `comments` collection under the same id (`addSteeringCommentImpl`), and the planning prompt's
+  mandatory `## User Comments` section is built by `selectUserCommentsForAgentContext`, which merges
+  `comments` with `steeringComments`, dedupes by id, and keeps only rows satisfying the shared strict
+  `isOperatorCommentAuthor` predicate — so an operator comment or steer reaches planning exactly once, agent
+  and attribution rows never do. An explicit `--author` value is recorded as third-party attribution and
+  stays out of the mandatory section.
 
 Steering comments can be injected mid-run into active executor sessions.
 

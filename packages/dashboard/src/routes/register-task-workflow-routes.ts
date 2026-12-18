@@ -1,4 +1,4 @@
-import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, recordMergeRetryAdmissionRefusal, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, StoredTextCharsetError } from "@fusion/core";
+import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, recordMergeRetryAdmissionRefusal, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, isOperatorCommentAuthor, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, OPERATOR_COMMENT_AUTHOR, StoredTextCharsetError } from "@fusion/core";
 import type { AgentLogEntry, AgentLogLane } from "@fusion/core";
 import type { Request, Response } from "express";
 
@@ -7631,7 +7631,13 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       if (replan !== undefined && typeof replan !== "boolean") {
         throw badRequest("replan must be a boolean");
       }
-      const normalizedAuthor = author?.trim() || "user";
+      /*
+      FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+      The default author is the canonical operator identity constant, not a bare literal, and the
+      review-lane re-engage check asks the shared strict predicate. Both comments now mean the same
+      thing on every write surface.
+      */
+      const normalizedAuthor = author?.trim() || OPERATOR_COMMENT_AUTHOR;
       /*
       FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
       A contaminated comment is refused at the store seam and answered here as a clean 400 — a 500 is a
@@ -7646,7 +7652,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       const newComment = task.comments?.at(-1);
       const diffReviewColumns = await resolveReviewColumnsForTask(scopedStore, task.id);
       const reviewLaneReengage =
-        normalizedAuthor === "user" && diffReviewColumns.has(task.column) && !task.sessionFile;
+        isOperatorCommentAuthor(normalizedAuthor) && diffReviewColumns.has(task.column) && !task.sessionFile;
       const wake: CommentWakeInput = {
         triggeringCommentType: "task",
         triggeringCommentIds: newComment?.id ? [newComment.id] : undefined,
@@ -8307,7 +8313,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         throw badRequest("replan must be a boolean");
       }
       // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): authored steering refusal — clean 400, no wake.
-      const task = await scopedStore.addSteeringComment(req.params.id, text, "user").catch((err: unknown) => {
+      // FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): operator surface writes the canonical operator identity constant.
+      const task = await scopedStore.addSteeringComment(req.params.id, text, OPERATOR_COMMENT_AUTHOR).catch((err: unknown) => {
         if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
         throw err;
       });
@@ -8322,7 +8329,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         comment: {
           id: newSteeringComment?.id ?? "",
           text,
-          author: "user",
+          author: OPERATOR_COMMENT_AUTHOR,
           createdAt: newSteeringComment?.createdAt,
           kind: "steering",
         },
@@ -9623,7 +9630,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       comment row carries (Step 1's resolver refuses it), and a delivery keyed on it would collapse every
       review-address comment on the card into ONE inbox row. Read the row the write actually appended.
       */
-      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, "user").catch((err: unknown) => {
+      // FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): review-address steering is an operator surface; it writes the canonical operator identity constant.
+      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, OPERATOR_COMMENT_AUTHOR).catch((err: unknown) => {
         // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): review-address steering refusal — clean 400.
         if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
         throw err;
@@ -9660,7 +9668,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         comment: {
           id: steeringCommentId ?? "",
           text: steeringComment?.text ?? steeringText,
-          author: "user",
+          author: OPERATOR_COMMENT_AUTHOR,
           createdAt: steeringComment?.createdAt,
           kind: "steering",
         },
@@ -9724,7 +9732,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
 
       // FNXC:CommentDelivery 2026-09-27-19:45 (RUFU-259 Step 4): take the appended row, not the task id (see review-address above).
       // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): PR-address steering refusal — clean 400.
-      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, "user").catch((err: unknown) => {
+      // FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): PR-address steering is an operator surface; it writes the canonical operator identity constant.
+      const steeringCommentWrite = await scopedStore.addSteeringComment(task.id, steeringText, OPERATOR_COMMENT_AUTHOR).catch((err: unknown) => {
         if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
         throw err;
       });
@@ -9768,7 +9777,7 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         comment: {
           id: steeringCommentId ?? "",
           text: steeringComment?.text ?? steeringText,
-          author: "user",
+          author: OPERATOR_COMMENT_AUTHOR,
           createdAt: steeringComment?.createdAt,
           kind: "steering",
         },

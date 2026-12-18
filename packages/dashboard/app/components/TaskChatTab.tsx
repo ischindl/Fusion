@@ -15,7 +15,7 @@ import { useComposerDictation } from "../hooks/useComposerDictation";
 import { useChatSnippets } from "../hooks/useChatSnippetsCache";
 import { MicButton } from "./MicButton";
 import type { ToastType } from "../hooks/useToast";
-import { getErrorMessage } from "@fusion/core";
+import { getErrorMessage, isOperatorCommentAuthor } from "@fusion/core";
 // FNXC:WorkflowLifecycleColumns 2026-07-30-11:50: these are AGENT ROLE comparisons, not
 // column guards — the planner LANE keeps the name `triage`; U11 removed only the COLUMN.
 import { PLANNER_AGENT_ROLE, agentLogRowCreditsForLane } from "@fusion/core";
@@ -381,7 +381,12 @@ function mergeUserMessages(persistedComments: readonly SteeringComment[] | undef
     addMessage(message);
   }
   for (const comment of persistedComments ?? []) {
-    if (comment.author !== "user") continue;
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+    The transcript filter asks the shared strict predicate so the chat view renders the same comment
+    class the planner's mandatory section admits.
+    */
+    if (!isOperatorCommentAuthor(comment.author)) continue;
     addMessage({ id: comment.id, text: comment.text, createdAt: comment.createdAt });
   }
 
@@ -1200,7 +1205,8 @@ export function TaskChatTab({ task, columnFlags, projectId, active, addToast, on
       } else {
         const updatedTask = await addSteeringComment(task.id, text, projectId);
         const persistedComment = updatedTask.steeringComments
-          ?.filter((comment) => comment.author === "user" && comment.text === text)
+          /* FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): shared operator predicate, not a literal. */
+          ?.filter((comment) => isOperatorCommentAuthor(comment.author) && comment.text === text)
           .at(-1);
         if (persistedComment) {
           setOptimisticMessages((current) => current.map((message) => (

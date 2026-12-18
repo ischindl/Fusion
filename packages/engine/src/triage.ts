@@ -126,6 +126,13 @@ import {
    * never `paused` - see `couldBeCandidate` for why the mirror is the thing that lied.
    */
   isOperatorClosureDisposition,
+  /*
+   * FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+   * The single strict operator-comment predicate. Every comment-author comparison in this file asks
+   * this predicate instead of comparing against the literal "user", so a transport that stores a
+   * different author string can never silently drop an operator instruction out of the planning prompt.
+   */
+  isOperatorCommentAuthor,
   type NearDuplicateCandidate,
 } from "@fusion/core";
 
@@ -339,6 +346,7 @@ import { AgentLogger } from "./agents/agent-logger.js";
 import { attachAgentUsageTelemetry, emitAgentSessionStart } from "./agents/agent-usage-telemetry.js";
 import { emitApprovalMail } from "./agents/approval-mail.js";
 import { activeSessionRegistry } from "./agents/active-session-registry.js";
+import { selectUserCommentsForAgentContext } from "./agents/agent-user-comments.js";
 import { isPlanningResetHoldClearingUpdate, PlanningResetFence } from "./planning-reset-fence.js";
 import { registerPlanningLivenessProbe, planningClaimIsLive, type PlanningClaimEvidence } from "./agents/planning-liveness.js";
 import { isPlanningContinuationDispatchClaim, type TaskLivenessSignal } from "./agents/planning-execution-liveness.js";
@@ -5337,7 +5345,7 @@ export class TriageProcessor {
             if (!feedback) {
               const latestUserComment = [...(detail.comments || [])]
                 .reverse()
-                .find((comment) => comment.author === "user");
+                .find((comment) => isOperatorCommentAuthor(comment.author));
               feedback = latestUserComment?.text;
             }
 
@@ -9257,7 +9265,7 @@ export function computeUserCommentFingerprint(
 ): string {
   if (!comments || comments.length === 0) return "";
   const userIds = comments
-    .filter((c) => c.author === "user")
+    .filter((c) => isOperatorCommentAuthor(c.author))
     .map((c) => c.id)
     .sort();
   return userIds.join(";");
@@ -9376,10 +9384,23 @@ Keep the verbatim \`## Original Description\` block and every \`##\`/\`###\` hea
   }
 
   // Include user comments as context for the triage agent
+  /*
+  FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+  The mandatory section is built from the CANONICAL selector, not an inline `task.comments` filter:
+  the selector merges unified comments with steering comments, dedupes by id (steering rows are
+  dual-written into both collections under one id, so they must render exactly once), and asks the
+  shared strict operator predicate - so an operator comment written by ANY transport (CLI included)
+  reaches the section that says "Address every comment", and agent/system rows stay out.
+  The section's contract literals (heading, "Address every comment", "Missing comment coverage") and
+  the `- **[${date}]** ${text}` bullet shape are kept byte-identical: pi.ts compactUserCommentsSectionBody
+  parses the bullet shape, so the merger's blockquote renderer is deliberately NOT adopted here.
+  The planner selection is UNCAPPED ({ limit: null }) - a card with more than the merger's default 20
+  comments must not lose the oldest operator requirements.
+  Bodies are collapsed to one line (\r, \n, and tab runs become single spaces, trimmed) so a CRLF or
+  multi-line comment cannot inject raw lines into the section or confuse the compaction split.
+  */
   let userCommentsSection = "";
-  const userComments = (task.comments || []).filter(
-    (c) => c.author === "user",
-  );
+  const userComments = selectUserCommentsForAgentContext(task, { limit: null });
   if (userComments.length > 0) {
     const parts = [
       "## User Comments",
@@ -9389,8 +9410,9 @@ Keep the verbatim \`## Original Description\` block and every \`##\`/\`###\` hea
     ];
     for (const comment of userComments) {
       const date = comment.updatedAt || comment.createdAt;
+      const body = comment.text.replace(/[\r\n\t]+/g, " ").trim();
       parts.push(
-        `- **[${date}]** ${comment.text}`,
+        `- **[${date}]** ${body}`,
       );
     }
     parts.push(

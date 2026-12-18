@@ -1,4 +1,5 @@
 import type { SteeringComment, TaskComment } from "@fusion/core";
+import { isOperatorCommentAuthor } from "@fusion/core";
 
 const DEFAULT_USER_COMMENT_LIMIT = 20;
 
@@ -50,7 +51,12 @@ export function selectUserCommentsForAgentContext(
   ];
 
   for (const comment of candidates) {
-    if (comment.author !== "user") continue;
+    /*
+    FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
+    The canonical selector asks the shared strict predicate instead of the literal "user", so an
+    operator comment stored by any transport (CLI included) is selected, and agent/system rows stay out.
+    */
+    if (!isOperatorCommentAuthor(comment.author)) continue;
     const existing = byId.get(comment.id);
     if (!existing || timestampMs(existing) <= timestampMs(comment)) {
       byId.set(comment.id, comment);

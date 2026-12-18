@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, describeOperatorCommentAuthor, isOperatorCommentAuthor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import { resolveCommentAuthor } from "../comment-author.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
@@ -4970,8 +4970,32 @@ export async function runTaskComment(id: string, message?: string, author?: stri
       console.log(`    ID: ${latestComment.id}`);
     }
     console.log(`    ${describeTaskCommentDelivery(delivery)}`);
+    /*
+    FNXC:CommentOutputHonesty 2026-12-17-18:36 (RUFU-1105):
+    The RUFU-259 line above reports INBOX ROUTING; it is not a planner-inclusion claim. This sentence
+    reports the second fact separately, derived from the shared strict predicate on the author actually
+    STORED - never from the delivery result. Before this card the two facts were conflated: a comment
+    whose author could never satisfy the planner's predicate still printed two success signals.
+    */
+    console.log(`    ${describePlannerContextInclusion(resolvedAuthor)}`);
     console.log();
   });
+}
+
+/*
+FNXC:CommentOutputHonesty 2026-12-17-18:36 (RUFU-1105):
+One sentence naming whether the note is inside the planner's mandatory section, derived from the same
+predicate the planner reads. Agent-authored rows say "agent comment", not "third-party attribution",
+so an agent that posts under its own id sees the honest class too.
+*/
+function describePlannerContextInclusion(author: string): string {
+  if (isOperatorCommentAuthor(author)) {
+    return "Planner context: yes - this note is in the spec prompt the planner must address";
+  }
+  const klass = describeOperatorCommentAuthor(author);
+  return klass === "agent"
+    ? `Planner context: no - author "${author}" is recorded as an agent comment`
+    : `Planner context: no - author "${author}" is recorded as third-party attribution`;
 }
 
 export async function runTaskComments(id: string, projectName?: string) {
@@ -4990,8 +5014,10 @@ export async function runTaskComments(id: string, projectName?: string) {
     console.log(`  Comments for ${id}:`);
     for (const comment of comments) {
       /* FNXC:AgentTimestampFormat 2026-11-10-13:55 (RUFU-345): comment listings are quoted by agents via
-         `fn task comments`; the stamp must be the shared UTC clock, not a host-locale rendering. */
-      console.log(`    ${comment.id} · ${comment.author} · ${formatAgentTimestamp(comment.updatedAt || comment.createdAt)}`);
+         `fn task comments`; the stamp must be the shared UTC clock, not a host-locale rendering.
+         FNXC:CommentOutputHonesty 2026-12-17-18:36 (RUFU-1105): each row also carries its author class
+         from the shared predicate, so a shell-username row reads as an attribution, not an instruction. */
+      console.log(`    ${comment.id} · ${comment.author} (${describeOperatorCommentAuthor(comment.author)}) · ${formatAgentTimestamp(comment.updatedAt || comment.createdAt)}`);
       console.log(`    ${comment.text}`);
     }
     console.log();
@@ -5105,6 +5131,12 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
     console.log(`  ✓ Steering comment added to ${task.id}`);
     console.log(`    "${preview}"`);
     console.log(`    ${describeTaskCommentDelivery(delivery)}`);
+    /*
+    FNXC:CommentOutputHonesty 2026-12-17-18:36 (RUFU-1105):
+    Same two-facts split as `fn task comment`: inbox routing and planner inclusion are stated
+    separately, and the inclusion sentence derives from the predicate on the stored author.
+    */
+    console.log(`    ${describePlannerContextInclusion(resolvedAuthor)}`);
     console.log();
   });
 }
