@@ -97,11 +97,21 @@ layer the fork's extensions on it — do not keep both, and do not re-derive a t
 Upstream's strengthened assertion in
 `packages/engine/src/__tests__/triage-planning-retry-hold.test.ts` expected
 `updateTask(id, { status: "awaiting-approval" })` for a deterministic-validation retry over a real plan.
-This fork expresses that requirement through the planning-admission episode (RUFU-273 / RUFU-350), not a
-status flip. Neither restoring the flip nor weakening the assertion is honest, so the file stayed at the
-fork's version and the commit `9e4ef6a467` names the divergence in its subject. Precedent: a foreign test
-expectation that encodes a mechanism this fork deliberately does not have is RETURNED with the divergence
-named, never appeased and never silently adopted.
+The planning-time ruling (commit `9e4ef6a467`) was to keep the fork's version and name the divergence.
+**Execution-time correction (RUFU-458, 2026-12):** later origin-sync merges (`e1c427d107` carrying FN-9514's
+`58fa1681ea`) landed the upstream copy anyway, and the suite measured RED on the execution base with both
+assertions failing — not because the fork lacks the mechanism, but because the test harness assumed a
+back-to-back second `specifyTask`: this fork's live-row admission chokepoint (RUFU-752 family) refuses a
+second planning pass while the retry hold's `nextRecoveryAt` backoff is alive, so the expected re-plan never
+ran, and the unconsumed `mockImplementationOnce` then leaked into the following test (writing into an
+already-deleted `rootDir`) and derailed its missing-draft write path. Measured on the tree: once the
+backoff is cleared on the persisted row, the fork DOES write `awaiting-approval` on a valid re-plan. The
+repair (`ff76ffe433`) cleared `nextRecoveryAt` in the harness and kept BOTH upstream assertions unchanged —
+this is the harness conforming to the fork's documented admission semantics, not an appeasement. The
+planning-time claim that the fork expresses this requirement only through the planning-admission episode
+was therefore wrong about the mechanism and right about the fix shape: assertions encoding a mechanism
+this fork has under different admission rules are REPAIRED against the fork's measured behavior, never
+deleted and never adopted against the fork's rules.
 
 ### (c) FN-9446 / FN-9430 durable-write inventory fixture conflicts
 
