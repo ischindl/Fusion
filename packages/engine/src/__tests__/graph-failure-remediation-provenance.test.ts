@@ -146,7 +146,13 @@ describe("RUFU-516 the fall-through names its guard and its owner", () => {
       "retained-refusal": { ...inputs, retainedRefusal: "checkout-unavailable" },
       "round-proven": { ...inputs, remediationRoundProven: true, producerInvoked: false },
       "producer-not-reached": { ...inputs, producerInvoked: false },
-      "producer-declined": inputs,
+      /*
+      FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:42 (RUFU-902):
+      The residue split by the producer report. No report means no evidence of narration, so the
+      silent variant is the default residue shape.
+      */
+      "producer-declined-silent": inputs,
+      "producer-declined-narrated": { ...inputs, producerReport: { scheduled: false, narrated: true } },
     } as const;
     for (const [expectedCause, input] of Object.entries(shapes)) {
       const decline = classifyReviewLaneRemediationDecline(input);

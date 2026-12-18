@@ -60,6 +60,15 @@ import {
   isPlanReviewRoundUnbilled,
 } from "../plan-review-feedback-history.js";
 import { executorLog } from "../logger.js";
+/*
+FNXC:ReviewRemediationDiagnosticDelivery 2026-12-18-19:05 (RUFU-902):
+The witness write used to end in `.catch(() => undefined)`, which turned a failed store write into
+the only explanation of a silent decline vanishing with no trace anywhere — the exact failure mode
+that re-made the class silent. The bounded delivery ladder (one attempt, one retry, then a
+`task:review-remediation-decline-undiagnosed` row plus an error log) replaces the swallow; the
+helper never throws, so the wrapper's boolean return is untouched.
+*/
+import { deliverRemediationDiagnostic } from "./review-remediation-diagnostic-delivery.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import {
   deriveWorkspaceReviewRemediation,
@@ -70,6 +79,7 @@ import { reassertRemediationAttempt } from "./claim-review-remediation-attempt.j
 import { ClaimSupersededError, fenceStoreForClaim } from "./fence-store-for-claim.js";
 import type { ReviewRemediationAttemptDescriptor } from "./recover-failed-pre-merge-step.js";
 import { routeReviewConvergenceLadder } from "./review-convergence-ladder.js";
+import { appendReviewRemediationOutcomeNarrates } from "./review-remediation-refusal-text.js";
 import type {
   AppendReviewRemediationOptions,
   AppendReviewRemediationOutcome,
@@ -212,6 +222,28 @@ export type RequestPreMergeOptionalStepFixDeps = {
 };
 
 /**
+ * FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:18 (RUFU-902):
+ * The additive out-param a caller can hand to `requestPreMergeOptionalStepFix` to learn WHAT the
+ * round returned instead of only its boolean. Measured on the live card RUFU-477: the graph-failure
+ * caller held only `remediationProducerInvoked: boolean`, so its park clause asserted "its own
+ * task-history line above this one names the exit" on faith and could not distinguish a decline the
+ * appender explained from one that vanished. `called` is structurally true (the object only exists
+ * once the producer is entered); `scheduled`/`narrated` are filled before every return, and
+ * `appenderOutcome` threads the appender's own return through the two call sites that capture it.
+ * `narrated` is the witness's honest answer: proxy narration OR an appender outcome whose write
+ * path narrates on the card (a narrating appender writes through its OWN deps bag, invisible to
+ * the proxy — classifying it here is what stops a explained decline being reported as
+ * "declined without explanation"). The RETURN TYPE stays `boolean`: roughly forty call sites read
+ * the truthiness, and an object would silently make every caller believe remediation was scheduled.
+ */
+export type PreMergeRemediationDeclineReport = {
+  called: true;
+  scheduled: boolean;
+  narrated: boolean;
+  appenderOutcome?: AppendReviewRemediationOutcome;
+};
+
+/**
  * FNXC:LifecycleContainment 2026-08-30-13:36:
  * A claimed run executes against a fenced store, so EVERY durable branch below — not just the
  * hand-off — re-asserts ownership before it writes. Supersession surfaces as a thrown sentinel and
@@ -223,7 +255,7 @@ export async function requestPreMergeOptionalStepFix(
   taskId: string,
   fallbackTask: Task,
   info: RequestPreMergeOptionalStepFixInfo,
-  options: { claim?: ReviewRemediationAttemptDescriptor } = {},
+  options: { claim?: ReviewRemediationAttemptDescriptor; report?: PreMergeRemediationDeclineReport } = {},
 ): Promise<boolean> {
   /*
   FNXC:ReviewRemediation 2026-08-31-07:58:
@@ -270,18 +302,32 @@ export async function requestPreMergeOptionalStepFix(
     }
     throw err;
   } finally {
-    if (!scheduled && !narrated && !superseded) {
+    /*
+    FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:18 (RUFU-902):
+    Fill the caller's report before every return. `narrated` folds in the appender's own outcome:
+    a decline whose appender returned a narrating kind is NOT the silent class, so a card that
+    already received its explanation is never told its producer refused without explanation.
+    */
+    const appenderExplained = options.report?.appenderOutcome !== undefined
+      && appendReviewRemediationOutcomeNarrates(options.report.appenderOutcome);
+    if (options.report) {
+      options.report.scheduled = scheduled;
+      options.report.narrated = narrated || appenderExplained;
+    }
+    if (!scheduled && !narrated && !superseded && !appenderExplained) {
       const gate = info.nodeId ?? info.stepName;
       const silentDecline = `Pre-merge remediation declined without explanation — no fix steps were produced for '${gate}'`;
       executorLog.warn(`${taskId}: ${silentDecline} (status=${info.status}, verdict=${info.verdict ?? "none"}, findings=${info.findings?.length ?? 0}, claimed=${Boolean(options.claim)})`);
-      await deps.store.logEntry(
+      await deliverRemediationDiagnostic(deps.store, {
         taskId,
-        silentDecline,
-        `Gate: ${gate}\nReported status: ${info.status}\nReviewer verdict: ${info.verdict ?? "(none)"}\nFindings: ${info.findings?.length ?? 0}\n`
+        workflowStepId: gate,
+        message: silentDecline,
+        remedy: `Gate: ${gate}\nReported status: ${info.status}\nReviewer verdict: ${info.verdict ?? "(none)"}\nFindings: ${info.findings?.length ?? 0}\n`
         + "The remediation producer refused this round without recording a reason. That is a defect in the "
         + "producer, not an operator action: a blocking review must never stop a card silently.",
-        deps.getRunContextFor(taskId),
-      ).catch(() => undefined);
+        runContext: deps.getRunContextFor(taskId),
+        agentId: "executor",
+      });
     }
   }
 }
@@ -291,7 +337,7 @@ async function requestPreMergeOptionalStepFixInner(
   taskId: string,
   fallbackTask: Task,
   info: RequestPreMergeOptionalStepFixInfo,
-  options: { claim?: ReviewRemediationAttemptDescriptor } = {},
+  options: { claim?: ReviewRemediationAttemptDescriptor; report?: PreMergeRemediationDeclineReport } = {},
 ): Promise<boolean> {
   if (info.phase !== "pre-merge") return false;
   if (info.status !== "advisory_failure" && info.status !== "failed") return false;
@@ -712,6 +758,8 @@ async function requestPreMergeOptionalStepFixInner(
         runContext: deps.getRunContextFor(taskId),
       },
     });
+    /* FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:18 (RUFU-902): thread the outcome to the caller's report. */
+    if (options.report) options.report.appenderOutcome = remediationOutcome;
     if (remediationOutcome === "appended") return true;
     if (remediationOutcome === "budget-exhausted") {
       const current = await deps.store.getTask(taskId);
@@ -813,6 +861,8 @@ async function requestPreMergeOptionalStepFixInner(
         runContext: deps.getRunContextFor(taskId),
       },
     });
+    /* FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:18 (RUFU-902): thread the outcome to the caller's report. */
+    if (options.report) options.report.appenderOutcome = remediationOutcome;
     if (remediationOutcome === "budget-exhausted") {
       const current = await deps.store.getTask(taskId);
       return routeStop({

@@ -8,7 +8,7 @@
  */
 import { join } from "node:path";
 import { readFile, rm, writeFile } from "node:fs/promises";
-import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
+import type { Task, TaskStore, WorkflowIr, WorkflowReviewFinding } from "@fusion/core";
 import {
   resolveWorktreePathReservationDirectory,
   nonExecutableDuplicateRedirectReason,
@@ -52,6 +52,13 @@ import { pinnedWorktreePathForTask } from "../worktree/worktree-pinning.js";
 import { executorLog } from "../logger.js";
 import { generateSyntheticRunId, type EngineRunContext } from "../util/run-audit.js";
 import { emitBoundedRunAudit } from "./emit-bounded-run-audit.js";
+/*
+FNXC:ReviewRemediationDiagnosticDelivery 2026-12-18-19:05 (RUFU-902):
+The park diagnostic write goes through the same bounded ladder as the producer witness write, so a
+throwing sink can no longer abort the failure handler and a failed delivery records its own loss
+instead of vanishing. The ladder never throws, so the parkOutcome disposition below runs unchanged.
+*/
+import { deliverRemediationDiagnostic } from "./review-remediation-diagnostic-delivery.js";
 import { logOverlapWaitExhaustion } from "./overlap-wait-exhaustion-notice.js";
 import { captureMergeContentDescriptor } from "../merge/merge-content-capture.js";
 import {
@@ -104,6 +111,17 @@ import {
   isOverlapWaitGraphFailure,
   isWorktreeBaseRefreshGraphFailure,
 } from "./graph-failure-pure.js";
+/*
+FNXC:ReviewRemediationCriticalGate 2026-12-18-17:35 (RUFU-902):
+The canonical leaf owns the critical-finding policy so the park and any sibling surface consult one
+home; the report type is type-only (erased at compile time) and adds no runtime edge here.
+*/
+import {
+  countUnresolvedCriticalFindings,
+  offersBypassAgainstUnresolvedCritical,
+} from "./review-remediation-refusal-text.js";
+import type { PreMergeRemediationDeclineReport } from "./request-pre-merge-optional-step-fix.js";
+import type { AppendReviewRemediationOutcome } from "./append-review-remediation-steps.js";
 /*
  * FNXC:WorkflowMetadataInvalid 2026-11-29-05:57 (RUFU-771): the tolerant parser for the malformed-metadata
  * failure value. Parsed here (and not merely matched by prefix) so the History sentence can name the
@@ -361,7 +379,16 @@ export type ReviewLaneRemediationDeclineCause =
   | "verdictless-rerun-declined"
   | "retained-refusal"
   | "round-proven"
-  | "producer-declined"
+  /*
+  FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:35 (RUFU-902):
+  The former single `producer-declined` residue, split by the producer report: the caller used to
+  hold only a boolean and asserted "its own task-history line above this one names the exit" on
+  faith, unable to distinguish a decline the appender explained from one that vanished. `silent`
+  names the producer defect (no explanation reached the card); `narrated` points at the producer's
+  own line, now read from the report instead of assumed.
+  */
+  | "producer-declined-silent"
+  | "producer-declined-narrated"
   | "producer-not-reached";
 
 export type ReviewLaneRemediationDecline = {
@@ -463,13 +490,55 @@ export function planReviewReviseOutsideReviewLaneShouldScheduleFix(input: {
   return true;
 }
 
+/*
+FNXC:ReviewRemediationCriticalGate 2026-12-18-17:35 (RUFU-902):
+The gated owner sentence NAMES the count of unresolved critical findings and the fact that the
+review authored a blocking opinion; the ungated tail is the byte-identical bypass offer the four
+classifier arms already carried before this card. Split out of the arms so one sentence decides the
+policy for every gated arm.
+*/
+function bypassWithholdingClause(unresolvedCriticalFindingCount: number | undefined): string {
+  /*
+  FNXC:ReviewRemediationCriticalGate 2026-12-18-18:52 (RUFU-902):
+  The withheld sentence must NOT carry the literal "privileged review bypass": the completion
+  criterion greps the delivered sentence for that phrase, and a withholding clause that repeats
+  the forbidden offer's own name defeats the grep. "The bypass is withheld" names the same lever
+  without restating its full title.
+  */
+  return `The bypass is withheld: the review measured ${unresolvedCriticalFindingCount ?? 0} `
+    + "unresolved critical finding(s) and authored a blocking opinion, so applying it would "
+    + "distribute exactly what the review refused.";
+}
+
+/*
+FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:35 (RUFU-902):
+The critical-gate facts for one failed row, derived once at the park site through the canonical
+leaf so the boolean and the named count can never disagree.
+*/
+function reviewLaneRemediationCriticalGate(findingRows: WorkflowReviewFinding[] | undefined): {
+  unresolvedCriticalFinding: boolean;
+  unresolvedCriticalFindingCount: number;
+} {
+  return {
+    unresolvedCriticalFinding: offersBypassAgainstUnresolvedCritical(findingRows),
+    unresolvedCriticalFindingCount: countUnresolvedCriticalFindings(findingRows),
+  };
+}
+
 /**
  * Decide which guard produced the fall-through. Precedence is by causal depth, not by recency: a
  * pause means an operator already holds the card, so it outranks every automatic explanation and is
  * the one shape this seam must not overwrite with a terminal badge; the verdict-less leg owns the
  * card before any remediation predicate is consulted; a retained refusal is more specific than the
- * round-proven flag it also implies; and `producer-declined` is the residue, which is why the
- * producer's own narration (not this sentence) carries its internal exit.
+ * round-proven flag it also implies; and the producer decline is the residue, split by the
+ * producer report into a SILENT variant (no explanation reached the card — a producer defect) and
+ * a NARRATED variant (the producer's own line above this one recorded the exit, now read from the
+ * report instead of asserted on faith). With no report supplied the residue defaults to the silent
+ * variant: absence of evidence is not evidence of narration.
+ *
+ * FNXC:ReviewRemediationCriticalGate 2026-12-18-17:35 (RUFU-902): every bypass-offering owner arm
+ * consults `unresolvedCriticalFinding` and withholds the bypass when the failed row carries an
+ * unresolved critical finding — the bypass would distribute exactly what the review refused.
  */
 export function classifyReviewLaneRemediationDecline(input: {
   paused: boolean;
@@ -477,6 +546,14 @@ export function classifyReviewLaneRemediationDecline(input: {
   remediationRoundProven: boolean;
   retainedRefusal?: string;
   producerInvoked: boolean;
+  producerReport?: { scheduled: boolean; narrated: boolean; appenderOutcome?: AppendReviewRemediationOutcome };
+  /*
+  FNXC:ReviewRemediationCriticalGate 2026-12-18-17:42 (RUFU-902):
+  Optional so a direct call without the gate fact keeps today's behavior (offer stands); the
+  caller always supplies it. The gate fires only on an explicit true.
+  */
+  unresolvedCriticalFinding?: boolean;
+  unresolvedCriticalFindingCount?: number;
 }): ReviewLaneRemediationDecline {
   if (input.paused) {
     /*
@@ -496,14 +573,20 @@ export function classifyReviewLaneRemediationDecline(input: {
     return {
       cause: "verdictless-rerun-declined",
       clause: "remediation was not scheduled because this gate failed without authoring a verdict, and its bounded re-run budget has already declined a fresh gate run",
-      owner: "Owner: the operator. The reviewer never produced an opinion, so there is nothing for an executor to fix; the next state-changing action is an operator decision — replay the gate once the crash cause is gone, or apply the privileged review bypass when this failed gate is known to be non-blocking.",
+      owner: "Owner: the operator. The reviewer never produced an opinion, so there is nothing for an executor to fix; the next state-changing action is an operator decision — replay the gate once the crash cause is gone"
+        + (input.unresolvedCriticalFinding === true
+          ? `. ${bypassWithholdingClause(input.unresolvedCriticalFindingCount)}`
+          : ", or apply the privileged review bypass when this failed gate is known to be non-blocking."),
     };
   }
   if (input.retainedRefusal) {
     return {
       cause: "retained-refusal",
       clause: `remediation was not scheduled because the producer already attempted this round and retained a recorded refusal (${input.retainedRefusal}) on the failing gate`,
-      owner: `Owner: the recorded refusal \`${input.retainedRefusal}\` on this gate row. A re-dispatch replays that same refusal. The state-changing actions are to clear the condition the refusal names, or to apply the privileged review bypass when this failed gate is known to be non-blocking.`,
+      owner: `Owner: the recorded refusal \`${input.retainedRefusal}\` on this gate row. A re-dispatch replays that same refusal. The state-changing actions are to clear the condition the refusal names`
+        + (input.unresolvedCriticalFinding === true
+          ? `. ${bypassWithholdingClause(input.unresolvedCriticalFindingCount)}`
+          : ", or apply the privileged review bypass when this failed gate is known to be non-blocking."),
     };
   }
   if (input.remediationRoundProven) {
@@ -521,13 +604,36 @@ export function classifyReviewLaneRemediationDecline(input: {
     return {
       cause: "producer-not-reached",
       clause: "remediation was not scheduled because no automatic producer was reachable for this gate — every review-lane admission guard declined to route it",
-      owner: "Owner: the operator. No automatic route claimed this gate, so the state-changing actions are to replay the failed gate, which returns the decision to the reviewer, or to apply the privileged review bypass when this failed gate is known to be non-blocking.",
+      owner: "Owner: the operator. No automatic route claimed this gate, so the state-changing actions are to replay the failed gate, which returns the decision to the reviewer"
+        + (input.unresolvedCriticalFinding === true
+          ? `. ${bypassWithholdingClause(input.unresolvedCriticalFindingCount)}`
+          : ", or apply the privileged review bypass when this failed gate is known to be non-blocking."),
+    };
+  }
+  /*
+  FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:35 (RUFU-902):
+  The residue, split on the producer report's `narrated` flag. No report means no evidence of
+  narration, so the silent variant is the honest default. The narrated variant's claim — "the
+  producer's own line above this one recorded the exit" — is now read from the report the producer
+  filled, not asserted on faith.
+  */
+  if (input.producerReport?.narrated === true) {
+    return {
+      cause: "producer-declined-narrated",
+      clause: "remediation was not scheduled: the remediation producer was invoked for this gate and declined with its own explanation recorded on the card above this line",
+      owner: "Owner: the operator, with the producer's recorded decline line above this one as the evidence. The state-changing actions are to repair what that line names — the post-review revision budget (project `maxPostReviewFixes`) for an exhausted budget, the task checkout for an unavailable one"
+        + (input.unresolvedCriticalFinding === true
+          ? `. ${bypassWithholdingClause(input.unresolvedCriticalFindingCount)}`
+          : " — or apply the privileged review bypass when this failed gate is known to be non-blocking."),
     };
   }
   return {
-    cause: "producer-declined",
-    clause: "remediation was not scheduled: the remediation producer was invoked for this gate and declined, and its own task-history line above this one names the exit (or states that it refused without explanation, which is a producer defect, not an operator action)",
-    owner: "Owner: the operator, with the producer's decline line as the evidence. The state-changing actions are to repair what that line names — the post-review revision budget (project `maxPostReviewFixes`) for an exhausted budget, the task checkout for an unavailable one — or to apply the privileged review bypass when this failed gate is known to be non-blocking.",
+    cause: "producer-declined-silent",
+    clause: "remediation was not scheduled: the remediation producer was invoked for this gate and declined without any explanation landing on the card, which is a producer defect, not an operator action",
+    owner: "Owner: the operator. No explanation from the producer reached the card, so nothing above this line names its exit; the state-changing actions are to repair what the failed review itself names — the post-review revision budget (project `maxPostReviewFixes`) for an exhausted budget, the task checkout for an unavailable one"
+      + (input.unresolvedCriticalFinding === true
+        ? `. ${bypassWithholdingClause(input.unresolvedCriticalFindingCount)}`
+        : " — or apply the privileged review bypass when this failed gate is known to be non-blocking."),
   };
 }
 
@@ -2193,6 +2299,16 @@ export async function handleGraphFailure(
             verdictlessRerunDeclined = true;
           }
           let remediationProducerInvoked = false;
+          /*
+          FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:38 (RUFU-902):
+          One report per graph run, filled by the producer before any of its returns and read by the
+          park classifier below. The caller used to hold only `remediationProducerInvoked` and could
+          not tell an explained decline from a vanished one; the report closes G4 by carrying the
+          witness-honest `narrated` flag (Step 2) into the park sentence (Step 3). Declared here,
+          outside the body ceiling the executor-lifecycle-ownership ledger counts, and passed to all
+          three producer call sites so every fall-through path reports its facts.
+          */
+          const remediationDeclineReport: PreMergeRemediationDeclineReport = { called: true, scheduled: false, narrated: false };
           if (live.column === failureLanes.review
             && !live.paused
             && !verdictlessRerunDeclined
@@ -2243,7 +2359,7 @@ export async function handleGraphFailure(
                 verdict: failedPreMergeStep.verdict,
                 reviewKind: failedPreMergeStep.reviewKind,
                 findings: failedPreMergeStep.findings,
-              });
+              }, { report: remediationDeclineReport });
             })();
             /*
             FNXC:ReviewRemediation 2026-08-31-09:00:
@@ -2285,7 +2401,7 @@ export async function handleGraphFailure(
                 verdict: failedPreMergeStep.verdict,
                 reviewKind: failedPreMergeStep.reviewKind,
                 findings: failedPreMergeStep.findings,
-              });
+              }, { report: remediationDeclineReport });
             })();
             if (scheduledPlanReview) return;
             planReviewArmDeclined = true;
@@ -2375,7 +2491,7 @@ export async function handleGraphFailure(
                 verdict: failedPreMergeStep.verdict,
                 reviewKind: failedPreMergeStep.reviewKind,
                 findings: failedPreMergeStep.findings,
-              });
+              }, { report: remediationDeclineReport });
             })();
             if (scheduledOutsideReview) return;
             /*
@@ -2405,18 +2521,30 @@ export async function handleGraphFailure(
             remediationRoundProven,
             retainedRefusal: failedPreMergeStep.remediationRefusedReason,
             producerInvoked: remediationProducerInvoked,
+            /*
+            FNXC:ReviewRemediationCriticalGate 2026-12-18-17:38 (RUFU-902):
+            The failed row's findings gate the bypass offer (withholding it against an unresolved
+            critical finding and naming the count), and the producer report decides which decline
+            residue variant the sentence carries. Both derive through the canonical leaf so the
+            boolean and the named count cannot disagree.
+            */
+            producerReport: remediationDeclineReport,
+            ...reviewLaneRemediationCriticalGate(failedPreMergeStep.findings),
           });
           const blockedMessage = `${REVIEW_GATE_REMEDIATION_UNSCHEDULED_PARK_PREFIX} Workflow graph run ended in '${live.column}' with failed pre-merge step '${stepName}' still blocking merge — ${decline.clause}`;
           executorLog.warn(`${task.id}: ${blockedMessage} (cause=${decline.cause})`);
           const remedy = isWorktreeAcquisitionFailure(failedPreMergeStep)
             ? await worktreeAcquisitionRemedy(deps, live)
             : decline.owner;
-          await deps.store.logEntry(
-            task.id,
-            blockedMessage,
+          await deliverRemediationDiagnostic(deps.store, {
+            taskId: task.id,
+            workflowStepId: failedPreMergeStep.workflowStepId,
+            cause: decline.cause,
+            message: blockedMessage,
             remedy,
-            deps.getRunContextFor(task.id),
-          );
+            runContext: deps.getRunContextFor(task.id),
+            agentId: "graph-failure",
+          });
           /*
           FNXC:ReviewRemediationOwner 2026-11-18-01:26 (RUFU-516):
           Idempotence mirrors the terminal merge-failure arm one branch up: the write happens only

@@ -1,5 +1,5 @@
 import "./executor-test-helpers.js";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Task } from "@fusion/core";
 import { TaskExecutor } from "../executor.js";
 import { createMockStore, resetExecutorMocks } from "./executor-test-helpers.js";
@@ -55,12 +55,12 @@ function harness() {
     autoMerge: true, maxAutoMergeRetries: 3,
   });
   const executor = new TaskExecutor(store as never, "/tmp/test");
-  const request = (info: Record<string, unknown>) =>
+  const request = (info: Record<string, unknown>, options?: Record<string, unknown>) =>
     (executor as never as {
-      requestPreMergeOptionalStepFix(id: string, t: Task, i: Record<string, unknown>): Promise<boolean>;
-    }).requestPreMergeOptionalStepFix(live.id, live, info);
+      requestPreMergeOptionalStepFix(id: string, t: Task, i: Record<string, unknown>, o?: Record<string, unknown>): Promise<boolean>;
+    }).requestPreMergeOptionalStepFix(live.id, live, info, options);
   const writes = () => store.logEntry.mock.calls.map((c: unknown[]) => String(c[1]));
-  return { store, live, request, writes };
+  return { store, live, executor, request, writes };
 }
 
 describe("a remediation decline is never silent", () => {
@@ -117,4 +117,82 @@ describe("a remediation decline is never silent", () => {
     expect(messages.some((m) => m.includes("budget exhausted"))).toBe(true);
     expect(messages.some((m) => m.includes("declined without explanation"))).toBe(false);
   });
+
+  /*
+  FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:18 (RUFU-902):
+  The additive `report` out-param. The graph-failure caller used to hold only a boolean and its park
+  clause asserted on faith that the producer's own line landed above it. The report must be filled
+  before EVERY return — early exits, narrated refusals, and appender-narrating refusals alike — so
+  the caller can name whether the producer was called, what it scheduled, and whether the decline
+  was explained.
+  */
+  it("fills the report on an early-exit row and still writes the silent-decline witness", async () => {
+    const { request } = harness();
+    const report = { called: true as const, scheduled: false, narrated: false };
+
+    await expect(request(
+      { stepName: "Code Review", phase: "post-merge", status: "failed", verdict: "REVISE", feedback: "x" },
+      { report },
+    )).resolves.toBe(false);
+
+    expect(report.scheduled).toBe(false);
+    expect(report.narrated).toBe(false);
+    expect(report.appenderOutcome).toBeUndefined();
+  });
+
+  it("marks a narrated refusal in the report and stays quiet", async () => {
+    const { request } = harness();
+    const report = { called: true as const, scheduled: false, narrated: false };
+
+    await expect(request(
+      { nodeId: "code-review", stepName: "Code Review", phase: "pre-merge", status: "failed", verdict: "REVISE", feedback: "x", maxRevisions: 0 },
+      { report },
+    )).resolves.toBe(false);
+
+    // The budget refusal narrates through the watched store, so the proxy witness sees it.
+    expect(report.narrated).toBe(true);
+    expect(report.scheduled).toBe(false);
+  });
+
+  /*
+  FNXC:ReviewRemediationWitnessHonesty 2026-12-18-17:18 (RUFU-902):
+  The G3 blind spot: the production appender writes through its OWN dependency bag, invisible to the
+  witness Proxy. A decline the appender EXPLAINED on the card must never be reported as "declined
+  without explanation" — the opposite false claim on a card that was explained.
+  */
+  it("does not report an appender-narrating refusal as un-explained", async () => {
+    const { store, executor, request } = harness();
+    vi.spyOn(executor as never as { appendReviewRemediationSteps: unknown }, "appendReviewRemediationSteps")
+      .mockResolvedValue("released-no-pending-work" as never);
+    const report = { called: true as const, scheduled: false, narrated: false };
+
+    await expect(request(
+      { nodeId: "code-review", stepName: "Code Review", phase: "pre-merge", status: "failed", verdict: "REVISE", feedback: "x", reviewKind: "code" },
+      { report },
+    )).resolves.toBe(false);
+
+    expect(report.appenderOutcome).toBe("released-no-pending-work");
+    expect(report.narrated).toBe(true);
+    expect(writesOf(store).some((m) => m.includes("declined without explanation"))).toBe(false);
+  });
+
+  it("still reports a genuinely silent appender refusal as un-explained", async () => {
+    const { store, executor, request } = harness();
+    vi.spyOn(executor as never as { appendReviewRemediationSteps: unknown }, "appendReviewRemediationSteps")
+      .mockResolvedValue("superseded-review" as never);
+    const report = { called: true as const, scheduled: false, narrated: false };
+
+    await expect(request(
+      { nodeId: "code-review", stepName: "Code Review", phase: "pre-merge", status: "failed", verdict: "REVISE", feedback: "x", reviewKind: "code" },
+      { report },
+    )).resolves.toBe(false);
+
+    expect(report.appenderOutcome).toBe("superseded-review");
+    expect(report.narrated).toBe(false);
+    expect(writesOf(store).some((m) => m.includes("declined without explanation"))).toBe(true);
+  });
 });
+
+function writesOf(store: { logEntry: { mock: { calls: unknown[][] } } }): string[] {
+  return store.logEntry.mock.calls.map((c: unknown[]) => String(c[1]));
+}

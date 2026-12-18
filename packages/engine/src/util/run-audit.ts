@@ -2718,6 +2718,22 @@ export type DatabaseMutationType =
   */
   | "task:review-remediation-declined"
   /*
+  FNXC:ReviewRemediationDiagnosticDelivery 2026-12-18-19:05 (RUFU-902):
+  One bounded row when the engine could not deliver a review-remediation diagnostic sentence to the
+  card at all: the silent-decline witness or the graph-failure park History write failed on both
+  attempts of the bounded delivery ladder. Distinct from the catalogued `task:review-remediation-
+  declined` above, which records a NARRATED decline on a delivered round; this event records a
+  FAILED DELIVERY, and it is deliberately outside the curated delivery-pipeline catalogue
+  (prose-only documentation in docs/run-audit.md, precedent runtime:heap-ceiling), so
+  run-audit-catalogue.test.ts stays green without a table row. Metadata is ids and fixed enums
+  only: { taskId; optional workflowStepId; optional cause from the closed
+  ReviewLaneRemediationDeclineCause union; outcome from the closed delivery vocabulary
+  recovered-retry | undiagnosed } — the sentence, the remedy prose, and the sink error text never
+  enter the row; the error detail lives in executorLog. A first-attempt success emits nothing, so
+  absence means the explanation reached the card.
+  */
+  | "task:review-remediation-decline-undiagnosed"
+  /*
   FNXC:MergeRetryAdmissionRefusal 2026-12-16-03:00 (RUFU-1102):
   One bounded row per refused Retry on the merge-retry admission seam of the chat task-retry tool. Before
   this row existed the refusal wrote NOTHING: no History line, no audit row, `status` stayed null with no
