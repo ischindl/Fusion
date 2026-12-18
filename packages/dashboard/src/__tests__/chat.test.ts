@@ -66,13 +66,6 @@ vi.mock("@fusion/engine", () => ({
     details: { code: "STORE_UNAVAILABLE" },
     isError: true,
   })),
-  /*
-  FNXC:MockCompleteness 2026-12-18-10:23 (RUFU-1193 gate repair):
-  The engine barrel exports `createTaskQueueStandingTool` (introduced by RUFU-1089) and chat.ts
-  names it, so the isolated mock must resolve the name or the static mock-completeness validator
-  refuses the whole file. Default is a minimal tool definition and is never executed by these tests.
-  */
-  createTaskQueueStandingTool: vi.fn(() => ({ name: "fn_task_queue_standing" })),
   createFnAgent: vi.fn(),
   createResolvedAgentSession: vi.fn(),
   promptWithFallback: vi.fn(),
@@ -153,6 +146,13 @@ vi.mock("@fusion/engine", () => ({
   createTaskListTool: vi.fn(() => ({})),
   createTaskShowTool: vi.fn(() => ({})),
   createTaskSearchTool: vi.fn(() => ({})),
+  /*
+  FNXC:MockCompletenessRepair 2026-12-18-10:05 (RUFU-1205):
+  The RUFU-1089 merge added `createTaskQueueStandingTool` to the engine barrel and to the dashboard
+  chat source without adding the name to this isolated factory, which turned the mock-completeness
+  validator red on main. The empty-tool default matches the sibling task-tool mocks in this factory.
+  */
+  createTaskQueueStandingTool: vi.fn(() => ({})),
   createHistoryReadTool: vi.fn(() => ({})),
   createListAgentsTool: vi.fn(() => ({})),
   createDelegateTaskTool: vi.fn(() => ({})),
