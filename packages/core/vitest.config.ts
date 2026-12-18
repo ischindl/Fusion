@@ -38,6 +38,16 @@ export default defineConfig({
       Mirrors `packages/engine/vitest.config.ts`; the subpath entry must stay ABOVE the bare alias.
       */
       "@fusion/core/log-severity-markers": resolve(__dirname, "./src/process/log-severity-markers.ts"),
+      /*
+      FNXC:CoreVitestSubpathAlias 2026-12-18-09:01 (RUFU-1193 preflight): the same prefix-rewrite rule hit a
+      third subpath: `packages/engine/src/merge/already-merged-detector.ts` statically imports
+      `@fusion/core/task-id-token` (introduced by RUFU-1329), and the engine, cli, and dashboard configs
+      already alias it - core's did not, so every core pg suite whose import chain reaches engine merge
+      source (e.g. `overlap-wait-release.pg.test.ts`) died at COLLECTION with "Cannot find package
+      '@fusion/core/task-id-token'" before a single test ran. Mirrors `packages/engine/vitest.config.ts`;
+      the subpath entry must stay ABOVE the bare alias.
+      */
+      "@fusion/core/task-id-token": resolve(__dirname, "./src/tasks/task-id-token.ts"),
       "@fusion/core": resolve(__dirname, "./src/index.ts"),
       "@fusion/test-utils": resolve(__dirname, "./src/__test-utils__/workspace.ts"),
       "@fusion/plugin-sdk": resolve(__dirname, "../plugin-sdk/src/index.ts"),

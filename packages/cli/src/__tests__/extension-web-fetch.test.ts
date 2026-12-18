@@ -16,11 +16,11 @@ vi.mock("@fusion/dashboard", () => ({
 vi.mock("@fusion/engine", () => ({
   isFailedNoVerdictPreMergeReviewResult: vi.fn(() => false),
   /*
-  FNXC:MockCompletenessRepair 2026-12-18-10:05 (RUFU-1205):
-  The RUFU-1089 merge added `renderQueueStanding` to the engine barrel and to the extension source
-  without adding the name to this isolated factory, which turned the mock-completeness validator red
-  on main. The default is faithful, not convenient: these tests never dispatch the standing tool, so
-  a plain spy that answers nothing is the honest shape.
+  FNXC:MockCompleteness 2026-12-18-10:23 (RUFU-1193 gate repair):
+  The engine barrel exports `renderQueueStanding` (introduced by RUFU-1089) and extension.ts
+  names it, so the isolated mock must resolve the name or the static mock-completeness validator
+  refuses the whole file. Default is faithful in shape (a rendered tool result) and is never
+  exercised by these tests.
   */
   renderQueueStanding: vi.fn(() => ({ content: [{ type: "text" as const, text: "mocked queue standing" }], details: {} })),
   /*

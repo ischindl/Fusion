@@ -23,7 +23,8 @@ store's reconciliation seam, and the self-healing sweep — never a private help
     aggregate receipt, which the cancel arm may neither attribute nor fabricate;
   * writes NOTHING on a second pass (same episode revision, same task clock, no second History line);
   * keeps the shared pending-obligation predicate UNWIDENED: a retired episode is still pending by design, so
-    executor entry still reaches it to consume or re-arm;
+    the pending read keeps naming it and a real execution can still read and acknowledge its retained briefing;
+    no later pass re-proves freshness for it;
   * re-writing the marker after a retirement inserts no second row and never un-retires the obligation.
 */
 
@@ -35,6 +36,7 @@ import {
   type SharedPgTaskStoreHarness,
 } from "../../__test-utils__/pg-test-harness.js";
 import { reconcileReleasedOverlapWaits } from "../../../../engine/src/self-healing/released-overlap-waits.js";
+import { readOverlapResumeContextDelivery, acknowledgeOverlapResumeContext } from "../../../../engine/src/execution/overlap-resume-context.js";
 
 const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
   prefix: "fusion_ow_retired",
@@ -43,6 +45,7 @@ const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({
 
 const LANDED_SHA = "ac71d029c0c71816130836456a729614ca3e158c";
 const LANDED_PATH = "packages/core/src/tasks/overlap-wait-release.ts";
+const BRIEFING_TEXT = "During this task's wait, the predecessor delivered changes that intersect the current plan or work.";
 
 type DeliveryShape = "commit-sha" | "no-op" | "paths-only" | "unavailable-no-sha" | "mixed-workspace" | "none";
 
@@ -97,6 +100,16 @@ async function seed(options: {
   seedReceipt?: "revalidate" | "legacy-aggregate";
   /** true = the delivery lands only AFTER the wait was observed, so no snapshot was captured with the marker. */
   deliverAfterMarker?: boolean;
+  /**
+   * RUFU-1193: claim the episode and publish a `briefing` receipt at `freshness-pending` - the exact row shape
+   * the briefing reader selects and the acknowledgement path must be able to consume.
+   */
+  briefing?: string;
+  /**
+   * RUFU-1193 negative control: stamp the waiter's worktree BEFORE the claim so the claim's persisted
+   * `executionIdentity` records it, letting the test drift the identity afterwards.
+   */
+  waiterWorktree?: string;
 } = {}) {
   const store = h.store();
   const holder = await store.createTask({ description: "predecessor owning the scope" });
@@ -144,11 +157,52 @@ async function seed(options: {
     });
   }
 
+  if (options.waiterWorktree) await store.updateTask(waiter.id, { worktree: options.waiterWorktree } as never);
+  if (options.briefing !== undefined) await claimAndPublishBriefing(waiter.id, holder.id, options.briefing);
+
   if (options.deliverAfterMarker) await deliver(holder.id, options.holderColumn ?? "done", delivery, options.worktree);
   await store.updateSettings({ autoMerge: true, globalPause: false, enginePaused: false });
 
   const episode = (await store.listTaskOverlapWaits(waiter.id)).find((row) => row.blockerTaskId === holder.id)!;
   return { holder, waiter, episodeId: episode.episodeId };
+}
+
+/*
+FNXC:OverlapWaitObligationRetirement 2026-12-18-08:56 (RUFU-1193 - the briefing row shape this suite must seed):
+One claim plus one publication, mirroring every field of the receipt seed paths above: the claim persists the
+execution identity, and the publication re-presents that exact identity (the file's own rule: read it back,
+never invent one). The receipt carries `decision: "briefing"` plus a non-empty `briefing` block at phase
+`freshness-pending` - the shape `readOverlapResumeContextDelivery` selects and `acknowledgeOverlapResumeContext`
+is built to consume.
+*/
+async function claimAndPublishBriefing(waiterId: string, blockerTaskId: string, briefing: string) {
+  const store = h.store();
+  const episode = (await store.listTaskOverlapWaits(waiterId)).find((row) => row.blockerTaskId === blockerTaskId)!;
+  const claimed = await store.claimTaskOverlapWait({
+    taskId: waiterId, episodeId: episode.episodeId, expectedRevision: episode.revision, owner: "agent-executor",
+  });
+  expect(claimed).not.toBeNull();
+  // Publication must re-present the identity the claim persisted, so read it back rather than invent one.
+  const storedIdentity = (claimed!.observation as { executionIdentity?: Record<string, unknown> }).executionIdentity;
+  const completed = await store.completeTaskOverlapWait({
+    executionIdentity: storedIdentity as never,
+    taskId: waiterId,
+    episodeId: episode.episodeId,
+    expectedRevision: claimed!.revision,
+    owner: "agent-executor",
+    phase: "freshness-pending",
+    receipt: {
+      decision: "briefing",
+      freshness: "unavailable",
+      commonFiles: [LANDED_PATH],
+      deliveryProofs: [],
+      decisionFingerprint: `seeded-briefing:${episode.episodeId}`,
+      reason: "seeded",
+      decidedAt: "2026-11-23T09:30:00.000Z",
+      briefing,
+    },
+  });
+  expect(completed).not.toBeNull();
 }
 
 async function readEpisode(taskId: string, episodeId: string) {
@@ -256,7 +310,8 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
       cancellation arm refuses (a delivery exists) and the retirement arm refuses (it is not settled), so nothing
       was ever written and nothing ever would be. RUFU-1232's discharge answers them: phase `ready`, the snapshot
       retained (both repositories for the workspace shape — the partial naming is exactly why it is unsettled),
-      `owner` cleared, `releaseReason` + `dischargedAt` stamped.
+      `releaseReason` + `dischargedAt` stamped, and the claim KEPT (RUFU-1193): a discharged row that was claimed
+      keeps its owner so a briefing can still be acknowledged, a never-claimed one still reads NULL.
     * `revalidate` moved with the PHASE-SCOPE decision: `receipt.decision === "revalidate"` alone no longer blocks
       a discharge on `observed`/`freshness-pending`, because a live revalidation lives in the
       `revalidation-pending`/`repair-required` drain phases, which the discharge phase pair excludes. On a phase
@@ -294,12 +349,12 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
     const after = await readEpisode(waiter.id, episodeId);
     if (outcome === "discharged") {
       const observation = (after?.observation ?? {}) as { releaseReason?: string; dischargedAt?: string; deliveries?: Array<Record<string, unknown>> };
-      // The discharge lands `ready` — the same phase a retirement uses, because both are still owed nothing and
-      // both keep the snapshot readable for a wiped waiter branch.
+      // The discharge lands `ready` — the same phase a retirement uses — and keeps both the snapshot and the
+      // claim: a discharged row that was claimed keeps its owner (RUFU-1193), a never-claimed one reads NULL.
       expect(after?.phase).toBe("ready");
       expect(observation.releaseReason).toBe("complete");
       expect(observation.dischargedAt).toBeTruthy();
-      expect(after?.owner ?? null).toBeNull();
+      expect(after?.owner ?? null).toBe(options.seedReceipt ? "agent-executor" : null);
       expect(after?.revision).toBe((before?.revision ?? 0) + 1);
       if (retainedRepositories !== undefined) {
         // Discharge is not deletion: every repository the holder named survives in the observation.
@@ -354,8 +409,9 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
     await heal();
 
     expect((await readEpisode(waiter.id, episodeId))?.phase).toBe("ready");
-    // Retirement is NOT consumption: the shared six-phase pending predicate stays unwidened, so a card whose
-    // branch was wiped is still reclaimed by the executor-entry producer instead of executing blind.
+    // Retirement is NOT consumption: the shared six-phase pending predicate stays unwidened, so a retired card
+    // stays named in the pending read and a real execution can still read and acknowledge its retained briefing;
+    // no later pass re-proves freshness for it.
     expect(await h.store().listPendingOverlapWaitTaskIds()).toContain(waiter.id);
     expect((await h.store().listTaskOverlapWaits(waiter.id, { pendingOnly: true })).map((row) => row.episodeId)).toContain(episodeId);
   });
@@ -374,6 +430,113 @@ pgDescribe("a released file-scope wait retires its durable obligation (RUFU-1132
 
     expect((await readEpisode(waiter.id, episodeId))?.phase).toBe("ready");
     expect(await episodeRowCount(waiter.id, holder.id)).toBe(1);
+  });
+
+  /*
+  FNXC:OverlapWaitObligationRetirement 2026-12-18-08:56 (RUFU-1193 - a retired briefing must be acknowledgeable):
+  The regression RUFU-1132's own finding named and this file never carried: an episode claimed by an execution
+  and stamped with `receipt.briefing` reaches `freshness-pending`; a later healing pass retires it; the briefing
+  reader still selects the row (`phase === "ready"` plus a briefing), but the acknowledgement path refuses any
+  episode with a falsy owner, so the row could never reach `delivered` and its briefing was re-injected into
+  every later step prompt of the card. Each case below drives the PRODUCTION entry points end to end: seed ->
+  heal -> read -> acknowledge. The negative control keeps the identity fence honest; the discharge case proves
+  the invariant through the SECOND `ready`-producing writer; the two-episode case proves the joined-context
+  path acks each episode at its own revision.
+  */
+  it("acknowledges a retired briefing-carrying row to delivered, so the briefing is consumed once", async () => {
+    const { holder, waiter, episodeId } = await seed({ briefing: BRIEFING_TEXT });
+    expect((await readEpisode(waiter.id, episodeId))?.phase).toBe("freshness-pending");
+
+    await heal();
+
+    const retired = await readEpisode(waiter.id, episodeId);
+    // The fix's shape: the retired row keeps its claim so the acknowledgement path can still consume it.
+    expect(retired?.phase).toBe("ready");
+    expect(retired?.owner).toBe("agent-executor");
+    expect(retired?.receipt?.briefing).toBe(BRIEFING_TEXT);
+
+    const delivery = await readOverlapResumeContextDelivery(h.store(), waiter.id);
+    expect(delivery.context).toBe(BRIEFING_TEXT);
+    await acknowledgeOverlapResumeContext(h.store(), waiter.id, delivery);
+
+    const after = await readEpisode(waiter.id, episodeId);
+    expect(after?.phase).toBe("delivered");
+    expect(after?.receipt?.contextDeliveredAt).toBeTruthy();
+    // Retirement is not deletion: the delivery snapshot survives the acknowledgement.
+    expect((after?.observation as { deliveries?: Array<Record<string, unknown>> }).deliveries?.[0]?.landedSha).toBe(LANDED_SHA);
+    // A delivered row leaves the shared pending-obligation vocabulary.
+    expect((await h.store().listTaskOverlapWaits(waiter.id, { pendingOnly: true })).map((row) => row.episodeId)).not.toContain(episodeId);
+    expect(await episodeRowCount(waiter.id, holder.id)).toBe(1);
+  });
+
+  it("still refuses the acknowledgement when the card's checkout identity drifted after retirement", async () => {
+    const { waiter, episodeId } = await seed({ briefing: BRIEFING_TEXT, waiterWorktree: "/checkouts/waiter" });
+
+    await heal();
+
+    // Drift the identity the claim persisted: the reader still selects the row, the fence must still refuse.
+    await h.store().updateTask(waiter.id, { worktree: "/checkouts/replaced" } as never);
+    const delivery = await readOverlapResumeContextDelivery(h.store(), waiter.id);
+    expect(delivery.context).toBe(BRIEFING_TEXT);
+    await acknowledgeOverlapResumeContext(h.store(), waiter.id, delivery);
+
+    const after = await readEpisode(waiter.id, episodeId);
+    expect(after?.phase).toBe("ready");
+    expect(after?.receipt?.contextDeliveredAt).toBeUndefined();
+  });
+
+  it("acknowledges a discharged-to-ready briefing row through the second ready-producing writer", async () => {
+    // Partially named delivery: concrete but unsettled, so the retirement arm refuses and the discharge takes it.
+    const { holder, waiter, episodeId } = await seed({ delivery: "mixed-workspace", briefing: BRIEFING_TEXT });
+    await h.store().deleteTask(holder.id);
+
+    await heal();
+
+    const discharged = await readEpisode(waiter.id, episodeId);
+    expect(discharged?.phase).toBe("ready");
+    expect((discharged?.observation as { dischargedAt?: string }).dischargedAt).toBeTruthy();
+    // The discharge keeps the claim exactly as the retirement does: both arms are consumable.
+    expect(discharged?.owner).toBe("agent-executor");
+
+    const delivery = await readOverlapResumeContextDelivery(h.store(), waiter.id);
+    expect(delivery.context).toBe(BRIEFING_TEXT);
+    await acknowledgeOverlapResumeContext(h.store(), waiter.id, delivery);
+
+    const after = await readEpisode(waiter.id, episodeId);
+    expect(after?.phase).toBe("delivered");
+    expect(after?.receipt?.contextDeliveredAt).toBeTruthy();
+  });
+
+  it("acknowledges both briefing episodes of one card and joins their contexts", async () => {
+    const store = h.store();
+    const holderA = await store.createTask({ description: "first predecessor" });
+    const holderB = await store.createTask({ description: "second predecessor" });
+    const waiter = await store.createTask({ description: "dependent parked behind both leases" });
+    await setColumn(waiter.id, "in-progress");
+    await deliver(holderA.id, "done", "commit-sha", undefined);
+    await deliver(holderB.id, "done", "commit-sha", undefined);
+    await store.transitionQueuedEpisode(waiter.id, {
+      signature: `file-scope:${holderA.id}`, blockedBy: null, overlapBlockedBy: holderA.id,
+      action: `File-scope overlap: waiting for lease held by ${holderA.id}`,
+    });
+    await store.transitionQueuedEpisode(waiter.id, {
+      signature: `file-scope:${holderB.id}`, blockedBy: null, overlapBlockedBy: holderB.id,
+      action: `File-scope overlap: waiting for lease held by ${holderB.id}`,
+    });
+    await claimAndPublishBriefing(waiter.id, holderA.id, BRIEFING_TEXT);
+    await claimAndPublishBriefing(waiter.id, holderB.id, `${BRIEFING_TEXT} (second predecessor)`);
+
+    await heal();
+
+    const delivery = await readOverlapResumeContextDelivery(store, waiter.id);
+    expect(delivery.context).toContain(BRIEFING_TEXT);
+    expect(delivery.context).toContain("(second predecessor)");
+    expect(delivery.episodes).toHaveLength(2);
+    await acknowledgeOverlapResumeContext(store, waiter.id, delivery);
+
+    const rows = await store.listTaskOverlapWaits(waiter.id);
+    expect(rows.filter((row) => row.phase === "delivered")).toHaveLength(2);
+    expect(rows.filter((row) => row.receipt?.contextDeliveredAt)).toHaveLength(2);
   });
 
 });

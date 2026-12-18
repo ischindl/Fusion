@@ -445,8 +445,9 @@ What this replaces in behaviour, stated because it looks like a loosening and is
 unsettled-but-concrete delivery no longer waits for the waiter's own ancestry probe. That probe
 (`terminalBlockersWithoutEvidence` + the local-trunk check, RUFU-1079) is unchanged and still answers the
 question for every holder that is NOT discharged — a `ready` row from this arm is a wait that ended, and a
-waiter whose branch was wiped is still reached by the pending-obligation read, because `ready` lives inside the
-pending vocabulary and retains its snapshot for exactly that re-arm.
+discharged obligation is still reached by the pending-obligation read, because `ready` lives inside the
+pending vocabulary and retains its snapshot as a forensic record; no later pass re-proves freshness for it
+(RUFU-1193: the row keeps its claim so a retained briefing can still be acknowledged once).
 */
 export type OverlapTerminalObligationDischarge = "ready";
 

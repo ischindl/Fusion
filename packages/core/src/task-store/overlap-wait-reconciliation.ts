@@ -323,20 +323,35 @@ export async function reconcileTaskOverlapWaitsImpl(
           * an outstanding reviewer revalidation demand never retires: the reviewer asked for a re-check, and a
             historical delivery is not the answer to that question.
 
-        The write mirrors the cancel branch's shape (`owner`/`checkoutEpoch` cleared, `releaseReason` stamped, same
-        revision CAS) rather than inventing a second vocabulary. Clearing the owner is required, not cosmetic:
-        `completeTaskOverlapWait` deliberately retains its owner, so a row an execution once claimed would otherwise
-        never become eligible for retirement at all — which is the reported shape, whose gate claimed the episode
-        before it refused. The exposure that decision accepts is bounded and pre-existing: a run still holding that
-        claim loses its publication CAS (`expectedRevision` + `owner`) and its lane already treats "changed before
-        publication" as a recoverable supersession, and the cancel branch and the capture write could already bump
-        the revision under a live claim before this change.
+        The write reuses the release vocabulary (`releaseReason` stamped, same revision CAS) rather than inventing
+        a second one, and it deliberately does NOT mirror the cancel branch's claim erasure:
+
+        FNXC:OverlapWaitObligationRetirement 2026-12-18-08:56 (RUFU-1193 — a retired row keeps its claim so the
+        briefing acknowledgement can still consume it):
+        A retirement - and the terminal discharge below - KEEPS `owner` and `checkoutEpoch`. `ready` is the one
+        phase the briefing reader selects (`phase === "ready"` plus `receipt.briefing`, in
+        `readOverlapResumeContextDelivery`), and `acknowledgeOverlapResumeContext` refuses any episode whose
+        `owner` is falsy, because the store seam it calls fences publication on `owner` equality and
+        `executionIdentityMatches`. Erasing the claim in the retirement write therefore produced exactly the row
+        shape the reader is built to find and the acknowledgement is built to refuse: a claimed episode carrying
+        `receipt.briefing` was retired at `freshness-pending`, could never reach `delivered`, and its briefing was
+        re-read into every later step prompt of the card forever. The claim is what a stale publication is fenced
+        by, and it is still fenced after this change: retirement eligibility reads `reason`, the `reset` face,
+        concreteness, settled-ness and `receipt.decision !== "revalidate"` - never `owner` - and this statement's
+        own `revision` compare-and-set refuses a publication from a run that started before the retirement, while
+        `completeTaskOverlapWaitImpl` keeps fencing acknowledgement on `owner` equality and identity. The earlier
+        justification for the clear ("a claimed row would otherwise never become eligible for retirement") was
+        false: the `retire` predicate below never reads `owner`.
 
         Consequence a reader must not misread: a retired row is STILL pending. The `ready` phase is inside the
         shared pending-obligation vocabulary (everything except the terminal `delivered` and `cancelled` phases), so
-        the pending-obligation read keeps naming the card and the executor-entry producer still reaches it to consume
-        or re-arm a wiped branch. Retirement is not consumption - it stops the refusal, and only a real execution
-        consumes.
+        the pending-obligation read keeps naming the card and the row stays visible with its delivery snapshot as a
+        forensic record. No later pass re-proves freshness for a retired row: the resume gate's all-`ready`
+        pass-through returns the retained briefing with no git containment probe, and the only writer that moves a
+        row back to `observed` is the Reset re-arm in `ensureObserved`, gated on `observation.blockerResetAt`,
+        which retirement never sets. Retirement is not consumption - it stops the refusal, and only a real execution
+        consumes; once the delivering lane acknowledges the briefing the row reaches `delivered` and leaves that
+        vocabulary.
         */
         const retire = reason && reason !== "reset" && concrete && !deliveryUnproven
           && episode.receipt?.decision !== "revalidate" ? reason : undefined;
@@ -371,14 +386,14 @@ export async function reconcileTaskOverlapWaitsImpl(
             observation: {
               ...episode.observation,
               // A discharge keeps whatever delivery evidence exists (it is the unsettled-ness, or the undrainable
-              // receipt, that is terminal — not the absence of evidence), so the retained snapshot can still
-              // re-arm a wiped waiter branch the way a retirement's can.
+              // receipt, that is terminal - not the absence of evidence), so the retained snapshot stays readable
+              // as a forensic record of what the wait was spent on.
               ...(needsCapture ? { deliveries } : {}),
               ...(retire ? { releaseReason: reason, retiredAt: now } : {}),
               ...(terminalDischarge ? { releaseReason: reason, dischargedAt: now } : {}),
             },
-            ...(terminalDischarge ? { phase: terminalDischarge as "ready", owner: null, checkoutEpoch: null }
-              : retire ? { phase: "ready" as const, owner: null, checkoutEpoch: null } : {}),
+            ...(terminalDischarge ? { phase: terminalDischarge as "ready" }
+              : retire ? { phase: "ready" as const } : {}),
             revision: row.revision + 1, updatedAt: now,
           }).where(and(eq(schema.project.taskOverlapWaits.projectId, projectId), eq(schema.project.taskOverlapWaits.taskId, taskId),
             eq(schema.project.taskOverlapWaits.episodeId, row.episodeId), eq(schema.project.taskOverlapWaits.revision, row.revision))).returning();

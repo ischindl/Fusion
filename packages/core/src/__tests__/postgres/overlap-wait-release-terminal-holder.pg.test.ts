@@ -15,8 +15,9 @@ landed sha; a workspace holder that named one repository of two). It wrote nothi
 Enumerated surfaces, each driven through a PRODUCTION entry point — the scheduler's queued-episode writer, the
 store's reconciliation seam, the self-healing sweep, and the acquisition attribution — never a private helper:
 
-  * discharges the measured shape to `ready` with the snapshot RETAINED, the `owner` cleared, `releaseReason` +
-    `dischargedAt` stamped, and the marker cleared;
+  * discharges the measured shape to `ready` with the snapshot RETAINED, `releaseReason` + `dischargedAt`
+    stamped, the marker cleared, and the claim KEPT (RUFU-1193: a claimed row keeps its owner so a briefing can
+    still be acknowledged; a never-claimed row reads NULL);
   * discharges on both phases a terminal wait can rest in (`observed`, and the `freshness-pending` a refusal
     leaves behind), through the sweep AND the store seam;
   * discharges a soft-deleted holder (`deleted`) and a holder whose row is gone (`missing`);
@@ -224,7 +225,9 @@ pgDescribe("a terminal holder discharges its file-scope obligation (RUFU-1232)",
     expect(observation.releaseReason).toBe("complete");
     expect(observation.dischargedAt).toBeTruthy();
     expect(after?.owner ?? null).toBeNull();
-    // Discharge is not deletion: the unsettled snapshot survives so a wiped waiter branch still re-arms.
+    // Discharge is not deletion: the unsettled snapshot survives as the forensic record of what the wait was
+    // spent on. (This seed was never claimed, so the discharged row reads NULL owner - RUFU-1193 keeps the claim
+    // a discharge finds, it does not manufacture one.)
     expect(observation.deliveries).toHaveLength(1);
     expect((await readVictim(waiter.id)).overlapBlockedBy).toBeNull();
     // The population this pass wrote is named by the terminal pair, not by the retirement count.
@@ -256,9 +259,11 @@ pgDescribe("a terminal holder discharges its file-scope obligation (RUFU-1232)",
     expect(second.log).toHaveLength(first.log.length);
   });
 
-  it("discharges the `freshness-pending` residue a refusal leaves behind, with its stale owner cleared", async () => {
+  it("discharges the `freshness-pending` residue a refusal leaves behind and keeps its claim (RUFU-1193)", async () => {
     // The seven restarted cards carried a stale `owner` because `persist(claims,"freshness-pending",…)` retains
-    // the claim's owner. The residue is not a claim, so the discharge ends it.
+    // the claim's owner. The discharge ends the wait but KEEPS the claim: `ready` is the phase the briefing
+    // reader selects and acknowledgement refuses an ownerless episode, so erasing it here produced the same
+    // dead end retirement had (RUFU-1193). The claim is fenced, not consumed, by the discharge itself.
     const { waiter, episodeId } = await seed({ phase: "freshness-pending" });
     expect((await readEpisode(waiter.id, episodeId))?.phase).toBe("freshness-pending");
     expect((await readEpisode(waiter.id, episodeId))?.owner).toBeTruthy();
@@ -267,7 +272,7 @@ pgDescribe("a terminal holder discharges its file-scope obligation (RUFU-1232)",
 
     const after = await readEpisode(waiter.id, episodeId);
     expect(after?.phase).toBe("ready");
-    expect(after?.owner ?? null).toBeNull();
+    expect(after?.owner).toBe("agent-executor");
   });
 
   it("discharges a workspace holder that named one repository of two, retaining BOTH snapshots", async () => {
