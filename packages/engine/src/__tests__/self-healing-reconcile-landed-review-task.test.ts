@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { execSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Settings, Task, TaskStore } from "@fusion/core";
@@ -1259,5 +1259,258 @@ describe("RUFU-878 squash-landed reconcile shapes (real git)", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+/*
+FNXC:PostMergeEvidenceContractRequired 2026-12-18-13:10 (RUFU-458):
+Symptom verification for the completed-lane arm of `reconcileLandedReviewTask`. Before this card the arm
+reached the blocker reader with an explicit `undefined` contract, so it could not tell the two boards
+apart: `resolvePostMergeEvidenceKind` resolves the historical `github-actions-full-suite` default for an
+undefined provider, and a no-remote board's card was answered `ineligible: complete-lane-gate-evidence`
+for evidence it can never produce (RUFU-306's opposite symptom), while a genuinely owed gate on a
+reporter board could be finalized silently. These cases drive the REAL fence with an injected contract
+resolver (the store's `getRootDir` bound to a real temp board repo) and prove both directions:
+  - a no-remote board reaches already-complete, with the exemption attributable to the unreportable
+    predicate (the producer-surface observation is neutralized to `ref-divergent`, so the ONLY remaining
+    exemption path is the contract's provider none);
+  - a GitHub-reporter and a GitLab-endpoint board with a genuinely unsatisfied required gate do NOT reach
+    already-complete: the gate routes through the single reseed entry point, and a spent budget or a
+    terminal refusal yields the named raced reason rather than a silent finalize.
+*/
+const COMPLETED_LANE_GATE_ID = "post-merge-verification";
+
+const completedLaneIr = {
+  version: "v2",
+  id: "builtin:coding",
+  name: "Coding",
+  nodes: [
+    { id: "merge-attempt", kind: "action", column: "in-review" },
+    {
+      id: COMPLETED_LANE_GATE_ID,
+      kind: "optional-group",
+      column: "done",
+      config: {
+        phase: "post-merge",
+        defaultOn: true,
+        template: { nodes: [{ id: "post-merge-check", kind: "prompt", config: { gateMode: "gate" } }] },
+      },
+    },
+  ],
+  edges: [],
+  columns: [
+    { id: "in-review", label: "In review", traits: [] },
+    { id: "done", label: "Done", traits: ["complete"] },
+  ],
+} as never;
+
+/**
+ * A real temp board repo. The divergent branch keeps the RUFU-450 producer-surface observation at
+ * `ref-divergent`, which is NOT unreachable: that neutralizes the producer-unreachable exemption so each
+ * case's answer is attributable to the contract fact alone (the one question this suite exists to ask).
+ */
+function boardRepo(options: { remote?: string; workflows?: boolean } = {}): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "rufu-458-board-"));
+  git(dir, "git init -b main");
+  git(dir, 'git config user.email "test@example.com"');
+  git(dir, 'git config user.name "Test"');
+  git(dir, "git commit --allow-empty -m init");
+  git(dir, "git checkout -q -b fusion/rufu-458-card");
+  git(dir, "git commit --allow-empty -m 'feat(RUFU-458): divergent card work'");
+  git(dir, "git checkout -q main");
+  if (options.remote) git(dir, `git remote add origin ${options.remote}`);
+  if (options.workflows) {
+    mkdirSync(path.join(dir, ".github", "workflows"), { recursive: true });
+    writeFileSync(path.join(dir, ".github", "workflows", "ci.yml"), "name: ci\n");
+  }
+  return dir;
+}
+
+function completedLaneTask(id: string, overrides: Partial<Task> = {}): Task {
+  return baseTask({
+    id,
+    column: "done",
+    branch: "fusion/rufu-458-card",
+    autoMerge: true,
+    mergeDetails: { mergeConfirmed: true, mergeTargetBranch: "main" },
+    enabledWorkflowSteps: [COMPLETED_LANE_GATE_ID],
+    workflowStepResults: [],
+    ...overrides,
+  });
+}
+
+/** The store the completed-lane arm reads: task + workflow IR + the contract resolver's root bound to a real repo. */
+function completedLaneStore(
+  task: Task,
+  board: string,
+  options: { workItems?: Array<Record<string, unknown>>; seedSeeded?: boolean; omitSeedSurface?: boolean } = {},
+) {
+  const { store } = storeWithTask(task);
+  Object.assign(store, {
+    getRootDir: () => board,
+    getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: [COMPLETED_LANE_GATE_ID] })),
+    getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: [COMPLETED_LANE_GATE_ID] })),
+    getWorkflowDefinition: vi.fn(async () => ({ ir: completedLaneIr })),
+    listWorkflowWorkItemsForTask: vi.fn(async () => options.workItems ?? []),
+    ...(options.omitSeedSurface
+      ? {}
+      : { seedWorkspaceCodeReviewContinuationIfIdle: vi.fn(async () => ({ seeded: options.seedSeeded !== false, workItemId: "pm-458" })) }),
+  });
+  return store;
+}
+
+describe("RUFU-458: the completed-lane arm threads the evidence contract (Symptom Verification)", () => {
+  itIfGit("a no-remote board reaches already-complete through the unreportable predicate", async () => {
+    const board = boardRepo(); // no remote: the contract derives provider none (reason no-remote)
+    try {
+      const task = completedLaneTask("RUFU-458-A");
+      const store = completedLaneStore(task, board);
+      const manager = managerWithStubs(store);
+
+      const result = await manager.reconcileLandedReviewTask(task.id, { source: "manual" });
+
+      // The exemption is attributable to the contract: the producer observation is ref-divergent (NOT
+      // unreachable), so the ONLY path that can exempt the CI-shaped gate here is
+      // `isPostMergeEvidenceUnreportable` folding it to not-applicable inside the core reader.
+      expect(result).toEqual({ outcome: "already-complete" });
+    } finally {
+      rmSync(board, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("a GitHub-reporter board with an unsatisfied required gate routes through the reseed entry point", async () => {
+    const board = boardRepo({ remote: "https://github.com/Runfusion/Fusion.git", workflows: true });
+    try {
+      const task = completedLaneTask("RUFU-458-B");
+      const store = completedLaneStore(task, board);
+      const manager = managerWithStubs(store);
+
+      const result = await manager.reconcileLandedReviewTask(task.id, { source: "manual" });
+
+      // NOT already-complete, and NOT a silent finalize: the single reseed mechanism took the card.
+      expect(result).not.toEqual(expect.objectContaining({ outcome: "already-complete" }));
+      expect(result).toEqual({
+        outcome: "resumed",
+        gateId: COMPLETED_LANE_GATE_ID,
+        attempt: expect.any(Number),
+      });
+    } finally {
+      rmSync(board, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("a spent reseed budget yields the named raced reason instead of a silent finalize", async () => {
+    const board = boardRepo({ remote: "https://github.com/Runfusion/Fusion.git", workflows: true });
+    try {
+      const task = completedLaneTask("RUFU-458-C", {
+        log: Array.from({ length: MAX_POST_MERGE_GATE_RESEED_ATTEMPTS }, () => ({
+          action: `${postMergeGateReseedLogMarker(COMPLETED_LANE_GATE_ID)}; reseed charged`,
+        })),
+      });
+      const store = completedLaneStore(task, board);
+      const manager = managerWithStubs(store);
+
+      const result = await manager.reconcileLandedReviewTask(task.id, { source: "manual" });
+
+      expect(result).toEqual({ outcome: "raced", reason: "post-merge-resume-rerun-budget-exhausted" });
+    } finally {
+      rmSync(board, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("a terminal reseed refusal (unsupported store) yields the named raced reason", async () => {
+    const board = boardRepo({ remote: "https://github.com/Runfusion/Fusion.git", workflows: true });
+    try {
+      const task = completedLaneTask("RUFU-458-D");
+      const store = completedLaneStore(task, board, { omitSeedSurface: true });
+      const manager = managerWithStubs(store);
+
+      const result = await manager.reconcileLandedReviewTask(task.id, { source: "manual" });
+
+      expect(result).toEqual({ outcome: "raced", reason: "post-merge-resume-unsupported-store" });
+    } finally {
+      rmSync(board, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("a GitLab-endpoint board is refused like GitHub: the exemption stays host-blind", async () => {
+    const board = boardRepo({ remote: "https://gitlab.com/group/repo.git" });
+    try {
+      const task = completedLaneTask("RUFU-458-E");
+      const store = completedLaneStore(task, board);
+      const manager = managerWithStubs(store);
+
+      const result = await manager.reconcileLandedReviewTask(task.id, { source: "manual" });
+
+      // A configured GitLab endpoint makes this board REPORTABLE, so the same owed gate is owed:
+      // no host-shaped exemption ("not GitHub" must never mean "nothing to show").
+      expect(result).not.toEqual(expect.objectContaining({ outcome: "already-complete" }));
+      expect(result).toEqual({
+        outcome: "resumed",
+        gateId: COMPLETED_LANE_GATE_ID,
+        attempt: expect.any(Number),
+      });
+    } finally {
+      rmSync(board, { recursive: true, force: true });
+    }
+  });
+
+  itIfGit("a blocked gate keeps RUFU-349's named complete-lane-gate-evidence refusal", async () => {
+    const board = boardRepo({ remote: "https://github.com/Runfusion/Fusion.git", workflows: true });
+    try {
+      const task = completedLaneTask("RUFU-458-F", {
+        workflowStepResults: [{ workflowStepId: COMPLETED_LANE_GATE_ID, status: "failed", verdict: "REVISE" }],
+      });
+      const store = completedLaneStore(task, board);
+      const manager = managerWithStubs(store);
+
+      const result = await manager.reconcileLandedReviewTask(task.id, { source: "manual" });
+
+      expect(result).toEqual({ outcome: "ineligible", reason: "complete-lane-gate-evidence" });
+    } finally {
+      rmSync(board, { recursive: true, force: true });
+    }
+  });
+
+  /*
+  Source-construct guard (a code construct, never prose): the completed-lane arm's ONLY already-complete
+  return is the one gated on `finalizable`, the arm resolves the contract instead of passing undefined,
+  the genuinely-missing arm routes through the single reseed mechanism, and no hostname- or
+  substring-shaped exemption exists anywhere in the arm.
+  */
+  it("source construct: the completed-lane arm has exactly one already-complete return, gated on finalizable", () => {
+    const source = readFileSync(path.resolve(__dirname, "../self-healing.ts"), "utf8");
+    // The pre-RUFU-458 unresolved read is gone from the whole file.
+    expect(source).not.toContain("getRequiredPostMergeEvidenceBlocker(this.store, task, undefined");
+
+    const anchor = "if (task.column === completeLane && task.mergeDetails?.mergeConfirmed) {";
+    const start = source.indexOf(anchor);
+    expect(start).toBeGreaterThanOrEqual(0);
+    let depth = 0;
+    let end = -1;
+    for (let i = start + anchor.length - 1; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    expect(end).toBeGreaterThan(start);
+    const arm = source.slice(start, end + 1);
+
+    expect(arm).toContain("resolvePostMergeEvidenceContract");
+    expect(arm).toContain("resumeMissingPostMergeGate");
+    // Exactly one already-complete return, on the line gated by the finalizable decision.
+    const completeLines = arm.split("\n").filter((line) => line.includes('"already-complete"'));
+    expect(completeLines).toHaveLength(1);
+    expect(completeLines[0]).toContain("finalizable");
+    // No hostname-, provider-, or substring-shaped exemption in the arm.
+    expect(arm).not.toContain("has not reported");
+    expect(arm).not.toMatch(/github\.com/i);
+    expect(arm).not.toContain("provider ===");
   });
 });
