@@ -134,6 +134,31 @@ export class TaskAtomicPersistGuardRefusedError extends Error {
   }
 }
 
+/*
+FNXC:RowPersistProof 2026-12-18-06:13:
+A resolved task write must be a PROVEN task write. Measured symptom this class prevents (RUFU-1180,
+2026-11-23 incident): PATCH /api/tasks/:id with {title, description, prompt} answered HTTP 200 with the
+new title echoed while the PostgreSQL row kept every old value and only PROMPT.md changed on disk —
+the caller was told the write succeeded and the board then showed the previous plan's steps under a new
+title. Root shape (Step 1 verdict (a2)): the changed-columns UPDATE at this seam is proof-checked ONLY
+behind `persistFence && persisted.length === 0`; without a fence a zero-row UPDATE is silent, the
+mutated in-memory object is returned, and every caller above it reports success. The empty changed-column
+set is the sibling hole: no UPDATE is issued at all and the "the row already agrees" claim was never
+checked against the row.
+
+This class deliberately does NOT extend TaskAtomicPersistGuardRefusedError: task-mutation-ops.ts swallows
+that class inside the atomic retry wrapper (`if (error instanceof TaskAtomicPersistGuardRefusedError) return current;`),
+so a lost write routed through it would vanish into a returned stale snapshot — the exact silent-success
+shape this class exists to make unrepresentable. The message names the task id and the column count and
+nothing else; it is a refusal, so it carries no diff, no paths, and no caller prose.
+*/
+export class TaskRowPersistProofError extends Error {
+  constructor(taskId: string, detail: string) {
+    super(`Task row write for ${taskId} is unproven: ${detail}`);
+    this.name = "TaskRowPersistProofError";
+  }
+}
+
 /**
  * FNXC:LandedReviewRecovery 2026-10-01-00:38:
  * An in-memory predicate can reject before a write begins, but a checkout claim
@@ -229,6 +254,27 @@ export async function atomicWriteTaskJsonWithAuditImpl(store: TaskStore, dir: st
         }
         preserveDurableTaskWedgeInvariants(existing, task);
         const changedColumns = store.getChangedTaskColumns(existing, task);
+        /*
+        FNXC:RowPersistProof 2026-12-18-06:13 (RUFU-1180):
+        The no-UPDATE-issued case used to resolve silently: `changedColumns.size === 0` means no UPDATE
+        ran, and the only statement about the row was the diff's own claim that it already agrees with
+        the caller's task. That claim is now verified against the freshly read in-transaction row instead
+        of being trusted: the row is rehydrated through the real read path (pgRowToTaskRow -> rowToTask,
+        the same pair every board read uses) and re-serialized through the descriptors. A disagreement
+        means the persist machinery's own round-trip is lossy for this row — the diff's "already agrees"
+        verdict cannot vouch for itself, so the write is refused rather than reported as success. This
+        reads what PostgreSQL holds, never the caller's in-memory snapshot.
+        */
+        if (changedColumns.size === 0) {
+          const rehydrated = store.rowToTask(existing);
+          const roundTripDisagreements = store.getChangedTaskColumns(existing, rehydrated);
+          if (roundTripDisagreements.size > 0) {
+            throw new TaskRowPersistProofError(
+              id,
+              `no changed columns were reported, but ${roundTripDisagreements.size} persisted column(s) of the freshly read row do not round-trip to the task the write claimed`,
+            );
+          }
+        }
         if (changedColumns.size > 0) {
           const context = store.createTaskPersistSerializationContext(task, existing);
           const allValues = buildTaskInsertValues(task as unknown as Record<string, unknown>, context);
@@ -256,7 +302,20 @@ export async function atomicWriteTaskJsonWithAuditImpl(store: TaskStore, dir: st
             .set(setValues as never)
             .where(and(...updateConds))
             .returning({ id: schema.project.tasks.id });
-          if (persistFence && persisted.length === 0) throw new TaskAtomicPersistGuardRefusedError();
+          /*
+          FNXC:RowPersistProof 2026-12-18-06:13 (RUFU-1180):
+          A partial UPDATE that matched zero rows changed nothing, so reporting success for it is a
+          false sentence. The fenced case keeps its existing TaskAtomicPersistGuardRefusedError (an
+          expected compare-and-set race with existing recovery semantics); the UNFENCED case now raises
+          its own distinct class, because a zero-row match without a fence means the row the transaction
+          read is not the row the UPDATE reached — a lost write that must never resolve. Measured
+          reproduction: a concurrent hard delete between the in-transaction read and this UPDATE made
+          the pre-fix call resolve with the mutated in-memory task while the row stayed unchanged.
+          */
+          if (persisted.length === 0) {
+            if (persistFence) throw new TaskAtomicPersistGuardRefusedError();
+            throw new TaskRowPersistProofError(id, `the UPDATE changed ${changedColumns.size} column(s) but PostgreSQL persisted no row`);
+          }
         }
       } else {
         // FNXC:MultiProjectIsolation 2026-07-10: preserve the bound projectId partition key.

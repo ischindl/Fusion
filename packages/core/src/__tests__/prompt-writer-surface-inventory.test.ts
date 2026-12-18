@@ -87,12 +87,20 @@ const WRITER_REGISTRY: RegistryRow[] = [
   { module: "packages/core/src/task-store/archive-lifecycle-2.ts", atomic: 1, raw: 0, tool: 0, del: 0, classes: ["sanitized-copy"] },
   { module: "packages/core/src/task-store/branch-and-pr-entities.ts", atomic: 1, raw: 0, tool: 0, del: 0, classes: ["cosmetic-checkbox-reset"] },
   { module: "packages/core/src/task-store/prompt-file.ts", atomic: 0, raw: 0, tool: 0, del: 1, classes: ["atomic-helper"] },
-  { module: "packages/engine/src/triage.ts", atomic: 0, raw: 1, tool: 0, del: 1, classes: ["derived-region-hygiene", "deletion"] },
+  /*
+  FNXC:WriterInventoryRatchet 2026-12-18-07:06:
+  RUFU-1105/RUFU-816 added derived-region PROMPT.md writers to triage.ts after the RUFU-948 census
+  (section repair, hygiene rewrite, Created-header stamp) without re-measuring this registry, and one
+  routes deletion site was removed, so the registered counts drifted from the scan. Counts now state
+  the measured present: triage.ts carries four raw derived-region writers (all under the existing
+  derived-region-hygiene class); the routes module carries six deletion surfaces.
+  */
+  { module: "packages/engine/src/triage.ts", atomic: 0, raw: 4, tool: 0, del: 1, classes: ["derived-region-hygiene", "deletion"] },
   { module: "packages/engine/src/self-healing.ts", atomic: 0, raw: 0, tool: 0, del: 4, classes: ["deletion"] },
   { module: "packages/engine/src/merge/merger-scope-auto-widen.ts", atomic: 0, raw: 1, tool: 0, del: 0, classes: ["section-append"] },
   { module: "packages/engine/src/executor/workflow-step-failure-injection.ts", atomic: 0, raw: 2, tool: 0, del: 0, classes: ["section-injection"] },
   { module: "packages/engine/src/providers/mock-provider.ts", atomic: 0, raw: 1, tool: 1, del: 0, classes: ["mock-lane"] },
-  { module: "packages/dashboard/src/routes/register-task-workflow-routes.ts", atomic: 2, raw: 0, tool: 0, del: 7, classes: ["generated-seed", "deletion"] },
+  { module: "packages/dashboard/src/routes/register-task-workflow-routes.ts", atomic: 2, raw: 0, tool: 0, del: 6, classes: ["generated-seed", "deletion"] },
   { module: "packages/dashboard/src/routes/task-restart-stage.ts", atomic: 0, raw: 0, tool: 0, del: 1, classes: ["deletion"] },
 ];
 
