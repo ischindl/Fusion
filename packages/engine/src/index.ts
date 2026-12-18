@@ -189,6 +189,20 @@ export {
   createWorkflowDeleteTool,
   createWorkflowSettingsTool,
   createTraitListTool,
+  /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  The queue-rank write lever and its read-only standing answer are re-exported for the dashboard
+  chat toolset, which mounts the same coordination surface as the heartbeat lanes.
+  */
+  createTaskBoostTool,
+  createTaskQueueStandingTool,
+  /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  The two readable renderers are re-exported so the pi extension (packages/cli/src/extension.ts)
+  registers the SAME agent answers as the engine and chat lanes - one renderer, no second phrasing.
+  */
+  renderQueueBoostResult,
+  renderQueueStanding,
   createTaskArchiveTool,
   createTaskUnarchiveTool,
   createTaskDeleteTool,

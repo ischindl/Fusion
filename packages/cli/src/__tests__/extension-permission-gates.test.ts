@@ -478,6 +478,175 @@ pgDescribe("extension tool permission gates", () => {
     expect(fourth.details?.approvalRequestId).not.toBe(requestId);
   });
 
+  // ── fn_task_boost policy gate and principal rules ────────────────
+
+  /*
+   * FNXC:ToolPermissionGates 2026-12-18-05:40 (RUFU-1089):
+   * The queue-rank lever joins the policy-gated write family with the same treatment fn_task_pause
+   * has: operators unaffected, agent principals policy-governed, fail closed on an unbootable store.
+   * Expectations stay HARDCODED - never derived from the constants under test.
+   */
+  it("default (unrestricted) preset: agent fn_task_boost proceeds with NO approval row", async () => {
+    const cwd = h.rootDir();
+    const api = freshApi();
+    const tool = requireTool(api, "fn_task_boost");
+    const agentStore = await buildAgentStore();
+    const worker = await agentStore.createAgent({ name: "Default Worker", role: "executor" });
+    const task = await h.store().createTask({ description: "default-policy boost target" });
+
+    const result = await tool.execute("c1", { task_id: task.id }, undefined, undefined, { cwd, agentId: worker.id });
+    expect(result.isError, `tool text: ${result.content?.[0]?.text}`).toBeUndefined();
+    expect(result.content[0]?.text).toContain("Boosted");
+    const boosted = await h.store().getTask(task.id);
+    expect(boosted.queueBoost).toBeTruthy();
+
+    // DEFAULT PRESET PATH must stay friction-free: no approval request was minted.
+    const requests = await buildApprovalStore().list();
+    expect(requests).toHaveLength(0);
+  });
+
+  it("locked-down agent policy blocks fn_task_boost; operator is unaffected", async () => {
+    const cwd = h.rootDir();
+    const api = freshApi();
+    const tool = requireTool(api, "fn_task_boost");
+    const agentStore = await buildAgentStore();
+    const locked = await agentStore.createAgent({
+      name: "Locked Worker",
+      role: "executor",
+      permissionPolicy: LOCKED_DOWN_POLICY,
+    });
+    const task = await h.store().createTask({ description: "locked-down boost target" });
+
+    const result = await tool.execute("c1", { task_id: task.id }, undefined, undefined, { cwd, agentId: locked.id });
+    expect(result.isError).toBe(true);
+    expect(result.details?.deniedFor).toBe("agent-permission-policy");
+    expect(result.details?.disposition).toBe("block");
+    expect(result.details?.agentId).toBe(locked.id);
+
+    const untouched = await h.store().getTask(task.id);
+    expect(untouched.queueBoost ?? null).toBeNull();
+
+    // Operator remains unaffected by the agent-row policy.
+    const operatorResult = await tool.execute("c2", { task_id: task.id }, undefined, undefined, { cwd });
+    expect(operatorResult.isError, `tool text: ${operatorResult.content?.[0]?.text}`).toBeUndefined();
+    expect(operatorResult.content[0]?.text).toContain("Boosted");
+    expect((await h.store().getTask(task.id)).queueBoost).toBeTruthy();
+  });
+
+  it("a failing TaskStore boot denies fn_task_boost under its own taskstore-boot-unavailable cause", async () => {
+    const cwd = h.rootDir();
+    const api = freshApi();
+    const tool = requireTool(api, "fn_task_boost");
+    await closeCachedStores();
+    clearHostTaskStores();
+    __setExtensionStoreBootFactoryForTesting(
+      (async () => {
+        throw new Error("TaskStore boot exceeded 30000ms");
+      }) as never,
+    );
+
+    try {
+      const result = await tool.execute("c1", { task_id: "FN-BOOSTFAIL" }, undefined, undefined, {
+        cwd,
+        agentId: "agent-boostfail",
+      });
+      expect(result.isError).toBe(true);
+      expect(result.details?.deniedFor).toBe("taskstore-boot-unavailable");
+      expect(String(result.details?.error)).toContain("TaskStore boot exceeded 30000ms");
+      // Fail-closed: no approval row was minted for a boot failure, and nothing executed.
+      expect(result.details?.outcome).toBeUndefined();
+      expect(result.details?.approvalRequestId).toBeUndefined();
+    } finally {
+      __setExtensionStoreBootFactoryForTesting(undefined);
+      __clearExtensionStoreBootStateForTesting();
+      await closeCachedStores();
+    }
+  });
+
+  it("approval-required policy: fn_task_boost mints agent-attributed request, reuses pending, redeems approval once", async () => {
+    const cwd = h.rootDir();
+    const api = freshApi();
+    const tool = requireTool(api, "fn_task_boost");
+    const agentStore = await buildAgentStore();
+    const gatedAgent = await agentStore.createAgent({
+      name: "Gated Worker",
+      role: "executor",
+      permissionPolicy: APPROVAL_REQUIRED_POLICY,
+    });
+    const task = await h.store().createTask({ description: "approval-required boost target" });
+    const approvals = buildApprovalStore();
+
+    const first = await tool.execute("c1", { task_id: task.id }, undefined, undefined, { cwd, agentId: gatedAgent.id });
+    expect(first.details?.outcome).toBe("pending_approval");
+    const requestId = first.details?.approvalRequestId as string;
+    expect(requestId).toBeTruthy();
+
+    const request = await approvals.get(requestId);
+    expect(request?.status).toBe("pending");
+    expect(request?.requester.actorType).toBe("agent");
+    expect(request?.requester.actorId).toBe(gatedAgent.id);
+    expect(request?.targetAction.category).toBe("task_agent_mutation");
+
+    // Second call while pending reuses the same request - no duplicate row.
+    const second = await tool.execute("c2", { task_id: task.id }, undefined, undefined, { cwd, agentId: gatedAgent.id });
+    expect(second.details?.outcome).toBe("pending_approval");
+    expect(second.details?.approvalRequestId).toBe(requestId);
+    expect(await approvals.list()).toHaveLength(1);
+
+    // The card was never boosted while the request is pending.
+    expect((await h.store().getTask(task.id)).queueBoost ?? null).toBeNull();
+
+    // Operator approves -> the next call consumes the grant exactly once and proceeds.
+    await approvals.decide(requestId, "approved", {
+      actor: { actorId: "user", actorType: "user", actorName: "Operator" },
+    });
+    const third = await tool.execute("c3", { task_id: task.id }, undefined, undefined, { cwd, agentId: gatedAgent.id });
+    expect(third.isError, `tool text: ${third.content?.[0]?.text}`).toBeUndefined();
+    expect(third.content[0]?.text).toContain("Boosted");
+    expect((await h.store().getTask(task.id)).queueBoost).toBeTruthy();
+    expect((await approvals.get(requestId))?.status).toBe("completed");
+
+    // Grant is consumed: a fourth call mints a NEW pending request instead of re-running.
+    const fourth = await tool.execute("c4", { task_id: task.id }, undefined, undefined, { cwd, agentId: gatedAgent.id });
+    expect(fourth.details?.outcome).toBe("pending_approval");
+    expect(fourth.details?.approvalRequestId).not.toBe(requestId);
+  });
+
+  /*
+   * FNXC:ToolPermissionGates 2026-12-18-05:40 (RUFU-1089):
+   * The principal cases the pi extension uniquely owns: the registry identity's taskId is the
+   * bound card, so the shared service's foreign-card rule fires at this surface too. An operator
+   * principal (no agentId, no registry entry) may boost any eligible card; an agent registered
+   * against a card is refused on a foreign card with zero rank writes and succeeds on its own.
+   */
+  it("fn_task_boost principal rules: operator may boost any card; a registry-bound agent is refused on a foreign card", async () => {
+    const cwd = h.rootDir();
+    const api = freshApi();
+    const tool = requireTool(api, "fn_task_boost");
+    const own = await h.store().createTask({ description: "bound agent own card" });
+    const foreign = await h.store().createTask({ description: "bound agent foreign card" });
+
+    // Registry-registered agent bound to `own` (no explicit ctx.agentId: the registry decides).
+    const dispose = registerFusionSessionIdentity(cwd, { agentId: "agent-bound", taskId: own.id });
+
+    const foreignAttempt = await tool.execute("c1", { task_id: foreign.id }, undefined, undefined, { cwd });
+    expect(foreignAttempt.isError).toBe(true);
+    expect(foreignAttempt.content[0]?.text).toContain("foreign-card");
+    // Zero rank writes: the refusal never reached the writer.
+    expect((await h.store().getTask(foreign.id)).queueBoost ?? null).toBeNull();
+
+    const ownAttempt = await tool.execute("c2", { task_id: own.id }, undefined, undefined, { cwd });
+    expect(ownAttempt.isError, `tool text: ${ownAttempt.content?.[0]?.text}`).toBeUndefined();
+    expect((await h.store().getTask(own.id)).queueBoost).toBeTruthy();
+
+    dispose();
+
+    // After the session disposes, the same cwd is an operator: any eligible card, no bound-card rule.
+    const operatorAttempt = await tool.execute("c3", { task_id: foreign.id }, undefined, undefined, { cwd });
+    expect(operatorAttempt.isError, `tool text: ${operatorAttempt.content?.[0]?.text}`).toBeUndefined();
+    expect((await h.store().getTask(foreign.id)).queueBoost).toBeTruthy();
+  });
+
   // ── Provisioning caller honesty ──────────────────────────────────
 
   it("fn_agent_create: operator stays privileged and unchanged; agent caller takes the approval path with a real requester snapshot", async () => {

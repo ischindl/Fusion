@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader, applyQueueBoostAsAgent, resolveTaskQueueStanding, resolveEffectiveQueueBoost, type QueueBoostAttemptResult, type QueueBoostRefusalReason, type QueueStandingRankResult, type TaskQueueStanding } from "@fusion/core";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
 /*
@@ -471,6 +471,27 @@ export const taskPromoteParams = Type.Object({
   task_id: Type.Optional(
     Type.String({ description: "Held task to promote. Defaults to the current task." }),
   ),
+});
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+`fn_task_boost` takes an OPTIONAL target exactly like `fn_workflow_select`/`fn_task_promote`: a bound
+session defaults to its own card, an unbound coordination session must name the card. The boost tool
+is the agent lever for the FN-509 dispatch queue; the rank it writes is NOT permission to start.
+*/
+export const taskBoostParams = Type.Object({
+  task_id: Type.Optional(
+    Type.String({ description: "Task to boost in its dispatch queue. Defaults to the task bound to this session; an unbound coordination session must name the card." }),
+  ),
+});
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+The standing read has no ambient card to fall back to (its factory carries no bound id), so the target
+is required - the same honesty rule `fn_task_promote`'s neighbours follow for required targets.
+*/
+export const taskQueueStandingParams = Type.Object({
+  task_id: Type.String({ description: "Task whose queue standing to read (e.g. FN-001)." }),
 });
 
 /*
@@ -5593,6 +5614,248 @@ export function createTaskPromoteTool(store: TaskStore, currentTaskId: string): 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       } catch (err: any) {
         return storeErrorResult("task promotion", err);
+      }
+    },
+  };
+}
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+What each writer/service refusal MEANS, rendered for the caller. The vocabulary is the closed set
+from the core service (the five writer refusals plus `foreign-card`); a new reason must be added
+here too or the renderer falls through to the bare reason code.
+*/
+const QUEUE_BOOST_REFUSAL_MEANING: Record<QueueBoostRefusalReason, string> = {
+  "foreign-card": "this session is bound to its own card, and a rank change is a real side effect on every sibling in the queue - a foreign card's rank requires the card's own session or an unbound coordination principal",
+  "not-found": "no such card exists",
+  "deleted": "the card was deleted",
+  "active": "the card is actively executing - a claimed card is never re-ranked",
+  "scope-changed": "the card's queue scope (column or workflow) moved under this call, so the boost was refused rather than applied to a stale lane",
+  "no-queue": "the card's lane has no dispatch queue to boost in",
+};
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+Render one half of the dispatch-rank answer. Every unavailable shape reads as "not measured", never
+as a guessed position or a zero (the RUFU-372 honest-absence rule the standing resolver encodes).
+*/
+function renderQueueRankFacts(rank: QueueStandingRankResult): string {
+  if (!rank.measured) return `dispatch rank not measured (${rank.reason})`;
+  if (!rank.located) return `dispatch rank not measured - the card is not inside the scanned dispatch window (scanned ${rank.scannedCount} of ${rank.total} queued cards)`;
+  return `dispatch position ${rank.position} of ${rank.total} (${rank.aheadCount} card(s) ahead, ${rank.behindCount} behind)`;
+}
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+Render one structured service result as the readable agent answer. Refusals carry the closed reason
+code plus its meaning; grants carry the post-write rank and the in-force verdict from the single
+`resolveEffectiveQueueBoost` decision (reader, admission and this answer cannot disagree).
+
+Exported (RUFU-1089 Step 4) so the pi extension renders the SAME answer as the engine lanes.
+*/
+export function renderQueueBoostResult(result: QueueBoostAttemptResult): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError?: boolean } {
+  if (!result.ok) {
+    const meaning = QUEUE_BOOST_REFUSAL_MEANING[result.reason] ?? result.reason;
+    return {
+      content: [{ type: "text", text: `ERROR: fn_task_boost refused to boost ${result.taskId} (${result.reason}): ${meaning}. Nothing was written.` }],
+      details: { taskId: result.taskId, refused: result.reason },
+      isError: true,
+    };
+  }
+  const effective = resolveEffectiveQueueBoost(result.task, { workflowId: result.boost.workflowId });
+  const outcomeNote = result.outcome === "idempotent"
+    ? "The same rank record already existed (idempotent replay); no new sequence was minted."
+    : result.outcome === "repaired-encoding"
+      ? "The stored rank was one encoding layer too deep and was rewritten in place; the rank, sequence and stay are unchanged."
+      : "";
+  const lines = [
+    `Boosted ${result.taskId} in its dispatch queue (outcome: ${result.outcome}).`,
+    outcomeNote,
+    renderQueueRankFacts(result.rank) + " (order basis: dispatch).",
+    effective
+      ? "The boost is in force for this card's current stay."
+      : "The boost was recorded but no longer matches this card's current stay, so it is inert.",
+    "A rank is not permission to start: dispatch order changes, but admission still decides when work actually runs.",
+  ];
+  return {
+    content: [{ type: "text", text: lines.filter((line) => line.length > 0).join("\n") }],
+    details: {
+      taskId: result.taskId,
+      outcome: result.outcome,
+      ...(result.rank.measured && result.rank.located && result.rank.aheadCount !== null && result.rank.behindCount !== null
+        ? { cardsAhead: result.rank.aheadCount, cardsBehind: result.rank.behindCount }
+        : {}),
+    },
+  };
+}
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+The agent-surface boost lever. Target SHAPE validation is the shared write-target seam's job; the
+cross-card AUTHORIZATION decision belongs to the shared core service's principal rule, so every
+agent-surface attempt - granted or refused - reaches the service and leaves exactly one audit row
+(the RUFU-1089 acceptance contract). The seam disposition is therefore `honours`: it validates the
+supplied id (blank/unsafe/conflict refusals stay free) and adopts it, and the service then refuses a
+bound principal naming a foreign card with `foreign-card` and zero rank writes. A bound instance and
+an unbound instance differ ONLY in the principal they pass; there is no second authorization path.
+
+The description carries the CEO decision of 2026-12-07 as two test-assertable clauses: NAME the slot
+holder, and REMOVE THE GATE that holds the slot - never bypass the queue order.
+*/
+export function createTaskBoostTool(store: TaskStore, boundTaskId: string): ToolDefinition {
+  return {
+    name: "fn_task_boost",
+    label: "Boost Task Queue Rank",
+    description:
+      "Raise one card's dispatch rank in its queue lane so it is considered sooner. A rank is NOT permission to start: dispatch order changes, but admission still decides when work actually runs. " +
+      "If the lane slot is held, call fn_task_queue_standing, NAME the slot holder, and REMOVE THE GATE that holds the slot (release the stale holder through its owning recovery lane or escalate to the operator) - never bypass the queue order and never pause the predecessors. " +
+      "A bound session may boost only its own card; an unbound coordination session may boost any eligible card. Boosting one card demotes every sibling behind it, so use it deliberately.",
+    parameters: taskBoostParams,
+    execute: async (_toolCallId: string, params: unknown) => {
+      const target = resolveWriteTarget(boundTaskId, params, { toolName: "fn_task_boost", disposition: "honours" });
+      if (!target.ok) return writeTargetErrorResult(target.refusal);
+      if (!target.taskId) {
+        return {
+          content: [{ type: "text", text: "ERROR: fn_task_boost has no bound task and no task_id was supplied - an unbound session must name the card to boost. Nothing was written." }],
+          details: { writeTarget: "refused", refusalCode: "no-bound-card", toolName: "fn_task_boost" },
+          isError: true,
+        };
+      }
+      try {
+        const result = await applyQueueBoostAsAgent(store, {
+          taskId: target.taskId,
+          /*
+          FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+          A fresh idempotency key per call: each invocation is a new boost intent and must mint a
+          new rank sequence. A genuinely retried transport call carries the SAME key itself and
+          replays idempotently - that is the writer's contract, not something this tool mints.
+          */
+          requestId: `agent-boost-${target.taskId}-${randomUUID()}`,
+          principal: { kind: "agent", ...(boundTaskId ? { boundTaskId } : {}) },
+        });
+        return renderQueueBoostResult(result);
+      } catch (err: unknown) {
+        return storeErrorResult("task boost", err);
+      }
+    },
+  };
+}
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+Render the full standing answer (boost state, dispatch rank, lane capacity with slot holders, stall
+reason) with honest absence on every unavailable half. This is the read side of the boost lever:
+it answers "who holds the slot" so the remedy names the holder and removes the gate, never bypasses
+the queue order.
+
+Exported (RUFU-1089 Step 4) so the pi extension registers the SAME readable answer as the engine
+lanes: one renderer, three surfaces, no second phrasing to drift.
+*/
+export function renderQueueStanding(standing: TaskQueueStanding): { content: Array<{ type: "text"; text: string }>; details: Record<string, unknown>; isError?: boolean } {
+  if (!standing.found) {
+    return {
+      content: [{ type: "text", text: `No card ${standing.taskId} exists - no queue standing could be measured for it.` }],
+      details: { taskId: standing.taskId, found: false },
+      isError: true,
+    };
+  }
+  const lines: string[] = [`Queue standing for ${standing.taskId} (column: ${standing.column ?? "unknown"}).`];
+
+  if (!standing.boost || !standing.boost.present) {
+    lines.push("Boost: no queue rank is recorded for this card.");
+  } else if (standing.boost.effective) {
+    lines.push(`Boost: a rank IS in force for the current stay (sequence ${standing.boost.sequence ?? "unknown"}).`);
+  } else {
+    lines.push(`Boost: a rank is recorded but INERT for the current stay (no longer matches the card's ${standing.boost.inertReason === "none" ? "stay" : standing.boost.inertReason}); it will not affect dispatch unless the card returns to that stay.`);
+  }
+
+  if (!standing.rank || !standing.rank.measured) {
+    lines.push(`Dispatch rank: not measured (${standing.rank && !standing.rank.measured ? standing.rank.reason : "unavailable"}).`);
+  } else if (!standing.rank.located) {
+    lines.push(`Dispatch rank: not measured - the card is not inside the scanned dispatch window (scanned ${standing.rank.scannedCount} of ${standing.rank.total} queued cards).`);
+  } else {
+    lines.push(`Dispatch rank: position ${standing.rank.position} of ${standing.rank.total} (${standing.rank.aheadCount} card(s) ahead, ${standing.rank.behindCount} behind); order basis: dispatch.`);
+  }
+
+  if (!standing.lane || !standing.lane.measured) {
+    lines.push(`Lane capacity: not measured (${standing.lane && !standing.lane.measured ? standing.lane.reason : "unavailable"}).`);
+  } else {
+    const capacity = standing.lane.capacity;
+    if (!capacity.hasTrait) {
+      lines.push(`Lane capacity: the lane carries no capacity trait; slots are not limited here.`);
+    } else if (capacity.limit === null) {
+      lines.push(`Lane capacity: no finite limit on this lane's budget (${capacity.occupantCount === null ? "occupant count not measured" : `${capacity.occupantCount} occupant(s)`}).`);
+    } else {
+      lines.push(`Lane capacity: ${capacity.occupantCount === null ? "occupant count not measured" : `${capacity.occupantCount} occupant(s)`} of ${capacity.limit} (${capacity.remaining === null ? "remaining not measured" : `${capacity.remaining} slot(s) remaining`}) across ${standing.lane.budgetColumns.join(", ")}.`);
+    }
+    if (standing.lane.slotHolders.length === 0) {
+      lines.push("Slot holders: none recorded for this lane.");
+    } else {
+      const holders = standing.lane.slotHolders
+        .map((holder) => `${holder.taskId} (${holder.status ?? "status unknown"}${holder.ageMs !== null ? `, in lane ${Math.round(holder.ageMs / 60000)}m` : ""}${holder.stallCode ? `, stalled: ${holder.stallCode}` : ""})`)
+        .join(", ");
+      lines.push(`Slot holders (oldest first): ${holders}.`);
+    }
+  }
+
+  lines.push(standing.stall
+    ? `Stall reason: ${standing.stall.code} - ${standing.stall.reason}`
+    : "Stall reason: none recorded on this card.");
+  lines.push("A rank is not permission to start: if the lane slot is held, name the slot holder and remove the gate that holds the slot - never bypass the queue order.");
+
+  return {
+    content: [{ type: "text", text: lines.join("\n") }],
+    details: {
+      taskId: standing.taskId,
+      ...(standing.boost ? { boostPresent: standing.boost.present, boostEffective: standing.boost.effective } : {}),
+      ...(standing.rank && standing.rank.measured && standing.rank.located && standing.rank.aheadCount !== null && standing.rank.behindCount !== null
+        ? { cardsAhead: standing.rank.aheadCount, cardsBehind: standing.rank.behindCount }
+        : {}),
+      ...(standing.lane && standing.lane.measured ? { slotHolderCount: standing.lane.slotHolders.length } : {}),
+    },
+  };
+}
+
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+The standing read tool. Read-only by construction: it resolves through the core standing resolver
+and calls no store writer. The target is validated with the read side's one-segment rule before it
+reaches the store, and every unavailable half of the answer reports itself as unmeasured.
+*/
+export function createTaskQueueStandingTool(store: TaskStore): ToolDefinition {
+  return {
+    name: "fn_task_queue_standing",
+    label: "Read Task Queue Standing",
+    description:
+      "Read one card's queue standing: whether a boost is present and in force, its dispatch rank (position, cards ahead/behind), the lane's capacity and who holds the slots, and the card's stall reason. " +
+      "Read-only, and a rank is not permission to start: if the lane slot is held, name the slot holder and remove the gate that holds the slot - never bypass the queue order.",
+    parameters: taskQueueStandingParams,
+    execute: async (_toolCallId: string, params: unknown) => {
+      const raw = (params as Record<string, unknown> | null)?.task_id;
+      if (typeof raw !== "string" || raw.trim().length === 0) {
+        return {
+          content: [{ type: "text", text: "ERROR: fn_task_queue_standing requires a task_id naming the card whose standing to read. Nothing was written." }],
+          details: { readTarget: "refused", toolName: "fn_task_queue_standing" },
+          isError: true,
+        };
+      }
+      const taskId = raw.trim();
+      try {
+        // Same one-segment rule the read side uses (RUFU-204): refuse ids that cannot name a card
+        // before the id can reach a store lookup.
+        fusionCore.assertAgentLogTaskId(taskId);
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `ERROR: fn_task_queue_standing refused target id ${JSON.stringify(taskId)}: ${error instanceof Error ? error.message : String(error)}.` }],
+          details: { readTarget: "refused", toolName: "fn_task_queue_standing" },
+          isError: true,
+        };
+      }
+      try {
+        const standing = await resolveTaskQueueStanding(store, taskId);
+        return renderQueueStanding(standing);
+      } catch (err: unknown) {
+        return storeErrorResult("task queue standing", err);
       }
     },
   };

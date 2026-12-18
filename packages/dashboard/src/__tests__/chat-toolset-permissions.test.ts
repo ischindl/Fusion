@@ -43,6 +43,16 @@ describe("createChatFusionToolset — permission-parity regression", () => {
     "fn_task_unpause",
     "fn_task_duplicate",
     "fn_task_merge",
+    /*
+    FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+    The queue-rank lever is a mutation and rides the same gate as every other chat task mutation:
+    `wrapToolsWithActionGate` is a pass-through without a gate, so advertising it ungated would
+    expose a rank write with no task_agent_mutation policy enforcement. It is the UNBOUND instance
+    (project chat has no ambient card), and it stays OUT of `ambientTaskTools`: those tools' whole
+    contract is the ambient bound card, while boost's principal rule legitimately allows an unbound
+    coordination principal to name any eligible card.
+    */
+    "fn_task_boost",
   ];
 
   // Tools that target the factory's ambient current-task id. Project-scoped chat has
@@ -260,5 +270,11 @@ describe("createChatFusionToolset — permission-parity regression", () => {
     expect(names.has("fn_web_fetch")).toBe(true);
     expect(names.has("fn_trait_list")).toBe(true);
     expect(names.has("fn_ask_question")).toBe(true);
+    /*
+    FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+    The standing read is a plain read (no store writer reachable through it), so it is present
+    without an action-gate context, exactly like the other read-only discovery tools above.
+    */
+    expect(names.has("fn_task_queue_standing")).toBe(true);
   });
 });

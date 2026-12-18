@@ -351,6 +351,32 @@ export type RunAuditMutationType =
   | "task:vanished-approved-work"
   | "task:row-purged-for-resurrection"
   /*
+  FNXC:QueueBoostService 2026-12-18-04:46 (RUFU-1089):
+  One row per AGENT-SURFACE boost attempt (pi extension, task-scoped heartbeat, coordination
+  heartbeat, dashboard chat) through the shared queue-boost service
+  (`task-store/queue-boost-service.ts`). The type is declared in CORE because the core seam is the
+  emitter: the service owns the authorization rule, the single writer call
+  (`store.boostTask` -> `boostTaskImpl`, still the only writer of `queueBoost`), and this one
+  bounded emit, so every agent surface inherits the same attribution. The dashboard HTTP route, the
+  landed CLI transport (`fn task boost <id>`, commit 20c0e3ccf1) and the auto-fall courtesy keep
+  calling `store.boostTask` directly and emit NO row - a deliberate scoping: the rows answer
+  "I boosted it and nothing happened" for agent sessions, which had no answer anywhere.
+
+  Metadata is ids/counts/fixed enums only: `taskId`, `outcome` (closed set
+  `granted | idempotent | repaired-encoding | refused`), `principalKind` (`operator | agent`),
+  `bound` (boolean), optional `refusalReason` (the writer's closed five-value set plus
+  `foreign-card`), and `cardsAhead`/`cardsBehind`/`located` counts ONLY on a successful write with
+  a measured rank read. No card titles, prose, error text, or reviewer content ever enters the row.
+  Emission is the FN-9177 bounded core seam (`emitBoundedRunAudit`), so an absent, throwing,
+  rejecting, or hanging sink cannot alter the boost outcome or the refusal the caller sees.
+
+  Deliberately OUTSIDE the curated delivery-pipeline catalogue (RUFU-462's and RUFU-279's
+  exclusion): a board-reordering lever is not a delivery-pipeline step, so `docs/run-audit.md`
+  documents it in prose and keeps it out of the tables locked to
+  `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`.
+  */
+  | "task:queue-boost-attempt"
+  /*
   FNXC:StoreOpenProvenance 2026-10-31-22:15 (RUFU-344):
   `store:open` is written by `initImpl` — the single body behind `TaskStore.init()` — once per store
   open, and its only job is to name the PROCESS that opened the shared project database. FN-7910 is

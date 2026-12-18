@@ -177,6 +177,7 @@ describe("gating-classifications parity", () => {
         "fn_task_log",
         "fn_task_logs_read",
         "fn_task_prompt_write",
+        "fn_task_queue_standing",
         "fn_task_search",
         "fn_task_show",
         "fn_task_verification_status",

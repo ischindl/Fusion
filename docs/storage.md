@@ -728,6 +728,8 @@ FN-509 removed task priority levels. An ordinary queue is strictly arrival-order
 
 **Single writer.** `TaskStore.boostTask` is the only writer. Creates, clones, refinements, imports, reverts, restored snapshots, every generic `updateTask`/`updateTaskAtomic` patch, and every self-healing sweep are forbidden from minting one — a rank a sweep can invent is a hidden priority. Nothing backfills the retired `priority` column into it.
 
+**Agent surfaces (RUFU-1089).** The coordination surfaces (pi extension, engine heartbeat/chat, dashboard chat) reach the same writer through one shared service, `applyQueueBoostAsAgent` (`packages/core/src/task-store/queue-boost-service.ts`), which owns the RUFU-281 authorization rule (operator: any eligible card; bound agent: own card, else `foreign-card`; unbound coordination session: any eligible card), the single `TaskStore.boostTask` call, and one `task:queue-boost-attempt` audit row per attempt. The service adds no storage and no second encoding: every row it grants is a row the one writer produced, and every refusal it reports is one of the writer's five reasons. A rank raised through any surface is still a rank, not a permission to start (see `docs/architecture.md` → "Rank is not permission to start").
+
 **Retired column.** `project.tasks.priority` is deliberately not dropped. It remains as inert historical data with no reader and no writer; it must never be re-emitted as a task field, migrated into a Boost, copied onto a new task, or used to sort.
 
 **Merge lease order.** The merge queue applies the same rank. See the `mergeQueue` row in the table below.

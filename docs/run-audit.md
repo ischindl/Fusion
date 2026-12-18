@@ -5570,3 +5570,36 @@ Like RUFU-462's `runtime:heap-ceiling` and RUFU-595's `project:isolation-mode-re
 is deliberately outside the curated delivery-pipeline catalogue: it is a project-lane advisory with
 no delivery surface, and `run-audit-catalogue.test.ts` locks that table table-for-table against
 this document's table rows - so this section is prose, and the exclusion is intentional.
+
+<!--
+FNXC:QueueBoostAgentTools 2026-12-18-07:30 (RUFU-1089):
+Prose, not a catalogue row: the boost attempt is a coordination-lane event with no delivery-pipeline
+role, and run-audit-catalogue.test.ts locks the catalogue table table-for-table against this
+document's table rows - so an event outside the catalogue must never appear as one.
+-->
+## The queue-boost attempt an agent surface made answerable (RUFU-1089)
+
+Before RUFU-1089 the only writer of a task's dispatch rank was reachable from exactly one surface
+(the dashboard Boost route), so an agent that reordered a card left no trace anyone could query and
+an operator could not tell "the boost never landed" from "the boost landed and nothing moved". The
+coordination surfaces now share one service (`applyQueueBoostAsAgent`,
+`packages/core/src/task-store/queue-boost-service.ts`) that emits `task:queue-boost-attempt` once
+per attempt through the FN-9177 bounded core seam — an absent, throwing, rejecting, or hanging sink
+can never alter the granted result or the refusal sentence the caller sees.
+
+Metadata is a closed set of ids, counts, and fixed enums only: `taskId`, `outcome` (from
+`granted` / `idempotent` / `repaired-encoding` / `refused`), `principalKind` (from `operator` /
+`agent`), `bound` (boolean: the agent principal carried a bound card),
+`refusalReason` (the writer's closed vocabulary — `not-found` / `deleted` / `active` /
+`scope-changed` / `no-queue` — plus the service's own `foreign-card`, present only on refusal),
+`located` (boolean: the writer located the card), and `cardsAhead` / `cardsBehind` (the queue
+window the granted rank landed in). The rank payload itself, the requestId, commit prose, and error
+text never enter the row: the sequence the writer drew lives on the task row, and the refusal
+sentence lives on the tool result the caller reads.
+
+One row per attempt, exactly: a requestId replay reports `idempotent` and writes its own row (the
+writer burned no sequence), a refused attempt writes its row with the refusal reason, and the
+service adds no second audit surface around the writer. The event is deliberately outside the
+curated delivery-pipeline catalogue — it is a coordination-lane advisory with no merge, review, or
+delivery role — so this section is prose, and `run-audit-catalogue.test.ts` keeps that exclusion
+from being mistaken for a missing table row.

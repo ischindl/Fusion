@@ -99,7 +99,7 @@ import {
   isEphemeralAgent,
   parseExplicitDuplicateMarker,
   resolveExplicitDuplicateMarker,
-  resolveQueuePresence,
+  evaluateBoostGate,
   resolveWorkflowIrForTask,
   resolveWorkflowIrForTaskWithProvenance,
   prefetchWorkflowSelections,
@@ -213,7 +213,7 @@ import {
   */
   resolveReplanTargetColumn,
 } from "@fusion/engine";
-import { buildBoardWorkflowsPayload, resolveBoardColumnFlags } from "./board-workflows.js";
+import { buildBoardWorkflowsPayload } from "./board-workflows.js";
 import {
   boardWorkflowsRequestKey,
   boardWorkflowsTtlMs,
@@ -6737,33 +6737,30 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       const task = await scopedStore.getTask(req.params.id);
       if (!task) throw new ApiError(404, `Task ${req.params.id} not found`);
 
-      const selection = await scopedStore.getTaskWorkflowSelectionAsync(task.id);
-      const workflowId = selection?.workflowId ?? (await scopedStore.getDefaultWorkflowId()) ?? "builtin:coding";
-
       /*
       FNXC:TaskQueueOrder 2026-09-17-13:51:
       The `no-queue` refusal has to be PRODUCED, not merely declared: without this precondition a
       direct POST could persist a durable rank on a Complete or manual-capture card, where there is
-      no automatic queue for it to mean anything. The verdict comes from the same shared core
-      resolver the card uses, so client and server cannot disagree about which lanes have a queue.
+      no automatic queue for it to mean anything. The verdict comes from the ONE shared lane verdict
+      (`evaluateBoostGate` in the core boost service - the same verdict the fn_task_boost agent tool
+      consumes), so client, route and agent surface cannot disagree about which lanes have a queue.
       Liveness is deliberately left to `boostTask`, which re-reads it under the row lock and answers
-      `active`; passing `isActive: false` here keeps this check about the LANE only.
+      `active`; the shared gate passes `isActive: false` so this check is about the LANE only.
+
+      FNXC:QueueBoostService 2026-12-18-06:15 (RUFU-1089):
+      The route previously inlined resolveWorkflowIrForTask + resolveBoardColumnFlags +
+      resolveQueuePresence; the identical field set now lives in the shared service so the route and
+      the agent tool render one verdict by construction. Status codes and the response body are
+      unchanged, so the dashboard Boost button needs no client change.
       */
-      const boostIr = await resolveWorkflowIrForTask(scopedStore, task.id);
-      const boostColumnFlags = resolveBoardColumnFlags(boostIr, task.column);
-      const lanePresence = resolveQueuePresence({
-        column: task.column,
-        ...(boostColumnFlags ? { columnFlags: boostColumnFlags } : {}),
-        isActive: false,
-        isDeleted: Boolean(task.deletedAt),
-      });
-      if (!lanePresence.hasQueue) {
+      const boostGate = await evaluateBoostGate(scopedStore, task.id);
+      if (!boostGate.ok) {
         throw new ApiError(409, `Task ${task.id} can no longer be boosted: no-queue`);
       }
 
       const outcome = await scopedStore.boostTask(task.id, {
         requestId: body.requestId,
-        workflowId,
+        workflowId: boostGate.workflowId,
         ...(body.expectedColumn !== undefined ? { expectedColumn: body.expectedColumn } : {}),
         ...(body.expectedColumnEntryAt !== undefined ? { expectedColumnEntryAt: body.expectedColumnEntryAt } : {}),
       });

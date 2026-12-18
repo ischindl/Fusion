@@ -136,6 +136,10 @@ import {
   createTaskCloseExternalTool,
   createTaskDuplicateTool,
   createTaskMergeTool,
+  /* FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089): the chat lane gets the queue-rank lever
+     (gated, unbound) and its read-only standing answer (plain read), mirroring the heartbeat surface. */
+  createTaskBoostTool,
+  createTaskQueueStandingTool,
   createTraitListTool,
   createReadEvaluationsTool,
   createUpdateIdentityTool,
@@ -968,6 +972,13 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
       createTaskShowTool(taskStore),
       createTaskSearchTool(taskStore),
       createHistoryReadTool(taskStore),
+      /*
+      FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+      The standing read is a plain read (no store writer is reachable through it), so it joins the
+      ungated read block beside history/search. It carries no bound id: its `task_id` target is
+      required, which is exactly what project-scoped chat has (a named card, never an ambient one).
+      */
+      createTaskQueueStandingTool(taskStore),
       ...createTaskVerificationTools(taskStore, options.actionGateContext),
       createTaskCreateTool(taskStore, { sourceType: "api" }, { rootDir }),
     );
@@ -1038,6 +1049,17 @@ export async function createChatFusionToolset(options: ChatFusionToolsetOptions)
         }),
         createTaskDuplicateTool(taskStore),
         createTaskMergeTool(taskStore, ""),
+        /*
+        FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+        INSIDE the `actionGateContext` guard like every other chat mutation: `wrapToolsWithActionGate`
+        is a pass-through when no enforceable gate exists, so an ungated surface would advertise a
+        queue-rank write with no task_agent_mutation policy enforcement. The "" binding is the
+        UNBOUND coordination principal (project chat has no ambient task id): the shared core
+        service's principal rule then allows any eligible card, and the foreign-card authorization
+        path simply never binds here. Unlike fn_task_update/add_dep/promote this is deliberate -
+        those tools' whole contract is the ambient bound card, which project chat does not have.
+        */
+        createTaskBoostTool(taskStore, ""),
       );
     }
 

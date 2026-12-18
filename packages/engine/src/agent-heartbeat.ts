@@ -110,7 +110,7 @@ import {
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "@earendil-works/pi-ai";
 import { createHash } from "node:crypto";
-import { createTaskCreateTool, createTaskLogToolWithContext, createTaskLogsReadTool, createTaskDocumentWriteTool, createTaskDocumentReadTool, createTaskReadTools, createArtifactRegisterTool, createArtifactListTool, createArtifactRetractTool, createArtifactViewTool, createListAgentsTool, createDelegateTaskTool, createTaskAssignTool, createGetAgentConfigTool, createUpdateAgentConfigTool, createAgentCreateTool, createAgentDeleteTool, createSendMessageTool, createReadMessagesTool, createAckMessagesTool, createPostRoomMessageTool, createMemoryTools, createGoalRetrievalTools, createMissionTools, createIdeationTools, createReadEvaluationsTool, createUpdateIdentityTool, createReflectOnPerformanceTool, createWebFetchTool, createWorkflowListTool, createWorkflowGetTool, createWorkflowValidateTool, createWorkflowSelectTool, createTaskPromoteTool, createRecordReviewVerdictTool, createWorkflowCreateTool, createWorkflowUpdateTool, createWorkflowDeleteTool, createWorkflowSettingsTool, createTraitListTool, createAskQuestionTool, createResearchTools, readAgentMemoryWorkspaceLongTerm, taskCreateParams } from "./agent-tools.js";
+import { createTaskCreateTool, createTaskLogToolWithContext, createTaskLogsReadTool, createTaskDocumentWriteTool, createTaskDocumentReadTool, createTaskReadTools, createArtifactRegisterTool, createArtifactListTool, createArtifactRetractTool, createArtifactViewTool, createListAgentsTool, createDelegateTaskTool, createTaskAssignTool, createGetAgentConfigTool, createUpdateAgentConfigTool, createAgentCreateTool, createAgentDeleteTool, createSendMessageTool, createReadMessagesTool, createAckMessagesTool, createPostRoomMessageTool, createMemoryTools, createGoalRetrievalTools, createMissionTools, createIdeationTools, createReadEvaluationsTool, createUpdateIdentityTool, createReflectOnPerformanceTool, createWebFetchTool, createWorkflowListTool, createWorkflowGetTool, createWorkflowValidateTool, createWorkflowSelectTool, createTaskPromoteTool, createTaskBoostTool, createTaskQueueStandingTool, createRecordReviewVerdictTool, createWorkflowCreateTool, createWorkflowUpdateTool, createWorkflowDeleteTool, createWorkflowSettingsTool, createTraitListTool, createAskQuestionTool, createResearchTools, readAgentMemoryWorkspaceLongTerm, taskCreateParams } from "./agent-tools.js";
 /*
 FNXC:HeartbeatReviewVerdict 2026-11-12-21:10 (RUFU-531): the injection gate is ASKED of the verdict seam, never
 reimplemented here; the seam stays the single place review-lane candidacy is decided.
@@ -6609,6 +6609,13 @@ export class HeartbeatMonitor {
           }
 
           heartbeatTools.push(...this.createSharedHeartbeatWorkTools(taskStore));
+          /*
+          FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+          The no-task coordination heartbeat gets the UNBOUND boost instance (boundTaskId ""): a
+          coordination principal may boost any eligible card, and the shared service's principal rule
+          is the only authorization path. The standing read arrives from the shared-helper push above.
+          */
+          heartbeatTools.push(createTaskBoostTool(taskStore, ""));
         } else {
           // Task-scoped runs: full tool set including fn_task_log and document tools
           // taskId is guaranteed to be defined here because isNoTaskRun = !taskId
@@ -8760,6 +8767,13 @@ export class HeartbeatMonitor {
       createTraitListTool(),
       createAskQuestionTool(),
       ...researchTools,
+      /*
+      FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+      The queue-standing read rides the shared helper so BOTH heartbeat branches receive it from one
+      push (the no-task coordination heartbeat and `createHeartbeatTools`). It is read-only and
+      carries no bound id, so its `task_id` target is required.
+      */
+      createTaskQueueStandingTool(taskStore),
     ];
   }
 
@@ -8899,6 +8913,13 @@ export class HeartbeatMonitor {
     tools.push(...this.createSharedHeartbeatWorkTools(taskStore));
     tools.push(createWorkflowSelectTool(taskStore, taskId));
     tools.push(createTaskPromoteTool(taskStore, taskId));
+    /*
+    FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+    The task-scoped heartbeat gets the BOUND boost instance: the principal carries this card's id,
+    so the shared service refuses a foreign-card rank with `foreign-card` and one audit row. The
+    standing read arrives from the shared-helper push above.
+    */
+    tools.push(createTaskBoostTool(taskStore, taskId));
     /*
     FNXC:HeartbeatReviewVerdict 2026-11-12-21:10 (RUFU-531):
     `fn_record_review_verdict` is deliberately NOT pushed here. It is injected by the wake that assembles

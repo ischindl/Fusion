@@ -87,6 +87,22 @@ Unpause a task — resumes automated agent and scheduler interaction. A task par
 |-----------|------|----------|-------------|
 | `id` | string | ✓ | Task ID (e.g. FN-001) |
 
+### fn_task_boost
+
+Raise one card's dispatch rank in its queue lane so it is considered sooner. A rank is NOT permission to start: dispatch order changes, but admission still decides when work actually runs. If the lane slot is held, call fn_task_queue_standing, NAME the slot holder, and REMOVE THE GATE that holds the slot (release the stale holder through its owning recovery lane or escalate to the operator) - never bypass the queue order and never pause the predecessors. An agent session bound to a card may boost only its own card; an unbound coordination session and the human operator may boost any eligible card. Boosting one card demotes every sibling behind it, so use it deliberately.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `task_id` | string | ✓ | Task to boost in its dispatch queue (e.g. RUFU-1089). Defaults to the card bound to this session; an unbound coordination session or an operator shell must name the card. |
+
+### fn_task_queue_standing
+
+Read one card's queue standing: whether a boost is present and in force, its dispatch rank (position, cards ahead/behind), the lane's capacity and who holds the slots, and the card's stall reason. Read-only, and a rank is not permission to start: if the lane slot is held, name the slot holder and remove the gate that holds the slot - never bypass the queue order.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `task_id` | string | ✓ | Task whose queue standing to read (e.g. RUFU-1089). |
+
 ### fn_task_park_for_operator
 
 Declare that a task's work is already delivered or withdrawn and that only a human may close it. The task freezes as Blocked (OPERATOR_CLOSE_REQUIRED): it stops being planned, dispatched or re-dispatched, releases its shared capacity slot, and shows the operator a badge plus a History line naming the action that clears it. Not a completion claim and not a pause - operator Retry on the Blocked panel re-admits the task. Do not use for missing tooling, failing tests, or work you could still do.

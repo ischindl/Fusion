@@ -18,9 +18,13 @@
  *    reason, not to relabel it as an agent-tool fault.
  *
  * Premise correction against the spec, re-verified on HEAD: `fn_agent_show` is NOT behind the
- * agent permission-policy gate — `applyAgentPolicyGateForExtensionTool` has 9 call sites on HEAD
- * (`fn_task_pause` / `fn_task_unpause` / `fn_task_retry` / `fn_agent_stop` / `fn_agent_start` /
- * `fn_agent_set_instructions` / `fn_workflow_update` / `fn_workflow_delete` / `fn_delegate_task`).
+ * agent permission-policy gate — `applyAgentPolicyGateForExtensionTool` has 13 call sites on HEAD
+ * (`fn_task_update` / `fn_workflow_update` / `fn_task_pause` / `fn_task_unpause` / `fn_task_boost`
+ * (RUFU-1089) / `fn_task_park_for_operator` / `fn_task_close_external` / `fn_task_archive` /
+ * `fn_task_retry` / `fn_agent_stop` / `fn_agent_start` / `fn_agent_set_instructions` /
+ * `fn_agent_evaluation_followup` / `fn_delegate_task`). This comment was refreshed at RUFU-1089:
+ * it previously named 9 call sites and drifted as later cards added gated tools; it is a comment
+ * only — no assertion in this file reads it.
  * RUFU-275's `taskstore-boot-unavailable` deny cause therefore CANNOT be the shape this card saw;
  * only the tool-wrapper prefix `${toolName} failed: ` can, which is exactly the discriminator this
  * file pins.

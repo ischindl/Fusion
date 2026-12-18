@@ -3879,6 +3879,37 @@ export {
 } from "./task-store/follow-up-ops.js";
 export type { CreateFollowUpTaskOptions, FollowUpRefusalReason } from "./task-store/follow-up-ops.js";
 
+/*
+FNXC:QueueBoostService 2026-12-18-04:46 (RUFU-1089):
+The shared boost service and the queue-standing resolver are the single authorities the engine tools
+(`fn_task_boost`, `fn_task_queue_standing`) and the parity route call, so they join the shared
+barrel next to the queue-order exports they consume. No surface may grow a second rank writer or a
+second lane verdict beside them.
+*/
+export {
+  applyQueueBoostAsAgent,
+  evaluateBoostGate,
+} from "./task-store/queue-boost-service.js";
+export type {
+  QueueBoostAuditOutcome,
+  QueueBoostAttemptInput,
+  QueueBoostAttemptResult,
+  QueueBoostGateVerdict,
+  QueueBoostPrincipal,
+  QueueBoostPrincipalKind,
+  QueueBoostRefusalReason,
+} from "./task-store/queue-boost-service.js";
+export { readQueueRank, resolveTaskQueueStanding } from "./tasks/task-queue-standing.js";
+export type {
+  QueueStandingBoostState,
+  QueueStandingInertReason,
+  QueueStandingLaneResult,
+  QueueStandingRankResult,
+  QueueStandingSlotHolder,
+  QueueStandingStall,
+  TaskQueueStanding,
+} from "./tasks/task-queue-standing.js";
+
 export { fileScopeLeaseBlocksCandidate, fileScopeLeaseScopeFingerprint, isSharedBarrelExportPath, isSharedBarrelOnlyMatch, normalizeOverlapScopeForTask, taskHoldsUnmergedCheckout } from "./tasks/file-scope-lease.js";
 /*
 FNXC:OverlapReleaseClause 2026-12-13-07:22 (RUFU-1118): the speculative-release clause evaluator and its

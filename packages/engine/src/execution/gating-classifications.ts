@@ -98,6 +98,14 @@ const PERMANENT_TASK_AGENT_ONLY_TOOLS = [
   */
   "fn_task_park_for_operator",
   "fn_task_retry",
+  /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  The queue-rank lever is a board mutation an AGENT must be able to reach: reordering one card
+  demotes every sibling in that lane, so it is positively classified here (task_agent_mutation on
+  both gate paths) instead of falling through to the unknown-tool exempt default. The foreign-card
+  authorization rule lives in the shared core service, not in this classification.
+  */
+  "fn_task_boost",
   "fn_task_duplicate",
   "fn_task_delete",
   // FNXC:AgentGating 2026-07-26-12:00: #2376 chat permission-parity exposes fn_task_merge; classify it so the action gate cannot fall through to exempt.
@@ -223,6 +231,15 @@ export const READONLY_FN_TOOLS: ReadonlySet<string> = new Set([
   `fn_artifact_register` does, or the permanent gate fails it safe to require-approval.
   */
   "fn_artifact_retract",
+  /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  The queue-standing read is read-only by construction (it resolves through the core standing
+  resolver and calls no store writer), but its name does not match the `fn_(list|show|get|read|browse)_`
+  recognition prefix, so membership here AND in COORDINATION_EXEMPT_TOOLS is load-bearing: without
+  both, the permanent-agent gate fails it safe to require-approval and the standing read that answers
+  "who holds the slot" would need an operator's approval.
+  */
+  "fn_task_queue_standing",
   "fn_task_list",
   "fn_task_show",
   // FNXC:TaskVerificationRequest 2026-07-30-00:00: persisted status is an explicit read-only operation.
@@ -323,6 +340,15 @@ export const COORDINATION_EXEMPT_TOOLS = [
   without an operator's approval keeps its false artifact live for as long as the approval takes.
   */
   "fn_artifact_retract",
+  /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  Coordination-exempt for the same reason as READONLY_FN_TOOLS membership: the standing read is
+  read-only and its name carries no recognized read prefix, so an undeclared `fn_task_queue_standing`
+  would fail safe to require-approval and block the very diagnostic (slot holders, stall reason)
+  that agents need before touching the queue. Declared here AND in READONLY_FN_TOOLS - the
+  classifier only recognizes those two sources.
+  */
+  "fn_task_queue_standing",
   "fn_task_document_write",
   "fn_task_document_read",
   /*

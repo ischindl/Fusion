@@ -4521,6 +4521,52 @@ Three rules keep it from rotting back:
 
 Deliberately outside this invariant: RUFU-1042's Plan Review-vs-planning concurrency (`triage.ts`, pinned by `plan-review-not-concurrent-with-planning.test.ts`), and the dispatch queue order itself — `listDueWorkflowWorkItems` already applies `taskQueueOrderBy()` before its `LIMIT`, so a boosted card is genuinely rank 1 in the window and the boost needed no change. `planning-dispatch-queue-order-ratchet.test.ts` keeps that guarantee from silently rotting; it is labelled keep-this-true because a red version of it does not exist. The guarantee is pinned at BOTH ends of the claim: the comparator's rank list in isolation, and the real due read at the store seam — the `limit: 20` and `limit: 25` window widths a truncated window actually receives — in the boost-first ratchet block of `workflow-stranded-deferral-horizon.pg.test.ts`, which is the only place the `ORDER BY … LIMIT` pair can be observed together against a real backlog.
 
+<!--
+FNXC:QueueBoostAgentTools 2026-12-18-07:25 (RUFU-1089):
+Kept-this-decision record for the CEO/operator review of 2026-12-07: a rank is not a permission to
+start, and there is deliberately no "run this exact card now" lever. The failure the card replaced is
+the 123-pauses-on-one-lane shape: a coordinator that cannot start a card and has no boost lever reaches
+for pausing its predecessors, which is turning the lane off, not prioritizing inside it.
+-->
+## Rank is not permission to start (RUFU-1089)
+
+A Boost raises a card's **dispatch rank** and nothing else. The comparator comment has always carried
+the contract ("The visible order is the order the engine will TRY candidates in - it is not permission
+to start"), and the CEO decision of 2026-12-07 makes it a durable one: **start-now never exists.**
+Ranking changes who the scheduler tries first; admission still decides when work actually runs. There
+is no "run this exact card now" tool, and adding one would fork the admission authority that the
+capacity family (RUFU-372's gate diagnostics, the RUFU-1069 admission-outcome invariant, the
+RUFU-8600 plan-admission throttle) owns.
+
+Three invariants keep the lever from growing a second authority:
+
+1. **One writer.** `TaskStore.boostTask` (`boostTaskImpl`) stays the only writer of
+   `project.tasks.queue_boost`, with its five refusal reasons (`not-found`, `deleted`, `active`,
+   `scope-changed`, `no-queue`). Every coordination surface - the pi extension tools
+   `fn_task_boost`, the engine heartbeat/chat toolset, and the dashboard chat - delegates to ONE
+   shared service, `applyQueueBoostAsAgent` in
+   `packages/core/src/task-store/queue-boost-service.ts`, which owns the authorization rule, the
+   single writer call, and the one-audit-row-per-attempt contract. A surface may add presentation
+   (renderers, policy gates) and never a second write path or a second refusal vocabulary.
+2. **One authorization rule.** The RUFU-281 rule: an operator may boost any eligible card; an agent
+   bound to a card may boost its own card and is refused `foreign-card` on any other; an unbound
+   coordination session may boost any eligible card. The rule lives in the shared service, so the
+   three surfaces cannot drift into three answers to "may this card be reordered".
+3. **One ranking authority.** The readable standing (`resolveTaskQueueStanding`,
+   `packages/core/src/tasks/task-queue-standing.ts`) answers from the dispatch comparator the engine
+   actually admits work in - never the board's attention/display order, never a guessed position when
+   the target is outside the scanned window (`located: false` with the scanned count), and honest
+   absence (`measured: false` with a fixed reason) when the async backend is unavailable. A rank is
+   never reported where the measurement is not real.
+
+**What a coordinator does instead of start-now.** When the lane's slot is held, the tool text tells
+the coordinator to NAME the lane's slot holder (the RUFU-372 capacity diagnostic that
+`fn_task_queue_standing` surfaces) and REMOVE THE GATE holding the slot - release a stale holder
+through its owning recovery lane, or escalate to the operator. Never bypass the queue order, and
+never pause the predecessors: that is turning the lane off. Each boost attempt on an agent surface
+leaves one `task:queue-boost-attempt` run-audit row (ids/counts/fixed enums only), so "I boosted it
+and nothing happened" is answerable after the fact.
+
 ## Planning-claim liveness authority invariant (RUFU-1253)
 
 **A planning claim is named live by exactly one authority, and the same measurement that releases a cap slot is the one that opens reclaim.** The two questions — "does this card hold a running-agent slot?" and "may the reclaim lane settle this card's claim?" — read ONE producer: `TriageProcessor.getPlanningTaskIds()` is the authority's mouth, and every consumer (the capacity probe behind `planning-live-probe` in `task:plan-admission-throttled`'s `claimed`/`holderReasons`, the reclaim-side `planning-processor` liveness leg, and the drain's `planner-live` skip) answers from it and from nowhere else.

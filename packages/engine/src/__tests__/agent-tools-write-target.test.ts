@@ -24,6 +24,7 @@ const { loadWorkspaceConfig, promoteHeldTask } = vi.hoisted(() => ({
 import {
   createArtifactRegisterTool,
   createInstallWorktreeDependenciesTool,
+  createTaskBoostTool,
   createTaskDocumentReadTool,
   createTaskDocumentWriteTool,
   createTaskFileScopeAddTool,
@@ -31,6 +32,7 @@ import {
   createTaskLogToolWithContext,
   createTaskPromoteTool,
   createTaskPromptWriteTool,
+  createTaskQueueStandingTool,
   createTaskUpdateTool,
   createWorkflowSelectTool,
 } from "../agent-tools.js";
@@ -685,6 +687,25 @@ const COORDINATOR_WRITE_TOOL_DISPOSITIONS: Record<string, WriteToolInventoryEntr
   createTaskPauseTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
   createTaskUnpauseTool: { disposition: "target-forced", reason: "required `id`, no ambient session default to silently ignore" },
   /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  `createTaskBoostTool` and `createTaskQueueStandingTool` carry NO entry here, deliberately:
+
+  - Boost writes the queue rank through the shared core service (`applyQueueBoostAsAgent`), which is
+    a module-level persistence helper, not a `store.<writer>` property call - the derived scan
+    attributes it no call site in this module, so an entry here would be a GHOST the inventory test
+    rejects. The same blind spot already covers `createTaskPromoteTool` (it delegates to
+    `promoteHeldTask`). The lane is instead registered in OUT_OF_SCAN_CLOSURE_LANES below and pinned
+    by the behavioural tests in this file. Its contract, recorded here so the classification is not
+    lost: `refuses` - reordering ONE card demotes every sibling in that lane, so a bound principal
+    naming a foreign card is refused by the service's principal rule (`foreign-card`, zero rank
+    writes, one audit row); the seam contributes target-shape validation only, and an unbound
+    coordination instance may name any eligible card.
+  - Standing is read-only by construction (it resolves through the core standing resolver and calls
+    no store writer), so it produces no durable-write call site either. Its read-only classification
+    is pinned in gating-classifications.ts (READONLY_FN_TOOLS + COORDINATION_EXEMPT_TOOLS) and by
+    the behavioural tests below.
+  */
+  /*
   FNXC:OperatorClosurePark 2026-11-20-22:40 (RUFU-648):
   Same shape as pause/unpause: the closure declaration names its card in a required `id` and carries no
   ambient session card to fall back to, so there is nothing for a write-target default to silently
@@ -729,6 +750,96 @@ const COORDINATOR_WRITE_TOOL_DISPOSITIONS: Record<string, WriteToolInventoryEntr
   registerArtifactForAgent: { disposition: "honours", reason: "artifact lane writes the card named in its required task_id" },
 };
 
+/*
+FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+Behavioural pins for the boost/standing contract. The authorization rule is exercised through the
+REAL core service (no mock): a bound principal naming a foreign card is refused before any store
+read or write, and every attempt that reaches the service is answered by the service's own
+vocabulary. The seam pins contribute target-SHAPE refusals (blank/unsafe/no-bound-card) with zero
+service reach; the standing tool pins write nothing at all.
+*/
+describe("fn_task_boost / fn_task_queue_standing target and authorization contract", () => {
+  it("fn_task_boost refuses a bound agent's foreign card through the service principal rule with zero store interaction", async () => {
+    const store = storeFake();
+    store.boostTask = vi.fn(async () => ({ ok: true, task: { id: OTHER }, boost: {} }));
+    const result = await run(createTaskBoostTool(store, BOUND), { task_id: OTHER });
+    expect(result.isError, "a bound agent boosted a foreign card").toBe(true);
+    expect(textOf(result)).toContain("foreign-card");
+    expect(store.boostTask, "the refusal still wrote a rank").not.toHaveBeenCalled();
+    expect(store.getTask, "the refusal read the card before refusing it").not.toHaveBeenCalled();
+  });
+
+  it("fn_task_boost reaches the service for its own card, and an unbound session honours the named card", async () => {
+    // The service's `not-found` vocabulary proves the tool reached it with the intended target:
+    // the omitted target falls to the bound card, the unbound instance names the foreign card.
+    const bound = storeFake();
+    bound.getTask = vi.fn(async () => null);
+    bound.boostTask = vi.fn();
+    const boundResult = await run(createTaskBoostTool(bound, BOUND), {});
+    expect(textOf(boundResult)).toContain("not-found");
+    expect(bound.getTask).toHaveBeenCalledWith(BOUND, expect.objectContaining({ includeDeleted: true }));
+    expect(bound.boostTask, "a missing card was boosted").not.toHaveBeenCalled();
+
+    const unbound = storeFake();
+    unbound.getTask = vi.fn(async () => null);
+    unbound.boostTask = vi.fn();
+    const unboundResult = await run(createTaskBoostTool(unbound, ""), { task_id: OTHER });
+    expect(textOf(unboundResult)).toContain("not-found");
+    expect(unbound.getTask).toHaveBeenCalledWith(OTHER, expect.objectContaining({ includeDeleted: true }));
+    expect(unbound.boostTask, "a missing card was boosted").not.toHaveBeenCalled();
+  });
+
+  it("fn_task_boost refuses an unbound session naming no card and a whitespace target at the seam", async () => {
+    const unnamed = storeFake();
+    unnamed.boostTask = vi.fn();
+    const unnamedResult = await run(createTaskBoostTool(unnamed, ""), {});
+    expect(unnamedResult.isError).toBe(true);
+    expect(unnamedResult.details).toMatchObject({ refusalCode: "no-bound-card" });
+    expect(unnamed.boostTask, "an unbound session boosted nothing").not.toHaveBeenCalled();
+
+    const blank = storeFake();
+    blank.boostTask = vi.fn();
+    const blankResult = await run(createTaskBoostTool(blank, BOUND), { task_id: "   " });
+    expect(blankResult.isError, "a whitespace target boosted a card").toBe(true);
+    expect(blankResult.details).toMatchObject({ writeTarget: "refused", refusalCode: "unsafe-target-id", requestedTaskId: "   " });
+    expect(blank.boostTask, "the seam refusal still wrote a rank").not.toHaveBeenCalled();
+  });
+
+  it("the boost description carries the start-now refusal and the name-the-holder / remove-the-gate clauses", () => {
+    const tool = createTaskBoostTool(storeFake(), BOUND);
+    expect(tool.description).toMatch(/not permission to start/i);
+    expect(tool.description).toMatch(/name the slot holder/i);
+    expect(tool.description).toMatch(/remove the gate/i);
+    expect(tool.description).toMatch(/never bypass the queue order/i);
+    const standing = createTaskQueueStandingTool(storeFake());
+    expect(standing.description).toMatch(/not permission to start/i);
+    expect(standing.description).toMatch(/never bypass the queue order/i);
+  });
+
+  it("fn_task_queue_standing writes nothing and reports honest absence for every unavailable half", async () => {
+    const store = storeFake();
+    store.getTask = vi.fn(async (id: string) => (id === "RUFU-NOPE"
+      ? null
+      : { id: OTHER, column: "todo", createdAt: "2026-12-01T00:00:00.000Z" }));
+    store.boostTask = vi.fn();
+    store.updateTask = vi.fn();
+    const result = await run(createTaskQueueStandingTool(store), { task_id: OTHER });
+    expect(result.isError).toBeFalsy();
+    const text = textOf(result);
+    expect(text).toContain("no queue rank is recorded");
+    // No async backend on the fake: the rank and lane halves must read as unmeasured, never as a guessed zero.
+    expect(text).toContain("not measured");
+    expect(store.boostTask, "the read tool wrote a rank").not.toHaveBeenCalled();
+    expect(store.updateTask, "the read tool moved a card").not.toHaveBeenCalled();
+
+    const missing = await run(createTaskQueueStandingTool(store), { task_id: "RUFU-NOPE" });
+    expect(textOf(missing)).toContain("No card");
+
+    const noTarget = await run(createTaskQueueStandingTool(store), {});
+    expect(noTarget.isError).toBe(true);
+  });
+});
+
 /** Lanes the merge-reachability scan cannot see, so scan membership is not the proof for these. */
 const OUT_OF_SCAN_CLOSURE_LANES: Record<string, string> = {
   "executor/create-task-update-tool.ts": "agent-tools-write-target.test.ts",
@@ -736,6 +847,16 @@ const OUT_OF_SCAN_CLOSURE_LANES: Record<string, string> = {
   "executor/create-review-dispute-tool.ts": "agent-tools-write-target.test.ts",
   "execution/run-verification-tool.ts": "agent-tools-write-target.test.ts",
   "merger.ts::createReportBuildFailureTool": "agent-tools-write-target.test.ts",
+  /*
+  FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089):
+  The boost lane lives in a scanned module but writes through the shared core service
+  (`applyQueueBoostAsAgent`), which the derived scan cannot attribute to a `store.<writer>` call
+  site - scan membership is not the proof for it, exactly as with the lanes above. The behavioural
+  tests in this file pin it: foreign-card refusal with zero store interaction, service-reached
+  target adoption for bound and unbound principals, blank/no-target refusals, and the
+  name-the-holder / remove-the-gate description clauses.
+  */
+  "agent-tools.ts::createTaskBoostTool": "agent-tools-write-target.test.ts",
 };
 
 function derivedWriteToolFamilies(): Set<string> {

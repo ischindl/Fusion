@@ -98,6 +98,8 @@ import {
   createAgentTask,
   evaluateAgentActionGate,
   resolveGateOutcome,
+  renderQueueBoostResult,
+  renderQueueStanding,
   resolveFeatureRepairTargets,
   reconcileMissionState,
   collectBoardHealthSnapshot,
@@ -3615,6 +3617,168 @@ export default function kbExtension(pi: ExtensionAPI) {
         content: [{ type: "text", text: task.paused ? `Unpause for ${task.id} was superseded by a newer lifecycle update` : `Unpaused ${task.id}` }],
         details: { taskId: task.id },
       };
+    },
+  });
+
+  // ── fn_task_boost / fn_task_queue_standing ──────────────────────
+
+  /*
+   * FNXC:QueueBoostAgentTools 2026-12-18-05:30 (RUFU-1089):
+   * The pi extension is the THIRD agent surface of the queue-rank lever (after the engine heartbeat
+   * lanes and dashboard chat), and it delegates to the SAME core service
+   * (`applyQueueBoostAsAgent`): the RUFU-281 authorization rule, the single writer call and the
+   * one-audit-row-per-attempt contract live there once and cannot drift between surfaces. This
+   * registration adds only what the extension uniquely owns:
+   *  - the policy gate (same treatment as fn_task_pause: operators unaffected, agent principals
+   *    policy-governed, fail closed on an unbootable store);
+   *  - principal resolution from the caller context: an agent principal bound to a card (registry
+   *    identity taskId) inherits that card as its bound target, so the service's foreign-card rule
+   *    enforces the same refusal the heartbeat enforces; an operator principal (no agentId, no
+   *    registry match) may boost any eligible card; an AMBIGUOUS principal fails closed on identity
+   *    (never an operator) and maps to the unbound coordination principal, because the policy gate
+   *    above already adjudicated it under the project default and an unknown-identity agent has no
+   *    bound card to inherit;
+   *  - the readable answer, rendered by the engine's OWN renderer so the three surfaces cannot
+   *    state the same verdict differently.
+   * The target id passes the read side's one-segment rule (RUFU-204) before it reaches the store,
+   * the same guard the engine factory applies.
+   */
+  pi.registerTool({
+    name: "fn_task_boost",
+    label: "fn: Boost Task Queue Rank",
+    description:
+      "Raise one card's dispatch rank in its queue lane so it is considered sooner. " +
+      "A rank is NOT permission to start: dispatch order changes, but admission still decides when work actually runs. " +
+      "If the lane slot is held, call fn_task_queue_standing, NAME the slot holder, and REMOVE THE GATE that holds the slot " +
+      "(release the stale holder through its owning recovery lane or escalate to the operator) - never bypass the queue order and never pause the predecessors. " +
+      "An agent session bound to a card may boost only its own card; an unbound coordination session and the human operator may boost any eligible card. " +
+      "Boosting one card demotes every sibling behind it, so use it deliberately.",
+    promptSnippet: "Boost one card's dispatch queue rank; a rank is not permission to start - name the slot holder and remove the gate, never bypass the queue order",
+    parameters: Type.Object({
+      task_id: Type.String({ description: "Task to boost in its dispatch queue (e.g. RUFU-1089). Defaults to the card bound to this session; an unbound coordination session or an operator shell must name the card." }),
+    }),
+
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const callerCtx = ctx as ExtensionCallerContext;
+      // FNXC:ToolPermissionGates 2026-12-18-05:30 (RUFU-1089): policy-gated for agent principals like fn_task_pause; operators unaffected.
+      const gated = await applyAgentPolicyGateForExtensionTool("fn_task_boost", params as Record<string, unknown>, callerCtx);
+      if (gated) return gated;
+      const store = await getStore(ctx.cwd);
+      const principal = resolveExtensionCallerPrincipal(callerCtx);
+
+      const rawTarget = (params as Record<string, unknown> | null)?.task_id;
+      const boundTaskId = principal.kind === "agent" && typeof principal.identity.taskId === "string" ? principal.identity.taskId : "";
+      let targetTaskId: string;
+      if (rawTarget !== undefined && typeof rawTarget !== "string") {
+        return {
+          content: [{ type: "text", text: `ERROR: fn_task_boost refuses its task_id argument: a card id must be a string, received ${typeof rawTarget}. Nothing was written.` }],
+          details: { writeTarget: "refused", refusalCode: "unsafe-target-id", toolName: "fn_task_boost" },
+          isError: true,
+        };
+      }
+      if (typeof rawTarget === "string" && rawTarget.trim().length > 0) {
+        targetTaskId = rawTarget.trim();
+        try {
+          // Same one-segment rule the read side uses (RUFU-204): refuse ids that cannot name a card.
+          fusionCore.assertAgentLogTaskId(targetTaskId);
+        } catch (error) {
+          return {
+            content: [{ type: "text", text: `ERROR: fn_task_boost refused target id ${JSON.stringify(targetTaskId)}: ${error instanceof Error ? error.message : String(error)}. Nothing was written.` }],
+            details: { writeTarget: "refused", refusalCode: "unsafe-target-id", toolName: "fn_task_boost" },
+            isError: true,
+          };
+        }
+      } else if (boundTaskId) {
+        targetTaskId = boundTaskId;
+      } else {
+        return {
+          content: [{ type: "text", text: "ERROR: fn_task_boost has no bound card and no task_id was supplied - an unbound session (including the operator shell) must name the card to boost. Nothing was written." }],
+          details: { writeTarget: "refused", refusalCode: "no-bound-card", toolName: "fn_task_boost" },
+          isError: true,
+        };
+      }
+
+      const servicePrincipal: fusionCore.QueueBoostPrincipal = principal.kind === "agent"
+        ? {
+            kind: "agent",
+            ...(boundTaskId ? { boundTaskId } : {}),
+            ...(principal.identity.agentId ? { agentId: principal.identity.agentId } : {}),
+            ...(typeof callerCtx.runId === "string" && callerCtx.runId ? { runId: callerCtx.runId } : {}),
+          }
+        : principal.kind === "operator"
+          ? { kind: "operator" }
+          /*
+           * FNXC:QueueBoostAgentTools 2026-12-18-05:30 (RUFU-1089):
+           * ambiguous = an agent with unknown identity (multiple live sessions on one cwd), NEVER an
+           * operator. The policy gate above already adjudicated it under the project default; with no
+           * bound card to inherit it maps to the unbound coordination principal, and the audit row
+           * attributes the service's fixed fallback agent id.
+           */
+          : { kind: "agent" };
+
+      try {
+        const result = await fusionCore.applyQueueBoostAsAgent(store, {
+          taskId: targetTaskId,
+          /*
+          FNXC:QueueBoostAgentTools 2026-12-18-05:30 (RUFU-1089):
+          A fresh idempotency key per call, the same contract the engine factory mints: each
+          invocation is a new boost intent. A genuinely retried transport call carries the SAME key
+          itself and replays idempotently - that is the writer's contract, not something minted here.
+          */
+          requestId: `agent-boost-${targetTaskId}-${randomUUID()}`,
+          principal: servicePrincipal,
+        });
+        return renderQueueBoostResult(result);
+      } catch (err: unknown) {
+        return storeErrorResult("task boost", err);
+      }
+    },
+  });
+
+  /*
+   * FNXC:QueueBoostAgentTools 2026-12-18-05:30 (RUFU-1089):
+   * The read-only standing answer, rendered by the engine's own renderer. Read-only tools are not
+   * policy-gated in the extension (mirrors fn_task_show / fn_task_logs_read), and the target passes
+   * the one-segment rule before it reaches the store.
+   */
+  pi.registerTool({
+    name: "fn_task_queue_standing",
+    label: "fn: Read Task Queue Standing",
+    description:
+      "Read one card's queue standing: whether a boost is present and in force, its dispatch rank (position, cards ahead/behind), the lane's capacity and who holds the slots, and the card's stall reason. " +
+      "Read-only, and a rank is not permission to start: if the lane slot is held, name the slot holder and remove the gate that holds the slot - never bypass the queue order.",
+    promptSnippet: "Read one card's queue standing: boost state, dispatch rank, lane capacity, slot holders, stall reason",
+    parameters: Type.Object({
+      task_id: Type.String({ description: "Task whose queue standing to read (e.g. RUFU-1089)." }),
+    }),
+
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const store = await getStore(ctx.cwd);
+      const raw = (params as Record<string, unknown> | null)?.task_id;
+      if (typeof raw !== "string" || raw.trim().length === 0) {
+        return {
+          content: [{ type: "text", text: "ERROR: fn_task_queue_standing requires a task_id naming the card whose standing to read. Nothing was written." }],
+          details: { readTarget: "refused", toolName: "fn_task_queue_standing" },
+          isError: true,
+        };
+      }
+      const taskId = raw.trim();
+      try {
+        // Same one-segment rule the read side uses (RUFU-204): refuse ids that cannot name a card.
+        fusionCore.assertAgentLogTaskId(taskId);
+      } catch (error) {
+        return {
+          content: [{ type: "text", text: `ERROR: fn_task_queue_standing refused target id ${JSON.stringify(taskId)}: ${error instanceof Error ? error.message : String(error)}.` }],
+          details: { readTarget: "refused", toolName: "fn_task_queue_standing" },
+          isError: true,
+        };
+      }
+      try {
+        const standing = await fusionCore.resolveTaskQueueStanding(store, taskId);
+        return renderQueueStanding(standing);
+      } catch (err: unknown) {
+        return storeErrorResult("task queue standing", err);
+      }
     },
   });
 
