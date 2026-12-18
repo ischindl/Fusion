@@ -14,7 +14,20 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader, applyQueueBoostAsAgent, resolveTaskQueueStanding, resolveEffectiveQueueBoost, type QueueBoostAttemptResult, type QueueBoostRefusalReason, type QueueStandingRankResult, type TaskQueueStanding } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader, applyQueueBoostAsAgent, resolveTaskQueueStanding, resolveEffectiveQueueBoost, type QueueBoostAttemptResult, type QueueBoostRefusalReason, type QueueStandingRankResult, type TaskQueueStanding, readWipAdmissionStallEpisode, wipAdmissionStallAgeMs, formatWipAdmissionStallWait, readHoldReleaseStarvationEpisode, holdReleaseStarvationAgeMs, readPlanAdmissionStallEpisode, liveWithheldAdmissionEpisode, resolvePreMergeGateForTask, deriveRequiredPreMergeStepIds, getTaskMergeBlocker, isTaskParkedAgainstRediscovery, type ResolvedPreMergeGate } from "@fusion/core";
+/*
+FNXC:StallFactsToolRead 2026-12-18-09:25 (RUFU-1205): the read authorities the stall-facts projection
+consumes. Every one is an existing owner of the fact it supplies - the safe capacity wrapper is the only
+legal call form (the call-site ratchet refuses the raw compute in production callers), the lane-leg and
+delivery classifiers are the same ones the vanished-work and workspace lanes measure with, and the
+integration-branch resolver is the merge door's own ladder. The tool re-derives none of them.
+*/
+import { safeComputeDeferralCapacityGateFacts } from "./workflows/capacity-gate-facts.js";
+import { measureAheadCommitCount } from "./worktree/worktree-backend.js";
+import { probeBranchPresence } from "./merge/branch-presence-probe.js";
+import { createUnmergedCommitProbe } from "./notification/vanished-task-detection.js";
+import { assessLaneLegs, describeLaneLegRefusal } from "./worktree/lane-legs.js";
+import { resolveIntegrationBranchSync } from "./merge/integration-branch.js";
 import type { AgentApprovalCountStore } from "@fusion/core";
 import { promoteHeldTask } from "./execution/hold-release.js";
 /*
@@ -2894,8 +2907,457 @@ export function createTaskShowTool(store: TaskStore): ToolDefinition {
   };
 }
 
-export function createTaskReadTools(store: TaskStore): ToolDefinition[] {
-  return [createTaskListTool(store), createTaskShowTool(store), createTaskSearchTool(store)];
+/*
+FNXC:StallFactsToolRead 2026-12-18-09:25 (RUFU-1205):
+`fn_task_stall_facts` is a PROJECTION-ONLY read: every field it prints has an owner that computes it
+(the episode readers, `liveWithheldAdmissionEpisode`, `resolvePreMergeGateForTask`,
+`getTaskMergeBlocker`, `safeComputeDeferralCapacityGateFacts`, the lane-leg and delivery classifiers),
+and it moves, reserves, releases, and re-derives nothing. RUFU-393 and RUFU-807 make the observer the
+writer precisely so a badge cannot outlive its cause; a read-time reconstruction of "how long has this
+been stuck" would be a second authority competing with the episode's own stamps, so the elapsed claims
+here come from the episodes' own `firstAt` through the exported age helpers, never from `updatedAt` or
+from an inference at read time (RUFU-350).
+
+Absence is never collapsed (RUFU-372's honest-absence rule, the lane-legs invariant): `no-episode`,
+`not consulted`, `unknown`, `not recorded`, and proven negatives are distinct answers, and a capacity
+question nobody asked answers `not consulted`, never `0 of 0`. A `null` unprobed delivery count is
+never rendered as `0`, because no squash-landed branch can fall to zero by ancestry distance (RUFU-1170).
+
+Cost: the default sections (`admission`, `gates`) cost one card read plus the gate-resolution store
+reads and no git and no pool read; `capacity` samples exactly one pool through the bounded safe wrapper
+(the call-site ratchet forbids the raw compute); `delivery` runs bounded git probes and only when a
+project root is available. Board scope costs exactly one board read (the same `fn_task_list` read),
+zero git spawns, zero pool reads, and is capped at STALL_FACTS_BOARD_ROW_CAP rows.
+*/
+
+/** Board-scoped candidate cap: a bounded holder/row list, per the intake's cost bound. */
+const STALL_FACTS_BOARD_ROW_CAP = 50;
+/** Wall-clock backstop for the whole call. A tool that cannot answer says `unavailable`, never empty. */
+const STALL_FACTS_WALL_CLOCK_MS = 20_000;
+
+export const taskStallFactsParams = Type.Object({
+  id: Type.Optional(Type.String({
+    description: "Task ID (e.g. FN-001) for the single-card projection. Resolved through the same store read fn_task_show uses.",
+  })),
+  board: Type.Optional(Type.Boolean({
+    description: "Project the board-scoped summary instead of one card: one board read, held candidates only, capped at 50 rows. Costs no git, pool, or lease reads.",
+  })),
+  sections: Type.Optional(Type.Array(Type.Union([
+    Type.Literal("admission"),
+    Type.Literal("gates"),
+    Type.Literal("capacity"),
+    Type.Literal("delivery"),
+  ]), {
+    description: "Sections to render. Default admission+gates. capacity samples one pool (bounded); delivery runs git probes and needs a project root.",
+  })),
+});
+
+export interface TaskStallFactsToolOptions {
+  /** The project root for the git-backed delivery section. Lanes without one get `not consulted`. */
+  rootDir?: string;
+}
+
+function normalizeStallFactsSections(sections: readonly string[] | undefined): Array<"admission" | "gates" | "capacity" | "delivery"> {
+  const known = new Set(["admission", "gates", "capacity", "delivery"]);
+  const requested = (sections ?? ["admission", "gates"]).filter((section): section is "admission" | "gates" | "capacity" | "delivery" => known.has(section));
+  return requested.length > 0 ? requested : ["admission", "gates"];
+}
+
+/** Whether a board row carries a held signal worth naming in the board summary. Field reads only. */
+function hasStallFactsBoardSignal(row: Task): boolean {
+  return row.stallReason !== undefined
+    || readWipAdmissionStallEpisode(row.sourceMetadata) !== undefined
+    || row.paused === true
+    || row.userPaused === true
+    || row.status === "blocked"
+    || row.status === "failed"
+    || typeof row.overlapBlockedBy === "string";
+}
+
+/** The identity + disposition half of a single-card answer, so one answer is actionable alone. */
+function renderStallFactsDisposition(task: Task): string[] {
+  const lines = [
+    `${task.id} (${task.column}): ${task.title?.trim() || (task.description.trim() ? fusionCore.deriveTaskLabelFromDescription(task.description, 80) : "(no description)")}`,
+    `Disposition: status=${task.status ?? "none"} paused=${task.paused === true} pausedReason=${task.pausedReason?.trim() || "none"} userPaused=${task.userPaused === true ? true : false}`,
+    `error: ${task.error?.trim() ? task.error.trim() : "none"}`,
+    `overlapBlockedBy: ${task.overlapBlockedBy?.trim() || "none"}`,
+    `dependencies: ${task.dependencies.length ? task.dependencies.join(", ") : "none"}`,
+  ];
+  return lines;
+}
+
+/** Elapsed rendering shared by the episode lines: `formatWipAdmissionStallWait` owns the compact shape. */
+function formatStallFactsWait(ms: number): string {
+  return formatWipAdmissionStallWait(Math.max(0, ms));
+}
+
+function renderStallFactsAdmission(task: Task, nowMs: number): string[] {
+  const lines: string[] = [];
+  /*
+  The liveness verdict and the elapsed claim of the longest live wait come from the ONE exported liveness
+  decider (RUFU-1203), never from a re-run of the floor arithmetic here.
+  */
+  const live = liveWithheldAdmissionEpisode(task.sourceMetadata, nowMs);
+  lines.push(
+    live
+      ? `Live withheld admission: kind=${live.kind} code=${live.code} waited=${formatStallFactsWait(live.waitedMs)} stallCount=${live.stallCount}`
+      : "Live withheld admission: none (no episode answers the liveness authority)",
+  );
+  lines.push(`Stall code: ${task.stallReason ? `${task.stallReason.code} (observed ${task.stallReason.observedAt})` : "none"}`);
+
+  const wip = readWipAdmissionStallEpisode(task.sourceMetadata);
+  if (wip) {
+    const age = wipAdmissionStallAgeMs(wip, nowMs);
+    const lastAgo = Number.isFinite(Date.parse(wip.lastAt)) ? nowMs - Date.parse(wip.lastAt) : null;
+    lines.push(
+      `wip-admission episode: code=${wip.code} gate=${wip.gate ?? "not recorded"} readiness=${wip.readinessReason ?? "not recorded"} crossing=${wip.fromColumn}->${wip.toColumn} node=${wip.nodeId} waited=${formatStallFactsWait(age)} since firstAt lastRecord=${lastAgo === null ? "unparseable" : `${formatStallFactsWait(lastAgo)} ago`} stallCount=${wip.stallCount}`,
+    );
+    if (wip.gate !== undefined) {
+      /*
+      A gate-named refusal carries the refusing gate's holder set and NO pool counts (RUFU-1059): the
+gate that refused was never the pool, so the counts are not reconstructed and the absence is named.
+      */
+      lines.push(
+        `  refusal gate named (${wip.gate}): holder set=${wip.heldBy ? wip.heldBy.slice(0, 5).join(", ") : "not recorded"}; the counts belong to the gate that refused, not to a capacity pool, and no pool counts are recorded.`,
+      );
+    } else {
+      lines.push(
+        `  pool: ${wip.poolId ?? "not consulted"} occupants=${wip.occupants ?? "not recorded"} limit=${wip.limit ?? "not recorded"} holders=${wip.heldBy ? wip.heldBy.slice(0, 5).join(", ") : "not recorded"} oldestHolderAge=${wip.oldestHolderAgeMs !== undefined ? formatStallFactsWait(wip.oldestHolderAgeMs) : "not recorded"}`,
+      );
+    }
+  } else {
+    lines.push("wip-admission episode: no-episode");
+  }
+
+  const starved = readHoldReleaseStarvationEpisode(task.sourceMetadata);
+  if (starved) {
+    const age = holdReleaseStarvationAgeMs(starved, nowMs);
+    const lastAgo = Number.isFinite(Date.parse(starved.lastAt)) ? nowMs - Date.parse(starved.lastAt) : null;
+    lines.push(
+      `hold-release-starvation episode: code=${starved.code} waited=${formatStallFactsWait(age)} since firstAt lastRecord=${lastAgo === null ? "unparseable" : `${formatStallFactsWait(lastAgo)} ago`} stallCount=${starved.stallCount}`,
+    );
+  } else {
+    lines.push("hold-release-starvation episode: no-episode");
+  }
+
+  const planned = readPlanAdmissionStallEpisode(task.sourceMetadata);
+  if (planned) {
+    /*
+    The plan episode has no exported age helper of its own; the elapsed claim is taken from the liveness
+    authority's own `waitedMs` when it names this episode, and is otherwise withheld rather than
+    recomputed here (the RUFU-1205 contract: no read-time reconstruction).
+    */
+    const authorityWaited = live?.kind === "plan-admission" && live.firstAt === planned.firstAt ? live.waitedMs : null;
+    lines.push(
+      `plan-admission episode: code=${planned.code} firstAt=${planned.firstAt} lastAt=${planned.lastAt} stallCount=${planned.stallCount} waited=${authorityWaited === null ? "not measured by an exported authority" : formatStallFactsWait(authorityWaited)}${planned.parkedStatus ? ` parkedStatus=${planned.parkedStatus}` : ""}${planned.uniqueCommitCount !== undefined ? ` uniqueCommitCount=${planned.uniqueCommitCount}` : ""}`,
+    );
+  } else {
+    lines.push("plan-admission episode: no-episode");
+  }
+
+  /*
+  The vocabulary gap, named out loud: the stall vocabulary (`TaskStallReasonCode`) answers merge and
+  planning conditions; a card held by a WIP-admission refusal can legitimately carry no stall code, and
+  "no stall" on such a card is not a health claim.
+  */
+  if (live && !task.stallReason) {
+    lines.push(
+      "Vocabulary gap: this card is held by admission but carries no stall code. The stall vocabulary names merge and planning conditions, so 'no stall code' here is NOT a health claim.",
+    );
+  }
+  return lines;
+}
+
+/** The gates half: required gate states, the merge blocker, and the operator-closure park. */
+function renderStallFactsGates(task: Task, gate: ResolvedPreMergeGate): string[] {
+  const lines: string[] = [`Gate resolution: ${gate.resolution} (provenance=${gate.provenance})`];
+  if (gate.readFailure) {
+    lines.push(`Gate read failure: reader=${gate.readFailure.reader} kind=${gate.readFailure.kind}`);
+  }
+  const required = deriveRequiredPreMergeStepIds(gate);
+  if (required === undefined) {
+    lines.push("required gates: no identity (the store proved no workflow selection; result-only semantics)");
+  } else if (required.size === 0) {
+    /* An empty set is not proof of no gates: it is also what a fast-lane route or a prompt-node review
+       gate yields, and reading it as "no gates required" would silently release a merge. */
+    lines.push("required gates: none resolved (an empty set proves no identity, not the absence of gates)");
+  } else {
+    for (const gateId of required) {
+      const rows = (task.workflowStepResults ?? []).filter((row) => row.workflowStepId === gateId);
+      const latest = rows.length ? rows[rows.length - 1] : undefined;
+      if (!latest) {
+        lines.push(`gate ${gateId}: no result rows (the gate has not run)`);
+        continue;
+      }
+      const bypass = latest.bypassedBy ? ` bypassedBy=${latest.bypassedBy} (operator waiver)` : "";
+      lines.push(
+        `gate ${gateId}: status=${latest.status} verdict=${latest.verdict ?? "none"}${bypass}${latest.supersededAt ? " superseded (not current evidence)" : ""}${latest.remediationArchivedAt ? " remediation-archived" : ""}`,
+      );
+    }
+  }
+
+  let blocker: string | undefined;
+  try {
+    blocker = getTaskMergeBlocker(task, {
+      reviewColumns: gate.reviewColumns,
+      requiredPreMergeStepIds: required,
+    });
+  } catch {
+    lines.push("merge blocker: unknown (the merge authority threw; its answer is not invented here)");
+    blocker = undefined;
+  }
+  lines.push(`merge blocker: ${blocker ?? "none"}`);
+
+  lines.push(
+    isTaskParkedAgainstRediscovery(task) && task.externalBlock
+      ? `operator-closure park: ${task.externalBlock.origin}/${task.externalBlock.code}`
+      : "operator-closure park: none",
+  );
+  return lines;
+}
+
+/** The capacity half: ONE bounded pool sample, rendered verbatim with the honest-absence rule. */
+async function renderStallFactsCapacity(task: Task, store: TaskStore): Promise<string[]> {
+  const lines: string[] = [];
+  const episode = readWipAdmissionStallEpisode(task.sourceMetadata);
+  const targetColumn = episode?.poolId ?? episode?.toColumn ?? task.column;
+  let settings: Partial<Pick<Settings, "maxConcurrent">> | undefined;
+  try {
+    const full = await store.getSettings();
+    settings = { maxConcurrent: full.maxConcurrent };
+  } catch {
+    settings = undefined;
+  }
+  /*
+  The safe wrapper is the ONLY legal call form (the call-site ratchet test refuses production callers
+  of the raw compute): it owns the wall-clock bound and never rethrows, so a throwing or hanging facts
+  provider yields bounded unknowns and cannot reject this tool call.
+  */
+  const facts = await safeComputeDeferralCapacityGateFacts({
+    store,
+    settings,
+    targetColumn,
+    deferredTaskId: task.id,
+  });
+  lines.push(`Capacity sample (one pool, bounded): target=${targetColumn} (pool=${episode?.poolId ?? "not named by an episode"})`);
+  lines.push(`  gate: ${facts.capacityGate}`);
+  lines.push(`  used: ${facts.capacityUsed ?? "unknown"} limit: ${facts.capacityLimit ?? "unknown"}`);
+  if (facts.capacityHeldBy === undefined) {
+    /* RUFU-372: an absent holder list means no holder set was recorded - never an empty pool. */
+    lines.push("  holders: not consulted (an absent holder list means no holder set was recorded, never an empty pool)");
+  } else if (facts.capacityHeldBy.length === 0) {
+    lines.push("  holders: the pool was consulted and the holder set is empty");
+  } else {
+    lines.push(`  holders: ${facts.capacityHeldBy.slice(0, 5).join(", ")}`);
+  }
+  lines.push(`  oldestHolderAge: ${facts.capacityOldestHolderAgeMs !== null && facts.capacityOldestHolderAgeMs !== undefined ? formatStallFactsWait(facts.capacityOldestHolderAgeMs) : "not recorded"}`);
+  lines.push(
+    `  computeOutcome: ${facts.capacityComputeOutcome ?? "not recorded"} storeOutcome: ${facts.capacityStoreOutcome ?? "not recorded"} agentGateError: ${facts.capacityAgentGateError ?? "none"}${facts.capacityStallPhase ? ` stallPhase: ${facts.capacityStallPhase}` : ""}`,
+  );
+  if (episode?.poolId && facts.capacityGate === "unknown") {
+    /* The stale-episode fact, reported as itself and never re-classified (RUFU-393 stalledBefore shape). */
+    lines.push(
+      `  stale-episode note: the episode names pool ${episode.poolId} but the live gate walk could not classify it against the workflow; treat the episode's pool reference as stale.`,
+    );
+  }
+  return lines;
+}
+
+/** The delivery half: opt-in git probes, tri-state, and never a fabricated verdict. */
+async function renderStallFactsDelivery(task: Task, rootDir: string | undefined, store: TaskStore): Promise<string[]> {
+  if (!rootDir) {
+    return ["delivery: not consulted (this lane has no project root)"];
+  }
+  const branch = task.branch?.trim();
+  if (!branch || !task.worktree?.trim()) {
+    /* Refuse rather than probe the trunk: a measurement at the wrong repository describes someone else. */
+    return ["delivery: refused (the card records no branch/worktree; probing the trunk would describe the wrong repository)"];
+  }
+  const repoDir = task.worktree!.trim();
+  const lines = ["Delivery and branch state (bounded git probes; paths and ref tips are never printed):"];
+  const presence = await probeBranchPresence(repoDir, branch);
+  lines.push(`branch presence: ${presence}`);
+  if (presence !== "absent") {
+    let settings: Parameters<typeof resolveIntegrationBranchSync>[1] | undefined;
+    try {
+      settings = await store.getSettings();
+    } catch {
+      settings = undefined;
+    }
+    const integrationBranch = task.baseBranch?.trim() || resolveIntegrationBranchSync(repoDir, settings);
+    const ahead = await measureAheadCommitCount({ repoDir, integrationBranch, branch });
+    lines.push(`ahead of ${integrationBranch}: ${ahead === null ? "unknown (git could not answer)" : ahead}`);
+    /* Behind is the same authority with the roles swapped: commits the integration branch has that the
+       card's branch does not. */
+    const behind = await measureAheadCommitCount({ repoDir, integrationBranch: branch, branch: integrationBranch });
+    lines.push(`behind ${integrationBranch}: ${behind === null ? "unknown (git could not answer)" : behind}`);
+    const unmerged = await createUnmergedCommitProbe(repoDir, integrationBranch)(branch);
+    lines.push(
+      `delivery proof (per-branch patch-equivalence): ${unmerged === null ? "unprobed (a read the verdict needed could not run)" : unmerged === 0 ? "0 - proven delivered" : `${unmerged} commit(s) not proven delivered`}`,
+    );
+  }
+  const assessment = await assessLaneLegs(task);
+  if (assessment.refused) {
+    lines.push(describeLaneLegRefusal(assessment.code, assessment.repository));
+  } else if (assessment.legs.length === 0) {
+    lines.push("workspace legs: none (singular card; 'no legs' is not 'materialized')");
+  } else {
+    for (const leg of assessment.legs) {
+      lines.push(
+        `  leg ${leg.repository}: classification=${leg.classification} entries=${leg.entryCount ?? "unreadable"} lag=${leg.lag ?? "unknown"}`,
+      );
+    }
+  }
+  if (task.branchContext?.assignmentMode === "shared") {
+    lines.push(
+      `shared-branch-group member: group=${task.branchContext.groupId ?? "not assigned"}; group membership is stated from the row, and no per-member land is claimed here.`,
+    );
+  }
+  return lines;
+}
+
+export function createTaskStallFactsTool(store: TaskStore, options: TaskStallFactsToolOptions = {}): ToolDefinition {
+  return {
+    name: "fn_task_stall_facts",
+    label: "Read Stall Facts",
+    description:
+      "Read-only projection of why a card stands still: withheld-admission episodes, the hydrated stall code, required pre-merge gate states, the merge blocker, and (opt-in) one capacity pool sample and bounded delivery/branch probes. Projection-only: it moves nothing and invents no measurement.",
+    parameters: taskStallFactsParams,
+    execute: async (_callId: string, params: Static<typeof taskStallFactsParams>) => {
+      const sections = normalizeStallFactsSections(params.sections);
+      const wantBoard = params.board === true && params.id === undefined;
+      const usageText = "Provide id for a single-card projection, or board: true for the board-scoped summary.";
+      /*
+      The body's own rejection is mapped to the store-error result BEFORE the race, so a store failure
+      becomes the same mapped tool result the other read tools return and can never be laundered into
+      the wall-clock timeout arm.
+      */
+      const body: Promise<{ kind: "text"; text: string } | { kind: "store-error"; error: unknown }> = (wantBoard
+        ? renderStallFactsBoard(store)
+        : params.id !== undefined
+          ? renderStallFactsCard(store, params.id, sections, options)
+          : Promise.resolve(usageText)
+      ).then(
+        (text) => ({ kind: "text" as const, text }),
+        (error: unknown) => ({ kind: "store-error" as const, error }),
+      );
+      /*
+      The whole answer carries one wall-clock bound; a call that cannot answer says so as `unavailable`
+      through the same mapped store-error shape every read tool uses, never as an empty list.
+      */
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const raced = await Promise.race([
+        body,
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "timeout" }), STALL_FACTS_WALL_CLOCK_MS);
+          if (timer && typeof timer === "object" && "unref" in timer) timer.unref();
+        }),
+      ]).catch(() => ({ kind: "timeout" as const }));
+      if (timer) clearTimeout(timer);
+      if (raced.kind === "timeout") {
+        return storeErrorResult("Stall facts read", new Error("the read exceeded the tool wall-clock bound"));
+      }
+      if (raced.kind === "store-error") {
+        return storeErrorResult("Stall facts read", raced.error);
+      }
+      /*
+      FNXC:AgentTextCharset RUFU-307 discipline: a payload carrying a non-Latin letter is refused by
+      naming code points as U+XXXX, and the offending raw text is never echoed back.
+      */
+      const findings = fusionCore.findDisallowedAgentTextChars(raced.text);
+      if (findings.length > 0) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `ERROR: ${fusionCore.formatAgentTextRejection("stall-facts text", findings)}`,
+          }],
+          details: { code: "AGENT_TEXT_CHARSET", disallowedCodePoints: findings.map((f) => f.codePoint) },
+          isError: true as const,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: raced.text }],
+        details: { board: wantBoard, sections },
+      };
+    },
+  };
+}
+
+/** Board scope: exactly one board read, candidate-filtered, capped, zero git/pool/lease calls. */
+async function renderStallFactsBoard(store: TaskStore): Promise<string> {
+  const { rows } = await readBoardTaskRowsForAgent(store, { includeDone: false });
+  const held = rows.filter(hasStallFactsBoardSignal);
+  const shown = held.slice(0, STALL_FACTS_BOARD_ROW_CAP);
+  const lines = [`Board stall summary (${held.length} held of ${rows.length} active):`];
+  if (shown.length === 0) {
+    lines.push("No held cards carry a stall signal on this board read.");
+  }
+  for (const row of shown) {
+    const signals: string[] = [];
+    if (row.stallReason) signals.push(`stall=${row.stallReason.code}`);
+    const wip = readWipAdmissionStallEpisode(row.sourceMetadata);
+    if (wip) signals.push(`admission=${wip.code} waited=${formatStallFactsWait(wipAdmissionStallAgeMs(wip))}`);
+    if (row.paused === true) signals.push("paused");
+    if (row.userPaused === true) signals.push("userPaused");
+    if (row.status === "blocked" || row.status === "failed") signals.push(`status=${row.status}`);
+    if (typeof row.overlapBlockedBy === "string" && row.overlapBlockedBy) signals.push(`overlap=${row.overlapBlockedBy}`);
+    lines.push(`${formatTaskSummaryLine(row)}${signals.length ? ` | ${signals.join(" ")}` : ""}`);
+  }
+  if (held.length > shown.length) {
+    lines.push(`... ${held.length - shown.length} more held card(s) truncated; query a single card with id for its full projection.`);
+  }
+  /*
+  Honest absence for the board shape: the board feed's sourceMetadata allowlist carries the
+  WIP-admission episode only, so the other two episode kinds are stated as not carried rather than
+  rendered as `no-episode`, which would claim a proven negative the board read never measured.
+  */
+  lines.push(
+    "Board rows carry the hydrated stall code and the WIP-admission episode only. Hold-release-starvation and planning-admission episodes, gate states, capacity, and delivery facts need a single-card call with id.",
+  );
+  return trimSemanticToolRead(
+    lines.join("\n"),
+    "use a single-card call with id for the full projection",
+  );
+}
+
+/** Single-card scope: one `getTask` read (the same store read `fn_task_show` uses), then the sections. */
+async function renderStallFactsCard(
+  store: TaskStore,
+  id: string,
+  sections: Array<"admission" | "gates" | "capacity" | "delivery">,
+  options: TaskStallFactsToolOptions,
+): Promise<string> {
+  /*
+  FNXC:StoreErrorShape discipline (STAS-251): only the store's typed not-found may name a missing
+  card; anything else the board could not answer is the board being unavailable, because "absent"
+  and "unreachable" send an agent in opposite directions.
+  */
+  let task: Task;
+  try {
+    task = await store.getTask(id);
+  } catch (error) {
+    if (!isTaskNotFoundError(error)) {
+      throw error;
+    }
+    return `Task ${id} not found.`;
+  }
+  const nowMs = Date.now();
+  const parts: string[] = renderStallFactsDisposition(task);
+  if (sections.includes("admission")) parts.push(...renderStallFactsAdmission(task, nowMs));
+  if (sections.includes("gates")) {
+    const gate = await resolvePreMergeGateForTask(store, task.id, task.enabledWorkflowSteps);
+    parts.push(...renderStallFactsGates(task, gate));
+  }
+  if (sections.includes("capacity")) parts.push(...(await renderStallFactsCapacity(task, store)));
+  if (sections.includes("delivery")) parts.push(...(await renderStallFactsDelivery(task, options.rootDir, store)));
+  return trimSemanticToolRead(
+    parts.join("\n"),
+    "request fewer sections, or use fn_task_show for the card's spec",
+  );
+}
+
+export function createTaskReadTools(store: TaskStore, options: TaskStallFactsToolOptions = {}): ToolDefinition[] {
+  return [createTaskListTool(store), createTaskShowTool(store), createTaskSearchTool(store), createTaskStallFactsTool(store, options)];
 }
 
 /**

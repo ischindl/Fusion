@@ -180,6 +180,7 @@ describe("gating-classifications parity", () => {
         "fn_task_queue_standing",
         "fn_task_search",
         "fn_task_show",
+        "fn_task_stall_facts",
         "fn_task_verification_status",
         "fn_trait_list",
         "fn_update_identity",
@@ -574,7 +575,7 @@ describe("gating-classifications parity", () => {
     expect((COORDINATION_EXEMPT_TOOLS as readonly string[]).includes(toolName)).toBe(true);
   });
 
-  it.each(["fn_task_search", "fn_task_get", "fn_task_list", "fn_task_show"] as const)("classifies task read tool %s as read-only", (toolName) => {
+  it.each(["fn_task_search", "fn_task_get", "fn_task_list", "fn_task_show", "fn_task_stall_facts"] as const)("classifies task read tool %s as read-only", (toolName) => {
     expect(READONLY_FN_TOOLS.has(toolName)).toBe(true);
     expect((COORDINATION_EXEMPT_TOOLS as readonly string[]).includes(toolName)).toBe(true);
     expect(classifyPermanentAgentToolCall(toolName)).toEqual({ category: "none", recognized: true });

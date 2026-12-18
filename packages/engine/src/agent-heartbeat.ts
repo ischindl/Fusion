@@ -8756,7 +8756,13 @@ export class HeartbeatMonitor {
     });
 
     return [
-      ...createTaskReadTools(taskStore),
+      /*
+      FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205):
+      Pass the class's resolved project root so the stall-facts read can render its git-backed
+      delivery section; the root comes from the heartbeat's explicit-root resolution (RUFU-731),
+      never the process working directory.
+      */
+      ...createTaskReadTools(taskStore, { rootDir }),
       createWorkflowListTool(taskStore),
       createWorkflowGetTool(taskStore),
       createWorkflowValidateTool(taskStore),

@@ -3867,10 +3867,11 @@ describe("executeHeartbeat", () => {
       FNXC:QueueBoostAgentTools 2026-12-18-05:18 (RUFU-1089): RUFU-1089 adds two tools to the task-scoped
       surface: fn_task_queue_standing (the read-only standing answer, mounted by the shared work-tools
       helper after fn_research_retry, so BOTH heartbeat branches receive it from one push) and
-      fn_task_boost (the bound queue-rank lever, pushed beside fn_task_promote). Count rose 72→74; keep
+      fn_task_boost (the bound queue-rank lever, pushed beside fn_task_promote). Count rose 72→74 with
+      those two; RUFU-1205 added fn_task_stall_facts through createTaskReadTools, taking it to 75. Keep
       exact so new tools fail loudly.
       */
-      expect(callArgs.customTools).toHaveLength(74);
+      expect(callArgs.customTools).toHaveLength(75);
       expect(callArgs.customTools!.map((tool) => tool.name)).toEqual([
         "fn_task_create",
         "fn_task_log",
@@ -3922,6 +3923,7 @@ describe("executeHeartbeat", () => {
         "fn_task_list",
         "fn_task_show",
         "fn_task_search",
+        "fn_task_stall_facts",
         "fn_workflow_list",
         "fn_workflow_get",
         "fn_workflow_validate",

@@ -77,10 +77,17 @@ function extractRegisteredCliTaskReadNames(): string[] {
 
 describe("shared task read tools", () => {
   it("returns the canonical heartbeat task-read names in order", () => {
+    /*
+    FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205):
+    `fn_task_stall_facts` joins the shared factory's read set; the other lanes (triage, planning
+    board, CLI extension) are deliberately NOT widened in this card, so only this surface gains a
+    fourth name.
+    */
     expect(toolNames(createTaskReadTools(createStore()))).toEqual([
       "fn_task_list",
       "fn_task_show",
       "fn_task_search",
+      "fn_task_stall_facts",
     ]);
   });
 
@@ -133,14 +140,15 @@ describe("shared task read tools", () => {
   it("exposes task reads through the shared heartbeat helper and task-scoped heartbeat tools", () => {
     const monitor = new HeartbeatMonitor({ store: {} as never, taskStore: createStore(), rootDir: "/tmp/fn-test" });
     const sharedNames = toolNames((monitor as unknown as { createSharedHeartbeatWorkTools: (store: TaskStore) => Array<{ name: string }> }).createSharedHeartbeatWorkTools(createStore()));
-    expect(sharedNames.slice(0, 3)).toEqual(["fn_task_list", "fn_task_show", "fn_task_search"]);
+    /* FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205): the stall-facts read reaches the coordinator lane. */
+    expect(sharedNames.slice(0, 4)).toEqual(["fn_task_list", "fn_task_show", "fn_task_search", "fn_task_stall_facts"]);
 
     const taskScopedNames = toolNames(monitor.createHeartbeatTools("agent-1", createStore(), "FN-001"));
     expect(taskScopedNames).toEqual(expect.arrayContaining(["fn_task_list", "fn_task_show", "fn_task_search"]));
   });
 
   it("positively classifies all task-read names as read-only", () => {
-    for (const toolName of ["fn_task_search", "fn_task_get", "fn_task_list", "fn_task_show"] as const) {
+    for (const toolName of ["fn_task_search", "fn_task_get", "fn_task_list", "fn_task_show", "fn_task_stall_facts"] as const) {
       expect(READONLY_FN_TOOLS.has(toolName)).toBe(true);
       expect((COORDINATION_EXEMPT_TOOLS as readonly string[]).includes(toolName)).toBe(true);
       expect(classifyPermanentAgentToolCall(toolName)).toEqual({ category: "none", recognized: true });
@@ -167,7 +175,12 @@ describe("shared task read tools", () => {
       triage: ["fn_task_list", "fn_task_search", "fn_task_show"],
       planningBoard: ["fn_task_list", "fn_task_show"],
       cliExtension: ["fn_task_list", "fn_task_show"],
-      sharedFactory: ["fn_task_list", "fn_task_show", "fn_task_search"],
+      /*
+      FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205): only the shared factory gained the
+      stall-facts read; triage, the planning board, and the CLI extension intentionally keep their
+      narrower surfaces, so the asymmetry is the expected truth, not a drift to fix.
+      */
+      sharedFactory: ["fn_task_list", "fn_task_show", "fn_task_search", "fn_task_stall_facts"],
     });
     const deprecatedGetName = ["fn_task", "get"].join("_");
     for (const names of Object.values(surfaces)) {

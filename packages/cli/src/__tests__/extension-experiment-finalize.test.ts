@@ -91,6 +91,14 @@ vi.mock("@fusion/dashboard", () => ({
 vi.mock("@fusion/engine", () => ({
   isFailedNoVerdictPreMergeReviewResult: vi.fn(() => false),
   /*
+  FNXC:MockCompletenessRepair 2026-12-18-10:05 (RUFU-1205):
+  The RUFU-1089 merge added `renderQueueStanding` to the engine barrel and to the extension source
+  without adding the name to this isolated factory, which turned the mock-completeness validator red
+  on main. The default is faithful, not convenient: these tests never dispatch the standing tool, so
+  a plain spy that answers nothing is the honest shape.
+  */
+  renderQueueStanding: vi.fn(() => ({ content: [{ type: "text" as const, text: "mocked queue standing" }], details: {} })),
+  /*
   FNXC:PlatformHandoff 2026-12-11-19:20 (RUFU-227):
   The extension lane now imports the platform-defect handoff seam, so the isolated mock must carry
   the names too. The defaults are faithful, not convenient: the resolver is never installed in these

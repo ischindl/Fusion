@@ -20,7 +20,12 @@ export function createPostMergeEvidenceTools(
     createPostMergeInspectionTool(deps, taskId),
     createTaskDocumentReadTool(deps, taskId),
     createTaskDocumentWriteTool(deps, taskId),
-    ...createTaskReadTools(deps.store),
+    /*
+    FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205):
+    The evidence lane has a resolved project root in its deps, so pass it: the stall-facts read
+    renders its git-backed delivery section from the same root the worker tools use.
+    */
+    ...createTaskReadTools(deps.store, { rootDir: deps.rootDir }),
     ...(isAgentTaskCreateToolAvailable(settings, true)
       ? [createTaskCreateTool(deps, true, taskId, sourceAgentId)]
       : []),

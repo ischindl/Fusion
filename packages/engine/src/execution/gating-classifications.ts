@@ -246,6 +246,16 @@ export const READONLY_FN_TOOLS: ReadonlySet<string> = new Set([
   "fn_task_verification_status",
   // FNXC:ToolGovernance 2026-06-27-14:16: Task search is a read-only duplicate-discovery tool; classify it positively so heartbeat/triage calls never rely on the unknown-tool exempt fallback.
   "fn_task_search",
+  /*
+  FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205):
+  `fn_task_stall_facts` is a projection-only read: it renders facts the admission, stall, gate, and
+  capacity authorities already computed and moves, reserves, releases, and re-derives nothing. Its name
+  matches neither the `/^fn_(?:list|show|get|read|browse)_/` auto-readonly recognition prefix nor any
+  existing entry, so membership here AND in COORDINATION_EXEMPT_TOOLS is load-bearing: without both, the
+  permanent-agent gate fails it safe to require-approval and the read that answers "why is this card
+  held" would need an operator's approval.
+  */
+  "fn_task_stall_facts",
   // FNXC:ToolGovernance 2026-06-27-00:00: `fn_task_get` is a deprecated recognition-only alias. It is no longer registered as a live tool, but historical/in-flight calls must still classify as read-only instead of falling through to unknown-tool handling.
   "fn_task_get",
   "fn_task_document_write",
@@ -368,6 +378,13 @@ export const COORDINATION_EXEMPT_TOOLS = [
   "fn_task_verification_status",
   "fn_task_search",
   "fn_task_get",
+  /*
+  FNXC:StallFactsToolRead 2026-12-18-09:33 (RUFU-1205):
+  Paired with the READONLY_FN_TOOLS entry: the action gate recognizes coordination exemptions directly,
+  so without this line `fn_task_stall_facts` would silently fall through to the unknown-tool default
+  instead of being an exempt coordination read.
+  */
+  "fn_task_stall_facts",
   "fn_memory_search",
   "fn_memory_get",
   "fn_read_messages",

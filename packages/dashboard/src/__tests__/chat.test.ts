@@ -139,6 +139,13 @@ vi.mock("@fusion/engine", () => ({
   createTaskListTool: vi.fn(() => ({})),
   createTaskShowTool: vi.fn(() => ({})),
   createTaskSearchTool: vi.fn(() => ({})),
+  /*
+  FNXC:MockCompletenessRepair 2026-12-18-10:05 (RUFU-1205):
+  The RUFU-1089 merge added `createTaskQueueStandingTool` to the engine barrel and to the dashboard
+  chat source without adding the name to this isolated factory, which turned the mock-completeness
+  validator red on main. The empty-tool default matches the sibling task-tool mocks in this factory.
+  */
+  createTaskQueueStandingTool: vi.fn(() => ({})),
   createHistoryReadTool: vi.fn(() => ({})),
   createListAgentsTool: vi.fn(() => ({})),
   createDelegateTaskTool: vi.fn(() => ({})),
