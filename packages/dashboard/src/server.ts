@@ -33,7 +33,7 @@ import {
   setRunningAgentCountSource,
 } from "@fusion/core";
 import type { AuthStorageLike, ModelRegistryLike } from "./routes.js";
-import type { EngineStartStage } from "@fusion/engine";
+import type { EngineStartStage, EngineStartCause } from "@fusion/engine";
 /*
 FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the shared read + demotion helper so
 the manager-backed and manager-free arms answer a recorded start failure identically.
@@ -966,6 +966,20 @@ export interface EngineStatusStartFailure {
   stage: EngineStartStage;
   message: string;
   timedOut: boolean;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+  The closed cause classification plus ONLY the evidence its own cause carries. Absent on records
+  written before RUFU-1309 and on the durable row (which does not carry the classification); the
+  manager-free arm therefore never claims a cause it did not observe.
+  */
+  /** The closed cause this failure was classified as (engine `EngineStartCause`). */
+  cause?: EngineStartCause;
+  /** For cause=advisory-lock-wait: the advisory lock key the start waited on. */
+  lockKey?: string;
+  /** For cause=store-open-refused / unproven-deadline: the boot phase named as evidence. */
+  phase?: string;
+  /** Age (ms since attempt start) of the named phase at classification time. */
+  phaseAgeMs?: number;
 }
 
 /*
@@ -1005,6 +1019,16 @@ export interface EngineStatusPayload {
   startingAgeMs?: number;
   /** RUFU-496 additive: the awaited boundary the in-flight start attempt is blocked on. */
   startingStage?: EngineStartStage;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+  In-flight phase attribution: the last boot phase the tracked attempt OBSERVED (terminal rows
+  only), with its age at record time. Absent while no phase has completed - "in flight, nothing
+  proven" stays distinct from "in flight, stuck at a named phase".
+  */
+  /** The last boot phase the in-flight attempt observed, or absent when none was observed. */
+  startingPhase?: string;
+  /** Age (ms since attempt start) of the last observed phase. */
+  startingPhaseAgeMs?: number;
   /** RUFU-496 additive: the last recorded start failure, so a failed start explains itself. */
   lastStartFailure?: EngineStatusStartFailure;
   /**
@@ -1215,6 +1239,15 @@ export async function buildEngineStatusPayload(
       stage: inMemoryFailure.stage,
       message: inMemoryFailure.message,
       timedOut: inMemoryFailure.timedOut,
+      /*
+      FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+      The in-memory record carries the RUFU-1309 classification; the durable row does not, so the
+      durable branch leaves these fields absent rather than claiming a cause it never observed.
+      */
+      ...(inMemoryFailure.cause ? { cause: inMemoryFailure.cause } : {}),
+      ...(inMemoryFailure.lockKey ? { lockKey: inMemoryFailure.lockKey } : {}),
+      ...(inMemoryFailure.phase ? { phase: inMemoryFailure.phase } : {}),
+      ...(inMemoryFailure.phaseAgeMs !== undefined ? { phaseAgeMs: inMemoryFailure.phaseAgeMs } : {}),
     }
     : durableFailure;
   /*
@@ -1248,6 +1281,15 @@ export async function buildEngineStatusPayload(
       startingSince: new Date(attempt.startedAt).toISOString(),
       startingAgeMs: Math.max(0, Date.now() - attempt.startedAt),
       startingStage: attempt.stage,
+      /*
+      FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+      In-flight phase attribution rides the same attempt read: a poll during a hang can name the
+      last phase the attempt observed. Absent while no terminal phase row exists.
+      */
+      ...(attempt.phase ? { startingPhase: attempt.phase } : {}),
+      ...(attempt.phase !== undefined && attempt.phaseAgeMs !== undefined
+        ? { startingPhaseAgeMs: attempt.phaseAgeMs }
+        : {}),
     }
     : {};
   /*
@@ -1256,7 +1298,18 @@ export async function buildEngineStatusPayload(
   positive proof of life, and an outage record beside it would contradict the verdict.
   */
   const failureField = failure && !engineHandle && !externallyOwned
-    ? { lastStartFailure: { at: failure.at, stage: failure.stage, message: failure.message, timedOut: failure.timedOut } }
+    ? {
+      lastStartFailure: {
+        at: failure.at,
+        stage: failure.stage,
+        message: failure.message,
+        timedOut: failure.timedOut,
+        ...(failure.cause ? { cause: failure.cause } : {}),
+        ...(failure.lockKey ? { lockKey: failure.lockKey } : {}),
+        ...(failure.phase ? { phase: failure.phase } : {}),
+        ...(failure.phaseAgeMs !== undefined ? { phaseAgeMs: failure.phaseAgeMs } : {}),
+      },
+    }
     : {};
   /*
   FNXC:EngineStartAttemptTruth 2026-11-28-07:01 (RUFU-1235):

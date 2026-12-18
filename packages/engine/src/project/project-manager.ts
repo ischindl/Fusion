@@ -1,6 +1,11 @@
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { createTaskStoreForBackend, resolveEffectiveConcurrency, resolveConfiguredNodeName, resolveLocalRegistryNodeId, type Task, type CentralCore, type RegisteredProject } from "@fusion/core";
+import { createTaskStoreForBackend, resolveEffectiveConcurrency, resolveConfiguredNodeName, resolveLocalRegistryNodeId, type Task, type CentralCore, type RegisteredProject, type BootStage } from "@fusion/core";
+import {
+  classifyEngineStartFailure,
+  createEngineStartTrace,
+  describeEngineStartFailure,
+} from "./engine-start-trace.js";
 import { InProcessRuntime } from "../runtimes/in-process-runtime.js";
 import { ChildProcessRuntime } from "../runtimes/child-process-runtime.js";
 import { RemoteNodeRuntime } from "../runtimes/remote-node-runtime.js";
@@ -739,17 +744,58 @@ export class ProjectManager extends EventEmitter<ProjectManagerEvents> {
   /*
   FNXC:CapacityModel 2026-08-21-15:45:
   Runtime restarts must preserve FN-9185's live-settings precedence instead of restoring a stale registry snapshot.
+
+  FNXC:EngineStartDiagnostics 2026-12-18-19:05 (RUFU-1309):
+  This copy of the probe used to swallow its failure in a bare `catch {}` - a fourth state that
+  emitted no sentence at all. It now owns a bounded per-probe trace, classifies the settled
+  outcome through the SAME closed classifier every sibling uses, and says so: one `warn` naming
+  the cause on refusal, one `debug` on acceptance. Behavior is otherwise unchanged - the
+  concurrency value still falls back, the startup decision still proceeds, and nothing new is
+  refused. No durable carrier is invented here; that is RUFU-1268's.
   */
   private async resolveStartupConcurrency(project: RegisteredProject, workingDirectory: string) {
     if (!existsSync(workingDirectory)) return resolveEffectiveConcurrency(project.settings);
+    const startedAt = Date.now();
+    const trace = createEngineStartTrace({ token: 1, startedAt });
+    const observer = (stage: BootStage) => {
+      if (stage.state === "started") return;
+      trace.record(1, { phase: stage.phase, outcome: stage.ok ? "ok" : "refused" });
+      if (!stage.ok) {
+        projectManagerLog.warn(
+          `Startup capacity probe for ${project.id}: boot phase "${stage.phase}" refused after ${Math.max(0, Math.round(stage.durationMs))}ms`,
+        );
+      } else {
+        projectManagerLog.debug(
+          `Startup capacity probe for ${project.id}: boot phase "${stage.phase}" completed in ${Math.max(0, Math.round(stage.durationMs))}ms`,
+        );
+      }
+    };
     try {
-      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id });
+      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id, onBootStage: observer });
       try {
-        return resolveEffectiveConcurrency(await boot.taskStore.getSettingsFast());
+        const capacity = resolveEffectiveConcurrency(await boot.taskStore.getSettingsFast());
+        projectManagerLog.debug(
+          `Startup capacity probe for ${project.id} read live settings successfully`,
+        );
+        return capacity;
       } finally {
         await boot.shutdown();
       }
-    } catch {
+    } catch (error) {
+      const classified = classifyEngineStartFailure({
+        error,
+        trace,
+        timedOut: false,
+        stage: "startup-concurrency",
+      });
+      projectManagerLog.warn(
+        `Startup capacity for ${project.id} fell back to the registry concurrency snapshot: ` +
+        describeEngineStartFailure({
+          failure: classified,
+          projectId: project.id,
+          ageMs: Date.now() - startedAt,
+        }),
+      );
       return resolveEffectiveConcurrency(project.settings);
     }
   }

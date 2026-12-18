@@ -20,6 +20,7 @@ Ladder (both arms):
 */
 
 import type { CentralCore } from "@fusion/core";
+import type { EngineStartCause } from "@fusion/engine";
 import type { EngineStatusPayload, EngineStatusStartFailure } from "./server.js";
 
 /**
@@ -34,6 +35,16 @@ export interface NormalizedEngineStartFailure {
   message: string;
   timedOut: boolean;
   failureCount?: number;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+  The closed cause plus its own evidence, carried by the manager arm's in-memory record. The
+  durable row never carries them, so the manager-free arm leaves them absent - a cause is claimed
+  only where it was observed.
+  */
+  cause?: EngineStartCause;
+  lockKey?: string;
+  phase?: string;
+  phaseAgeMs?: number;
 }
 
 function toWireFailure(failure: NormalizedEngineStartFailure): EngineStatusStartFailure {
@@ -42,6 +53,15 @@ function toWireFailure(failure: NormalizedEngineStartFailure): EngineStatusStart
     stage: failure.stage,
     message: failure.message,
     timedOut: failure.timedOut,
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+    The classification fields ride the wire form whenever the normalized record carries them;
+    absence stays absence (the durable row never carries a cause).
+    */
+    ...(failure.cause ? { cause: failure.cause } : {}),
+    ...(failure.lockKey ? { lockKey: failure.lockKey } : {}),
+    ...(failure.phase ? { phase: failure.phase } : {}),
+    ...(failure.phaseAgeMs !== undefined ? { phaseAgeMs: failure.phaseAgeMs } : {}),
   };
 }
 

@@ -81,7 +81,7 @@ import {
   EngineAlreadyRunningError,
 } from "../project/engine-singleton-lock.js";
 import { runtimeLog } from "../logger.js";
-import type { RegisteredProject, CentralCore, RegistryNodeIdentity } from "@fusion/core";
+import { SchemaMutationLockTimeoutError, type RegisteredProject, type CentralCore, type RegistryNodeIdentity } from "@fusion/core";
 import { ScopedAgentSemaphore } from "../concurrency/concurrency.js";
 
 function createMockCentralCore(projects: RegisteredProject[]): CentralCore {
@@ -1403,6 +1403,329 @@ describe("ProjectEngineManager startup attempt tracking", () => {
     expect(failure!.timedOut).toBe(true);
     expect(failure!.stage).toBe("runtime-start");
     expect(failure!.message).toContain("stuck at stage: runtime-start");
+  });
+
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-18:20 (RUFU-1309):
+  The three refusal states must be distinguishable on the record and in the message: a deadline
+  with phase evidence names the last observed phase, a deadline without evidence says so in words,
+  and a REJECTION carrying refused-phase evidence is classified as a store refusal. The timeout
+  message keeps its `(stuck at stage: X)` prefix and appends the evidence clause; the failure
+  record carries the closed cause plus only its own evidence.
+  */
+  it("names the last observed phase on a deadline WITH trail evidence", async () => {
+    vi.useFakeTimers();
+    /*
+    The capacity probe only runs when the project's working directory exists on disk, so this case
+    owns a real temp dir and points the registry resolution at it (the same override the capacity
+    probe suite uses).
+    */
+    const dir = await mkdtemp(join(tmpdir(), "rufu-1309-trace-"));
+    (core.resolveLocalProjectWorkingDirectory as ReturnType<typeof vi.fn>).mockResolvedValue(dir);
+    const control = deferred<void>();
+    mockEngineWithControlledStart(control);
+    /*
+    The capacity-probe boot emits one terminal phase before the engine start hangs, so the trail
+    carries evidence when the deadline fires. The probe store stays readable so no degradation
+    record interferes.
+    */
+    createTaskStoreForBackendMock.mockImplementation(async (options: { onBootStage?: (stage: { phase: string; durationMs: number; ok: boolean }) => void }) => {
+      options.onBootStage?.({ phase: "connect", durationMs: 12, ok: true });
+      return {
+        taskStore: { getSettingsFast: async () => ({}) },
+        shutdown: async () => undefined,
+      };
+    });
+    try {
+      const manager = new ProjectEngineManager(core);
+
+      const attempt = manager.ensureEngine("proj_aaa");
+      const rejection = expect(attempt).rejects.toBeInstanceOf(EngineStartTimeoutError);
+
+      // While in flight, the attempt view names the last observed phase. The probe records the
+      // boot phase AND its own settings-read phase, so the last observed row is settings-read.
+      await flushAsync();
+      const inFlight = manager.getStartAttempt("proj_aaa");
+      expect(inFlight).toBeDefined();
+      expect(inFlight!.phase).toBe("settings-read");
+      expect(inFlight!.phaseAgeMs).toBeGreaterThanOrEqual(0);
+
+      await vi.advanceTimersByTimeAsync(10_001);
+      await rejection;
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure).toBeDefined();
+      expect(failure!.timedOut).toBe(true);
+      expect(failure!.cause).toBe("unproven-deadline");
+      expect(failure!.phase).toBe("settings-read");
+      expect(failure!.phaseAgeMs).toBeGreaterThanOrEqual(0);
+      // The message keeps the positional prefix AND appends the evidence clause.
+      expect(failure!.message).toContain("stuck at stage: runtime-start");
+      expect(failure!.message).toContain("last observed phase \"settings-read\"");
+    } finally {
+      createTaskStoreForBackendMock.mockReset();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("states the missing evidence in words on a deadline WITHOUT trail evidence", async () => {
+    vi.useFakeTimers();
+    const control = deferred<void>();
+    mockEngineWithControlledStart(control);
+    // The default mock (undefined) makes the capacity probe fail WITHOUT emitting any phase,
+    // so the trail stays empty and the deadline must say so instead of naming a phase.
+    try {
+      const manager = new ProjectEngineManager(core);
+
+      const attempt = manager.ensureEngine("proj_aaa");
+      const rejection = expect(attempt).rejects.toBeInstanceOf(EngineStartTimeoutError);
+
+      await flushAsync();
+      const inFlight = manager.getStartAttempt("proj_aaa");
+      expect(inFlight!.phase).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(10_001);
+      await rejection;
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure!.timedOut).toBe(true);
+      expect(failure!.cause).toBe("unproven-deadline");
+      expect(failure!.phase).toBeUndefined();
+      expect(failure!.message).toContain("stuck at stage: runtime-start");
+      expect(failure!.message).toContain("no phase evidence was produced before the deadline");
+    } finally {
+      createTaskStoreForBackendMock.mockReset();
+    }
+  });
+
+  it("classifies a rejection with refused-phase evidence as a store-open refusal", async () => {
+    vi.useFakeTimers();
+    /*
+    The engine start itself rejects, while the trail carries a refused phase from the probe boot
+    (the shape a lost advisory-lock wait produces when the typed error is re-wrapped without its
+    class). The failure record must classify the rejection as store-open-refused naming that
+    phase - never as a deadline, and never by echoing raw refusal text into the evidence fields.
+    */
+    /*
+    A controllable rejection instead of an already-rejected promise: the engine start binds the
+    promise before the test rejects it, so no unhandled rejection exists at creation time.
+    */
+    let rejectControl!: (err: Error) => void;
+    const control = {
+      promise: new Promise<void>((_resolve, reject) => {
+        rejectControl = reject;
+      }),
+    };
+    /* The probe only runs for an existing working directory; own one so the refused phase lands. */
+    const dir = await mkdtemp(join(tmpdir(), "rufu-1309-refused-"));
+    (core.resolveLocalProjectWorkingDirectory as ReturnType<typeof vi.fn>).mockResolvedValue(dir);
+    mockEngineWithControlledStart(control);
+    createTaskStoreForBackendMock.mockImplementation(async (options: { onBootStage?: (stage: { phase: string; durationMs: number; ok: boolean }) => void }) => {
+      options.onBootStage?.({ phase: "connect", durationMs: 72_000, ok: false });
+      throw new Error("connection refused");
+    });
+    try {
+      const manager = new ProjectEngineManager(core);
+
+      const attempt = manager.ensureEngine("proj_aaa");
+      await flushAsync();
+      rejectControl(new Error("runtime start refused"));
+      await expect(attempt).rejects.toThrow("runtime start refused");
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure).toBeDefined();
+      expect(failure!.timedOut).toBe(false);
+      expect(failure!.cause).toBe("store-open-refused");
+      expect(failure!.phase).toBe("connect");
+      expect(failure!.message).toContain("runtime start refused");
+    } finally {
+      createTaskStoreForBackendMock.mockReset();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-18:50 (RUFU-1309):
+  Symptom Verification, emit-site half. The measured defect was two different conditions ending
+  in one sentence; these cases pin the replacement at the surfaces the operator actually reads -
+  the recorded failure and the logged sentence - for each condition in the closed set, plus the
+  pairwise-distinctness invariant and credential redaction.
+  */
+  it("classifies a lock-wait rejection as advisory-lock-wait naming the lock key", async () => {
+    vi.useFakeTimers();
+    let rejectControl!: (err: Error) => void;
+    const control = {
+      promise: new Promise<void>((_resolve, reject) => { rejectControl = reject; }),
+    };
+    mockEngineWithControlledStart(control);
+    try {
+      const manager = new ProjectEngineManager(core);
+      const attempt = manager.ensureEngine("proj_aaa");
+      await flushAsync();
+      const warnSpy = vi.spyOn(runtimeLog, "warn").mockImplementation(() => {});
+
+      rejectControl(new SchemaMutationLockTimeoutError("fusion:sqlite-migration-state", 20_000, new Error("lock wait")));
+      await expect(attempt).rejects.toBeInstanceOf(SchemaMutationLockTimeoutError);
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure!.cause).toBe("advisory-lock-wait");
+      expect(failure!.lockKey).toBe("fusion:sqlite-migration-state");
+      const sentence = warnSpy.mock.calls
+        .map(([message]) => String(message))
+        .find((message) => message.includes("Engine start for project"));
+      expect(sentence).toContain("advisory-lock-wait");
+      expect(sentence).toContain("fusion:sqlite-migration-state");
+      // A lock timeout proves the transport was alive: never an outage, never a store refusal.
+      expect(sentence).not.toContain("unproven-deadline");
+      expect(sentence).not.toContain("store-open-refused");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("classifies a partition-refusal rejection as store-open-refused naming the partition phase", async () => {
+    vi.useFakeTimers();
+    let rejectControl!: (err: Error) => void;
+    const control = {
+      promise: new Promise<void>((_resolve, reject) => { rejectControl = reject; }),
+    };
+    mockEngineWithControlledStart(control);
+    try {
+      const manager = new ProjectEngineManager(core);
+      const attempt = manager.ensureEngine("proj_aaa");
+      await flushAsync();
+      const warnSpy = vi.spyOn(runtimeLog, "warn").mockImplementation(() => {});
+
+      rejectControl(new Error(
+        "refusing project /srv/x; project partition reconciliation failed for local-a -> proj_b",
+      ));
+      await expect(attempt).rejects.toThrow("refusing project");
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure!.cause).toBe("store-open-refused");
+      expect(failure!.phase).toBe("partitionReconciliation");
+      // The real reason survives (RUFU-604 / RUFU-938 discipline): never a generic "not found".
+      expect(failure!.message).toContain("refusing project");
+      const sentence = warnSpy.mock.calls
+        .map(([message]) => String(message))
+        .find((message) => message.includes("Engine start for project"));
+      expect(sentence).toContain("store-open-refused");
+      expect(sentence).toContain("refusing project");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("classifies a non-store failure as runtime-refused and names no store phase", async () => {
+    vi.useFakeTimers();
+    let rejectControl!: (err: Error) => void;
+    const control = {
+      promise: new Promise<void>((_resolve, reject) => { rejectControl = reject; }),
+    };
+    mockEngineWithControlledStart(control);
+    try {
+      const manager = new ProjectEngineManager(core);
+      const attempt = manager.ensureEngine("proj_aaa");
+      await flushAsync();
+      const warnSpy = vi.spyOn(runtimeLog, "warn").mockImplementation(() => {});
+
+      rejectControl(new Error("singleton handshake boom"));
+      await expect(attempt).rejects.toThrow("singleton handshake boom");
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure!.cause).toBe("runtime-refused");
+      // The store sentence cannot be borrowed for a non-store failure.
+      expect(failure!.phase).toBeUndefined();
+      const sentence = warnSpy.mock.calls
+        .map(([message]) => String(message))
+        .find((message) => message.includes("Engine start for project"));
+      expect(sentence).toContain("runtime-refused");
+      expect(sentence).not.toContain("settings-read");
+      expect(sentence).not.toContain("partitionReconciliation");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("produces pairwise-distinct sentences at the emit site for every refusal condition", async () => {
+    vi.useFakeTimers();
+    const sentences: string[] = [];
+
+    async function captureSentence(settle: (
+      rejectControl: (err: Error) => void,
+      manager: ProjectEngineManager,
+    ) => Promise<void>): Promise<string> {
+      let rejectControl!: (err: Error) => void;
+      const control = {
+        promise: new Promise<void>((_resolve, reject) => { rejectControl = reject; }),
+      };
+      mockEngineWithControlledStart(control);
+      const manager = new ProjectEngineManager(core);
+      const attempt = manager.ensureEngine("proj_aaa");
+      // Register the handler BEFORE the scenario settles: a rejection that fires inside the
+      // settle step would otherwise surface as an unhandled rejection in the window before
+      // the post-settle await runs.
+      const settled = attempt.catch(() => undefined);
+      await flushAsync();
+      const warnSpy = vi.spyOn(runtimeLog, "warn").mockImplementation(() => {});
+      await settle(rejectControl, manager);
+      await settled;
+      const sentence = warnSpy.mock.calls
+        .map(([message]) => String(message))
+        .find((message) => message.includes("Engine start for project"));
+      vi.restoreAllMocks();
+      expect(sentence, "the emit site logged a classified sentence").toBeDefined();
+      return sentence!;
+    }
+
+    // Condition 1: a hang that reaches the deadline (no phase evidence -> honest "no evidence").
+    sentences.push(await captureSentence(async (_reject, manager) => {
+      await vi.advanceTimersByTimeAsync(10_001);
+      await expect(manager.getLastStartFailure("proj_aaa")!.cause).toBe("unproven-deadline");
+    }));
+    // Condition 2: a foreign advisory-lock holder.
+    sentences.push(await captureSentence(async (reject) => {
+      reject(new SchemaMutationLockTimeoutError("fusion:sqlite-migration-state", 20_000, new Error("lock wait")));
+    }));
+    // Condition 3: a store boot refused at partition reconciliation.
+    sentences.push(await captureSentence(async (reject) => {
+      reject(new Error(
+        "refusing project /srv/x; project partition reconciliation failed for local-a -> proj_b",
+      ));
+    }));
+
+    // The measured defect: two different conditions, one sentence. Asserted over the whole set.
+    expect(new Set(sentences).size).toBe(sentences.length);
+  });
+
+  it("redacts credential material from the recorded message and the logged sentence", async () => {
+    vi.useFakeTimers();
+    let rejectControl!: (err: Error) => void;
+    const control = {
+      promise: new Promise<void>((_resolve, reject) => { rejectControl = reject; }),
+    };
+    mockEngineWithControlledStart(control);
+    try {
+      const manager = new ProjectEngineManager(core);
+      const attempt = manager.ensureEngine("proj_aaa");
+      await flushAsync();
+      const warnSpy = vi.spyOn(runtimeLog, "warn").mockImplementation(() => {});
+
+      rejectControl(new Error(
+        "connect failed for postgres://user:s3cret@db.internal:5432/fusion (connection refused)",
+      ));
+      await expect(attempt).rejects.toThrow();
+
+      const failure = manager.getLastStartFailure("proj_aaa");
+      expect(failure!.message).not.toContain("s3cret");
+      const sentence = warnSpy.mock.calls
+        .map(([message]) => String(message))
+        .find((message) => message.includes("Engine start for project"));
+      expect(sentence).not.toContain("s3cret");
+      expect(sentence).not.toContain("db.internal");
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("re-admits a project whose attempt timed out back into the reconciliation retry set", async () => {

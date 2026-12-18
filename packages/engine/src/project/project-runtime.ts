@@ -148,6 +148,13 @@ export interface ProjectRuntimeConfig {
    * report live cutover status until the real dashboard listener takes over.
    */
   onMigrationProgress?: (event: MigrationProgressEvent) => void;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:00 (RUFU-1309):
+  Per-stage attribution for the runtime's own store boot, threaded from the owning start attempt.
+  The runtime passes it to `createTaskStoreForBackend` unchanged; absent = no observer (the
+  pre-RUFU-1309 shape). Additive: no boot behaviour depends on it.
+  */
+  onBootStage?: (stage: import("@fusion/core").BootStage) => void;
   /**
    * PR-entity node GitHub ops (U3): the injected `createPr`/`mergePr`/`respond`
    * callbacks (+ source resolver + audit) for the `pr-create`/`pr-respond`/

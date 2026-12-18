@@ -1,6 +1,11 @@
 import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
-import { createTaskStoreForBackend, resolveEffectiveConcurrency, type Task, type CentralCore, type RegisteredProject, type IsolationMode } from "@fusion/core";
+import { createTaskStoreForBackend, resolveEffectiveConcurrency, type Task, type CentralCore, type RegisteredProject, type IsolationMode, type BootStage } from "@fusion/core";
+import {
+  classifyEngineStartFailure,
+  createEngineStartTrace,
+  describeEngineStartFailure,
+} from "../project/engine-start-trace.js";
 import { ProjectManager } from "../project/project-manager.js";
 import { NodeHealthMonitor } from "../project/node-health-monitor.js";
 import type {
@@ -523,8 +528,32 @@ export class HybridExecutor extends EventEmitter<HybridExecutorEvents> {
     if (!existsSync(workingDirectory)) return { ...resolveEffectiveConcurrency(project.settings), source: "registry-snapshot" };
 
     const timeoutMs = this.options.startupCapacityProbeTimeoutMs ?? DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS;
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-19:00 (RUFU-1309):
+    The hybrid host has no start-attempt record, so this probe owns its OWN bounded per-probe
+    trace: the observer records every terminal BootStage row inside the probe boot, and the
+    settled outcome is classified through the SAME closed classifier the manager uses. A hybrid
+    host therefore says the same thing with the same evidence; the 2 500 ms bound and the
+    registry-snapshot fallback are unchanged (a probe deadline is not a cause of death).
+    */
+    const startedAt = Date.now();
+    const trace = createEngineStartTrace({ token: 1, startedAt });
+    const observer = (stage: BootStage) => {
+      if (stage.state === "started") return;
+      trace.record(1, { phase: stage.phase, outcome: stage.ok ? "ok" : "refused" });
+      const duration = Math.max(0, Math.round(stage.durationMs));
+      if (!stage.ok) {
+        hybridExecutorLog.warn(
+          `Startup capacity probe for ${project.id}: boot phase "${stage.phase}" refused after ${duration}ms`,
+        );
+      } else {
+        hybridExecutorLog.debug(
+          `Startup capacity probe for ${project.id}: boot phase "${stage.phase}" completed in ${duration}ms`,
+        );
+      }
+    };
     const probe = (async () => {
-      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id });
+      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id, onBootStage: observer });
       try {
         return resolveEffectiveConcurrency(await boot.taskStore.getSettingsFast());
       } finally {
@@ -538,14 +567,29 @@ export class HybridExecutor extends EventEmitter<HybridExecutorEvents> {
     const settled = await settleWithin(probe, timeoutMs);
     if (settled.status === "value") return { ...settled.value, source: "project-settings" };
 
-    const reason =
-      settled.status === "timeout"
-        ? `capacity probe exceeded ${timeoutMs}ms`
-        : settled.error instanceof Error
-          ? settled.error.message
-          : String(settled.error);
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-19:00 (RUFU-1309):
+    The fallback warn routes through the shared closed classifier. The timeout clause keeps its
+    exact wording (the bound's name, never a cause of death). The raw error text is deliberately
+    NOT echoed into the line: the classified sentence is the diagnostic, and a raw driver cause
+    can carry connection material that `redactConnectionString` masks only partially (it redacts
+    passwords, not hosts). One attributable sentence, no credential exposure by construction.
+    */
+    const timedOut = settled.status === "timeout";
+    const classified = classifyEngineStartFailure({
+      error: timedOut ? undefined : settled.error,
+      trace,
+      timedOut,
+      stage: "startup-concurrency",
+    });
+    const sentence = describeEngineStartFailure({
+      failure: classified,
+      projectId: project.id,
+      ageMs: Date.now() - startedAt,
+    });
+    const boundClause = timedOut ? ` (capacity probe exceeded ${timeoutMs}ms)` : "";
     hybridExecutorLog.warn(
-      `Startup capacity for ${project.id} fell back to the registry concurrency snapshot (${reason})`,
+      `Startup capacity for ${project.id} fell back to the registry concurrency snapshot${boundClause}: ${sentence}`,
     );
     return { ...resolveEffectiveConcurrency(project.settings), source: "registry-snapshot" };
   }

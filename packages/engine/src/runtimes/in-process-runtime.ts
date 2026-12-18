@@ -2062,6 +2062,14 @@ export class InProcessRuntime
           /* FNXC:CrossProcessDeleteObservation 2026-08-01-11:39: the engine owns this store, so its role-only identity is restart-stable and never derives from boot state. */
           consumerId: buildConsumerId("engine"),
           onMigrationProgress: this.config.onMigrationProgress,
+          /*
+          FNXC:EngineStartDiagnostics 2026-12-18-17:00 (RUFU-1309):
+          This was the SECOND silent store boot in a lane start: a hang here at stage
+          `runtime-start` left no phase trail, so the deadline could only name the stage. The
+          observer the owning attempt built rides the runtime config and makes this boot
+          attributable; absent keeps the pre-RUFU-1309 shape.
+          */
+          onBootStage: this.config.onBootStage,
         });
         // FNXC:PostgresFinalCutover 2026-07-14-17:20: Engine runtimes must fail
         // startup when PostgreSQL cannot boot; constructing a SQLite TaskStore is no longer valid.

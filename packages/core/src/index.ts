@@ -5238,6 +5238,13 @@ export {
   TEST_DATABASE_URL_ENV,
   TEST_DATABASE_MIGRATION_URL_ENV,
   PlanningLifecycleLockTransportError,
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-16:40 (RUFU-1309):
+  Barrel export so the engine's start-failure classifier keys on the typed lock-timeout
+  identity instead of prose. Additive; the class and its 20 s ceiling are unchanged.
+  */
+  SchemaMutationLockTimeoutError,
+  SCHEMA_MUTATION_LOCK_TIMEOUT_MS,
   withPlanningLifecycleAdvisoryLock,
   PLANNING_LIFECYCLE_APPLICATION_NAME_PREFIX,
   PLANNING_LIFECYCLE_HOLDER_LABELS,

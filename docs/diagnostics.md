@@ -305,6 +305,28 @@ Engine stop now aborts in-flight executor AI sessions before the runtime drain w
 
 Use these together to distinguish expected immediate session teardown from genuinely stuck cleanup surfaces that outlive the configured `runtimeStopDrainMs` window.
 
+## Engine-lane start phase trail (`[engine-start]`, RUFU-1309)
+
+A project lane start used to leave exactly two readable lines between `Starting InProcessRuntime` and the 600 s deadline, so a hang, a foreign advisory-lock holder, and a refused store boot all ended in the same sentence. Every start now leaves a bounded, project-attributed phase trail, and a refusal names one of a closed cause set. No timing constant changed; the new `ENGINE_START_SLOW_PHASE_MS` (5 s) is a reporting threshold that cancels nothing.
+
+Lines a reader can expect from one start (engine log; every line names the project id and the attempt number, so two concurrent boots cannot be conflated):
+
+- `[engine-start] project <id> attempt <n>: boot phase "<phase>" completed in <ms>` — `debug()` per recorded phase on the healthy path (`connect`, `applySchema`, `partitionReconciliation`, `projectIdentity`, `settings-read`, …).
+- `[engine-start] project <id> attempt <n>: boot phase "<phase>" refused after <ms>` — `warn()` for a phase that reported `ok:false`.
+- `[engine-start] project <id> attempt <n>: boot phase "<phase>" took <ms> (slow-phase budget 5000ms; reporting only - nothing is cancelled)` — `warn()` for a phase past `ENGINE_START_SLOW_PHASE_MS`.
+- `Engine start for project <id> failed (cause=<cause>): ...` — `warn()` from `recordStartFailure`; the recorded failure, the engine log, and the status payload carry the same wording for the same fact.
+
+How each cause reads in `journalctl` (closed set; the sentences are asserted pairwise distinct over the whole set, so no two conditions share one):
+
+- `cause=advisory-lock-wait` — another session holds the named `<lockKey>` advisory lock; the sentence says this is not a store-open refusal and not a deadline (a lock timeout proves the transport was alive, so it is never labelled an outage).
+- `cause=store-open-refused` — phase `<phase>` refused to open the project store; for a partition refusal the sentence carries the real `refusing project <root>; project partition reconciliation failed ...` text (the RUFU-604/RUFU-938 discipline: the real reason survives, never a generic `not found`).
+- `cause=unproven-deadline` — no evidence of where the process was; names the last observed phase with its outcome and age, or says `no phase evidence was produced before the deadline` when no phase event ever arrived. A deadline is never labelled a store refusal from stale trail evidence.
+- `cause=runtime-refused` — the failure is outside the store boot phase trail; the sentence names no store phase, so the store sentence cannot be borrowed for it.
+
+The deadline message keeps its positional form (`... did not settle within <ms>ms (stuck at stage: <stage>)`) and appends the observed phase and its age. The `startup-concurrency` stage name is unchanged — the `cause` field is what separates conditions, not the stage.
+
+No new wedge descriptor and no new Mailbox notice were added: durable surfacing (badges, notifications) is RUFU-1268's contract. Credential material never reaches these lines: the recorded failure message passes through `redactConnectionString`, and every sentence is built from the closed cause plus its own evidence only.
+
 ## Idle heartbeat backoff (`idle-ladder`, `idle-backoff:<stepMs>`, RUFU-268)
 
 An unassigned agent whose heartbeats keep acknowledging "nothing to do" is deliberately woken less often:

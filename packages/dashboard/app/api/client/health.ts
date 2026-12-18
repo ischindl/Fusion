@@ -170,7 +170,24 @@ export interface EngineStatusResponse {
   startingSince?: string;
   startingAgeMs?: number;
   startingStage?: string;
-  lastStartFailure?: { at: string; stage: string; message: string; timedOut: boolean };
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+  In-flight phase attribution and the closed-cause failure classification. The wire mirror keeps
+  the cause as a plain string (this mirror never imports the engine's union type); absence stays
+  absence - a field is present only where the engine actually observed it.
+  */
+  startingPhase?: string;
+  startingPhaseAgeMs?: number;
+  lastStartFailure?: {
+    at: string;
+    stage: string;
+    message: string;
+    timedOut: boolean;
+    cause?: string;
+    lockKey?: string;
+    phase?: string;
+    phaseAgeMs?: number;
+  };
   /** A deliberately paused project whose lanes are down can be resumed (distinct from starting). */
   canResume?: boolean;
 }

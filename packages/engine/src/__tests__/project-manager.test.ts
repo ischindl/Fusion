@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { CentralCore, RegisteredProject, Task } from "@fusion/core";
+import { SchemaMutationLockTimeoutError, type CentralCore, type RegisteredProject, type Task } from "@fusion/core";
 import { InProcessRuntime } from "../runtimes/in-process-runtime.js";
 import { ChildProcessRuntime } from "../runtimes/child-process-runtime.js";
 import { RemoteNodeRuntime } from "../runtimes/remote-node-runtime.js";
@@ -7,6 +7,39 @@ import { ProjectManager } from "../project/project-manager.js";
 import { ISOLATION_BLOCKER_READ_TIMEOUT_MS } from "../project/isolation-transition-blockers.js";
 import type { InFlightObservation, ProjectRuntimeConfig } from "../project/project-runtime.js";
 import { INFLIGHT_OBSERVATION_READ_TIMEOUT_MS } from "../project/project-runtime.js";
+
+/*
+FNXC:EngineStartDiagnostics 2026-12-18-19:15 (RUFU-1309):
+No test file exercised the ProjectManager capacity probe before this card - its `catch {}` was a
+silent state. These seams make the probe's store boot nameable and its log observable: the
+`@fusion/core` spread-mock keeps `resolveEffectiveConcurrency` real (the fallback assertion only
+means anything if the real resolver runs), and the logger mock captures the classify-and-say
+contract. The probe itself is otherwise unchanged: it still falls back, still proceeds, and still
+refuses nothing.
+*/
+const hoistedPM = vi.hoisted(() => ({
+  createTaskStoreForBackend: vi.fn(),
+  projectManagerLog: {
+    log: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  },
+}));
+
+vi.mock("@fusion/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fusion/core")>();
+  return {
+    ...actual,
+    createTaskStoreForBackend: (options: unknown) =>
+      hoistedPM.createTaskStoreForBackend(options) as Promise<unknown>,
+  };
+});
+
+vi.mock("../logger.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../logger.js")>();
+  return { ...actual, projectManagerLog: hoistedPM.projectManagerLog };
+});
 
 // Mock the runtimes
 vi.mock("../runtimes/in-process-runtime.js", () => ({
@@ -236,7 +269,9 @@ describe("ProjectManager", () => {
     });
 
     it("falls back to InProcessRuntime and logs warning when assigned node is missing", async () => {
-      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      // RUFU-1309: this file now mocks `../logger.js` so the capacity-probe contract is
+      // observable; the node-missing warning is therefore asserted on the mocked
+      // projectManagerLog (the raw message, without the real logger's lane prefix).
       (mockCentralCore.getProject as ReturnType<typeof vi.fn>).mockResolvedValue({
         ...mockProject,
         nodeId: "node_missing",
@@ -247,11 +282,9 @@ describe("ProjectManager", () => {
 
       expect(InProcessRuntime).toHaveBeenCalled();
       expect(RemoteNodeRuntime).not.toHaveBeenCalled();
-      expect(warnSpy).toHaveBeenCalledWith(
-        expect.stringContaining("[project-manager] Assigned node node_missing not found")
+      expect(hoistedPM.projectManagerLog.warn).toHaveBeenCalledWith(
+        expect.stringContaining("Assigned node node_missing not found")
       );
-
-      warnSpy.mockRestore();
     });
 
     /* FNXC:SlaveLocalRuntime 2026-12-12-20:35 (RUFU-1392 PoC):
@@ -923,6 +956,88 @@ describe("ProjectManager", () => {
       await manager.stopAll();
 
       expect(manager.listRuntimes()).toHaveLength(0);
+    });
+  });
+
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-19:35 (RUFU-1309):
+  The ProjectManager capacity probe used to swallow its failure in a bare `catch {}` - a state
+  that emitted no sentence at all. These cases pin the replacement: one `warn` naming the closed
+  cause with its own evidence, the concurrency fallback still applied, nothing new refused, and
+  no credential material reaching the line. No durable carrier is invented here (RUFU-1268's).
+  */
+  describe("startup capacity probe diagnostics (RUFU-1309)", () => {
+    // A project whose registry snapshot differs from any live value, so a fallback is observable.
+    const probeProject: RegisteredProject = {
+      ...mockProject,
+      settings: { maxConcurrent: 3, maxWorktrees: 4 } as RegisteredProject["settings"],
+    };
+    const testConfig: ProjectRuntimeConfig = {
+      projectId: "proj_test123",
+      workingDirectory: "/tmp/test-project",
+      isolationMode: "in-process",
+      maxConcurrent: 2,
+      maxWorktrees: 4,
+    };
+
+    beforeEach(() => {
+      (mockCentralCore.getProject as ReturnType<typeof vi.fn>).mockResolvedValue(probeProject);
+      // The probe only reaches the store seam when the working directory exists; process.cwd()
+      // always does, so the classify-and-say contract is what these cases observe.
+      mockCentralCore.resolveLocalProjectWorkingDirectory = vi.fn().mockResolvedValue(process.cwd());
+    });
+
+    it("names store-open-refused with the real partition reason and still applies the fallback", async () => {
+      await manager.addProject(testConfig);
+      hoistedPM.createTaskStoreForBackend.mockRejectedValue(
+        new Error("refusing project /srv/x; project partition reconciliation failed for local-a -> proj_b"),
+      );
+
+      // Nothing new is refused: the restart proceeds on the registry snapshot.
+      await manager.restartProjectRuntime("proj_test123", { reason: "isolation-change" });
+
+      const warnings = hoistedPM.projectManagerLog.warn.mock.calls.map(([message]) => String(message));
+      const refusalLines = warnings.filter((message) => message.includes("store-open-refused"));
+      expect(refusalLines).toHaveLength(1);
+      // The real reason survives (RUFU-604 / RUFU-938 discipline): the partition sentence, not a generic refusal.
+      expect(refusalLines[0]).toContain("refusing project");
+      expect(refusalLines[0]).toContain("partition reconciliation failed");
+      // The fallback still applied: the fresh runtime carries the registry concurrency.
+      const lastConfig = (InProcessRuntime as unknown as ReturnType<typeof vi.fn>)
+        .mock.calls.at(-1)?.[0] as { maxConcurrent: number };
+      expect(lastConfig.maxConcurrent).toBe(3);
+      expect(manager.getRuntime("proj_test123")).toBeDefined();
+    });
+
+    it("classifies a lock-wait refusal through the shared cause set and names the lock key", async () => {
+      await manager.addProject(testConfig);
+      hoistedPM.createTaskStoreForBackend.mockRejectedValue(
+        new SchemaMutationLockTimeoutError("fusion:sqlite-migration-state", 20_000, new Error("lock wait")),
+      );
+
+      await manager.restartProjectRuntime("proj_test123", { reason: "isolation-change" });
+
+      const warnings = hoistedPM.projectManagerLog.warn.mock.calls.map(([message]) => String(message));
+      const lockLines = warnings.filter((message) => message.includes("advisory-lock-wait"));
+      expect(lockLines).toHaveLength(1);
+      expect(lockLines[0]).toContain("fusion:sqlite-migration-state");
+      // A lock timeout proves the transport was alive: never an outage, never a store refusal.
+      expect(lockLines[0]).not.toContain("unproven-deadline");
+      expect(lockLines[0]).not.toContain("store-open-refused");
+    });
+
+    it("redacts connection material from the capacity-probe refusal line", async () => {
+      await manager.addProject(testConfig);
+      hoistedPM.createTaskStoreForBackend.mockRejectedValue(
+        new Error("connect failed for postgres://user:s3cret@db.internal:5432/fusion"),
+      );
+
+      await manager.restartProjectRuntime("proj_test123", { reason: "isolation-change" });
+
+      const warnings = hoistedPM.projectManagerLog.warn.mock.calls.map(([message]) => String(message));
+      expect(warnings.some((message) => message.includes("fell back to the registry concurrency snapshot"))).toBe(true);
+      expect(warnings.join("\n")).not.toContain("s3cret");
+      expect(warnings.join("\n")).not.toContain("db.internal");
     });
   });
 });

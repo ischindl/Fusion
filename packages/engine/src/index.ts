@@ -1417,6 +1417,24 @@ export {
   type EngineCapacityProbeRecord,
 } from "./project-engine-manager.js";
 /*
+FNXC:EngineStartDiagnostics 2026-12-18-17:55 (RUFU-1309):
+The bounded phase trail and the closed cause vocabulary are exported so the dashboard's wire types
+and any other consumer reference the SAME closed set instead of re-declaring string unions.
+*/
+export {
+  classifyEngineStartFailure,
+  describeEngineStartFailure,
+  createEngineStartTrace,
+  MAX_START_PHASE_TRAIL_ENTRIES,
+  STORE_CAPABLE_START_STAGES,
+  PARTITION_RECONCILIATION_PHASE,
+  type ClassifiedEngineStartFailure,
+  type EngineStartCause,
+  type EngineStartPhaseOutcome,
+  type EngineStartPhaseRecord,
+  type EngineStartTrace,
+} from "./project/engine-start-trace.js";
+/*
 FNXC:DatabaseEngineClaim 2026-11-24-11:13 (RUFU-1166):
 The single-engine-per-database claim, exported so every lane-owning launch surface (`fn dashboard`,
 `fn serve`, `fn daemon`) asks the same question before constructing an engine manager: does another live

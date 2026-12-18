@@ -405,6 +405,109 @@ describe("buildEngineStatusPayload — a real start attempt", () => {
   });
 
   /*
+  FNXC:EngineStartDiagnostics 2026-12-18-18:05 (RUFU-1309):
+  The classification rides the wire ONLY where the engine observed it: the in-memory record carries
+  the closed cause plus its own evidence, the durable row never claims a cause, and an in-flight
+  attempt names its last observed phase. Absence stays absence - no field is ever fabricated.
+  */
+  it("carries the in-memory failure classification onto the wire", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          attempt: attempt({ phase: "applySchema", phaseAgeMs: 4_321 }),
+          failure: failure({
+            stage: "startup-concurrency",
+            cause: "advisory-lock-wait",
+            lockKey: "fusion:sqlite-migration-state",
+          }),
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-18:40 (RUFU-1309):
+    The full spec shape: the in-flight attempt carries its observed phase and age, and the failure
+    carries the closed cause with its own evidence (the lock key for a lock wait).
+    */
+    expect(payload.startingPhase).toBe("applySchema");
+    expect(payload.startingPhaseAgeMs).toBe(4_321);
+    expect(payload.lastStartFailure?.cause).toBe("advisory-lock-wait");
+    expect(payload.lastStartFailure?.lockKey).toBe("fusion:sqlite-migration-state");
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("names the refused phase of a store-open refusal on the wire", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          failure: failure({
+            stage: "startup-concurrency",
+            cause: "store-open-refused",
+            phase: "connect",
+          }),
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.reason).toBe("start-failed");
+    expect(payload.lastStartFailure?.cause).toBe("store-open-refused");
+    expect(payload.lastStartFailure?.phase).toBe("connect");
+    expect(payload.lastStartFailure?.lockKey).toBeUndefined();
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("never claims a cause from the durable record", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({}) as never,
+        centralCore: coreDouble("active", undefined, durableFailure()) as never,
+      },
+    );
+
+    expect(payload.reason).toBe("start-failed");
+    expect(payload.lastStartFailure?.cause).toBeUndefined();
+    expect(payload.lastStartFailure?.phase).toBeUndefined();
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("names the last observed phase of an in-flight attempt", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          attempt: attempt({ phase: "applySchema", phaseAgeMs: 12_345 }),
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.starting).toBe(true);
+    expect(payload.startingPhase).toBe("applySchema");
+    expect(payload.startingPhaseAgeMs).toBe(12_345);
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  it("leaves the in-flight phase fields absent while no phase was observed", async () => {
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({ attempt: attempt() }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.starting).toBe(true);
+    expect(payload.startingPhase).toBeUndefined();
+    expect(payload.startingPhaseAgeMs).toBeUndefined();
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
+  });
+
+  /*
   FNXC:EngineStartAttemptTruth 2026-11-28-07:01 (RUFU-1235):
   `lastStartFailure` alone answers "what happened last". The manager had always also computed how
   many attempts had failed in a row and when the next one may run, and no surface could read either,
@@ -533,6 +636,15 @@ describe("buildEngineStatusPayload — ownership boundaries and unchanged states
     expect(dashboardOnly.connected).toBe(false);
     expect(dashboardOnly.starting).toBe(false);
     expect(dashboardOnly.canStart).toBe(false);
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-18:40 (RUFU-1309):
+    A process with no engine manager cannot know the new facts, so they are ABSENT from the
+    manager-free payload - never null, never a zero-filled 0. An invented 0 would be the same lie
+    RUFU-938 removed ("unknown" reported as a measurement).
+    */
+    expect("startingPhase" in dashboardOnly).toBe(false);
+    expect("startingPhaseAgeMs" in dashboardOnly).toBe(false);
+    expect(dashboardOnly.lastStartFailure).toBeUndefined();
 
     const noProject = await buildEngineStatusPayload(undefined, { engineManager: managerDouble() as never });
     expect(noProject.reason).toBe("no-project");
@@ -540,6 +652,28 @@ describe("buildEngineStatusPayload — ownership boundaries and unchanged states
     expect(noProject.starting).toBe(false);
     expect(noProject.canStart).toBe(false);
     expect("projectId" in noProject).toBe(false);
+  });
+
+  it("degrades to today's payload when the attempt carries no observed phase", async () => {
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-18:40 (RUFU-1309):
+    A manager double that reports an attempt WITHOUT the new phase fields (the pre-RUFU-1309 shape,
+    or a boot that has not completed a phase yet) must produce today's payload unchanged: the new
+    keys are absent, not null and not 0. The additions degrade rather than crash.
+    */
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({ attempt: attempt() }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.starting).toBe(true);
+    expect("startingPhase" in payload).toBe(false);
+    expect("startingPhaseAgeMs" in payload).toBe(false);
+    expect(payload.startingStage).toBe("runtime-start");
+    expectNoContradictoryTriple(payload as Record<string, unknown>);
   });
 });
 

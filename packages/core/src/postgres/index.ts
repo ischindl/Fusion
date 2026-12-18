@@ -42,6 +42,14 @@ export {
 
 export {
   PlanningLifecycleLockTransportError,
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-16:40 (RUFU-1309):
+  The lock-timeout class and its ceiling are exported so the engine's start-failure classifier
+  keys on the TYPED identity rather than on prose, and so a ratchet test can read the same
+  20 000 ms constant the producer writes. Nothing here opens a connection on its own.
+  */
+  SchemaMutationLockTimeoutError,
+  SCHEMA_MUTATION_LOCK_TIMEOUT_MS,
   withPlanningLifecycleAdvisoryLock,
   /*
   FNXC:PlanningLifecycleLockIdentity 2026-11-11-14:05 (RUFU-600 Steps 1-2):

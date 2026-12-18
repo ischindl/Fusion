@@ -1297,6 +1297,13 @@ export async function createTaskStoreForBackend(
   options.onBootStage?.({ phase: "schemaBackend", durationMs: Date.now() - schemaT0, ok: true });
   } catch (err) {
     /*
+    FNXC:EngineStartDiagnostics 2026-12-18-16:50 (RUFU-1309):
+    The schemaBackend failure previously emitted no terminal event, so "it died in schema work"
+    was indistinguishable from "it died constructing the store" to an observer collecting the
+    phases. The ok:false terminal closes that account; the thrown error text is unchanged.
+    */
+    options.onBootStage?.({ phase: "schemaBackend", durationMs: Date.now() - schemaT0, ok: false });
+    /*
     FNXC:HostDotenvBackendGuard 2026-12-07-22:08 (RUFU-795):
     Name the resolved backend in the failure log too, so the warn line and the thrown error
     agree on WHICH database Fusion tried to boot. Credentials stay redacted.
@@ -1442,8 +1449,20 @@ export async function createTaskStoreForBackend(
           }
         }
         if (migrationProjectId !== fallbackProjectId) {
+          /*
+          FNXC:EngineStartDiagnostics 2026-12-18-16:50 (RUFU-1309):
+          Partition reconciliation now names itself as its own boot phase on BOTH exits. Before
+          this, the refusal throw carried only the containing sqliteAutoMigration phase's ok:false,
+          so the caller could not tell "the migration leg was slow" from "partition reconciliation
+          refused this project". A degraded binding (fallback/registered) COMPLETES the
+          reconciliation decision - the boot continues - so it is ok:true; only the refusal throw
+          is ok:false. Existing phase names are unchanged.
+          */
+          emitBootStart(options.onBootStage, "partitionReconciliation");
+          const partitionT0 = Date.now();
           try {
             await rekeyFallbackProjectPartition(connections.migration, fallbackProjectId, migrationProjectId);
+            options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: true });
           } catch (error) {
             /*
             FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
@@ -1457,9 +1476,12 @@ export async function createTaskStoreForBackend(
               /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: Failed promotion must carry the pre-transaction fallback binding through every first-boot migration consumer; logging while continuing on the registered scaffold hides user data. */
               log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${migrationProjectId}); binding fallback data for this session (${error instanceof ProjectPartitionRekeyError ? error.reason : "unknown"})`);
               migrationProjectId = fallbackProjectId;
+              options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: true });
             } else if (target === "registered") {
               log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${migrationProjectId}); fallback was empty, retaining registered binding`);
+              options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: true });
             } else {
+              options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: false });
               throw new Error(describePartitionReconciliationRefusal({ rootDir, fallbackProjectId, registeredProjectId: migrationProjectId, decision }), { cause: error });
             }
           }
@@ -1669,8 +1691,18 @@ export async function createTaskStoreForBackend(
     if (rootDir && resolvedProjectId) {
       const fallbackProjectId = fallbackProjectIdForRoot(rootDir);
       if (fallbackProjectId !== resolvedProjectId) {
+        /*
+        FNXC:EngineStartDiagnostics 2026-12-18-16:50 (RUFU-1309):
+        Same attribution as the Step 5.5 leg above: partition reconciliation is its own phase on
+        both exits, so the projectIdentity phase's ok:false never has to stand in for a refusal
+        that happened inside reconciliation. Degraded bindings complete the decision (ok:true);
+        only the refusal throw is ok:false.
+        */
+        emitBootStart(options.onBootStage, "partitionReconciliation");
+        const partitionT0 = Date.now();
         try {
           await rekeyFallbackProjectPartition(connections.migration, fallbackProjectId, resolvedProjectId);
+          options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: true });
         } catch (error) {
           /*
           FNXC:ProjectPartitionRekey 2026-12-03-15:13 (RUFU-1326):
@@ -1683,9 +1715,12 @@ export async function createTaskStoreForBackend(
             /* FNXC:ProjectPartitionMerge 2026-07-20-12:00: A rolled-back merge has a reliable ownership snapshot on its typed error. Bind fallback rather than deepening a split by writing the registered scaffold. */
             log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); binding fallback data for this session (${error instanceof ProjectPartitionRekeyError ? error.reason : "unknown"})`);
             resolvedProjectId = fallbackProjectId;
+            options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: true });
           } else if (target === "registered") {
             log.warn(`startup-factory: partition promotion failed for ${rootDir} (${fallbackProjectId} -> ${resolvedProjectId}); fallback was empty, retaining registered binding`);
+            options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: true });
           } else {
+            options.onBootStage?.({ phase: "partitionReconciliation", durationMs: Date.now() - partitionT0, ok: false });
             throw new Error(describePartitionReconciliationRefusal({ rootDir, fallbackProjectId, registeredProjectId: resolvedProjectId, decision }), { cause: error });
           }
         }
@@ -1794,6 +1829,13 @@ export async function createTaskStoreForBackend(
     log.log(`startup phase backend.taskStore.construct: ${Date.now() - constructT0}ms`);
     options.onBootStage?.({ phase: "taskStore.construct", durationMs: Date.now() - constructT0, ok: true });
   } catch (err) {
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-16:50 (RUFU-1309):
+    Same closure as schemaBackend: a construction failure now emits its own ok:false terminal,
+    so "it died constructing the store" is distinguishable from every earlier phase. The thrown
+    error text is unchanged.
+    */
+    options.onBootStage?.({ phase: "taskStore.construct", durationMs: Date.now() - constructT0, ok: false });
     log.warn(`startup-factory: backend.taskStore.construct FAILED after ${Date.now() - constructT0}ms: ${describeErrorChain(err)}`);
     await asyncLayer.close().catch(() => undefined);
     await stopEmbeddedRuntime(

@@ -45,7 +45,25 @@ import {
   type TaskStore,
   type RegisteredProject,
   type MigrationProgressEvent,
+  // FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309): the observer shape the store boot
+  // already emits; the engine consumes it, never restates it.
+  type BootStage,
+  // FNXC:EngineStartDiagnostics 2026-12-18-18:40 (RUFU-1309): credential material embedded in a
+  // driver error must not ride the recorded failure message into the status payload.
+  redactConnectionString,
 } from "@fusion/core";
+/*
+FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
+The bounded per-attempt phase trail and the closed cause classifier. One module owns trail
+shaping and sentence building so no lane grows its own wording for the same fact.
+*/
+import {
+  classifyEngineStartFailure,
+  createEngineStartTrace,
+  describeEngineStartFailure,
+  type EngineStartCause,
+  type EngineStartTrace,
+} from "./project/engine-start-trace.js";
 import { ProjectEngine } from "./project-engine.js";
 import type { ProjectEngineOptions } from "./project-engine.js";
 import type { ProjectRuntimeConfig } from "./project/project-runtime.js";
@@ -135,6 +153,16 @@ export interface EngineStartAttemptInfo {
   stage: EngineStartStage;
   /** Distinguishes this attempt from a later attempt for the same project. */
   token: number;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:40 (RUFU-1309):
+  The last boot phase the attempt OBSERVED (terminal rows only), with its age at record time.
+  Absent while no phase has completed yet - "in flight, nothing proven" stays distinct from
+  "in flight, stuck at a named phase". Additive: existing readers keep working unchanged.
+  */
+  /** The last observed boot phase name, or absent when no phase has been observed. */
+  phase?: string;
+  /** Age (ms since attempt start) of that phase record. */
+  phaseAgeMs?: number;
 }
 
 /** A recorded, operator-readable engine-start failure. */
@@ -147,6 +175,20 @@ export interface EngineStartFailureRecord {
   message: string;
   /** True when the failure was this manager's own bounded-wait deadline, not a rejection. */
   timedOut: boolean;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:40 (RUFU-1309):
+  The closed cause this failure was classified as, plus only the evidence its own cause carries.
+  A lock wait names the lock key; a store refusal names the phase; an unproven deadline names the
+  last observed phase (or carries none). No raw error text is echoed into these fields.
+  */
+  /** The closed cause classification (RUFU-1309). Absent only on records written before it. */
+  cause?: EngineStartCause;
+  /** For cause=advisory-lock-wait: the advisory lock key the start waited on. */
+  lockKey?: string;
+  /** For cause=store-open-refused: the boot phase that refused to open the store. */
+  phase?: string;
+  /** Age (ms since attempt start) of the last observed phase at classification time. */
+  phaseAgeMs?: number;
 }
 
 /**
@@ -168,9 +210,16 @@ export interface EngineCapacityProbeRecord {
 
 /** Rejection raised when a start attempt exceeds {@link resolveEngineStartTimeoutMs}. */
 export class EngineStartTimeoutError extends Error {
-  constructor(projectId: string, stage: EngineStartStage, timeoutMs: number) {
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:40 (RUFU-1309):
+  The message keeps its positional `(stuck at stage: X)` contract and APPENDS the phase evidence
+  the attempt's trail produced (or states that none exists). Existing readers match the prefix
+  by substring; the appended clause is what turns "600 s of silence" into a named observation.
+  */
+  constructor(projectId: string, stage: EngineStartStage, timeoutMs: number, evidence?: string) {
     super(
-      `Engine start for project ${projectId} did not settle within ${timeoutMs}ms (stuck at stage: ${stage})`,
+      `Engine start for project ${projectId} did not settle within ${timeoutMs}ms (stuck at stage: ${stage})` +
+      (evidence ? ` - ${evidence}` : ""),
     );
     this.name = "EngineStartTimeoutError";
   }
@@ -184,6 +233,15 @@ export const DEFAULT_ENGINE_START_TIMEOUT_MS = 600_000;
 export const MIN_ENGINE_START_TIMEOUT_MS = 10_000;
 /** Warn once at this much in-flight startup time, always before the ceiling. */
 export const ENGINE_START_STALL_WARN_MS = 90_000;
+
+/*
+FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
+A per-phase budget for REPORTING only: a phase exceeding it is named on the warn line while it
+runs. This cancels nothing, bounds nothing, and must never be read as a timeout - the only
+start ceiling is resolveEngineStartTimeoutMs(). An 11-project boot multiplies every phase line,
+which is why the healthy path stays at debug() and only refusals and slow phases reach warn().
+*/
+export const ENGINE_START_SLOW_PHASE_MS = 5_000;
 
 /**
  * Resolve the engine-start deadline from the environment, floored at
@@ -205,6 +263,13 @@ interface StartAttemptRecord {
   startedAt: number;
   stage: EngineStartStage;
   token: number;
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
+  The bounded phase trail for THIS attempt, created with its token so a late event from an
+  abandoned attempt can never append to a successor's trail. Per-attempt lifetime: freed with
+  the attempt, never shared across attempts.
+  */
+  trace: EngineStartTrace;
   /** The bounded promise every caller (including dedup hits) awaits. */
   promise: Promise<ProjectEngine>;
   /** Set when the deadline fired: the underlying start must unwind instead of publishing. */
@@ -447,7 +512,19 @@ export class ProjectEngineManager {
   getStartAttempt(projectId: string): EngineStartAttemptInfo | undefined {
     const record = this.starting.get(projectId);
     if (!record) return undefined;
-    return { startedAt: record.startedAt, stage: record.stage, token: record.token };
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-17:40 (RUFU-1309):
+    The in-flight view also names the last phase the attempt observed, so a poll during a hang
+    can say "stuck at stage X, last phase Y seen N ms ago" instead of only "starting". Absent
+    while no terminal phase row exists - absence stays absence, never a fabricated phase.
+    */
+    const last = record.trace.lastObserved();
+    return {
+      startedAt: record.startedAt,
+      stage: record.stage,
+      token: record.token,
+      ...(last ? { phase: last.phase, phaseAgeMs: last.ageMs } : {}),
+    };
   }
 
   /** The last recorded engine-start failure for a project, or `undefined` if none was recorded. */
@@ -682,11 +759,14 @@ export class ProjectEngineManager {
     hit that arrives later, awaits the same deadline-bounded promise rather than the raw startup.
     Handing dedup callers the raw promise is what made a wedged start able to hang N callers forever.
     */
+    const token = ++this.attemptToken;
+    const startedAt = Date.now();
     const record: StartAttemptRecord = {
       projectId,
-      startedAt: Date.now(),
+      startedAt,
       stage: "registry-read",
-      token: ++this.attemptToken,
+      token,
+      trace: createEngineStartTrace({ token, startedAt }),
       promise: Promise.resolve(undefined as unknown as ProjectEngine),
       abandoned: false,
       stallTimer: null,
@@ -722,8 +802,15 @@ export class ProjectEngineManager {
       record.stallTimer = setTimeout(() => {
         record.stallTimer = null;
         if (settled) return;
+        /*
+        FNXC:EngineStartDiagnostics 2026-12-18-17:45 (RUFU-1309):
+        The stall warning now names the last phase the trail observed, so a 90 s wait says where
+        the process got to instead of only how long it has been waiting.
+        */
+        const evidence = this.describeDeadlineEvidence(record);
         runtimeLog.warn(
-          `Engine start for project ${projectId} is still in flight after ${Date.now() - record.startedAt}ms (stage: ${record.stage})`,
+          `Engine start for project ${projectId} is still in flight after ${Date.now() - record.startedAt}ms (stage: ${record.stage})` +
+          (evidence ? ` - ${evidence}` : ""),
         );
       }, stallWarnMs);
       record.stallTimer.unref?.();
@@ -737,11 +824,19 @@ export class ProjectEngineManager {
         if (this.starting.get(projectId)?.token === record.token) {
           this.starting.delete(projectId);
         }
-        this.recordStartFailure(projectId, record, new EngineStartTimeoutError(projectId, record.stage, timeoutMs), true);
+        /*
+        FNXC:EngineStartDiagnostics 2026-12-18-17:45 (RUFU-1309):
+        One deadline error instance carries the trail evidence into BOTH the failure record and
+        the rejection, so the recorded message and the thrown message cannot disagree.
+        */
+        const evidence = this.describeDeadlineEvidence(record);
+        const timeoutError = new EngineStartTimeoutError(projectId, record.stage, timeoutMs, evidence);
+        this.recordStartFailure(projectId, record, timeoutError, true);
         runtimeLog.warn(
-          `Engine start for project ${projectId} timed out after ${timeoutMs}ms at stage ${record.stage}`,
+          `Engine start for project ${projectId} timed out after ${timeoutMs}ms at stage ${record.stage}` +
+          (evidence ? ` - ${evidence}` : ""),
         );
-        reject(new EngineStartTimeoutError(projectId, record.stage, timeoutMs));
+        reject(timeoutError);
       }, timeoutMs);
       record.deadlineTimer.unref?.();
 
@@ -794,6 +889,25 @@ export class ProjectEngineManager {
     }
   }
 
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-17:45 (RUFU-1309):
+  The evidence clause every deadline path appends: the last phase the attempt's trail actually
+  observed, or an explicit statement that none exists. Built through the closed classifier, so a
+  deadline can never claim a store refusal the process did not observe.
+  */
+  private describeDeadlineEvidence(attempt: StartAttemptRecord): string {
+    const classified = classifyEngineStartFailure({
+      trace: attempt.trace,
+      timedOut: true,
+      stage: attempt.stage,
+    });
+    if (classified.cause !== "unproven-deadline") return "";
+    return classified.lastPhase !== null
+      ? `last observed phase "${classified.lastPhase}" (outcome: ${classified.lastPhaseOutcome}, ` +
+        `age ${Math.max(0, Math.round(classified.lastPhaseAgeMs ?? 0))}ms)`
+      : "no phase evidence was produced before the deadline";
+  }
+
   /**
    * Record why the last start did not succeed, and arm the reconciliation backoff.
    * `EngineAlreadyRunningError` never reaches here - see {@link boundToDeadline}.
@@ -804,13 +918,49 @@ export class ProjectEngineManager {
     error: unknown,
     timedOut: boolean,
   ): void {
-    const message = error instanceof Error ? error.message : String(error);
-    this.lastStartFailures.set(projectId, {
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-18:40 (RUFU-1309):
+    The recorded message is the error's own text, redacted: a driver error can embed the full
+    connection string, and this message rides the status payload (`lastStartFailure.message`).
+    redactConnectionString is reused, never reimplemented.
+    */
+    const message = redactConnectionString(
+      error instanceof Error ? error.message : String(error),
+    );
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-17:45 (RUFU-1309):
+    Every recorded failure is classified once, here: the closed cause plus its own evidence ride
+    the record, and the classified sentence is logged so the engine log, the failure record, and
+    the status payload carry the SAME wording for the same fact. The sentence is built from the
+    closed cause alone - no raw error text is echoed into it.
+    */
+    const classified = classifyEngineStartFailure({
+      error,
+      trace: record.trace,
+      timedOut,
+      stage: record.stage,
+    });
+    const classifiedRecord: EngineStartFailureRecord = {
       at: Date.now(),
       stage: record.stage,
       message,
       timedOut,
-    });
+    };
+    classifiedRecord.cause = classified.cause;
+    if (classified.cause === "advisory-lock-wait") {
+      classifiedRecord.lockKey = classified.lockKey;
+    } else if (classified.cause === "store-open-refused") {
+      classifiedRecord.phase = classified.phase;
+    } else if (classified.cause === "unproven-deadline" && classified.lastPhase !== null) {
+      classifiedRecord.phase = classified.lastPhase;
+      classifiedRecord.phaseAgeMs = classified.lastPhaseAgeMs ?? undefined;
+    }
+    this.lastStartFailures.set(projectId, classifiedRecord);
+    runtimeLog.warn(describeEngineStartFailure({
+      failure: classified,
+      projectId,
+      ageMs: Date.now() - record.startedAt,
+    }));
     const prior = this.startBackoff.get(projectId);
     const failures = (prior?.failures ?? 0) + 1;
     this.startBackoff.set(projectId, {
@@ -1290,7 +1440,12 @@ export class ProjectEngineManager {
     waiting for, which would strand the lock against a successor attempt.
     */
     if (attempt.abandoned) {
-      throw new EngineStartTimeoutError(projectId, attempt.stage, this.engineStartTimeoutMs);
+      throw new EngineStartTimeoutError(
+        projectId,
+        attempt.stage,
+        this.engineStartTimeoutMs,
+        this.describeDeadlineEvidence(attempt),
+      );
     }
 
     // Acquire the per-machine singleton guard before spinning up any engine
@@ -1357,7 +1512,12 @@ export class ProjectEngineManager {
         runtimeLog.warn(`Discarded engine stop error for ${projectId}: ${message}`);
       });
       await this.releaseSingleton(projectId);
-      throw new EngineStartTimeoutError(projectId, attempt.stage, this.engineStartTimeoutMs);
+      throw new EngineStartTimeoutError(
+        projectId,
+        attempt.stage,
+        this.engineStartTimeoutMs,
+        this.describeDeadlineEvidence(attempt),
+      );
     }
 
     this.engines.set(projectId, engine);
@@ -1490,6 +1650,45 @@ export class ProjectEngineManager {
     );
   }
 
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
+  One observer per attempt, closing over the attempt token and its trail. It consumes the
+  `onBootStage` events the store boot already emits (the same seam the CLI's `[taskstore-boot]`
+  line consumes) and records only TERMINAL rows: `state:"started"` announcements are not
+  measurements. Severity follows docs/diagnostics.md: debug() per recorded phase on the healthy
+  path, warn() for a refused phase and for a phase over ENGINE_START_SLOW_PHASE_MS. Every line
+  names the project id and the attempt token so two concurrent boots cannot be conflated, and no
+  line carries a BootStage field that could hold connection material (phase name + durations only).
+
+  FNXC:BearerTokenSink 2026-12-18-18:05 (RUFU-1309):
+  The local is spelled `attemptSeq`, never `token`: the bearer-token sink guard keys on the bare
+  identifier `token` at any logger call site, and this value is a per-attempt counter, not a
+  credential. Naming it what it is keeps the guard honest without an allowlist entry.
+  */
+  private buildBootStageObserver(projectId: string, attempt: StartAttemptRecord): (stage: BootStage) => void {
+    const attemptSeq = attempt.token;
+    const trace = attempt.trace;
+    return (stage) => {
+      if (stage.state === "started") return;
+      trace.record(attemptSeq, { phase: stage.phase, outcome: stage.ok ? "ok" : "refused" });
+      const duration = Math.max(0, Math.round(stage.durationMs));
+      if (!stage.ok) {
+        runtimeLog.warn(
+          `[engine-start] project ${projectId} attempt ${attemptSeq}: boot phase "${stage.phase}" refused after ${duration}ms`,
+        );
+      } else if (duration >= ENGINE_START_SLOW_PHASE_MS) {
+        runtimeLog.warn(
+          `[engine-start] project ${projectId} attempt ${attemptSeq}: boot phase "${stage.phase}" took ${duration}ms ` +
+          `(slow-phase budget ${ENGINE_START_SLOW_PHASE_MS}ms; reporting only - nothing is cancelled)`,
+        );
+      } else {
+        runtimeLog.debug(
+          `[engine-start] project ${projectId} attempt ${attemptSeq}: boot phase "${stage.phase}" completed in ${duration}ms`,
+        );
+      }
+    };
+  }
+
   private async buildRuntimeConfig(
     project: RegisteredProject,
     attempt: StartAttemptRecord,
@@ -1500,7 +1699,7 @@ export class ProjectEngineManager {
     // boundary a second-process project wedges at when its store cannot be opened, and it sits
     // BEFORE the singleton guard, which is why external ownership was never recorded for it.
     attempt.stage = "startup-concurrency";
-    const capacity = await this.resolveStartupConcurrency(project, workingDirectory);
+    const capacity = await this.resolveStartupConcurrency(project, workingDirectory, attempt);
 
     return {
       projectId: project.id,
@@ -1511,6 +1710,13 @@ export class ProjectEngineManager {
       maxConcurrent: capacity.maxConcurrent,
       maxWorktrees: capacity.worktreeLimit ?? capacity.maxConcurrent,
       onMigrationProgress: this.options.onMigrationProgress,
+      /*
+      FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
+      The SECOND silent store boot in the same start: InProcessRuntime.start() boots the engine's
+      own TaskStore with no observer, so a hang at stage `runtime-start` left no trail. The same
+      attempt observer rides the runtime config so that boot is attributed to this attempt too.
+      */
+      onBootStage: this.buildBootStageObserver(project.id, attempt),
     };
   }
 
@@ -1520,7 +1726,11 @@ export class ProjectEngineManager {
   The registry snapshot is used only when a project-scoped TaskStore cannot be opened; this avoids
   constructing a startup capacity from a stale central record that omits a persisted project override.
   */
-  private async resolveStartupConcurrency(project: RegisteredProject, workingDirectory: string) {
+  private async resolveStartupConcurrency(
+    project: RegisteredProject,
+    workingDirectory: string,
+    attempt: StartAttemptRecord,
+  ) {
     const externalStore = this.options.externalTaskStore;
     const getExternalSettingsFast = externalStore?.getSettingsFast;
     if (externalStore && typeof getExternalSettingsFast === "function" && sameProjectRoot(externalStore.getRootDir(), workingDirectory)) {
@@ -1532,17 +1742,37 @@ export class ProjectEngineManager {
       return resolveEffectiveConcurrency(project.settings as Record<string, unknown> | undefined);
     }
 
+    /*
+    FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
+    The capacity probe's store boot was one unattributable await. The observer now records every
+    phase inside it against THIS attempt, and the settings read is its own phase (`settings-read`)
+    so "the store opened but the settings read hung" is a named phase, not a gap. The probe's
+    fallback semantics, its recorded EngineCapacityProbeRecord, and the store teardown in every
+    branch are unchanged - this only observes the boot it was already performing.
+    */
+    const observer = this.buildBootStageObserver(project.id, attempt);
     try {
-      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id });
+      const boot = await createTaskStoreForBackend({
+        rootDir: workingDirectory,
+        projectId: project.id,
+        onBootStage: observer,
+      });
       try {
-        const settings = await boot.taskStore.getSettingsFast();
-        /*
-        A readable probe ENDS the episode: leaving the old record behind would keep reporting a
-        degradation the manager has already recovered from, which is the lie this record exists to
-        remove.
-        */
-        this.capacityProbeFailures.delete(project.id);
-        return resolveEffectiveConcurrency(settings);
+        const settingsT0 = Date.now();
+        try {
+          const settings = await boot.taskStore.getSettingsFast();
+          observer({ phase: "settings-read", durationMs: Date.now() - settingsT0, ok: true });
+          /*
+          A readable probe ENDS the episode: leaving the old record behind would keep reporting a
+          degradation the manager has already recovered from, which is the lie this record exists to
+          remove.
+          */
+          this.capacityProbeFailures.delete(project.id);
+          return resolveEffectiveConcurrency(settings);
+        } catch (err) {
+          observer({ phase: "settings-read", durationMs: Date.now() - settingsT0, ok: false });
+          throw err;
+        }
       } finally {
         await boot.shutdown();
       }

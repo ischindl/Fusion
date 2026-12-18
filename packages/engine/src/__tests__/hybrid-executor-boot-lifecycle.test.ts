@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { CentralCore, RegisteredProject } from "@fusion/core";
+import { SchemaMutationLockTimeoutError, type CentralCore, type RegisteredProject } from "@fusion/core";
 import {
   HybridExecutor,
   resolveHybridExecutorReadiness,
@@ -231,6 +231,48 @@ describe("HybridExecutor boot lifecycle (RUFU-322)", () => {
     // The probe still lands later; its store must be closed by the probe chain, not abandoned.
     probe.release();
     await waitUntil(() => expect(probe.storeShutdown).toHaveBeenCalledTimes(1));
+    await executor.shutdown();
+  });
+
+  /*
+  FNXC:EngineStartDiagnostics 2026-12-18-19:30 (RUFU-1309):
+  The hybrid host must say the SAME thing with the SAME evidence as the manager: a lock wait is
+  classified advisory-lock-wait naming the lock key (never folded into a transport/outage wording),
+  and no credential material reaches the fallback line. The 2 500 ms-equivalent bound and the
+  registry-snapshot fallback are unchanged.
+  */
+  it("classifies a refused capacity probe through the shared cause set and names the lock key", async () => {
+    hoisted.createTaskStoreForBackend.mockRejectedValue(
+      new SchemaMutationLockTimeoutError("fusion:sqlite-migration-state", 20_000, new Error("lock wait")),
+    );
+    const executor = new HybridExecutor(central, { startupCapacityProbeTimeoutMs: 500 });
+
+    await executor.initialize();
+
+    // The probe deadline is not a cause of death: the fallback still applied and nothing was refused.
+    expect(managerCalls.addProject).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "proj_boot", maxConcurrent: 3, maxWorktrees: 4 }),
+    );
+    const warning = hoisted.hybridExecutorLog.warn.mock.calls.map(([message]) => message).join("\n");
+    expect(warning).toContain("advisory-lock-wait");
+    expect(warning).toContain("fusion:sqlite-migration-state");
+    // A lock timeout proves the transport was alive: it is never labelled an outage.
+    expect(warning).not.toContain("unproven-deadline");
+    await executor.shutdown();
+  });
+
+  it("redacts connection material from the capacity-probe fallback line", async () => {
+    hoisted.createTaskStoreForBackend.mockRejectedValue(
+      new Error("connect failed for postgres://user:s3cret@db.internal:5432/fusion"),
+    );
+    const executor = new HybridExecutor(central, { startupCapacityProbeTimeoutMs: 500 });
+
+    await executor.initialize();
+
+    const warning = hoisted.hybridExecutorLog.warn.mock.calls.map(([message]) => message).join("\n");
+    expect(warning).toContain("registry concurrency snapshot");
+    expect(warning).not.toContain("s3cret");
+    expect(warning).not.toContain("db.internal");
     await executor.shutdown();
   });
 
