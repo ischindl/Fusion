@@ -146,6 +146,11 @@ The event is deliberately **outside** the curated delivery-pipeline tables above
 found by mutation type. Existing rows are not repaired by this change and no sweep adopts them; the operator
 finds them with `fn task stale-verdict-census` and clears them with Retry on the card.
 
+RUFU-533 adds no event of its own: the evidence-gated planning verdict reuses `task:planning-reseed-cycle`
+(ids/counts/fixed enums only — `taskId`, `cycles`, `limit`, `outcome` from `re-seeded` | `parked`) plus the
+card's History line, so "how many times did this card burn a planner" stays one queryable answer whether the
+verdict was suppressed by a proven in-window artifact change or charged honestly.
+
 ### The integration-ref write window two processes shared (RUFU-1148)
 
 Merge single-flight used to be a fact of one process: `ProjectEngine.activeMergeTaskId` and the merge queue bound one pass per Node process, so a second daemon on the same shared board could sit inside its own merge pass on the same integration branch while the first advanced it. Two events make the durable claim that replaced that belief queryable, and both are **deliberately outside the curated delivery-pipeline table above** (`run-audit-catalogue.test.ts` locks that table table-for-table against `DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`, and this pair is a merge-mechanics fact about a shared branch, not a delivery-stage verdict):

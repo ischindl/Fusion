@@ -216,6 +216,25 @@ async function runSession(harness: ReturnType<typeof createHarness>) {
   await new TriageProcessor(harness.store, root).specifyTask(harness.task());
 }
 
+/*
+FNXC:PlanAdmissionLiveRow 2026-12-18-08:30 (RUFU-533 fixture repair, pre-existing base defect):
+This file drove back-to-back sessions since before RUFU-752, when the live-row admission chokepoint
+refused the SECOND and later `specifyTask` calls with "planning admission refused at the live-row
+chokepoint (recovery-backoff)": every failed session's retry hold writes a future `nextRecoveryAt`,
+and admission refuses a planning dispatch while that stamp is in the future. Measured on the base
+commit (HEAD `d1c70c108d`, pristine `triage.ts`): the two multi-session cases below were already red
+before RUFU-533 touched anything, because the episode could never advance past its first session.
+The production sequence is "backoff elapses, the next poll re-admits" — the same sanctioned elapse
+`drivePlannerSessions` in `triage-plan-review-session-failure-loop.test.ts` uses. This helper is that
+elapse; no assertion is weakened.
+*/
+async function runSessionAfterBackoffElapsed(harness: ReturnType<typeof createHarness>) {
+  await harness.store.updateTask(harness.task().id, {
+    nextRecoveryAt: new Date(Date.now() - 1_000).toISOString(),
+  });
+  await runSession(harness);
+}
+
 const parkRows = (audits: Array<{ mutationType: string }>) =>
   audits.filter((row) => row.mutationType === "task:prompt-write-output-budget-parked");
 
@@ -256,7 +275,8 @@ describe("prompt-write output-budget park (RUFU-1067 symptom fixture)", () => {
     // One and two attempts: the episode grows and the ordinary rebound keeps its own cadence.
     let borrowedBefore: number | null | undefined;
     for (let attempt = 1; attempt < PROMPT_WRITE_OUTPUT_BUDGET_LIMIT; attempt += 1) {
-      await runSession(harness);
+      if (attempt > 1) await runSessionAfterBackoffElapsed(harness);
+      else await runSession(harness);
       const episode = harness.episode();
       expect(episode?.truncationCount).toBe(attempt);
       expect(episode?.escalation).toBe("hold");
@@ -268,7 +288,7 @@ describe("prompt-write output-budget park (RUFU-1067 symptom fixture)", () => {
     expect(parkRows(harness.audits)).toHaveLength(0);
 
     // The third attempt is the one the declared ceiling stops.
-    await runSession(harness);
+    await runSessionAfterBackoffElapsed(harness);
     const parked = harness.task();
     expect(parked.status).toBe("failed");
     expect(isPromptWriteOutputBudgetParkError(parked.error)).toBe(true);
@@ -355,7 +375,8 @@ describe("prompt-write output-budget park (RUFU-1067 symptom fixture)", () => {
       await writeFile(promptPath, UNRELEASEABLE_SPEC, "utf8");
       const harness = createHarness(createTask({ workflowStepResults: [] }), { logRows: truncationRows(1), ...sink });
       for (let attempt = 0; attempt < PROMPT_WRITE_OUTPUT_BUDGET_LIMIT; attempt += 1) {
-        await runSession(harness);
+        if (attempt > 0) await runSessionAfterBackoffElapsed(harness);
+        else await runSession(harness);
       }
       expect(harness.task().status).toBe("failed");
       expect(isPromptWriteOutputBudgetParkError(harness.task().error)).toBe(true);

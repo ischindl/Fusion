@@ -396,6 +396,9 @@ owner sweeps for the two sibling parks, and the planner overseer's `tick` — ar
 `specifyTask` pass through this verdict, which is why the count cannot live in any of them.
 */
 import {
+  classifyPlanArtifactChange,
+} from "./healing/plan-artifact-change-evidence.js";
+import {
   advancePromptWriteOutputBudgetEpisode,
   buildPromptWriteOutputBudgetError,
   detectPromptWriteOutputBudgetAttempt,
@@ -5682,7 +5685,33 @@ export class TriageProcessor {
             settledFallbackCount = planningAttempt.fallbackSettlements.length;
             await Promise.all(pendingSettlements);
           }
-          const artifactChangedByAttempt = planningAttempt.baseline !== written;
+          /*
+          FNXC:PlanArtifactEvidence 2026-12-18-07:15 (RUFU-533):
+          The "Planner did not update the authoritative PROMPT.md" verdict may only be computed from
+          the artifact itself. Measured cause of RUFU-519's false verdict: the flag used to compare the
+          pre-session baseline string against ONE disposition read taken right after the session
+          closed, so a write landing after that read (measured: 44 s before the verdict was written)
+          was invisible and the card was terminalized for an update it demonstrably made. The evidence
+          gate re-reads the authoritative file HERE — immediately before the verdict is used for any
+          charge, park, retry hop, or attribution — through the single closed three-state classifier:
+          `changed` suppresses the verdict and the pass continues on the actual fresh bytes, `unchanged`
+          preserves today's sequence, and `unreadable` yields a verdict that names the unreadable
+          artifact instead of claiming non-update (and never reads as a change — the old `undefined !== ""`
+          pair did the inverse). The suppressed path stays bounded by the existing RUFU-768 re-seed
+          ceiling; no new counter or ceiling is introduced here.
+          */
+          const artifactEvidence = await classifyPlanArtifactChange({
+            promptPath: join(this.rootDir, promptPath),
+            baseline: planningAttempt.baseline,
+            startedAtIso: planningAttempt.startedAtIso,
+          });
+          if (artifactEvidence.verdict === "changed" && artifactEvidence.content !== null) {
+            // Every consumer below (release door, RUFU-1067 output budget, RUFU-651 attribution,
+            // RUFU-251 charge, retry hop, re-seed escalation) sees the fresh bytes, not the stale string.
+            written = artifactEvidence.content;
+          }
+          const artifactChangedByAttempt = artifactEvidence.verdict === "changed";
+          const artifactUnreadableAtDisposition = artifactEvidence.verdict === "unreadable";
           /*
           FNXC:PlanReplanSessionBudget 2026-09-21-10:45 (RUFU-251):
           "The planner left PROMPT.md alone" has two opposite meanings, and both used to be charged
@@ -5823,6 +5852,14 @@ export class TriageProcessor {
                 ? `Planner runtime ${runtimeId} did not provide a fallback-dispatch settlement boundary for attempt ${planningAttempt.id}`
                 : planningAttempt.fallbackEngaged
                   ? `Planner fallback engaged during attempt ${planningAttempt.id}`
+                  : artifactUnreadableAtDisposition
+                  ? /*
+                    FNXC:PlanArtifactEvidence 2026-12-18-07:15 (RUFU-533):
+                    An unreadable artifact at disposition proves nothing either way, so the verdict
+                    must name that honest state instead of claiming the planner did not update the
+                    file — the RUFU-519 defect in its inverse form.
+                    */
+                  `Planner attempt ${planningAttempt.id} left the authoritative PROMPT.md unreadable at disposition — whether it was updated could not be proved from the artifact`
                   : describeUnwrittenPlanArtifact(
                     planningAttempt.id,
                     planningAttempt.promptWriteRefusals,
