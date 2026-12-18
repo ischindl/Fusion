@@ -2544,6 +2544,10 @@ Workflow routing never changes `assignedAgentId`. An explicit task owner runs cl
 
 <!-- FNXC:BuiltinAgentOwnership 2026-12-03-05:45 (RUFU-701): added from a measured 80-row duplicate set. -->
 
+<!-- FNXC:BuiltinAgentMetadataCensus 2026-12-18-08:08 (RUFU-1319): the trigger question RUFU-701 left open - what could erase the provenance metadata keys - is answered by a per-surface merge-or-replace census; operators reading this page for erasure forensics should follow the cross-reference below into the census before querying anything. -->
+
+For the erasure-trigger question - what could have stripped these keys, and which write surfaces still replace `agents.metadata` wholesale - see [the metadata-write census](solutions/reliability/builtin-agent-provisioning-duplicate-sets.md#metadata-write-census-rufu-1319-what-could-have-erased-the-keys-and-can-it-happen-again) in the duplicate-set solution article.
+
 Each project has exactly one built-in owner per role, and ownership is a real column — `agents.builtin_role` — enforced by the partial unique index `uq_agents_project_builtin_role`. The role vocabulary is `triage`, `executor`, `reviewer`, `merger`, and `memory-keeper`. `memory-keeper` is an ownership token only: it never enters the workflow-role capability list above, so it cannot be routed to.
 
 The `metadata` keys `builtInWorkflowRole`, `workflowRole`, and `builtInMemoryAgent` still exist, but they are **derived mirrors**. They are what provisioning writes for compatibility and what the dashboard reads; they are never the authority, because provisioning's own demotion step used to delete exactly those keys and every project that lost them wholesale grew a fresh built-in set on the next store start. Do not author them directly — `updateAgent` refuses a change that touches them, and writes them from `builtinRole` instead.

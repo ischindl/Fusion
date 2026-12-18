@@ -146,6 +146,105 @@ A duplicate owner deletes without prompting, because the project keeps its owner
 - **Zero audit rows is the signature.** For most provisioning-era surprises there is at least one row. Here
   the correct read of an empty audit result was not "nothing happened" but "nothing was written".
 
+## Metadata-write census (RUFU-1319): what could have erased the keys, and can it happen again
+
+RUFU-701 removed the self-reinforcement (ownership is a column now, provisioning is observable), but it never
+identified what stripped the `builtInWorkflowRole` / `workflowRole` / `builtInMemoryAgent` keys from the saneca
+rows in the first place. This section is the census that answers the question the codebase can answer without
+external data: every code path that writes the `agents.metadata` jsonb column, classified merge-or-replace,
+with the line that writes it.
+
+**The write seam itself replaces, never merges.** The single PostgreSQL upsert in
+`packages/core/src/async-stores/async-agent-store.ts` writes `metadata: agent.metadata ?? {}` on both the
+insert branch (line 258) and the `onConflictDoUpdate` set (line 272). An `Agent` value that omits metadata
+writes an empty object over whatever was stored; no surface at the store level patches keys into the stored
+object. The only no-clobber rule in that statement (`ownershipUpdate`, line 240) protects the `builtinRole`
+column, and `metadata` has no equivalent branch. `agentToData` (line 173, metadata copy at 184) carries the
+same object into the `data` jsonb, and `mergeAgentRow` (line 311, read-back at 333) reads the `metadata`
+column back as authoritative with the `builtin_role` column written last over any `data` copy.
+
+| Surface | Classification | Writing line | Note |
+| --- | --- | --- | --- |
+| `writeAgent` insert values | REPLACES | `async-agent-store.ts:258` | `metadata: agent.metadata ?? {}` |
+| `writeAgent` `onConflictDoUpdate` set | REPLACES | `async-agent-store.ts:272` | same expression; no merge branch exists |
+| `agentToData` metadata copy | REPLACES (copy) | `async-agent-store.ts:184` | mirrors the column copy into `data` on every write |
+| `mergeAgentRow` read-back | read | `async-agent-store.ts:333` | column wins; `builtin_role` written last over `data` |
+| `AgentStore.updateAgent` | REPLACES (guarded) | `agent-store.ts:1669` | caller-supplied `metadata` replaces whole; `assertBuiltinProvenanceMirrorsUnchanged` (line 240, over the three keys at 219) refuses a CHANGE to a mirror key only, silent about every other key |
+| `AgentStore.rollbackConfig` | REPLACES (UNGUARDED) | `agent-store.ts:1755`, snapshot via `snapshotToAgentConfig` (4145) | restores the metadata object stored inside an old revision's `before` snapshot and bypasses `updateAgent`'s guard entirely; discards any key added after that revision |
+| `AgentStore.createAgent` | new row | `agent-store.ts:1138` | `input.metadata ?? {}` on a fresh id |
+| `updateAgentState` / `assignTask` / `syncExecutionTaskLink` / `resetBudgetUsage` / `recordHeartbeat` and the one-time migrations | MERGES | `agent-store.ts:1853, 1971, 2538, 3350, 948, 1063` | each spreads a freshly read `Agent` inside the same `withLock`, so metadata rides along; `importLegacyFileAgents` (988) is create-only |
+| Provisioning re-adoption / heal writes | MERGES | `agent-store.ts:2758, 2787, 2812, 2974, 3019, 3124` | spreads the row read inside the provisioning pass and adds the mirror keys |
+| Provisioning loser demotions | deliberate strip | `agent-store.ts:2726, 2953` | strip the mirror keys on purpose under `isProvablyDemotedBuiltinWorkflowAgent` (359) plus an audit row; by design, not an accidental loss |
+| Provisioning create | new row | `agent-store.ts:2855` | `createAgent` with the mirror keys seeded |
+| `PATCH /api/agents/:id` | REPLACES (guarded) | `register-agent-core-routes.ts:745` copies `body.metadata`, `:880` calls `updateAgent` | the only HTTP writer of agent metadata |
+| Dashboard agent settings save | REPLACES (guarded, stale-read) | `AgentDetailView.tsx:4860` builds from the browser's `agent.metadata`, payload at `:5013` | round-trips a possibly stale object; keys added engine-side after page load are dropped (mirror-key case now throws a save error) |
+| Other agent HTTP routes | WRITE NO METADATA | `register-agent-runtime-routes.ts:190, 223, 285, 343`; `register-approval-routes.ts:263` | permissions / instructions / soul / memory / pauseReason only |
+| `fn_agent_update`, `fn_agent_set_instructions` | WRITE NO METADATA | `agent-tools.ts:768` | the param schema has no metadata field |
+| `fn_agent_create` | new row (+1 merge) | `agent-tools.ts:9139` create; `:9153` pendingApproval write spreads the fresh created row | |
+| Heartbeat error-recovery builders | MERGES (with a read-write window) | `agent-heartbeat.ts` reads `latestAgent` at 4032, writes at 4054/4115/4213/4249 | built from a snapshot taken before the write but not under the write's lock |
+| Self-healing durable-agent recovery | MERGES (with a roster window) | `self-healing.ts` roster read at 35281, `updateAgent` writes at 35325-35629 spread roster metadata | stale-snapshot mirror-key loss is refused by the guard (the write throws); non-mirror keys are lost |
+| CLI `fn agent import` | create-only | `agent-import.ts:382-403` | existing names are skipped or errored, never updated |
+| Export (`agentToCompaniesManifest`) | loses metadata | `agent-companies-exporter.ts:100` | exports name/title/icon/role/reportsTo/skills/description/instructionsText/memory only; the import parser (`agent-companies-parser.ts:567`) seeds metadata `{skills, sources}` on create |
+| `POST /api/agents/import`, `POST /api/org/import`, `materializeOrgBundle` | create-only | `register-agent-import-export-generation-routes.ts:446`; `register-org-portability-routes.ts:65`; `org-bundle.ts:126-139` | collision is skip or suffix; the only field ever written onto an existing destination row afterwards is `reportsTo` (`org-bundle.ts:143`) |
+| `restoreBackup` | temporal whole-database replacement | `backup/backup.ts:193`, `postgres/pg-backup.ts:434` | CLI-only (`fn backup --restore`, `cli/src/commands/backup.ts:189`); writes no durable record of when it ran; the retained pre-restore backup stem is the only trace |
+| Project copy / clone / duplicate | does not exist | `grep -rn "copyProject\|cloneProject\|duplicateProject" packages` returns no production route | recorded absent-with-command |
+
+**Could this still happen?** The provenance keys specifically: no, through `updateAgent` - the guard refuses
+any authored change to the three mirror keys, and every internal writer either spreads a fresh read or is a
+provisioning strip with an audit row. Two replacing paths survive unguarded: `rollbackConfig` (restores
+historical metadata, bypasses the guard) and the async `writeAgent` upsert itself for any caller that hands it
+an `Agent` without metadata - today only the private `AgentStore.writeAgent` reaches it, and every internal
+caller spreads a read, so the exposure is future callers, not a present defect. What a replace CAN still cost
+today is every NON-provenance key: `heartbeatErrorRecovery`, `durableErrorRecovery`, `skills`, and anything an
+operator added. The dashboard settings save is the live example: it round-trips the metadata object it loaded,
+so a key written engine-side after the page loaded is dropped on save without any error. Post-RUFU-701 a lost
+mirror key no longer creates a duplicate set (the column is the authority and the partial unique index makes a
+second owner unrepresentable), so the erasure cannot strand a role owner through key loss alone - but it can
+still desynchronize mirror-keyed readers (`agent-role-policy.ts`, `agent-effective-model.ts`, the dashboard
+badge path) and silently reset retry budgets and cooldowns.
+
+**Forensic rule.** A metadata change made through `updateAgent` or `rollbackConfig` appends an
+`agent_config_revisions` row whose diff names the changed field; every direct `writeAgent` path - including
+provisioning's own demotion strips and the store-open heals - appends none. So a past metadata loss visible in
+a revision diff came through the guarded doors, and a loss with no revision row came through a direct write or
+a restore. In the saneca window (2026-10-03 to 2026-10-06) no revision row exists in the environment probed
+here, which points at a direct write or a restore and is not proof that nothing happened.
+
+**The `fusion.project_id` question.** An agent write issued by a store whose `projectId` binding is empty
+stores `''`, which the `fusion_assign_project_id` BEFORE INSERT trigger (migration 0006) rewrites to
+`current_setting('fusion.project_id')` or quarantines as `__legacy_unscoped__` (`data-layer.ts:527-570`,
+`connection.ts:103`). Read-side, `projectScopeFor` treats a blank binding as unbound and reads across projects
+(`data-layer.ts:570`), and a reader filtering a specific project id never sees quarantined rows. So the
+mechanism can make a project appear to lose or gain agent rows - rows land in a different partition - but it
+relocates whole rows and cannot strip keys from a row inside one project. It does not match the saneca
+measurement (80 same-named rows inside ONE project, zero audit rows). Pinned by
+`packages/core/src/__tests__/postgres/agent-project-isolation.pg.test.ts` and
+`project-isolation-guc-binding.pg.test.ts`; both self-skip without a configured database, so any green run must
+report which state it measured (executed, skipped for want of a database, or refused by provisioning).
+
+**What the saneca probes could and could not show.** A read-only path to a database containing saneca exists
+in the audit environment (`central.projects` row `proj_e70af3a5554a4f03`). It holds 11 saneca agent rows, not
+the ~80 RUFU-701 measured, so it is not the production dataset that article measured; treat its findings as
+shape evidence, not as the production row set. Within it: one in-window duplicate survives -
+`agent-d1274849` (Workflow Executor, created 2026-10-06T12:18:17Z) with no provenance keys and NULL
+`builtin_role`, the same fingerprint as the class. Zero config revisions and zero run-audit rows exist for the
+whole project in the 2026-10-03 to 2026-10-06 window; the earliest surviving revision is 2026-11-04 and the
+earliest surviving audit row 2026-11-18, so retention has already consumed any in-window trace even if one was
+written. The same database shows the dashboard settings-save surface exercised for real: a batch of
+`user`-sourced revisions at 2026-11-18T22:00:30Z touching the `metadata` field across every saneca agent in
+the same second. The workflow-ownership log lines named by the reporter (SANE-437, SANE-462, the FN-9442
+cluster) are not reachable from this environment's logs; they name a downstream ownership-lookup symptom, not
+a metadata writer, and remain unattributed.
+
+**Not determined.** Which specific surface erased the production saneca keys in October (no in-window evidence
+survives anywhere probed; the production dataset was not reachable from the audit environment); whether an
+import, bundle materialization, or backup restore ran against production saneca in the window (no durable
+record of a restore exists by design, so absence proves nothing); whether the production erasure predates or
+postdates RUFU-701's guard (the guard landed 2026-12-03, long after the window). The owner of the next step is
+an operator with production database access running the revision-and-audit queries from the forensic rule above
+against the production `project_id`, or accepting the trigger as undeterminable now that the class cannot
+self-reinforce.
+
 ## Related
 
 - `docs/agents.md` → Built-in role ownership and safe cleanup (operator procedure)
