@@ -1252,6 +1252,23 @@ A successful write also prints the resulting `History: <n> entries` count, so "i
 at a glance; note that the count plateaus at the 1 000-entry retention cap, so a steady count there is
 not automatically a lost write.
 
+**A committed write owns the exit code; a post-write History read is a second fact, never a verdict
+(RUFU-1005).** Every command that reads the card's History *after* it wrote something (`fn task move`,
+`fn task log`, `fn task retry`, `fn task comment`/`fn task steer`, `fn task deps`, the GitLab import lane)
+prints two separate facts when the board write saved but the History read then failed: the saved fact
+with its destination (for `fn task move`, the `✓ Moved <id> → <column>` line, including the column the
+card now sits in) and one degradation line naming the read's failure class
+(`class=relation-absent` / `class=permission-refused` / `class=connection-unavailable` / `class=unknown`,
+plus `table=task_log_entries` and the SQLSTATE when Postgres supplied one — never error prose, never any
+part of a connection string). The command then exits `0`, and the degradation line says the write is
+saved and must not be repeated: re-running a saved write is a second write, not a harmless retry.
+A non-zero exit from these commands therefore means the board did **not** change — a refused move,
+a failed write, or an unclassified error — and repeating it is safe and expected. A read that *succeeds*
+and disproves an append still fails the command loudly (the RUFU-817 proof above keeps its full meaning);
+only a read that *failed* degrades, because a failed read proves nothing either way. The reads that ARE
+the command's purpose (`fn task show`, `fn task list`) keep failing loudly when the History read throws —
+there is no mutation behind them whose result must be protected.
+
 `fn task retry` accepts the card in its current lane and never restarts a stage it should not. Besides a
 card-level failure and a stranded required pre-merge gate, it reaches **a planning run that exhausted in
 the card's own planning lane**: a card parked `queued`, `needs-replan`, `failed`, or `stuck-killed` whose

@@ -1958,11 +1958,20 @@ export {
   readTaskLogMarkerSignals,
   readTaskLogRollups,
   taskLogProjectId,
+  // FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005): the tolerant post-commit read seam
+  // and its Task carrier. CLI-side consumers only — the engine-core gate closure does not reach
+  // them, so they are deliberately NOT mirrored into index.gate.ts (measured, not habitual).
+  hydrateTaskLogEntriesTolerant,
+  readTaskLogEntriesTolerant,
+  attachTaskLogReadDegradation,
+  readTaskLogReadDegradation,
 } from "./task-store/task-log-entries.js";
 export type {
   TaskLogMarkerSignalStatus,
   TaskLogMarkerSignals,
   TaskLogRollupRow,
+  TaskLogReadDegradation,
+  TaskLogReadResult,
 } from "./task-store/task-log-entries.js";
 export {
   findSameAgentDuplicates,
@@ -2594,6 +2603,20 @@ lane applies the same constants (RUFU-216's droid/paperclip/openclaw lanes consu
 */
 export { NON_INTERACTIVE_GIT_ENV, applyNonInteractiveGitEnv } from "./git/non-interactive-git-env.js";
 export { isPostgresUniqueError } from "./db/postgres-errors.js";
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+The failure classifier is mirrored into `index.gate.ts` as well, by MEASUREMENT, not habit: a
+static import-closure walk over the engine-core gate allow-list reaches
+`packages/engine/src/tool-store-errors.ts` (e.g. triage-preflight.test.ts -> triage.ts ->
+tool-store-errors.ts), and that file now composes this classifier, so a symbol exported from
+`index.ts` only would bind `undefined` inside the engine-core gate project. The
+`isPostgresUniqueError` no-mirror precedent does not apply: no gate file reaches that symbol.
+*/
+export {
+  classifyStoreQueryFailure,
+  type StoreQueryFailureClass,
+  type StoreQueryFailureClassification,
+} from "./db/postgres-errors.js";
 export type {
   SuperviseSpawnOptions,
   SupervisedChild,

@@ -35,11 +35,14 @@ import {
   appendTaskLogEntries,
   catchUpLegacyTaskLogEntries,
   hasTaskLogEntryWithinWindow,
+  hydrateTaskLogEntriesTolerant,
   pickTaskLogEnvelope,
   readTaskLogEntries,
+  readTaskLogEntriesTolerant,
   readTaskLogRollups,
   taskLogProjectId,
 } from "../../task-store/task-log-entries.js";
+import { classifyStoreQueryFailure } from "../../db/postgres-errors.js";
 import { truncateTaskLogOutcome } from "../../task-store/comments.js";
 import { deriveTaskLogProjections } from "../../task-store/task-log-projections.js";
 
@@ -370,5 +373,64 @@ pgDescribe("task log side table (RUFU-312)", () => {
       expect(rowOf(taskId).log.map((entry) => `${entry.timestamp}|${entry.action}|${entry.outcome ?? ""}`))
         .toEqual(detail.log.map((entry) => `${entry.timestamp}|${entry.action}|${entry.outcome ?? ""}`));
     }
+  });
+});
+
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-05:20 (RUFU-1005):
+The REACH leg of the degradation contract: the fake-store legs prove the seam's behavior, this
+leg proves the classifier reads a GENUINE PostgreSQL failure — a real 42P01 raised by the real
+driver for a relation that does not exist in the harness schema — and that the tolerant read
+answers with the legacy entries plus that classification instead of throwing. A green PostgreSQL
+lane on a host without a database skips every case and exits 0 anyway; the lane's state is
+reported honestly wherever this file's results are quoted.
+*/
+pgDescribe("task log read degradation reach leg (RUFU-1005)", () => {
+  const h: SharedPgTaskStoreHarness = createSharedPgTaskStoreTestHarness({ prefix: "rufu1005_read_degradation" });
+  beforeAll(h.beforeAll);
+  beforeEach(h.beforeEach);
+  afterAll(h.afterAll);
+
+  it("classifies a genuine 42P01 and degrades the tolerant read over the captured real error", async () => {
+    let captured: unknown;
+    try {
+      await h.layer().db.execute(drizzleSql`select seq from project.rufu1005_missing_relation limit 1`);
+    } catch (error) {
+      captured = error;
+    }
+    expect(captured, "the harness database must actually raise the 42P01 for this leg to mean anything").toBeDefined();
+
+    const classification = classifyStoreQueryFailure(captured);
+    expect(classification.class).toBe("relation-absent");
+    expect(classification.sqlState).toBe("42P01");
+    // The record never carries the message prose or any connection material.
+    const serialized = JSON.stringify(classification);
+    expect(serialized).not.toContain("://");
+    expect(serialized).not.toContain("password");
+
+    // The tolerant seam over the SAME genuine error: legacy entries kept, degradation named,
+    // no throw. The strict reader over the identical failure still throws.
+    const legacy = [{ timestamp: "2026-11-12T23:00:00.000Z", action: "legacy line" }] as const;
+    const failingClient = {
+      select: () => ({
+        from: () => ({
+          where: () => ({
+            orderBy: () => ({ limit: () => Promise.reject(captured) }),
+          }),
+        }),
+      }),
+    } as unknown as Parameters<typeof readTaskLogEntriesTolerant>[0];
+
+    const degraded = await hydrateTaskLogEntriesTolerant({
+      client: failingClient,
+      projectId: taskLogProjectId(h.layer()),
+      taskId: "STAS-412",
+      legacyLog: [...legacy],
+    });
+    expect(degraded.degradation?.class).toBe("relation-absent");
+    expect(degraded.degradation?.sqlState).toBe("42P01");
+    expect(degraded.entries).toEqual([...legacy]);
+
+    await expect(readTaskLogEntries(failingClient, taskLogProjectId(h.layer()), "STAS-412")).rejects.toBeDefined();
   });
 });

@@ -30,7 +30,9 @@ Nothing in this file may ever automate them.
 import { and, asc, desc, eq, inArray, isNotNull, lt, or, sql, type SQL } from "drizzle-orm";
 import * as schema from "../postgres/schema/index.js";
 import type { AsyncDataLayer, DbTransaction, DrizzleDb } from "../postgres/data-layer.js";
-import type { RunMutationContext, TaskLogEntry } from "../types.js";
+import type { RunMutationContext, Task, TaskLogEntry } from "../types.js";
+import { classifyStoreQueryFailure, type StoreQueryFailureClass } from "../db/postgres-errors.js";
+import { createLogger } from "../process/logger.js";
 import { getTaskActivityLogEntryLimit, truncateTaskLogOutcome } from "./comments.js";
 import {
   deriveTaskLogProjections,
@@ -777,4 +779,139 @@ export async function hydrateTaskLogEntries(input: {
 }): Promise<TaskLogEntry[]> {
   const side = input.sideEntries ?? await readTaskLogEntries(input.client, input.projectId, input.taskId, input.cap);
   return mergeTaskLogViews(input.legacyLog ?? [], side, input.cap);
+}
+
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+The TOLERANT half of the same read, for the one class of call site that runs AFTER a mutation
+committed. Measured defect: `fn task move` persisted the column change and then a
+`select ... from "project"."task_log_entries" ... limit 1000` failed, and because the read threw
+through the command handler the process exited non-zero — indistinguishable from "the move
+failed", so nobody could tell whether repeating the command was safe (it is not: re-running a
+saved move is a second write). STAS-412 and STAS-428 reached Planning through that path.
+
+The rule this seam encodes, and the boundary that keeps it from becoming a blanket error swallow:
+
+  A read that runs AFTER a committed mutation may not decide that mutation's exit code.
+
+- The tolerant form NEVER throws on the SELECT: it keeps the entries still in hand (the legacy
+  `tasks.log`, never an empty array where the caller holds one) and hands back a classified
+  DEGRADATION record instead. The class vocabulary is core's single one
+  (`classifyStoreQueryFailure`) — no caller derives a second vocabulary.
+- Only the SELECT degrades. A History INSERT/UPDATE that fails — or the mutation itself — still
+  throws, so a command whose write failed never reports success.
+- The STRICT form above stays the rule everywhere else, deliberately:
+  * `getTaskImpl`/`readTaskLogEntriesBatch` hydrations in reads.ts — the read IS the command's
+    purpose (`fn task show`, `fn task list`); a failure there must keep failing loudly.
+  * `readTaskJsonImpl` and the in-transaction side reads in task-mutation-ops.ts — a failing read
+    there means the mutation did NOT commit, so a non-zero exit is honest.
+  * `readTaskLogEntriesForRun` (research/PR projections) — no committed mutation behind it.
+- The degradation rides the returned Task over a NON-ENUMERABLE symbol key, so `JSON.stringify`,
+  `Object.keys`, spreads, the `.fusion/tasks/<ID>/task.json` mirror and the `task:updated` payload
+  are all byte-identical with and without one. There is deliberately NO module-scope cache and no
+  cross-call state: two calls on one store stay independent.
+- The one bounded warn names class, table and SQLSTATE only — never params, never a connection
+  string — the shape `reportLegacyAdoptionMarkerFailure` already uses for a failing side read.
+*/
+
+/** A classified post-commit History read failure. Structural fields only; never params or prose. */
+export interface TaskLogReadDegradation {
+  readonly class: StoreQueryFailureClass;
+  readonly sqlState?: string;
+  readonly table?: string;
+  readonly statement?: string;
+}
+
+/** The tolerant read's answer: the entries still in hand plus the degradation, if any. */
+export interface TaskLogReadResult {
+  readonly entries: TaskLogEntry[];
+  readonly degradation: TaskLogReadDegradation | null;
+}
+
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+The carrier key. Non-enumerable and symbol-keyed by construction: a plain string key would surface
+in `Object.keys` and break mirror-shape and payload byte-stability fixtures; an enumerable field
+would ride `JSON.stringify` into the mirror and the `task:updated` payload. A symbol with
+`enumerable: false` is invisible to all three and to deep-equality matchers.
+*/
+const TASK_LOG_READ_DEGRADATION = Symbol("fusion.taskLogReadDegradation");
+
+const taskLogReadLog = createLogger("task-store");
+
+function warnTaskLogReadDegradation(operation: string, degradation: TaskLogReadDegradation): void {
+  // Bounded and structural: class, table and SQLSTATE only. No params, no connection string,
+  // no error prose — the same discipline the classifier record itself obeys.
+  taskLogReadLog.warn(`Task log ${operation} degraded; a committed write's History read failed and the entries in hand are kept`, {
+    class: degradation.class,
+    table: degradation.table,
+    sqlState: degradation.sqlState,
+  });
+}
+
+/**
+ * Tolerant single-task read for POST-COMMIT call sites: never throws on the SELECT, returns the
+ * entries still in hand plus a classified degradation instead. Strict readers keep using
+ * {@link readTaskLogEntries} — see the FNXC block above for which sites must stay strict.
+ */
+export async function readTaskLogEntriesTolerant(
+  client: TaskLogClient,
+  projectId: string,
+  taskId: string,
+  cap?: number,
+): Promise<TaskLogReadResult> {
+  try {
+    return { entries: await readTaskLogEntries(client, projectId, taskId, cap), degradation: null };
+  } catch (error) {
+    const degradation = classifyStoreQueryFailure(error);
+    warnTaskLogReadDegradation("read", degradation);
+    return { entries: [], degradation };
+  }
+}
+
+/**
+ * Tolerant hydration for POST-COMMIT call sites. On a failed side read it returns the MERGED view
+ * built from the legacy entries alone — the caller's History is never blanked by a read failure —
+ * plus the classified degradation. Callers that also hold side entries (a batch read) never touch
+ * the database and can never degrade.
+ */
+export async function hydrateTaskLogEntriesTolerant(input: {
+  client: TaskLogClient;
+  projectId: string;
+  taskId: string;
+  legacyLog: readonly TaskLogEntry[] | null | undefined;
+  cap?: number;
+  sideEntries?: readonly TaskLogEntry[];
+}): Promise<TaskLogReadResult> {
+  const legacy = input.legacyLog ?? [];
+  if (input.sideEntries) {
+    return { entries: mergeTaskLogViews(legacy, input.sideEntries, input.cap), degradation: null };
+  }
+  try {
+    const side = await readTaskLogEntries(input.client, input.projectId, input.taskId, input.cap);
+    return { entries: mergeTaskLogViews(legacy, side, input.cap), degradation: null };
+  } catch (error) {
+    const degradation = classifyStoreQueryFailure(error);
+    warnTaskLogReadDegradation("hydration", degradation);
+    // Degrade, never blank: the legacy half is the History the caller already holds.
+    return { entries: mergeTaskLogViews(legacy, [], input.cap), degradation };
+  }
+}
+
+/** Stamp a degradation onto a task for its post-commit caller to read. Invisible to JSON/keys/spread. */
+export function attachTaskLogReadDegradation(task: Task, degradation: TaskLogReadDegradation | null): void {
+  if (!degradation) return;
+  Object.defineProperty(task, TASK_LOG_READ_DEGRADATION, {
+    value: degradation,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+}
+
+/** Read the degradation a post-commit seam attached, or null when the read answered cleanly. */
+export function readTaskLogReadDegradation(task: Task): TaskLogReadDegradation | null {
+  const value = (task as unknown as Record<symbol, unknown>)[TASK_LOG_READ_DEGRADATION];
+  if (!value || typeof value !== "object") return null;
+  return value as TaskLogReadDegradation;
 }

@@ -897,6 +897,23 @@ benchmark, and the operator-decided maintenance list; that record owns the bound
   side rows. The merged array is what `task.log` still means on a `Task`/`TaskDetail`, so every consumer, the
   dashboard payload, and the `.fusion/tasks/<ID>/task.json` mirror keep their existing shape.
 - **Derived figures come from whichever envelope is newer**, exactly as in the RUFU-615 section above.
+- **A post-commit History read may not judge the mutation it follows (RUFU-1005).** The three post-transaction
+  hydration sites in `audit-ops.ts` use the tolerant seam (`readTaskLogEntriesTolerant` /
+  `hydrateTaskLogEntriesTolerant`): when the side-table `SELECT` fails, the reader keeps the legacy
+  `tasks.log` entries it already holds (never an empty array), classifies the failure with the single
+  `classifyStoreQueryFailure` vocabulary (`relation-absent` / `permission-refused` / `connection-unavailable` /
+  `unknown` — structural fields only, never `params`, never connection material), and attaches it to the
+  returned task under a non-enumerable symbol so `JSON.stringify`, `Object.keys`, spreads, the
+  `task.json` mirror and the `task:updated` payload stay byte-identical. Only the `SELECT` degrades: a failing
+  History `INSERT`/`UPDATE` still throws, and the RUFU-817 append proof still refuses an append that a
+  *successful* read disproves. The strict readers stay strict by design — the `getTask`/`listTasks` hydration
+  in `reads.ts` (the read *is* the command's purpose), `readTaskJsonImpl`, the in-transaction side reads in
+  `task-mutation-ops.ts` (a failure there means the mutation did not commit), and the run/PR projections in
+  `branch-and-pr-entities.ts` (no committed mutation behind them). A read that returns **zero rows because
+  RLS filtered them** (a missing `fusion.project_id`/`fusion.project_bypass` GUC pair against migration 0093's
+  `FORCE ROW LEVEL SECURITY` policy) is a blind-but-green empty History, not a failing read — a different
+  condition owned by RUFU-930 (GUC documentation) and RUFU-1001 (read/monitor side); it is never "fixed"
+  by the degradation seam.
 
 ### Backfill
 

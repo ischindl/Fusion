@@ -8,7 +8,7 @@ turns those three deterministic dependency codes back into a tool result, so no 
 wording and none re-detects a cycle the store already detected.
 */
 
-import { DependencyCycleError, summarizeErrorForOperator } from "@fusion/core";
+import { DependencyCycleError, summarizeErrorForOperator, classifyStoreQueryFailure } from "@fusion/core";
 
 /*
 FNXC:SharedStoreErrorShape 2026-09-23-06:00:
@@ -192,24 +192,24 @@ Identifiers are matched after the quoting is removed, so one pattern covers `"pr
 `"tasks"` and `project.agents` without quote-pairing backreferences. An earlier two-optional-group form
 backtracked and returned `"s"` for `"tasks"` — a confidently wrong table name, which is exactly the
 failure mode this attribution exists to remove.
+
+FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+The extraction itself moved to core's `classifyStoreQueryFailure`, and this export COMPOSES it
+instead of restating the same patterns and cause-chain walk a second time. One author owns the
+vocabulary: the CLI's exit-code seam, this tool-result layer, and any later monitor read the same
+classes and the same structural fields, so no surface can drift into a second vocabulary. The
+projected shape is unchanged: table and statement come from the same patterns over the same
+`error.query`, sqlState from the same cause walk (core walks the chain to the same depth bound),
+and an error that never reached a query still reports nothing.
 */
-const QUERY_TABLE = /\b(?:from|join|into|update)\s+([a-z_][a-z0-9_]*)(?:\.([a-z_][a-z0-9_]*))?/i;
-const STATEMENT_KIND = /^\s*"?([a-z]+)\b/i;
 
 /** Extract table / statement kind / SQLSTATE from a store failure. Parameter values are never read. */
 export function describeStoreQueryFailure(error: unknown): StoreQueryAttribution {
-  const query = (error as { query?: unknown } | null)?.query;
-  if (typeof query !== "string") return {};
-  const statement = STATEMENT_KIND.exec(query)?.[1]?.toLowerCase();
-  const match = QUERY_TABLE.exec(query.replaceAll(`"`, ""));
-  // A qualified `schema.table` names the table in group 2; a bare name is group 1.
-  const table = match?.[2] ?? match?.[1];
-  const cause = (error as { cause?: { code?: unknown } } | null)?.cause;
-  const sqlState = typeof cause?.code === "string" ? cause.code : undefined;
+  const classification = classifyStoreQueryFailure(error);
   return {
-    ...(table ? { table } : {}),
-    ...(statement ? { statement } : {}),
-    ...(sqlState ? { sqlState } : {}),
+    ...(classification.table ? { table: classification.table } : {}),
+    ...(classification.statement ? { statement: classification.statement } : {}),
+    ...(classification.sqlState ? { sqlState: classification.sqlState } : {}),
   };
 }
 

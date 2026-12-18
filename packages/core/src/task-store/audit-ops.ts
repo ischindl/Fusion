@@ -28,8 +28,9 @@ entries to `appendTaskLogEntries`, which is what keeps `task_log_rollup` the com
 */
 import {
   appendTaskLogEntries,
+  attachTaskLogReadDegradation,
   hasTaskLogEntryWithinWindow,
-  hydrateTaskLogEntries,
+  hydrateTaskLogEntriesTolerant,
   taskLogProjectId,
 } from "./task-log-entries.js";
 import { getLiveTaskColumn } from "./async/async-comments-attachments.js";
@@ -206,12 +207,21 @@ export async function logEntryOnceImpl(
   const pgRow = await readTaskRow(layer, id, { includeDeleted: true });
   if (!pgRow) return true;
   const task = store.rowToTask(store.pgRowToTaskRow(pgRow as unknown as Record<string, unknown>));
-  task.log = await hydrateTaskLogEntries({
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+  Post-commit hydration: the episode append committed before this read runs, so a failing History
+  SELECT may not turn the committed write into a throw. Tolerant form keeps the legacy entries and
+  carries the classified degradation for the caller to name; the mirror and cache below see a
+  byte-identical Task (the marker is a non-enumerable symbol).
+  */
+  const hydrated = await hydrateTaskLogEntriesTolerant({
     client: layer.db,
     projectId,
     taskId: id,
     legacyLog: Array.isArray(pgRow.log) ? (pgRow.log as TaskLogEntry[]) : [],
   });
+  task.log = hydrated.entries;
+  attachTaskLogReadDegradation(task, hydrated.degradation);
   await store.writeTaskJsonFile(store.taskDir(id), task);
   if (store.isWatching) store.taskCache.set(id, { ...task });
   return true;
@@ -374,12 +384,19 @@ export async function transitionQueuedEpisodeImpl(
   them together. The in-memory cache refresh stays unconditional: it costs nothing, and a board
   watching the cache should still hold the row it just observed.
   */
-  task.log = await hydrateTaskLogEntries({
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+  Post-commit hydration on both arms: the transition committed, so a failing History read is a
+  named degradation on the returned Task, never a throw over the committed write.
+  */
+  const hydrated = await hydrateTaskLogEntriesTolerant({
     client: store.asyncLayer!.db,
     projectId,
     taskId: id,
     legacyLog: Array.isArray((result.task as unknown as Record<string, unknown>).log) ? ((result.task as unknown as Record<string, unknown>).log as TaskLogEntry[]) : [],
   });
+  task.log = hydrated.entries;
+  attachTaskLogReadDegradation(task, hydrated.degradation);
   if (result.wrote) await store.writeTaskJsonFile(store.taskDir(id), task);
   if (store.isWatching) store.taskCache.set(id, { ...task });
   if (result.wrote) store.emitTaskLifecycleEventSafely("task:updated", [task]);
@@ -549,20 +566,25 @@ export async function logEntryImpl(store: TaskStore, id: string, action: string,
 
       // The row in hand predates the append, so the emitted/mirrored Task carries the merged view.
       const task = store.rowToTask(store.pgRowToTaskRow(pgRow as unknown as Record<string, unknown>));
-      task.log = await hydrateTaskLogEntries({
+      /*
+      FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+      Post-commit hydration: the History INSERT above this read already committed, so a failing
+      SELECT may not decide the append's outcome. The append-proof contract (RUFU-817) keeps its
+      exact meaning with one honest carve-out: a read that SUCCEEDS and DISPROVES the append still
+      rejects with the not-persisted error, but a read that FAILED proves nothing either way — the
+      append's INSERT resolved, so the degradation rides the returned Task for the caller to name
+      as a separate fact instead of laundering the committed write into a failure.
+      */
+      const hydrated = await hydrateTaskLogEntriesTolerant({
         client: layer.db,
         projectId,
         taskId: id,
         legacyLog,
       });
-      /*
-      FNXC:TaskLogAppendProof 2026-12-17-15:34 (RUFU-817):
-      The proof rides the hydration read this seam already performs - no second read, no widened read.
-      An append the persisted state cannot confirm rejects here, BEFORE the mirror write, the cache copy,
-      and the `task:updated` emission, so no success-side effect ever fires for a lost entry. Both arms
-      (with and without runContext) converge on this single check.
-      */
-      if (!taskLogEntryProvesAppend(task.log, entry)) {
+      task.log = hydrated.entries;
+      if (hydrated.degradation) {
+        attachTaskLogReadDegradation(task, hydrated.degradation);
+      } else if (!taskLogEntryProvesAppend(task.log, entry)) {
         /*
         FNXC:TaskLogAppendProof 2026-12-17-16:50 (RUFU-817):
         Exactly one bounded audit row for the lost append, ids/counts/fixed outcomes only - entry text,

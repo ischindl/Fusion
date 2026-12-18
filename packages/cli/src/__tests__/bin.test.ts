@@ -884,6 +884,25 @@ describe("bin command routing and fallbacks", () => {
     expect(errorSpy).toHaveBeenCalledWith("Usage: fn task move <id> <column>");
   });
 
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-07:00 (RUFU-1005):
+  The bin-level half of the symptom: a saved-but-degraded move resolves the command normally, so the
+  top-level catch that turns an escaped throw into `Error: ...` plus a NON-ZERO exit never fires. The
+  dispatcher either resolves or reaches the exit-0 door; a non-zero exit here would mean the degraded
+  read still decides the exit code of a committed mutation.
+  */
+  it("exits 0 for a saved move whose post-commit History read degraded", async () => {
+    commandMocks.runTaskMove.mockResolvedValue(undefined);
+    const outcome = await runBin(["task", "move", "FN-1", "planning"]).then(
+      () => "resolved",
+      (err: unknown) => `rejected:${err instanceof Error ? err.message : String(err)}`,
+    );
+    expect(outcome === "resolved" || outcome === "rejected:process.exit:0").toBe(true);
+    expect(commandMocks.runTaskMove).toHaveBeenCalledWith("FN-1", "planning", undefined);
+    const errors = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
+    expect(errors).not.toContain("Error:");
+  });
+
   it("errors for task show missing id", async () => {
     await expect(runBin(["task", "show"])).rejects.toThrow("process.exit:1");
     expect(errorSpy).toHaveBeenCalledWith("Usage: fn task show <id>");

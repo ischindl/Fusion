@@ -4672,3 +4672,16 @@ export {
   type StoreDropGapObservation,
 } from "./process/event-loop-lag.js";
 export { DEFAULT_IDLE_TIMEOUT_LABEL_SECONDS } from "./postgres/transport-failure.js";
+
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-04:55 (RUFU-1005):
+Mirrored from the main barrel on purpose: the gate build resolves the core package through this
+file, and the engine-core gate import closure reaches tool-store-errors.ts (which composes this
+classifier), so an index.ts-only export would bind undefined inside the gate project. Measured by
+static closure walk over the engine-core allow-list; decision recorded in the RUFU-1005 commit.
+*/
+export {
+  classifyStoreQueryFailure,
+  type StoreQueryFailureClass,
+  type StoreQueryFailureClassification,
+} from "./db/postgres-errors.js";

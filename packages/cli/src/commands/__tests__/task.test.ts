@@ -278,14 +278,16 @@ import { watchFile, unwatchFile, statSync, existsSync, readFileSync, mkdtempSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exec } from "node:child_process";
-import { runTaskShow, runTaskCreate, runTaskList, runTaskDuplicate, runTaskRefine, runTaskDelete, runTaskRetry, runTaskLogs, runTaskComment, runTaskComments, runTaskPrCreate, runTaskPlan, runTaskMove, runTaskAttach, runTaskPause, runTaskUnpause, runTaskSteer, runTaskSetNode, runTaskClearNode, runTaskWorkspaceRestore, runTaskImportFromGitHub, runTaskImportGitHubInteractive, runTaskUpdate, runTaskLog, runTaskMerge, type LogsOptions } from "../task.js";
+import { runTaskShow, runTaskCreate, runTaskList, runTaskDuplicate, runTaskRefine, runTaskDelete, runTaskRetry, runTaskLogs, runTaskComment, runTaskComments, runTaskDeps, runTaskImportFromGitLab, runTaskPrCreate, runTaskPlan, runTaskMove, runTaskAttach, runTaskPause, runTaskUnpause, runTaskSteer, runTaskSetNode, runTaskClearNode, runTaskWorkspaceRestore, runTaskImportFromGitHub, runTaskImportGitHubInteractive, runTaskUpdate, runTaskLog, runTaskMerge, describeTaskLogReadDegradation, type LogsOptions } from "../task.js";
+import { attachTaskLogReadDegradation, classifyStoreQueryFailure } from "@fusion/core";
+import { retryOnLock } from "../../lock-retry.js";
 import {
   getCurrentRepo,
   isGhAuthenticated,
   isGhAvailable,
   runGhJsonAsync,
 } from "@fusion/core/gh-cli";
-import { GitHubClient, generatePrMetadata, isGitHubIssueAlreadyImported } from "@fusion/dashboard";
+import { GitHubClient, generatePrMetadata, isGitHubIssueAlreadyImported, GitLabClient, resolveGitlabAuth, buildGitLabTaskProvenance, isGitLabAlreadyImported } from "@fusion/dashboard";
 import { createSession, submitResponse } from "@fusion/dashboard/planning";
 import { resolveProject, createLocalStore, closeProjectStore } from "../../project-context.js";
 import { admitTaskToWip, aiMergeTask, isFirstPlanningToWipAdmission, planTaskWorktreePath, runAiMerge, landWorkspaceTask, reconcileUnownedStaleMergeStamp, clearOwnedMergeStamp, SelfHealingManager } from "@fusion/engine";
@@ -5805,5 +5807,414 @@ describe("runTaskLog write proof (RUFU-817)", () => {
 
     await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).rejects.toThrow(/did not land/);
     expect(printedOutput()).not.toContain("logged");
+  });
+});
+
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+The CLI exit-code seam. A committed board write whose post-commit History read then failed must print
+TWO separate facts - the saved write and the classified read failure - and exit 0. The original defect
+was a non-zero exit indistinguishable from "the write failed", which invited a second write of an
+already-saved unit. These cases pin: the move surface, the log surface (degraded read proves nothing,
+so the not-persisted throw must NOT fire, while a SUCCESSFUL read that disproves the append still
+throws), the retry fallthrough arm, and the non-retryability invariant through the exported
+`retryOnLock` seam - a degraded read never re-runs a committed unit, while a genuine lock error is
+still retried (the degradation path did not disarm the lock machinery).
+*/
+describe("post-commit History read degradation (RUFU-1005)", () => {
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+  });
+
+  const printedOutput = () => logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+
+  it("runTaskMove prints the saved move AND the degradation as two separate facts and exits 0", async () => {
+    const current = makeTask({ id: "FN-123", column: "review" });
+    const moved = makeTask({ id: "FN-123", column: "done" });
+    attachTaskLogReadDegradation(moved as unknown as import("@fusion/core").Task, {
+      class: "relation-absent",
+      table: "task_log_entries",
+      sqlState: "42P01",
+    });
+
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: {
+        getTask: vi.fn().mockResolvedValue(current),
+        getTaskWorkflowSelection: vi.fn(() => undefined),
+        moveTask: vi.fn().mockResolvedValue(moved),
+      } as unknown as TaskStore,
+    });
+
+    await expect(runTaskMove("FN-123", "done", "demo-project")).resolves.toBeUndefined();
+
+    const out = printedOutput();
+    expect(out).toContain("Moved FN-123");
+    expect(out).toContain("History read failed AFTER the write was saved");
+    expect(out).toContain("class=relation-absent");
+    expect(out).toContain("table=task_log_entries");
+    expect(out).toContain("sqlState=42P01");
+    expect(out).toContain("The write is saved");
+  });
+
+  it("runTaskLog prints the committed write and the degradation, and does NOT throw not-persisted", async () => {
+    const logged = makeTask({ id: "FN-123", log: [] });
+    attachTaskLogReadDegradation(logged as unknown as import("@fusion/core").Task, {
+      class: "connection-unavailable",
+      sqlState: "08006",
+    });
+
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { logEntry: vi.fn().mockResolvedValue(logged) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).resolves.toBeUndefined();
+
+    const out = printedOutput();
+    expect(out).toContain("write committed");
+    expect(out).toContain("History read failed after the committed write");
+    expect(out).toContain("class=connection-unavailable");
+    expect(out).not.toContain("did not land");
+  });
+
+  it("runTaskLog still throws not-persisted when the read SUCCEEDS and disproves the append", async () => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { logEntry: vi.fn().mockResolvedValue(makeTask({ id: "FN-123", log: [] })) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskLog("FN-123", "hello", undefined, "demo-project")).rejects.toThrow(/did not land/);
+    expect(printedOutput()).not.toContain("write committed");
+  });
+
+  it("runTaskRetry's generic arm prints the saved retry and the degradation as two facts", async () => {
+    const degradedLog = makeTask({ id: "FN-001" });
+    attachTaskLogReadDegradation(degradedLog as unknown as import("@fusion/core").Task, {
+      class: "permission-refused",
+      sqlState: "42501",
+    });
+
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "test",
+      isRegistered: true,
+      store: {
+        getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-001", status: "failed", error: "Some error", column: "in-progress" })),
+        updateTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-001", status: undefined, error: undefined })),
+        moveTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-001", column: "todo" })),
+        logEntry: vi.fn().mockResolvedValue(degradedLog),
+        getSettings: vi.fn().mockResolvedValue({ autoMerge: true }),
+        getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
+        getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
+      } as unknown as TaskStore,
+    });
+
+    await runTaskRetry("FN-001");
+
+    const out = printedOutput();
+    expect(out).toContain("Retried FN-001");
+    expect(out).toContain("History read failed AFTER the write was saved");
+    expect(out).toContain("class=permission-refused");
+  });
+
+  it("a degraded read never re-runs a committed unit through retryOnLock", async () => {
+    let writes = 0;
+    const degraded = makeTask({ id: "FN-123" });
+    attachTaskLogReadDegradation(degraded as unknown as import("@fusion/core").Task, { class: "unknown" });
+
+    // The committed write happens inside the thunk, then the post-commit read degrades INSTEAD of
+    // throwing: retryOnLock sees a resolved promise and must not run the unit a second time.
+    const result = await retryOnLock(async () => {
+      writes += 1;
+      return degraded;
+    }, { id: "FN-123", action: "move task" });
+
+    expect(writes).toBe(1);
+    expect(result).toBe(degraded);
+  });
+
+  it("still retries a genuine lock error through retryOnLock (the degradation path did not disarm it)", async () => {
+    let attempts = 0;
+    const result = await retryOnLock(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        const err = new Error("deadlock detected") as Error & { code?: string };
+        err.code = "40P01";
+        throw err;
+      }
+      return "done";
+    }, { id: "FN-123", action: "move task" }, 5_000);
+
+    expect(attempts).toBe(2);
+    expect(result).toBe("done");
+  });
+
+  it("the degradation record is structural only - never message text lock-retry could match", () => {
+    const text = describeTaskLogReadDegradation({ class: "unknown", table: "task_log_entries", sqlState: "40P01" });
+    expect(text).toBe("class=unknown, table=task_log_entries, sqlState=40P01");
+    const lowered = text.toLowerCase();
+    expect(lowered).not.toContain("deadlock detected");
+    expect(lowered).not.toContain("lock not available");
+    expect(lowered).not.toContain("could not serialize access");
+  });
+
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-07:00 (RUFU-1005):
+  The Symptom Verification driver. The reported failure shape is reproduced verbatim at the seam that
+  holds the exit code: a store whose move commits and whose post-commit History read rejects with the
+  Drizzle-shaped error carrying the reported statement and a planted DSN in the cause message. The
+  degradation is built through the REAL core classifier (no re-derived vocabulary), and every symptom
+  bullet is asserted: the command promise resolves, the mutation ran exactly once, stdout names the
+  persisted move with its destination column AND separately names the failed read with its class and
+  SQLSTATE, no unhandledRejection fires, and neither "://" nor any DSN substring reaches the output.
+  */
+  it("SYMPTOM: the reported saved-but-degraded move exits 0 and names both facts", async () => {
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", listener);
+    try {
+      const reported = {
+        query: 'select ... from "project"."task_log_entries" ... limit 1000',
+        params: ["STAS-412"],
+        cause: {
+          code: "42P01",
+          message: 'relation "project.task_log_entries" does not exist (postgresql://user:pa5sword@stash-host:5432/stash)',
+        },
+      };
+      const degradation = classifyStoreQueryFailure(reported);
+      expect(degradation.class).toBe("relation-absent");
+
+      const moved = makeTask({ id: "STAS-412", column: "done" });
+      attachTaskLogReadDegradation(moved as unknown as import("@fusion/core").Task, degradation);
+      const mockMoveTask = vi.fn().mockResolvedValue(moved);
+      vi.mocked(resolveProject).mockResolvedValue({
+        projectId: "proj_test",
+        projectPath: "/test",
+        projectName: "demo-project",
+        isRegistered: true,
+        store: {
+          getTask: vi.fn().mockResolvedValue(makeTask({ id: "STAS-412", column: "todo" })),
+          getTaskWorkflowSelection: vi.fn(() => undefined),
+          moveTask: mockMoveTask,
+        } as unknown as TaskStore,
+      });
+
+      await expect(runTaskMove("STAS-412", "done", "demo-project")).resolves.toBeUndefined();
+
+      expect(mockMoveTask).toHaveBeenCalledTimes(1);
+      const out = printedOutput();
+      // Fact one: the persisted move with its destination column.
+      expect(out).toContain("Moved STAS-412");
+      expect(out).toMatch(/Moved STAS-412 → (Done|done)/);
+      // Fact two: the failed read, named with class and SQLSTATE - separately.
+      expect(out).toContain("History read failed AFTER the write was saved");
+      expect(out).toContain("class=relation-absent");
+      expect(out).toContain("sqlState=42P01");
+      expect(out).toContain("The write is saved");
+      // No connection material, ever.
+      expect(out).not.toContain("://");
+      expect(out).not.toContain("pa5sword");
+      expect(out).not.toContain("stash-host");
+    } finally {
+      process.off("unhandledRejection", listener);
+    }
+    expect(unhandled).toHaveLength(0);
+  });
+
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-07:00 (RUFU-1005):
+  Per-surface inheritance: the comment surface prints the saved comment and a degraded History read as
+  two facts and exits 0, while a FAILED comment write still rejects. The steer surface and the deps
+  surface inherit the same rule (the deps case also pins the loud write-failure boundary).
+  */
+  it("runTaskComment prints the saved comment and a degraded History read as two facts", async () => {
+    const commented = makeTask({ id: "FN-001", comments: [{ id: "c1", text: "Hello", author: "alice", createdAt: new Date().toISOString() }] });
+    attachTaskLogReadDegradation(commented as unknown as import("@fusion/core").Task, { class: "relation-absent", sqlState: "42P01" });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment: vi.fn().mockResolvedValue(commented) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskComment("FN-001", "Hello", "alice", "demo-project")).resolves.toBeUndefined();
+
+    const out = printedOutput();
+    expect(out).toContain("Comment added to FN-001");
+    expect(out).toContain("History read failed AFTER the write was saved");
+    expect(out).toContain("class=relation-absent");
+  });
+
+  it("runTaskComment still fails loudly when the comment write itself fails", async () => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addTaskComment: vi.fn().mockRejectedValue(new Error("comment write refused")) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskComment("FN-001", "Hello", "alice", "demo-project")).rejects.toThrow("comment write refused");
+    expect(printedOutput()).not.toContain("Comment added");
+  });
+
+  it("runTaskSteer inherits the same two-facts rule on the steer surface", async () => {
+    const steered = makeTask({ id: "FN-001", comments: [{ id: "c1", text: "Hello", author: "alice", createdAt: new Date().toISOString() }] });
+    attachTaskLogReadDegradation(steered as unknown as import("@fusion/core").Task, { class: "unknown", table: "task_log_entries" });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { addSteeringComment: vi.fn().mockResolvedValue(steered) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskSteer("FN-001", "Hello", "demo-project")).resolves.toBeUndefined();
+
+    const out = printedOutput();
+    expect(out).toContain("Steering comment added to FN-001");
+    expect(out).toContain("History read failed AFTER the write was saved");
+    expect(out).toContain("table=task_log_entries");
+  });
+
+  it("runTaskDeps prints the saved dependency change and a degraded History read as two facts", async () => {
+    const updated = makeTask({ id: "FN-001", dependencies: ["FN-002"] });
+    attachTaskLogReadDegradation(updated as unknown as import("@fusion/core").Task, { class: "permission-refused", sqlState: "42501" });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { updateTaskDependencies: vi.fn().mockResolvedValue(updated) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskDeps("add", "FN-001", ["FN-002"], "demo-project")).resolves.toBeUndefined();
+
+    const out = printedOutput();
+    expect(out).toContain("dependencies → FN-002");
+    expect(out).toContain("class=permission-refused");
+  });
+
+  it("runTaskDeps still fails loudly when the dependency mutation itself fails", async () => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { updateTaskDependencies: vi.fn().mockRejectedValue(new Error("deps write refused")) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskDeps("add", "FN-001", ["FN-002"], "demo-project")).rejects.toThrow("deps write refused");
+    expect(printedOutput()).not.toContain("dependencies →");
+  });
+
+  it("runTaskRetry still fails when the History write itself fails (the carve-out never extends to writes)", async () => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "test",
+      isRegistered: true,
+      store: {
+        getTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-001", status: "failed", error: "Some error", column: "in-progress" })),
+        updateTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-001", status: undefined, error: undefined })),
+        moveTask: vi.fn().mockResolvedValue(makeTask({ id: "FN-001", column: "todo" })),
+        logEntry: vi.fn().mockRejectedValue(new Error("log insert exploded")),
+        getSettings: vi.fn().mockResolvedValue({ autoMerge: true }),
+        getTaskWorkflowSelection: vi.fn(() => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
+        getTaskWorkflowSelectionAsync: vi.fn(async () => ({ workflowId: "builtin:coding", stepIds: ["code-review"] })),
+      } as unknown as TaskStore,
+    });
+
+    await expect(runTaskRetry("FN-001")).rejects.toThrow("log insert exploded");
+    expect(printedOutput()).not.toContain("Retried FN-001");
+  });
+
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-07:00 (RUFU-1005):
+  The boundary that proves this is not a blanket error swallow: the reads that ARE the command's
+  purpose (fn task show, fn task list) keep failing loudly when the History read throws.
+  */
+  it("fn task show keeps failing loudly when its History read throws", async () => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { getTask: vi.fn().mockRejectedValue(new Error("history read exploded")) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskShow("FN-001", "demo-project")).rejects.toThrow("history read exploded");
+  });
+
+  it("fn task list keeps failing loudly when the batch History read throws", async () => {
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: { listTasks: vi.fn().mockRejectedValue(new Error("batch read exploded")) } as unknown as TaskStore,
+    });
+
+    await expect(runTaskList("demo-project")).rejects.toThrow("batch read exploded");
+  });
+
+  /*
+  FNXC:PostCommitReadHonesty 2026-12-18-07:00 (RUFU-1005):
+  The GitLab import lane: one History line per imported item, and a degraded post-commit read prints
+  as the second fact beside that item's created-card line. The card was created, so the lane exits 0.
+  */
+  it("the GitLab import lane prints the created card and a degraded History read as two facts", async () => {
+    vi.mocked(resolveGitlabAuth).mockReturnValue({ ok: true, auth: {} } as never);
+    (GitLabClient as unknown as ReturnType<typeof vi.fn>).mockImplementation(function () {
+      return {
+        auth: {},
+        listProjectIssues: vi.fn().mockResolvedValue([{ iid: 7, title: "An issue", webUrl: "https://gitlab.example/g/p/-/issues/7" }]),
+      };
+    });
+    vi.mocked(buildGitLabTaskProvenance).mockReturnValue({ sourceIssue: undefined, gitlabTracking: undefined, sourceMetadata: {} } as never);
+    vi.mocked(isGitLabAlreadyImported).mockReturnValue(false);
+    const created = makeTask({ id: "FN-900", description: "An issue" });
+    const logged = makeTask({ id: "FN-900", description: "An issue" });
+    attachTaskLogReadDegradation(logged as unknown as import("@fusion/core").Task, { class: "relation-absent", sqlState: "42P01" });
+    vi.mocked(resolveProject).mockResolvedValue({
+      projectId: "proj_test",
+      projectPath: "/test",
+      projectName: "demo-project",
+      isRegistered: true,
+      store: {
+        getSettings: vi.fn().mockResolvedValue({}),
+        getGlobalSettingsStore: vi.fn(() => ({ getSettings: vi.fn().mockResolvedValue({}) })),
+        listTasks: vi.fn().mockResolvedValue([]),
+        createTask: vi.fn().mockResolvedValue(created),
+        logEntry: vi.fn().mockResolvedValue(logged),
+      } as unknown as TaskStore,
+    });
+    resultSpy.mockClear();
+
+    await expect(runTaskImportFromGitLab("group/project", {}, "demo-project")).resolves.toBeUndefined();
+
+    const out = printedOutput();
+    expect(resultSpy.mock.calls.map((call) => String(call[0])).join("\n")).toContain("Created FN-900");
+    expect(out).toContain("History read failed AFTER the write was saved");
+    expect(out).toContain("class=relation-absent");
+    expect(out).toContain("Imported 1 GitLab tasks");
   });
 });

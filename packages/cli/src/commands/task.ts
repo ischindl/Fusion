@@ -23,7 +23,7 @@ FNXC:SpecLockGuard 2026-11-19-10:15 (RUFU-535): `fn task lock-census` reads thro
 seams the approval funnel uses — the probe, the binding derivation, and the spec reader — so a census
 row can never disagree with the lock the next approval attempt will hit.
 */
-import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, mergeLaneDeclineState, mergeLaneDeclineRemedy, resolveTaskMergeTarget, type SpecLockDisposition, type SpecLockRecoveryOwner, type Task } from "@fusion/core";
+import { probeSpecLockReadiness, readTaskPlanPrompt, specLockBindings, mergeLaneDeclineState, mergeLaneDeclineRemedy, resolveTaskMergeTarget, type SpecLockDisposition, type SpecLockRecoveryOwner, type Task, readTaskLogReadDegradation, type TaskLogReadDegradation } from "@fusion/core";
 import { createInterface } from "node:readline/promises";
 import type { PlanningQuestion, PlanningSummary } from "@fusion/core";
 import { createSession, createTaskFromPlanSession, ensureDurablePlanningSessionStore, getSession as getPlanningSession, submitResponse, validateSession, RateLimitError, SessionNotFoundError, InvalidSessionStateError } from "@fusion/dashboard/planning";
@@ -2138,6 +2138,13 @@ export async function runTaskDeps(
     } else {
       console.log("    Blocked by: none");
     }
+    /*
+    FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+    The deps surface inherits the same two-facts rule: the mutation is saved at the saved-fact line;
+    a degraded post-commit History read, should the store seam ever attach one here, prints as the
+    second fact instead of failing the command. No-op on the healthy path.
+    */
+    reportTaskLogReadDegradation(task);
     console.log();
   });
 }
@@ -2178,6 +2185,40 @@ export async function runTaskRename(id: string, title: string, projectName?: str
     }
     console.log();
   });
+}
+
+/*
+FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+TWO SEPARATE FACTS, one command exit. A committed board write (move, log, retry, import, comment, deps)
+whose post-commit History read then FAILED must not exit non-zero: the write is saved, and a non-zero
+exit is indistinguishable from "the write failed" - which is what made the original `fn task move`
+report indistinguishable from failure after persisting the move. The store's tolerant seam attaches the
+classification to the returned Task under a non-enumerable symbol; these two helpers read it and print
+it as a SECOND fact after the command's own saved-fact line. The classification is STRUCTURAL only
+(class/table/sqlState) - never error prose, never connection material. Nothing here retries: a
+`retryOnLock` re-run of a committed unit is a second write, and the degradation deliberately never
+throws, so the lock-retry machinery cannot see it (pinned by the CLI test through `retryOnLock`).
+*/
+export function describeTaskLogReadDegradation(degradation: TaskLogReadDegradation): string {
+  const parts: string[] = [];
+  if (degradation.class) parts.push(`class=${degradation.class}`);
+  if (degradation.table) parts.push(`table=${degradation.table}`);
+  if (degradation.sqlState) parts.push(`sqlState=${degradation.sqlState}`);
+  return parts.length > 0 ? parts.join(", ") : "class=unknown";
+}
+
+/**
+ * Prints the degradation half of the two-facts contract after the command has already printed its
+ * saved-fact line. A no-op when the returned Task carries no degradation, so every healthy command's
+ * output stays byte-identical.
+ */
+export function reportTaskLogReadDegradation(task: Task | null | undefined): void {
+  const degradation = task ? readTaskLogReadDegradation(task) : null;
+  if (!degradation) return;
+  console.log();
+  console.log(`  ⚠ The card's History read failed AFTER the write was saved (${describeTaskLogReadDegradation(degradation)}).`);
+  console.log("    The write is saved - do not repeat the command; repeating a saved write is a second write.");
+  console.log();
 }
 
 /*
@@ -2222,7 +2263,24 @@ export async function runTaskLog(id: string, message: string, outcome?: string, 
     The success line below is printed ONLY after the returned task proves the append landed. FUSI-200
     was filed on this command printing its success line while the card's History count stayed frozen;
     an unproven write now exits non-zero with the core not-persisted error instead of smiling.
+
+    FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+    The proof recheck runs on the returned task's log, and that log's side-table hydration is
+    POST-COMMIT: when the read FAILED the tolerant seam degrades (entries in hand + classification)
+    instead of throwing, and a degraded read proves NOTHING either way - so the proof predicate must
+    not judge it. The append's INSERT resolved (the store returned), so the write is saved: print the
+    saved fact and the degradation as two separate facts and exit 0. A read that SUCCEEDED and
+    DISPROVES the append still throws exactly as before (degradation is null there).
     */
+    const degradation = readTaskLogReadDegradation(task);
+    if (degradation) {
+      console.log();
+      console.log(`  ✓ ${id}: logged "${message}" (write committed)`);
+      console.log(`  ⚠ History read failed after the committed write (${describeTaskLogReadDegradation(degradation)}).`);
+      console.log("    The note is saved - do not repeat the command; repeating a saved note is a second note.");
+      console.log();
+      return;
+    }
     if (!taskLogProvesAppend(task.log, message, startedAtMs)) {
       throw new Error(buildTaskLogNotPersistedMessage(id));
     }
@@ -3456,6 +3514,14 @@ export async function runTaskMove(id: string, column: string, projectName?: stri
     if (caller.moveCallerSurface === "agent-cli" && columnHasFlag(ir, column, "complete")) {
       console.log(`  · closed by: agent shell${caller.moveCallerPrincipal?.sessionId ? ` (session ${caller.moveCallerPrincipal.sessionId})` : ""}`);
     }
+    /*
+    FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+    The move is SAVED at this point (the ✓ line above already printed). If the store's post-commit
+    History read degraded, the classification rides the returned task and prints here as the second
+    fact - never as a non-zero exit, which would be indistinguishable from a failed move and invite a
+    second write. A healthy move prints nothing extra and exits 0 exactly as before.
+    */
+    reportTaskLogReadDegradation(task);
     console.log();
   });
 }
@@ -4025,13 +4091,16 @@ export async function runTaskRetry(id: string, projectName?: string) {
         ...autoPauseClearPatch,
         ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
-      await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
+      const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
         id,
         `Retry requested from CLI (review-evidence preserved: ${preservedIds.join(", ")} gate approval(s) kept; card stayed in ${task.column}; no move, no gate rows discarded, steps and worktree intact)`,
       ));
 
       console.log();
       console.log(`  ✓ Retried ${id} in ${task.column} (${preservedIds.join(", ")} approving gate row(s) kept; failure state cleared; card did not move; steps, branch and worktree intact)`);
+      /* FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005): the retry is saved; a degraded
+         post-commit History read prints as the second fact, never as a non-zero exit. */
+      reportTaskLogReadDegradation(loggedEntry);
       console.log();
       return;
     }
@@ -4079,7 +4148,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
       const shapeSentence = strandedGateStepIds.length > 0
         ? `verdict-less ${strandedGateStepIds.join(", ")} gate row(s) discharged in ${task.column}; approved plan, step list and worktree preserved`
         : `required gate(s) ${strandedGateUnrunIds.join(", ")} never ran (zero result rows) in ${task.column}; merge-gate re-seed episode re-armed; card did not move`;
-      await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
+      const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
         id,
         `Retry requested from CLI (${shapeSentence})`,
       ));
@@ -4088,6 +4157,8 @@ export async function runTaskRetry(id: string, projectName?: string) {
       console.log(strandedGateStepIds.length > 0
         ? `  ✓ Retried ${id} in ${task.column} (verdict-less ${strandedGateStepIds.join(", ")} gate discharged; approved plan, steps and worktree intact)`
         : `  ✓ Retried ${id} in ${task.column} (required gate ${strandedGateUnrunIds.join(", ")} never ran; re-seed episode re-armed; steps and worktree intact)`);
+      /* FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005): second fact, never a non-zero exit. */
+      reportTaskLogReadDegradation(loggedEntry);
       console.log();
       return;
     }
@@ -4112,13 +4183,15 @@ export async function runTaskRetry(id: string, projectName?: string) {
         ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         ...buildPlanningStrandedRetryPatch(task),
       }));
-      await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
+      const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
         id,
         `Retry requested from CLI (${describePlanningStrandedRetryAdmission(planningStrandedRetry.via, task.column)}; re-armed to needs-replan - the card did not move and its specification, steps, worktree and branch are untouched)`,
       ));
 
       console.log();
       console.log(`  ✓ Retried ${id} in ${task.column} (planning re-armed to needs-replan; specification, lane, steps and worktree intact)`);
+      /* FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005): second fact, never a non-zero exit. */
+      reportTaskLogReadDegradation(loggedEntry);
       console.log();
       return;
     }
@@ -4149,10 +4222,12 @@ export async function runTaskRetry(id: string, projectName?: string) {
         ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
       await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true }));
-      await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`));
+      const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`));
 
       console.log();
       console.log(`  ✓ Retried ${id} → todo (unusable worktree session metadata cleared)`);
+      /* FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005): second fact, never a non-zero exit. */
+      reportTaskLogReadDegradation(loggedEntry);
       console.log();
       return;
     }
@@ -4175,7 +4250,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
           ...driftRetryPinClear,
           ...buildManualRetryResetPatch({ resetMergeRetries: isDeadlockAutoPauseRecovery, reopenGateReseedEpisode: true }),
         }));
-        await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
+        const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
           id,
           isInReviewExecutionStall
             ? `Retry requested from CLI (stranded in-review execution retry → todo, preserving progress${retryLogSuffix})`
@@ -4184,6 +4259,8 @@ export async function runTaskRetry(id: string, projectName?: string) {
 
         console.log();
         console.log(`  ✓ Retried ${id} → todo (execution failure, preserving step progress)`);
+        /* FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005): second fact, never a non-zero exit. */
+        reportTaskLogReadDegradation(loggedEntry);
         console.log();
         return;
       }
@@ -4195,10 +4272,12 @@ export async function runTaskRetry(id: string, projectName?: string) {
         ...driftRetryPinClear,
         ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
-      await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (in-review merge retry, mergeRetries reset${retryLogSuffix})`));
+      const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (in-review merge retry, mergeRetries reset${retryLogSuffix})`));
 
       console.log();
       console.log(`  ✓ Retried ${id} in review (merge retry state cleared)`);
+      /* FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005): second fact, never a non-zero exit. */
+      reportTaskLogReadDegradation(loggedEntry);
       console.log();
       return;
     }
@@ -4231,7 +4310,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
     }));
 
     // Log the retry action
-    await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
+    const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
       id,
       clearedDeadlockAutoPause ? "Retry requested from CLI (cleared deadlock auto-pause)" : "Retry requested from CLI",
       "Task reset to todo for retry",
@@ -4239,6 +4318,13 @@ export async function runTaskRetry(id: string, projectName?: string) {
 
     console.log();
     console.log(`  ✓ Retried ${id} → todo (failure state cleared)`);
+    /*
+    FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+    The generic retry fallthrough - the ordinary failed/stuck-killed path. The retry is saved at
+    this point; a degraded post-commit History read prints as the second fact, never as a non-zero
+    exit that reads as "the retry failed" and invites a second retry write.
+    */
+    reportTaskLogReadDegradation(loggedEntry);
     console.log();
   } finally {
     await closeProjectStore(context).catch(() => {});
@@ -4838,7 +4924,7 @@ export async function runTaskImportFromGitLab(
         gitlabTracking: provenance.gitlabTracking,
         source: { sourceType: "gitlab_import", sourceMetadata: provenance.sourceMetadata },
       }));
-      await retryBoardCall(context, task.id, "log entry", () => store.logEntry(task.id, resource === "merge-requests" ? "Imported merge request from GitLab" : "Imported from GitLab", item.webUrl));
+      const loggedEntry = await retryBoardCall(context, task.id, "log entry", () => store.logEntry(task.id, resource === "merge-requests" ? "Imported merge request from GitLab" : "Imported from GitLab", item.webUrl));
       // FNXC:BoardBackendIdentity 2026-12-12-18:05 (RUFU-997): minted-mirror collision assert.
       await assertMintedMirrorAgreesWithRow(context, task);
       existingTasks.push(task);
@@ -4850,6 +4936,13 @@ export async function runTaskImportFromGitLab(
       row whose title is blank. Single-sourced with every other echo.
       */
       outputResult(`  ✓ Created ${task.id}: ${cliTaskLabel(task)}\n`);
+      /*
+      FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+      The import lane writes one History line per imported item; a degraded post-commit History read
+      prints as the second fact beside that item's saved-fact line, never as a non-zero exit that would
+      read as "the import failed" after the card was created.
+      */
+      reportTaskLogReadDegradation(loggedEntry);
     }
     console.log(`\n  ✓ Imported ${created} GitLab tasks${skipped > 0 ? ` (${skipped} skipped)` : ""}\n`);
   } finally {
@@ -4978,6 +5071,14 @@ export async function runTaskComment(id: string, message?: string, author?: stri
     whose author could never satisfy the planner's predicate still printed two success signals.
     */
     console.log(`    ${describePlannerContextInclusion(resolvedAuthor)}`);
+    /*
+    FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+    The comment surface inherits the same two-facts rule: if the store seam this command rides ever
+    degrades its post-commit History read, the classification rides the returned task and prints here
+    as a second fact. addTaskComment does not ride the side table today, so this is a no-op on the
+    healthy path and future-proofing on the degraded one.
+    */
+    reportTaskLogReadDegradation(task);
     console.log();
   });
 }
@@ -5137,6 +5238,13 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
     separately, and the inclusion sentence derives from the predicate on the stored author.
     */
     console.log(`    ${describePlannerContextInclusion(resolvedAuthor)}`);
+    /*
+    FNXC:PostCommitReadHonesty 2026-12-18-06:15 (RUFU-1005):
+    The steer surface inherits the same two-facts rule as `fn task comment` (see the comment seam):
+    a degraded post-commit History read prints as the second fact, never as a non-zero exit that would
+    read as "the steer failed" after the row was written.
+    */
+    reportTaskLogReadDegradation(task);
     console.log();
   });
 }
