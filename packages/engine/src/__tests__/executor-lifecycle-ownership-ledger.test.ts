@@ -41,6 +41,14 @@ to the parser, never structure, so ordinary edits to literal content cannot trun
 shift a count. And the extracted bodies are still range-checked below, because "the parser found
 something" is not the same as "the parser found the 3.2k-line method we meant".
 
+FNXC:JunctionBoxIdentity 2026-12-18-12:46 (RUFU-1266):
+Addendum to SELF-CHECK DISCIPLINE above: "still range-checked below" now means identity plus a
+derived budget, not a hand-typed ceiling. The numeric range's original purpose lapsed when
+extraction moved to ts.createSourceFile (its target was brace-matching truncation, which the AST
+parser cannot do); the check below instead asserts the measured block IS the named exported-async
+declaration in the named file, carries every lifecycle class LEDGER claims nonzero, and stays
+inside its own declaration-to-end-of-file span.
+
 WHY AST AND NOT GREP (greptile P2, PR #2490). The first cut brace-matched over comment-stripped
 text. Its failure mode was demonstrable rather than theoretical — a single `const brace = "}"`
 inside `runImplementation` truncated the body to 13 lines — and while the size guard caught that
@@ -113,6 +121,25 @@ function methodBody(name: string): ts.Block {
   };
   visit(SOURCE_FILE);
   if (!found) throw new Error(`method not found: ${name}`);
+  return found;
+}
+
+/**
+ * Resolve a free function DECLARATION by name (U4 peels). Same throw-on-miss and
+ * throw-on-ambiguous-name discipline as freeFunctionBody, but returns the declaration node so
+ * the identity assertions can compare the measured body against the declaration's own body node.
+ */
+function freeFunctionDeclaration(sourceFile: ts.SourceFile, name: string): ts.FunctionDeclaration {
+  let found: ts.FunctionDeclaration | undefined;
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === name && node.body) {
+      if (found) throw new Error(`ambiguous free function name: ${name}`);
+      found = node;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  if (!found) throw new Error(`free function not found: ${name}`);
   return found;
 }
 
@@ -243,6 +270,96 @@ function measure(body: ts.Block, includeHandbacks: boolean): Record<string, numb
 }
 
 /*
+FNXC:JunctionBoxIdentity 2026-12-18-12:46 (RUFU-1266):
+Identity is not size. These three helpers split the questions the old hand-typed ceilings
+conflated: (1) the measured block IS the named exported-async declaration in the named file;
+(2) that block carries at least one site for every lifecycle class LEDGER claims nonzero, derived
+from LEDGER itself so it can never need a refresh; (3) the extracted range stayed inside the
+named declaration's own span. A wrong-body extraction now fails by NAME instead of passing green
+because its line count happened to sit under some ceiling.
+*/
+
+/**
+ * Assert the measured block is genuinely `name`'s body: the source file is the expected file, the
+ * named declaration's own `.body` is the very node being measured, and the declaration still
+ * carries both the `export` and `async` modifiers. Every failure names the function and the file.
+ */
+function expectExtractionIdentity(
+  body: ts.Block,
+  sourceFile: ts.SourceFile,
+  name: string,
+  expectedPathSuffix: string,
+): void {
+  if (!sourceFile.fileName.endsWith(expectedPathSuffix)) {
+    throw new Error(`extracted body for ${name} came from ${sourceFile.fileName}, not ${expectedPathSuffix}`);
+  }
+  const declaration = freeFunctionDeclaration(sourceFile, name);
+  if (declaration.body !== body) {
+    throw new Error(`measured block is not the body of ${name} in ${expectedPathSuffix}: it belongs to another declaration`);
+  }
+  const modifiers = ts.getModifiers(declaration) ?? [];
+  if (!modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+    throw new Error(`${name} is no longer exported in ${expectedPathSuffix}`);
+  }
+  if (!modifiers.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) {
+    throw new Error(`${name} is no longer async in ${expectedPathSuffix}`);
+  }
+}
+
+/**
+ * Assert the extracted junction-box body still carries at least one lifecycle site for every class
+ * the LEDGER entry claims with a count above zero, measured through this file's own `measure()`
+ * seam. Derived from LEDGER rather than typed by hand, so it can never need a refresh, and it is
+ * the direct answer to "did the parser find the junction box": a renamed declaration, a moved
+ * body, or a box hollowed into a facade carries none of the claimed sites and fails by class name.
+ */
+function expectLedgerSiteClassesPresent(
+  body: ts.Block,
+  ledger: { readonly [label: string]: number },
+  includeHandbacks: boolean,
+): void {
+  const measured = measure(body, includeHandbacks);
+  const missing = Object.entries(ledger)
+    .filter(([label, claimed]) => claimed > 0 && (measured[label] ?? 0) === 0)
+    .map(([label]) => label);
+  if (missing.length > 0) {
+    throw new Error(`extracted junction-box body carries none of the lifecycle sites the ledger claims: ${missing.join(", ")}`);
+  }
+}
+
+/**
+ * Guards an extracted range that left its own declaration: the measured body may not span more
+ * lines than the named declaration occupies from its own first line to end of file. This replaces
+ * the old "smaller than a hand-typed number" claim. Its honest residual value is coarse: once
+ * identity holds it is a smoke guard against an extractor whose returned range escaped the
+ * declaration (an extractor returning the rest of the file, say), not the primary defense - a
+ * legitimate edit inside a body can never tighten or trip it, so no card ever raises a number.
+ */
+function expectBodyInsideOwnDeclaration(body: ts.Block, sourceFile: ts.SourceFile, name: string): void {
+  const declaration = freeFunctionDeclaration(sourceFile, name);
+  const declarationLine = sourceFile.getLineAndCharacterOfPosition(declaration.getStart(sourceFile)).line;
+  const lastFileLine = sourceFile.getLineAndCharacterOfPosition(sourceFile.getEnd()).line;
+  const budget = lastFileLine - declarationLine + 1;
+  const actual = bodyLineCount(body, sourceFile);
+  if (actual > budget) {
+    throw new Error(`junction-box extraction for ${name} spans ${actual} lines, more than the ${budget} lines its declaration can hold in ${sourceFile.fileName}`);
+  }
+}
+
+/*
+FNXC:JunctionBoxIdentity 2026-12-18-12:46 (RUFU-1266):
+Lower floors, NOT ratchets. A floor fires when a junction box shrinks below recognition, which
+genuinely means the extraction moved (a rename, a peel, a hollowed facade); no amount of
+legitimate growth inside a body can trip it, so no card ever needs to raise one. Values are the
+hand-typed floors the owned case already carried (2000 / 500), unchanged - this constant only
+names them.
+*/
+const JUNCTION_BOX_BODY_FLOOR_LINES = {
+  runImplementation: 2000,
+  handleGraphFailure: 500,
+} as const;
+
+/*
 FNXC:WorkflowExecutionOwnership 2026-10-04-12:28:
 FN-9471 refreshes this AST-derived fixture ledger after graph-routing extractions moved lifecycle writes. The current counts remain a ratchet: lower them only when the graph owns the visible outcome, and justify every increase as a new executor-owned lifecycle decision.
 */
@@ -359,15 +476,30 @@ describe("U8 execution-lifecycle ownership ledger", () => {
   /*
   The extraction guard. Parsing cannot silently truncate a body the way brace matching could,
   but it CAN silently find the wrong thing — a renamed method, a moved declaration, a parser
-  that gave up. `runImplementation` is ~3.2k lines and `handleGraphFailure` ~0.9k; anything far
-  outside that is not the method this ledger is about, and every count below would be measuring
-  something else while still reporting a comfortable pass.
+  that gave up, or a body hollowed into a facade. The old hand-typed size ceilings conflated
+  identity with size and became a tax: five cards raised them for growth that was not theirs
+  (see the historical notes below), and a wrong extraction that happened to fall under a ceiling
+  still passed green. This case now asks the two questions separately: identity (the measured
+  block IS the named exported-async declaration in the named file and carries every lifecycle
+  class LEDGER claims nonzero) and a derived budget (the extracted range stayed inside its own
+  declaration). The size ratchet is gone; the floors below are not.
   */
   it("extracts both junction-box method bodies at their real size", () => {
+    // Identity first: a wrong body must fail BY NAME, before any line count can report a
+    // number that reads as if size were the subject (see the M1 mutation proof in the
+    // JunctionBoxIdentity note above).
+    expectExtractionIdentity(RUN_IMPLEMENTATION, RUN_IMPLEMENTATION_SOURCE, "runImplementation", "executor/run-implementation.ts");
+    expectExtractionIdentity(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE, "handleGraphFailure", "executor/handle-graph-failure.ts");
+    // Site classes: the box still carries every lifecycle disposition LEDGER claims it owns.
+    expectLedgerSiteClassesPresent(RUN_IMPLEMENTATION, LEDGER.runImplementation, true);
+    expectLedgerSiteClassesPresent(HANDLE_GRAPH_FAILURE, LEDGER.handleGraphFailure, false);
     // Free-function bodies after U4 peels — still the multi-k junction boxes, not facades.
-    expect(bodyLineCount(RUN_IMPLEMENTATION, RUN_IMPLEMENTATION_SOURCE)).toBeGreaterThan(2000);
-    expect(bodyLineCount(RUN_IMPLEMENTATION, RUN_IMPLEMENTATION_SOURCE)).toBeLessThan(4500);
-    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeGreaterThan(500);
+    // Floors are named, documented, and NOT ratchets (see JUNCTION_BOX_BODY_FLOOR_LINES above).
+    expect(bodyLineCount(RUN_IMPLEMENTATION, RUN_IMPLEMENTATION_SOURCE)).toBeGreaterThan(JUNCTION_BOX_BODY_FLOOR_LINES.runImplementation);
+    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeGreaterThan(JUNCTION_BOX_BODY_FLOOR_LINES.handleGraphFailure);
+    // Derived budget: the extracted range stayed inside its own declaration-to-EOF span.
+    expectBodyInsideOwnDeclaration(RUN_IMPLEMENTATION, RUN_IMPLEMENTATION_SOURCE, "runImplementation");
+    expectBodyInsideOwnDeclaration(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE, "handleGraphFailure");
     /*
     FNXC:WorktreeLiveness 2026-11-12-15:17 (RUFU-609):
     1600 -> 1800. This bound is the extraction sanity check named above — it asks "did the parser
@@ -419,7 +551,78 @@ describe("U8 execution-lifecycle ownership ledger", () => {
     at the measured value rather than quietly widened, and the disposition counts above stay the
     honest numbers (they match the merged bodies as measured).
     */
-    expect(bodyLineCount(HANDLE_GRAPH_FAILURE, HANDLE_GRAPH_FAILURE_SOURCE)).toBeLessThan(2300);
+    /*
+    FNXC:JunctionBoxIdentity 2026-12-18-12:46 (RUFU-1266):
+    Addendum to the five raise notes above: the hand-typed ceiling they all negotiated (1600 -> 1800
+    -> 1950 -> 1960 -> 2100 -> 2300) is GONE. A bound five cards had to raise to land legitimate work
+    is a tax, not a sanity check, and one card moved product code into a separate free function
+    rather than pay it. The numeric range's purpose lapsed when extraction moved from brace matching
+    to ts.createSourceFile — truncation on a brace inside a string, template literal, regex, or
+    comment is structurally impossible now. Identity and the derived declaration budget replace it;
+    the notes above stay as provenance for why the number moved so many times.
+
+    FNXC:JunctionBoxIdentity 2026-12-18-12:55 (RUFU-1266):
+    Mutation proof, executed and reverted on the committed tree (porcelain clean after each revert):
+    M1 - retargeted this case's HANDLE_GRAPH_FAILURE extraction at the sibling `recordHandoffHonored`
+    in the same source file; the case went RED with "measured block is not the body of
+    handleGraphFailure in executor/handle-graph-failure.ts: it belongs to another declaration" - a
+    named identity failure, not a line count. Honest scope: `recordHandoffHonored` is ~20 lines and
+    neither exported nor async, so the floor and modifier checks would also reject it; M1 alone does
+    not separate identity from size. The padded decoy case below is the assertion that does: it
+    proves a body large enough to clear the floor is still rejected BY NAME.
+    M2 - disabled the `declaration.body !== body` identity check inside expectExtractionIdentity;
+    "rejects a wrong-body extraction that clears the size floor" went RED with "wrong-body decoy
+    must be rejected by name via the handleGraphFailure identity check: expected undefined to be an
+    instance of Error" - the durable proof that removing the identity assertion un-greens the decoy
+    case. Both mutations were reverted with git restore; each revert verified porcelain-clean.
+    */
+  });
+
+  /*
+  FNXC:JunctionBoxIdentity 2026-12-18-12:46 (RUFU-1266):
+  The durable form of the lesson the five raise notes above taught: a size bound cannot tell a
+  wrong body from a right one. This case builds a decoy that comfortably clears the retained size
+  floor under the name the ledger means, and shows the size check passes while the identity check
+  rejects it BY NAME. Hermetic and fast: in-memory fixture, generated padding, no filesystem,
+  no timers, no subprocess. It never reads the real handle-graph-failure.ts, so it stays green
+  regardless of how the real body grows.
+  */
+  it("rejects a wrong-body extraction that clears the size floor", () => {
+    const padding = Array.from(
+      { length: JUNCTION_BOX_BODY_FLOOR_LINES.handleGraphFailure + 50 },
+      (_, i) => `  const padLine${i} = ${i};`,
+    ).join("\n");
+    // The synthetic file still ends with the suffix the identity helper expects, so the failing
+    // assertion is the declaration mismatch — not the path check, not the modifier checks.
+    const fixture = ts.createSourceFile(
+      "virtual/executor/handle-graph-failure.ts",
+      [
+        "async function decoyHelper() {",
+        padding,
+        "}",
+        "export async function handleGraphFailure(): Promise<void> {",
+        "  return;",
+        "}",
+        "",
+      ].join("\n"),
+      ts.ScriptTarget.ESNext,
+      /* setParentNodes */ true,
+    );
+    const decoyBody = freeFunctionBody(fixture, "decoyHelper");
+    // Size alone cannot distinguish the decoy from the real junction box: it clears the floor.
+    expect(bodyLineCount(decoyBody, fixture)).toBeGreaterThan(JUNCTION_BOX_BODY_FLOOR_LINES.handleGraphFailure);
+    // Identity can: the measured block is not the body of handleGraphFailure, and the failure
+    // names the declaration rather than reporting a line count. The custom message keeps the
+    // RED failure named under mutation (disabling the identity check must fail HERE, naming
+    // handleGraphFailure, not as an anonymous "expected [Function] to throw").
+    let rejection: unknown;
+    try {
+      expectExtractionIdentity(decoyBody, fixture, "handleGraphFailure", "executor/handle-graph-failure.ts");
+    } catch (err) {
+      rejection = err;
+    }
+    expect(rejection, "wrong-body decoy must be rejected by name via the handleGraphFailure identity check").toBeInstanceOf(Error);
+    expect((rejection as Error).message).toMatch(/handleGraphFailure/);
   });
 
   it("runImplementation: executor-owned dispositions match the ledger", () => {
