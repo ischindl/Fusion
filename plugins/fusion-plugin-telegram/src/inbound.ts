@@ -132,7 +132,7 @@ export async function processUpdate(args: {
   client: Pick<TelegramClient, "answerCallbackQuery" | "editMessageReplyMarkup">;
   /** FNXC:TelegramChatBridge 2026-12-18-17:28: chat fallback for unmatched allowed-chat text; absent keeps the pre-chat contract. */
   chat?: {
-    handleInboundText(input: { chatId: number | string; threadId: number | null; text: string; updateId: number }): Promise<{
+    handleInboundText(input: { chatId: number | string; threadId: number | null; text: string; updateId: number; projectId?: string | null }): Promise<{
       status: "replied" | "skipped";
       reason?: string;
     }>;
@@ -198,8 +198,8 @@ export async function processUpdate(args: {
   * one project can own it and the search stops at the first hit rather than asking everyone.
   */
   if (typeof repliedTo === "number" && questions) {
-    const threadIdOfUpdate = threadId;
-    for (const projectId of await projectsForMessage(chatId, threadIdOfUpdate)) {
+    const candidates = await projectsForMessage(chatId, threadId);
+    for (const projectId of candidates) {
       const match = await questions.findOpenByMessage(projectId, chatId, repliedTo);
       if (!match) continue;
       const result = await answers.onReply({ projectId, chatId, botMessageId: repliedTo, text: message.text });
@@ -220,11 +220,13 @@ export async function processUpdate(args: {
   reports its reason so the caller can log it instead of dropping the update invisibly.
   */
   if (args.chat) {
+    const chatCandidates = await projectsForMessage(chatId, threadId);
     const result = await args.chat.handleInboundText({
       chatId,
       threadId,
       text: message.text,
       updateId: update.update_id,
+      projectId: chatCandidates[0] ?? null,
     });
     if (result.status === "replied") return { kind: "chat" };
     logger.warn(`[telegram] inbound update ${update.update_id} not answered: ${result.reason ?? "chat-skipped"}`);

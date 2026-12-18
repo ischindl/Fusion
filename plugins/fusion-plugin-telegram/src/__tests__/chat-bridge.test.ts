@@ -14,12 +14,15 @@ interface Recorded {
   prompts: string[];
   sent: Array<{ chatId: number | string; text: string; messageThreadId?: number }>;
   logs: Array<{ level: string; message: string }>;
+  options: Array<Record<string, unknown>>;
 }
 
 function makeFakeCtx(assistantText: string | null, record: Recorded, fail = false) {
   return {
     taskStore: { getRootDir: () => "/tmp/fusion-root" },
-    createAiSession: async () => ({
+    createAiSession: async (options: Record<string, unknown>) => {
+      record.options.push(options);
+      return {
       session: {
         prompt: async (text: string) => {
           record.prompts.push(text);
@@ -30,12 +33,13 @@ function makeFakeCtx(assistantText: string | null, record: Recorded, fail = fals
         },
         dispose: () => undefined,
       },
-    }),
+    };
+    },
   } as never;
 }
 
 function makeRecord(): Recorded {
-  return { prompts: [], sent: [], logs: [] };
+  return { prompts: [], sent: [], logs: [], options: [] };
 }
 
 function makeLogger(record: Recorded) {
@@ -57,6 +61,57 @@ function makeClient(record: Recorded) {
 }
 
 describe("chat bridge", () => {
+  it("forwards the configured provider/model pair to the session factory", async () => {
+    const record = makeRecord();
+    const bridge = createChatBridge({
+      ctx: makeFakeCtx("ok", record),
+      client: makeClient(record) as never,
+      logger: makeLogger(record),
+      provider: "dsai1",
+      model: "deepseek-v4",
+    });
+    await bridge.handleInboundText({ chatId: 1, threadId: null, text: "q", updateId: 6 });
+    expect(record.options[0]).toMatchObject({ defaultProvider: "dsai1", defaultModelId: "deepseek-v4" });
+  });
+
+  it("omits provider/model when unset so the engine keeps its own resolution", async () => {
+    const record = makeRecord();
+    const bridge = createChatBridge({
+      ctx: makeFakeCtx("ok", record),
+      client: makeClient(record) as never,
+      logger: makeLogger(record),
+    });
+    await bridge.handleInboundText({ chatId: 1, threadId: null, text: "q", updateId: 7 });
+    expect(record.options[0]).not.toHaveProperty("defaultProvider");
+    expect(record.options[0]).not.toHaveProperty("defaultModelId");
+  });
+
+  it("speaks in the project CEO's voice when a persona resolver is wired", async () => {
+    const record = makeRecord();
+    const bridge = createChatBridge({
+      ctx: makeFakeCtx("ok", record),
+      client: makeClient(record) as never,
+      logger: makeLogger(record),
+      personaFor: async (projectId) =>
+        projectId === "proj_1" ? { name: "CEO", title: "Chief Executive Officer", soul: "# Soul: CEO marker-soul" } : null,
+    });
+    await bridge.handleInboundText({ chatId: 1, threadId: null, text: "q", updateId: 8, projectId: "proj_1" });
+    expect(String(record.options[0].systemPrompt)).toContain("marker-soul");
+    expect(String(record.options[0].systemPrompt)).toContain("first person");
+  });
+
+  it("falls back to the built-in prompt when the project has no CEO persona", async () => {
+    const record = makeRecord();
+    const bridge = createChatBridge({
+      ctx: makeFakeCtx("ok", record),
+      client: makeClient(record) as never,
+      logger: makeLogger(record),
+      personaFor: async () => null,
+    });
+    await bridge.handleInboundText({ chatId: 1, threadId: null, text: "q", updateId: 9, projectId: "proj_x" });
+    expect(String(record.options[0].systemPrompt)).not.toContain("first person");
+  });
+
   it("answers an unmatched free-text turn and sends the model reply to the chat/thread", async () => {
     const record = makeRecord();
     const bridge = createChatBridge({
@@ -136,20 +191,21 @@ describe("processUpdate chat fallback", () => {
     };
   }
 
-  it("routes unmatched free text to the chat bridge", async () => {
-    const seen: Array<{ text: string; updateId: number }> = [];
+  it("routes unmatched free text to the chat bridge with the resolved project", async () => {
+    const seen: Array<{ text: string; updateId: number; projectId?: string | null }> = [];
     const outcome = await processUpdate({
       ...baseArgs,
+      projectsForMessage: async () => ["proj_hub"],
       update: messageUpdate("Aky mame stav") as never,
       chat: {
         handleInboundText: async (input) => {
-          seen.push({ text: input.text, updateId: input.updateId });
+          seen.push({ text: input.text, updateId: input.updateId, projectId: input.projectId });
           return { status: "replied" };
         },
       },
     });
     expect(outcome.kind).toBe("chat");
-    expect(seen).toEqual([{ text: "Aky mame stav", updateId: 960757902 }]);
+    expect(seen).toEqual([{ text: "Aky mame stav", updateId: 960757902, projectId: "proj_hub" }]);
   });
 
   it("routes an unmatched reply (no open question) to the chat bridge too", async () => {

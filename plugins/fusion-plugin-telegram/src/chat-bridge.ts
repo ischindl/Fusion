@@ -35,6 +35,23 @@ export interface ChatBridgeArgs {
   logger: TelegramLogger;
   /** Operator-overridable system prompt (same settings key the WhatsApp template uses). */
   systemPrompt?: string;
+  /**
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  Provider/model for the chat turn. Without them the engine's session factory falls back to a
+  built-in model this host cannot reach (measured: "no complete provider/model resolved … built-in
+  fallback google/gemini-3.1-pro-preview" then an empty assistant message, surfaced as ai-empty),
+  so the bridge would answer nothing while looking alive. Both settings are optional; absent keeps
+  the factory's own resolution.
+  */
+  provider?: string;
+  model?: string;
+  /**
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  The chat is a chat WITH THE PROJECT'S CEO: when a resolver is wired and the turn names a project,
+  the turn's system prompt is that agent's soul so replies speak in the CEO's voice. Absent or null
+  keeps the configured/built-in prompt.
+  */
+  personaFor?: ((projectId: string) => Promise<{ name: string; title: string | null; soul: string } | null>) | null;
   /** Ring bound for the per-chat history injected into each turn's prompt. */
   maxHistoryTurns?: number;
 }
@@ -65,8 +82,17 @@ function extractAssistantText(content: unknown): string | null {
   return null;
 }
 
+export interface ChatBridgeHandleInput {
+  chatId: number | string;
+  threadId: number | null;
+  text: string;
+  updateId: number;
+  /** FNXC:TelegramChatBridge: the project whose CEO owns this chat turn; null when unresolvable. */
+  projectId?: string | null;
+}
+
 export function createChatBridge(args: ChatBridgeArgs): {
-  handleInboundText(input: { chatId: number | string; threadId: number | null; text: string; updateId: number }): Promise<ChatBridgeResult>;
+  handleInboundText(input: ChatBridgeHandleInput): Promise<ChatBridgeResult>;
 } {
   const { ctx, client, logger } = args;
   const maxHistoryTurns = args.maxHistoryTurns ?? 12;
@@ -80,11 +106,20 @@ export function createChatBridge(args: ChatBridgeArgs): {
         return { status: "skipped", reason: "ai-unavailable" };
       }
       const turns = history.get(key) ?? [];
+      const persona =
+        input.projectId && args.personaFor
+          ? await args.personaFor(input.projectId).catch(() => null)
+          : null;
+      const systemPrompt = persona
+        ? `You are ${persona.name}${persona.title ? ` (${persona.title})` : ""}, the agent answering this Telegram chat for project ${input.projectId}. Speak in first person as them.\n\n${persona.soul.slice(0, 6000)}\n\nChat rules: answer concisely in the operator's language; you have read-only board access; never invent card ids or statuses you did not read.`
+        : (args.systemPrompt ?? DEFAULT_SYSTEM_PROMPT);
       try {
         const sessionResult = await ctx.createAiSession({
           cwd: ctx.taskStore.getRootDir(),
-          systemPrompt: args.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+          systemPrompt,
           tools: "readonly",
+          ...(args.provider ? { defaultProvider: args.provider } : {}),
+          ...(args.model ? { defaultModelId: args.model } : {}),
         });
         try {
           const promptLines = [

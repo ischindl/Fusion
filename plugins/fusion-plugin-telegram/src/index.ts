@@ -276,6 +276,9 @@ function buildBridge(ctx: PluginContext, logger: TelegramLogger): Bridge {
       client,
       logger,
       systemPrompt: getSettingString(settings, "agentSystemPrompt"),
+      provider: getSettingString(settings, "chatProvider"),
+      model: getSettingString(settings, "chatModel"),
+      personaFor: persistence ? persistence.agents.persona : null,
     })
     : null;
 

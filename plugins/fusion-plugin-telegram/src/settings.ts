@@ -90,6 +90,25 @@ export const settingsSchema: Record<string, PluginSettingSchema> = {
     description:
       "Optional system prompt for the chat fallback that answers unmatched free-text messages with a model reply. Empty keeps the built-in Fusion assistant prompt.",
   },
+  /*
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  Provider/model for the chat turn. The engine's session factory needs a reachable pair; without one it
+  falls back to a built-in model this host cannot serve and the turn answers empty (measured ai-empty).
+  */
+  chatProvider: {
+    type: "string",
+    label: "Chat Provider",
+    group: "Chat",
+    description:
+      "Custom provider name (e.g. dsai1) the chat fallback uses for its model session. Empty keeps the engine's own resolution.",
+  },
+  chatModel: {
+    type: "string",
+    label: "Chat Model",
+    group: "Chat",
+    description:
+      "Model id (e.g. deepseek-v4) the chat fallback uses for its model session. Empty keeps the engine's own resolution.",
+  },
   groupingMode: {
     type: "enum",
     label: "Project Grouping",

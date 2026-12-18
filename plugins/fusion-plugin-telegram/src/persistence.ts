@@ -81,9 +81,16 @@ export interface InboundRepository {
   releaseLease(botTokenId: string, holderId: string): Promise<void>;
 }
 
+export interface AgentPersona {
+  name: string;
+  title: string | null;
+  soul: string;
+}
+
 export interface TelegramPersistence {
   questions: QuestionRepository;
   inbound: InboundRepository;
+  agents: { persona(projectId: string): Promise<AgentPersona | null> };
 }
 
 type Sql = ReturnType<typeof sql>;
@@ -435,5 +442,27 @@ export function createTelegramPersistence(
     },
   };
 
-  return { questions: createQuestionRepository(layerFor, logger), inbound };
+  /*
+  FNXC:TelegramChatBridge 2026-12-18-17:28:
+  Operator decision: the Telegram chat IS a chat with the project's CEO agent, so the turn's system
+  prompt is that agent's soul, not a generic assistant. Read-only over project.agents; a project with
+  no CEO-shaped agent falls back to the built-in prompt (null), which chat-bridge treats as absent.
+  */
+  const agents = {
+    persona: async (projectId: string): Promise<{ name: string; title: string | null; soul: string } | null> => {
+      const layer = await layerFor(projectId);
+      if (!layer) return null;
+      const rows = rowsOf<{ name: string; title: string | null; soul: string }>(await layer.db.execute(sql`
+        SELECT data->>'name' AS name, data->>'title' AS title, data->>'soul' AS soul
+        FROM project.agents
+        WHERE project_id = ${projectId} AND data->>'name' ILIKE 'ceo'
+        ORDER BY updated_at DESC
+        LIMIT 1`));
+      const row = rows[0];
+      if (!row || !row.soul) return null;
+      return { name: row.name || "CEO", title: row.title ?? null, soul: row.soul };
+    },
+  };
+
+  return { questions: createQuestionRepository(layerFor, logger), inbound, agents };
 }
