@@ -174,9 +174,11 @@ describe("post-merge gate under an unreportable evidence contract", () => {
 
   it("CONTROL: without the contract the same card is still blocked by the same sentence", async () => {
     const ir = irWithPostMergeGate();
-    expect(getPostMergeEvidenceGateStatuses(taskWith(), ir))
+    /* Explicit `undefined` is the intent of this case (RUFU-458 required-argument sweep): an UNRESOLVED
+       contract is fail-closed and never the exemption — the same card stays blocked by the same sentence. */
+    expect(getPostMergeEvidenceGateStatuses(taskWith(), ir, undefined))
       .toEqual([{ gateId: GATE_ID, state: "missing" }]);
-    await expect(getRequiredPostMergeEvidenceBlocker(storeFor(ir), taskWith())).resolves
+    await expect(getRequiredPostMergeEvidenceBlocker(storeFor(ir), taskWith(), undefined)).resolves
       .toBe(`required post-merge evidence gate '${GATE_ID}' has not reported`);
   });
 
@@ -231,10 +233,43 @@ describe("post-merge gate under an unreportable evidence contract", () => {
       workspaceWorktrees: { app: { path: "/repo/.worktrees/app" } },
       workflowStepResults: [failedRow("2026-09-30T15:39:25.003Z")] as never,
     });
-    expect(getPostMergeEvidenceGateStatuses(workspaceTask, ir)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
+    // Explicit `undefined`: RUFU-429's workspace exemption operates unaided by any contract.
+    expect(getPostMergeEvidenceGateStatuses(workspaceTask, ir, undefined)).toEqual([{ gateId: GATE_ID, state: "not-approved" }]);
     await expect(getRequiredPostMergeEvidenceBlocker(
       storeFor(ir),
       taskWith({ workspaceWorktrees: { app: { path: "/repo/.worktrees/app" } } }),
+      undefined,
     )).resolves.toBeUndefined();
+  });
+});
+
+/*
+FNXC:PostMergeEvidenceContractRequired 2026-12-18-13:10 (RUFU-458):
+The contract argument is REQUIRED on all three gate readers, so a contract-less call is a compile error and
+an upstream-shaped two-argument call cannot reopen the RUFU-306 hole. These cases pin the runtime half of
+that rule: an UNRESOLVED contract (undefined — the engine resolver's honest "unobserved" answer) is never
+the exemption. The unreportable predicate stays false for it, and a gate-required card is still refused with
+the historical sentence, because `resolvePostMergeEvidenceKind` resolves the GitHub default for an undefined
+provider rather than forgiving anything.
+*/
+describe("an unresolved contract is never the exemption (RUFU-458)", () => {
+  it("keeps the unreportable predicate false for undefined, null, and a reporter-backed contract", () => {
+    expect(isPostMergeEvidenceUnreportable(undefined)).toBe(false);
+    expect(isPostMergeEvidenceUnreportable(null)).toBe(false);
+    const github = derivePostMergeEvidenceContract({
+      repo: { factsReadable: true, remoteUrl: "https://github.com/Runfusion/Fusion.git", githubWorkflowFileCount: 11 },
+      observedAt: OBSERVED_AT,
+    });
+    expect(isPostMergeEvidenceUnreportable(github)).toBe(false);
+    // The predicate's only true answer is a contract that DECLARED/DERIVED provider none.
+    expect(isPostMergeEvidenceUnreportable(noneContract)).toBe(true);
+  });
+
+  it("refuses a gate-required card under an unresolved contract with the historical sentence", async () => {
+    const ir = irWithPostMergeGate();
+    expect(getPostMergeEvidenceGateStatuses(taskWith(), ir, undefined))
+      .toEqual([{ gateId: GATE_ID, state: "missing" }]);
+    await expect(getRequiredPostMergeEvidenceBlocker(storeFor(ir), taskWith(), undefined)).resolves
+      .toBe(`required post-merge evidence gate '${GATE_ID}' has not reported`);
   });
 });

@@ -267,11 +267,13 @@ describe("post-merge gate refuses dispatch when the CI-evidence repository is un
     };
 
     // 3. The recovery authority agrees this card is still owed a run, and the recovery lane is due for it.
-    const decision = await getRequiredPostMergeEvidenceDecision(irStore as never, carried as never);
+    // Explicit `undefined` contract (RUFU-458 required-argument sweep): the owed-run classification here is
+    // row-based and contract-independent; an unresolved contract is fail-closed, never the exemption.
+    const decision = await getRequiredPostMergeEvidenceDecision(irStore as never, carried as never, undefined);
     expect(decision).toEqual({ outcome: "resumable", gateId: POST_MERGE_VERIFICATION_GROUP_ID });
     expect(isPostMergeGateRecoveryDue(carried as never, decision)).toBe(true);
     // And the card says so in the operator's language: it never ran, rather than it failed review.
-    expect(await getRequiredPostMergeEvidenceBlocker(irStore as never, carried as never))
+    expect(await getRequiredPostMergeEvidenceBlocker(irStore as never, carried as never, undefined))
       .toBe(`required post-merge evidence gate '${POST_MERGE_VERIFICATION_GROUP_ID}' has not reported`);
 
     // 4. The operator sets the setting; the bounded re-seed re-dispatches and the prompt names the repository.
