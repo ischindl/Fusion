@@ -155,8 +155,15 @@ test("--check exits 0 against this repository's real tree", () => {
 /*
 FNXC:SkillCatalogGenerationOwnership 2026-09-22-14:51:
 RUFU-265 symptom assertion. Three concrete orphans were committed inside the generated block at the
-base commit; pinning their absence — plus the single-header invariant — is what stops the exact
+base commit; pinning their absence - plus the single-header invariant - is what stops the exact
 three-part defect (retired rows, duplicated legacy table, merge residue) from silently returning.
+
+FNXC:SkillCatalogGenerationOwnership 2026-12-18-15:00 (RUFU-1333):
+The "retired rows" leg was superseded by 0017a0738d (RUFU-564), which re-adopted
+fn_task_archive / fn_task_unarchive into the agent tool surface; the generated table
+legitimately advertises both rows, so the two absence pins became positive pins asserting the
+rows ARE present. The single-header, legacy-table, merge-residue, and row-count-floor
+invariants are unchanged, and no catalog row was hand-deleted to satisfy this test.
 */
 test("the committed capabilities catalog is free of the three-part generated-block defect", () => {
   const content = readFileSync(join(repoRoot, CAPABILITIES_REL), "utf8");
@@ -167,8 +174,8 @@ test("the committed capabilities catalog is free of the three-part generated-blo
 
   assert.equal(block.split("\n").filter((line) => line === TABLE_HEADER).length, 1);
   assert.ok(!block.includes(LEGACY_HEADER), "a second legacy two-column tool table must not come back");
-  assert.ok(!block.includes("fn_task_archive"), "the retired archive tool must not be advertised");
-  assert.ok(!block.includes("fn_task_unarchive"), "the retired unarchive tool must not be advertised");
+  assert.ok(block.includes("| `fn_task_archive` |"), "the re-adopted archive tool must be advertised");
+  assert.ok(block.includes("| `fn_task_unarchive` |"), "the re-adopted unarchive tool must be advertised");
   assert.ok(!block.includes("igin/main"), "merge-residue must not survive in the generated block");
 
   const rows = block.split("\n").filter((line) => line.startsWith("| `fn_"));
