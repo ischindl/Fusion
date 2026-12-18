@@ -110,7 +110,22 @@ import {
   recordDependencyRefusal,
   installEnginePlatformTargetResolver,
   runPlatformDefectHandoff,
+  abandonedWriteOutcomeResult,
+  isPlanningLifecycleLockFailure,
+  planningLockContentionResult,
 } from "@fusion/engine";
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+The write-surface census is the ONE place that decides which registered tools mutate the board, so
+the wrapper types a mutation's answer by what the tool DOES rather than by the prose of an error
+message. See the module for the incident this replaces (two timed-out `fn_task_refine` calls each
+answered with the boot-retry hint minted a duplicate card).
+*/
+import {
+  isMutatingExtensionTool,
+  ABANDONED_OUTCOME_GRACE_MS,
+  SETTLED_RESULT_ID_KEYS,
+} from "./extension-write-surfaces.js";
 import * as dashboard from "@fusion/dashboard";
 import { resolve, relative, isAbsolute, sep, basename, extname, join } from "node:path";
 import { readFile } from "node:fs/promises";
@@ -387,14 +402,16 @@ of each re-paying the full budget against the same stalled attempt. The orphan i
 wasted: storeCache is read before the backoff, so a boot that lands late serves everyone.
 */
 const storeBootFailureCooldown = extensionStoreState.bootFailureCooldown;
-const BOOT_FAILURE_COOLDOWN_MS = 5_000;
+/* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): exported for the budget census test to pin the value without re-declaring it; the census quotes this symbol, never a copy of the number. */
+export const BOOT_FAILURE_COOLDOWN_MS = 5_000;
 /*
 FNXC:MergeQueue 2026-07-15-11:08:
 Propagate the active tool AbortSignal into getStore without rewriting every execute body. registerTool installs the signal here before invoking the real execute.
 */
 const extensionToolSignal = new AsyncLocalStorage<AbortSignal | undefined>();
 /** Hard ceiling for extension TaskStore boot (second backend open inside a live dashboard/engine process). */
-const EXTENSION_STORE_BOOT_TIMEOUT_MS = 30_000;
+/* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): exported for the budget census test; value unchanged. */
+export const EXTENSION_STORE_BOOT_TIMEOUT_MS = 30_000;
 /*
 FNXC:BootTimeoutTransience 2026-10-13-03:05 (STAS-299, requirement 3):
 A store boot that burns its budget is a STALL, not a verdict. Both operator-visible fingerprints of
@@ -611,15 +628,40 @@ export function isTransientStoreBootFailure(error: unknown): boolean {
   if (error instanceof TaskStoreBootTransientError) return true;
   if (error instanceof Error && error.name === "TaskStoreBootTransientError") return true;
   /*
-  One fingerprint decides both this classification and the telemetry: the shipped deadline marker
-  `timed out after Nms`, which `getStore` already records as `"outcome":"deadline"` — emitted by the
-  wall-clock race and, indistinguishably, by the pool giving up on a lock (`connection timed out after
-  20242ms (canceling statement due to lock timeout)`, RUFU-377's real stall cause). Anything that ran
-  out of time is the stall class; a boot that failed for a reason other than waiting stays a real
-  failure. Classifying in one place rather than per surface is what keeps the answer an agent gets and
-  the record an operator hunts from disagreeing about whether the same event was slow or broken.
+  FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+  The message-only fallback (`BOOT_DEADLINE_CLASS.test(error.message)`) is REMOVED. It classified
+  the wrapper's OWN 60 000 ms watchdog sentence (`fn_task_refine timed out after 60000ms`) and the
+  planning-lifecycle lock refusal (`Planning lifecycle lock acquisition timed out after 5000ms`,
+  composed by `planningLifecycleLockTimeoutMessage`) as TaskStore boot stalls, so an abandoned
+  mutation was answered with "Retry this same call" while the abandoned operation kept running and
+  committed — the measured duplicate-card incident. Narrowing to the typed identity is honest only
+  because the boot path types every error it wants reported as a stall: `getStore`'s catch wraps
+  every deadline-shaped failure (including RUFU-377's inner pool lock timeout, `connection timed
+  out after 20242ms (canceling statement due to lock timeout)`) into `TaskStoreBootTransientError`
+  before it leaves the boot seam, the cooldown and repeat-refusal arms throw it directly, and the
+  watchdog and lock classes above are typed at their own sources. A bare `timed out after Nms`
+  sentence that reaches a tool catch is therefore never a boot stall; it is whatever threw it.
   */
-  return error instanceof Error && BOOT_DEADLINE_CLASS.test(error.message);
+  return false;
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+The wrapper's OWN whole-`execute` watchdog expiry, typed at the source that creates it
+(`raceWithTimeoutAndAbort`). The message is byte-identical to the pre-fix bare Error; the identity
+is what lets the wrapper distinguish "my budget fired" from "the store boot stalled" without
+reading prose. `toolName` and `budgetMs` ride along so the abandoned-write answer can name the
+budget that actually expired.
+*/
+export class ExtensionToolWatchdogError extends Error {
+  constructor(
+    message: string,
+    readonly toolName: string,
+    readonly budgetMs: number,
+  ) {
+    super(message);
+    this.name = "ExtensionToolWatchdogError";
+  }
 }
 
 /** @internal The actionable answer every extension surface gives for a stalled store boot. */
@@ -757,7 +799,8 @@ function renderBootWaiterClause(provenance: BootWaiterProvenance): string {
 FNXC:MergeQueue 2026-07-15-11:15:
 Default wall-clock budget for store/CRUD host-extension tools. Long-running tools use resolveExtensionToolTimeoutMs instead of this flat default (research wait, skills install, imports).
 */
-const EXTENSION_TOOL_TIMEOUT_MS = 60_000;
+/* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): exported for the budget census test; value unchanged. */
+export const EXTENSION_TOOL_TIMEOUT_MS = 60_000;
 const SKILLS_INSTALL_TIMEOUT_MS = 300_000;
 const IMPORT_BROWSE_TIMEOUT_MS = 180_000;
 const WEB_FETCH_TIMEOUT_MS = 90_000;
@@ -802,6 +845,186 @@ export function clampImportBrowseLimit(limit: number | undefined, defaultLimit =
   return Math.min(MAX_IMPORT_BROWSE_ITEMS, Math.max(1, raw));
 }
 
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+Post-deadline observation helpers for a mutating tool whose whole-`execute` watchdog expired. The
+abandoned operation is NOT cancelled (Node has no structured cancel for a store call); it keeps
+running and may commit. These helpers let the wrapper report the outcome it actually observed —
+landed / not-landed / unknown-in-flight — instead of a retry hint it cannot vouch for. The
+observation window is bounded by `ABANDONED_OUTCOME_GRACE_MS` (test-overridable) and reads no
+store state: it only watches the settlement the operation itself reports.
+*/
+let abandonedOutcomeGraceMs = ABANDONED_OUTCOME_GRACE_MS;
+
+/** @internal Test seam: bound the post-deadline observation window without a wall-clock sleep. */
+export function __setAbandonedOutcomeGraceMsForTesting(ms: number): void {
+  abandonedOutcomeGraceMs = ms;
+}
+
+/** How the abandoned operation settled inside the observation window, or that it never settled. */
+interface AbandonedSettlement<T> {
+  settled: boolean;
+  value?: T;
+  error?: unknown;
+}
+
+async function observeAbandonedSettlement<T>(
+  settlement: AbandonedSettlement<T>,
+  graceMs: number,
+): Promise<AbandonedSettlement<T>> {
+  if (settlement.settled) return settlement;
+  return await new Promise<AbandonedSettlement<T>>((resolve) => {
+    /*
+    FNXC:AbandonedWriteOutcome 2026-12-18-11:50 (RUFU-1208):
+    `poll` is declared once as a const: the timer callback and the interval callback only ever
+    CLEAR it, never reassign it, and both fire asynchronously after this scope finishes, so the
+    later const declaration is legal for both closures. An unref'd timer keeps the observation
+    window from holding the process open.
+    */
+    const poll = setInterval(() => {
+      if (settlement.settled) {
+        clearTimeout(timer);
+        clearInterval(poll);
+        resolve(settlement);
+      }
+    }, 10);
+    const timer = setTimeout(() => {
+      clearInterval(poll);
+      resolve(settlement);
+    }, graceMs);
+    if (typeof timer === "object" && timer && "unref" in timer && typeof timer.unref === "function") {
+      timer.unref();
+    }
+  });
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+Which layer was slow when the watchdog fired. This is a READ-ONLY peek over the same
+process-global registries `getStore` consults (cache, in-flight boot, active cooldown); it never
+boots, never mutates, and never reorders or adds a read inside `getStore` — that function's read
+order is machine-checked against docs/architecture.md by the RUFU-388 doc-parity guard.
+*/
+function peekStoreLayer(cwd: string | undefined): "serving" | "booting" | "cold" {
+  if (!cwd) return "cold";
+  try {
+    const root = resolveProjectRoot(cwd);
+    if (storeCache.has(root)) return "serving";
+    if (storeBootInflight.has(root)) return "booting";
+    const cooldown = storeBootFailureCooldown.get(root);
+    if (cooldown && Date.now() < cooldown.untilMs) return "booting";
+    return "cold";
+  } catch {
+    return "cold";
+  }
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+A landed answer may name an id ONLY from the settled result's `details` object, ONLY from the
+declared allowlist keys, and ONLY when the value is a short string. User content, task
+descriptions, and free text are unrepresentable by construction: no other key is read and no
+other value is copied.
+*/
+function extractLandedId(result: unknown): string | undefined {
+  if (!result || typeof result !== "object") return undefined;
+  const details = (result as { details?: unknown }).details;
+  if (!details || typeof details !== "object") return undefined;
+  for (const key of SETTLED_RESULT_ID_KEYS) {
+    const value = (details as Record<string, unknown>)[key];
+    if (typeof value === "string" && value.length > 0 && value.length <= 64) return value;
+  }
+  return undefined;
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-11:28 (RUFU-1208, code-review P0):
+A mutator routed through `writeFailureResult` does NOT throw on a post-deadline store rejection —
+it RETURNS the composer's isError result (storeWriteFailure, dependency-refusal, planning-lock and
+partial-import shapes). The settlement recorder sees that as a resolved value, so reading
+`observed.error === undefined` as "the write landed" would assert an unobserved outcome for a write
+that recorded NOTHING. An `isError === true` settled value is therefore a rejection that arrived as
+a result: classify it not-landed and forward the composer's OWN sentence, never the timeout.
+*/
+function isErrorToolResult(value: unknown): boolean {
+  return !!value && typeof value === "object" && (value as { isError?: unknown }).isError === true;
+}
+
+/**
+ * The composer's own error sentence: `details.error` first, else the first content text.
+ * Empty when the result carries neither, so the caller substitutes its own sentence rather than
+ * forwarding a blank. The sentence is redacted downstream by `abandonedWriteOutcomeResult`'s
+ * `reason()` walk, the same redaction every other rejection passes through.
+ */
+function errorSentenceOfResult(value: unknown): string {
+  if (!value || typeof value !== "object") return "";
+  const record = value as { details?: unknown; content?: unknown };
+  const details = record.details;
+  if (details && typeof details === "object") {
+    const detailError = (details as Record<string, unknown>).error;
+    if (typeof detailError === "string" && detailError.trim().length > 0) return detailError.trim();
+  }
+  if (Array.isArray(record.content)) {
+    for (const block of record.content) {
+      if (block && typeof block === "object" && typeof (block as { text?: unknown }).text === "string") {
+        const text = (block as { text: string }).text.trim();
+        if (text.length > 0) return text;
+      }
+    }
+  }
+  return "";
+}
+
+/** The tool-result shape every write-failure composer returns (`isError` is boolean because the shared engine composers type it that way; failure results always set it true). */
+interface WriteFailureToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+  isError: boolean;
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+The write-typed attribution seam every mutating extension tool routes its store failures through
+(the pattern `fn_task_update` already shipped). Precedence, identical everywhere: a dependency
+refusal wins over the outage shape (the board refused on the merits, so retry guidance would be a
+lie); a genuine pre-write outage keeps saying the board recorded nothing; a boot stall is RETHROWN
+untouched so the shipped retry answer reaches the caller from the wrapper; a planning-lifecycle
+lock refusal is its own named class (contention with a named budget, never a boot stall).
+
+The return type is deliberately INFERRED, not annotated: the shipped composers widen `isError`
+and `details.code` to their literal-free inferred shapes, and every consumer (`registerTool`
+execute bodies) already accepts those shapes — an annotation here would either lie or force a
+cast that hides the real shape from the typechecker.
+*/
+async function writeFailureResult(what: string, error: unknown) {
+  if (isTransientStoreBootFailure(error)) throw error;
+  if (isPlanningLifecycleLockFailure(error)) return planningLockContentionResult(what, error);
+  const refused = dependencyRefusalResult(what, error);
+  if (refused) return refused;
+  return storeWriteFailure(what, error);
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+Batch-import failure composer. A batch that created cards before the store failed must NOT answer
+with the outage sentence "The board recorded nothing" — that would be false and would invite a
+re-run that duplicates the cards already created. The answer names how many landed, forwards the
+real reason, and tells the caller to check the board before re-running.
+*/
+function importPartialFailureResult(what: string, error: unknown, createdCount: number): WriteFailureToolResult {
+  const reasonText = summarizeErrorForOperator(error);
+  return {
+    content: [{
+      type: "text",
+      text: `${what} stopped after ${createdCount} item(s) were created: ${reasonText}. ` +
+        `The board recorded ${createdCount} card(s) for this run; the remaining items were NOT created. ` +
+        "Check the board for the cards already imported before re-running this import.",
+    }],
+    details: { code: "IMPORT_PARTIAL_STORE_FAILURE", createdCount },
+    isError: true,
+  };
+}
+
 /**
  * Race a promise against a wall-clock timeout and optional AbortSignal.
  * Does not cancel the underlying work (Node has no structured cancel for store boot),
@@ -838,7 +1061,15 @@ export async function raceWithTimeoutAndAbort<T>(
       if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
         timer = setTimeout(() => {
           settle(() =>
-            reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
+            /*
+            FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+            The expiry is typed at the source that creates it. The message stays byte-identical;
+            the class is what the wrapper's catch reads, so "which budget fired" is decided by an
+            identity the wrapper owns instead of by matching its own sentence against the
+            boot-stall fingerprint. getStore's own deadline arm keeps matching on the message
+            (BOOT_DEADLINE_CLASS) because there the race label is the boot, not a tool.
+            */
+            reject(new ExtensionToolWatchdogError(`${label} timed out after ${timeoutMs}ms`, label, timeoutMs)),
           );
         }, timeoutMs);
         if (typeof timer === "object" && timer && "unref" in timer && typeof timer.unref === "function") {
@@ -870,7 +1101,13 @@ export function wrapExtensionToolExecute<TArgs extends unknown[], TResult>(
   timeoutMs?: number,
 ): (...args: TArgs) => Promise<TResult | {
   content: Array<{ type: "text"; text: string }>;
-  details: { error: string };
+  /*
+  FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): widened from `{ error: string }` so the
+  write-typed composers (abandoned-write outcome, planning-lock contention, partial batch import)
+  can carry their own typed details beside `error`. Every shipped arm still sets `details.error`,
+  and the existing assertions that read it are unchanged.
+  */
+  details: Record<string, unknown>;
   isError: true;
 }> {
   return async (...args: TArgs) => {
@@ -900,14 +1137,23 @@ export function wrapExtensionToolExecute<TArgs extends unknown[], TResult>(
       invokeArgs[2] = controller.signal;
     }
 
+    /*
+    FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+    Record how the operation settles so the wrapper can report the outcome it observed after its
+    own watchdog expires. The recorder never rejects and changes nothing the race sees; a late
+    settlement after the deadline updates `settlement` and the bounded observation window reads it.
+    */
+    const settlement: AbandonedSettlement<TResult> = { settled: false };
+    const execPromise = Promise.resolve(execute(...(invokeArgs as TArgs)));
+    const recorder = execPromise.then(
+      (value) => { settlement.settled = true; settlement.value = value; },
+      (error) => { settlement.settled = true; settlement.error = error; },
+    );
+    void recorder.catch(() => undefined);
+
     try {
       return await extensionToolSignal.run(controller.signal, () =>
-        raceWithTimeoutAndAbort(
-          Promise.resolve(execute(...(invokeArgs as TArgs))),
-          budgetMs,
-          controller.signal,
-          toolName,
-        ),
+        raceWithTimeoutAndAbort(execPromise, budgetMs, controller.signal, toolName),
       );
     } catch (error) {
       // Ensure nested work observing the tool signal stops on budget expiry (not only on parent abort).
@@ -921,6 +1167,80 @@ export function wrapExtensionToolExecute<TArgs extends unknown[], TResult>(
           details: { error: "aborted" },
           isError: true as const,
         };
+      }
+      /*
+      FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+      The wrapper's OWN watchdog expired — decided by the identity `raceWithTimeoutAndAbort` gives
+      the expiry, BEFORE any prose classifier runs. For a mutating tool the abandoned operation is
+      observed for a bounded window and the answer reports the outcome the wrapper actually knows:
+      `landed` (naming an allowlisted id and telling the caller NOT to resend), `not-landed`
+      (forwarding the real rejection, never the timeout), or `unknown-in-flight` (saying the store
+      call had not returned and that repeating the call may duplicate the card). The wrapper never
+      asserts an outcome it did not observe. A read tool that ran out of time lost nothing, so it
+      keeps today's answer byte-identically: the shipped boot-stall retry instruction stays theirs.
+      */
+      if (error instanceof ExtensionToolWatchdogError) {
+        if (isMutatingExtensionTool(toolName)) {
+          const observed = await observeAbandonedSettlement(settlement, abandonedOutcomeGraceMs);
+          const cwd = (args[4] as { cwd?: string } | undefined)?.cwd;
+          /*
+          FNXC:AbandonedWriteOutcome 2026-12-18-11:28 (RUFU-1208, code-review P0):
+          The decision ladder, in precedence order: never settled -> unknown-in-flight; settled by
+          a thrown error -> not-landed with the real rejection; settled with an error-shaped result
+          (the `writeFailureResult` routed path RETURNS `storeWriteFailure(...)` instead of throwing)
+          -> not-landed with that composer's own sentence forwarded; only a settled non-error value
+          is `landed`. `landed` is asserted ONLY on the last rung, so a mutation that recorded
+          nothing can never be answered with "Do NOT resend".
+          */
+          const settledRejectionResult = observed.settled && observed.error === undefined && isErrorToolResult(observed.value)
+            ? observed.value
+            : undefined;
+          const landedId = observed.settled && observed.error === undefined && settledRejectionResult === undefined
+            ? extractLandedId(observed.value)
+            : undefined;
+          const outcome = !observed.settled
+            ? "unknown-in-flight"
+            : (observed.error !== undefined || settledRejectionResult !== undefined)
+              ? "not-landed"
+              : "landed";
+          let rejection: unknown;
+          if (observed.error !== undefined) {
+            rejection = observed.error;
+          } else if (settledRejectionResult !== undefined) {
+            const sentence = errorSentenceOfResult(settledRejectionResult);
+            rejection = new Error(sentence.length > 0
+              ? sentence
+              : "the tool settled with an error-shaped result whose reason sentence could not be read");
+          }
+          const result = abandonedWriteOutcomeResult({
+            toolName,
+            outcome,
+            budgetMs: error.budgetMs,
+            slowLayer: peekStoreLayer(cwd),
+            timeoutMessage: error.message,
+            ...(landedId !== undefined ? { landedId } : {}),
+            ...(outcome === "not-landed" && rejection !== undefined ? { rejection } : {}),
+          });
+          console.warn(
+            `[fusion-extension] ${toolName}: abandoned write observed ${outcome}` +
+            (landedId !== undefined ? ` (id ${landedId})` : ""),
+          );
+          return result;
+        }
+        console.warn(`[fusion-extension] ${toolName}: ${error.message}`);
+        return buildStoreBootStallResult(toolName, error);
+      }
+      /*
+      FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+      A planning-lifecycle lock refusal is contention against a named budget, composed by
+      `planningLifecycleLockTimeoutMessage`. It used to match the boot-stall fingerprint and be
+      answered as a boot stall; it is now its own class, and the retry sentence stays reserved for
+      a real boot stall. No holder-diagnosis round-trip is added on this failure path: piling a
+      query onto a contended database is not the deliverable.
+      */
+      if (isPlanningLifecycleLockFailure(error)) {
+        console.warn(`[fusion-extension] ${toolName}: ${error instanceof Error ? error.message : String(error)}`);
+        return planningLockContentionResult(toolName, error);
       }
       /*
       FNXC:ErrorCauseChain 2026-11-23-14:24 (RUFU-947): this wrapper is reached by EVERY `fn_*` tool,
@@ -2509,7 +2829,16 @@ export default function kbExtension(pi: ExtensionAPI) {
             };
           }
         }
-        return tool.execute(toolCallId, params as never, _signal, _onUpdate, ctx);
+        /*
+        FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+        The workflow authoring factory can throw store failures; route them through the
+        write-typed seam instead of rethrowing into the wrapper's generic branch.
+        */
+        try {
+          return await tool.execute(toolCallId, params as never, _signal, _onUpdate, ctx);
+        } catch (error) {
+          return writeFailureResult(spec.name, error);
+        }
       },
     });
   }
@@ -2876,7 +3205,8 @@ export default function kbExtension(pi: ExtensionAPI) {
             details: { code: "AGENT_TEXT_CHARSET", field: error.field },
           };
         }
-        throw error;
+        /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): the remaining failures were store failures rethrown into the generic wrapper branch; route them through the write-typed seam instead. */
+        return writeFailureResult("fn_task_create", error);
       }
     },
   });
@@ -4676,13 +5006,18 @@ export default function kbExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const taskExecutionDenied = denyTaskCreationForTaskExecutionPrincipal("fn_task_duplicate", ctx as ExtensionCallerContext);
       if (taskExecutionDenied) return taskExecutionDenied;
-      const store = await getStore(ctx.cwd);
-      const newTask = await store.duplicateTask(params.id);
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam; a duplicate-store failure must not rethrow into the generic wrapper branch. */
+      try {
+        const store = await getStore(ctx.cwd);
+        const newTask = await store.duplicateTask(params.id);
 
-      return {
-        content: [{ type: "text", text: `Duplicated ${params.id} → ${newTask.id}` }],
-        details: { sourceId: params.id, newTaskId: newTask.id },
-      };
+        return {
+          content: [{ type: "text", text: `Duplicated ${params.id} → ${newTask.id}` }],
+          details: { sourceId: params.id, newTaskId: newTask.id },
+        };
+      } catch (error) {
+        return writeFailureResult(`fn_task_duplicate of ${params.id}`, error);
+      }
     },
   });
 
@@ -4714,15 +5049,27 @@ export default function kbExtension(pi: ExtensionAPI) {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const taskExecutionDenied = denyTaskCreationForTaskExecutionPrincipal("fn_task_refine", ctx as ExtensionCallerContext);
       if (taskExecutionDenied) return taskExecutionDenied;
-      const store = await getStore(ctx.cwd);
-      const newTask = await store.refineTask(params.id, params.feedback);
+      /*
+      FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+      This was the incident's write surface: no try/catch at all, so a store failure rethrew into
+      the wrapper's generic branch and a watchdog expiry was answered as a boot stall whose retry
+      hint minted a second identical card. The store failure now routes through the write-typed
+      seam: dependency refusal wins, an outage says the board recorded nothing, a boot stall is
+      rethrown for the shipped retry answer.
+      */
+      try {
+        const store = await getStore(ctx.cwd);
+        const newTask = await store.refineTask(params.id, params.feedback);
 
-      return {
-        content: [
-          { type: "text", text: `Created refinement ${newTask.id} for ${params.id}` },
-        ],
-        details: { sourceId: params.id, newTaskId: newTask.id, feedback: params.feedback },
-      };
+        return {
+          content: [
+            { type: "text", text: `Created refinement ${newTask.id} for ${params.id}` },
+          ],
+          details: { sourceId: params.id, newTaskId: newTask.id, feedback: params.feedback },
+        };
+      } catch (error) {
+        return writeFailureResult(`fn_task_refine on ${params.id}`, error);
+      }
     },
   });
 
@@ -4765,6 +5112,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       // FNXC:ToolPermissionGates 2026-07-26-13:55: hard-withheld from agent/ambiguous principals (root cause of the live-task deletion incident); operators unaffected.
       const withheldDenied = denyWithheldToolForAgentPrincipal("fn_task_delete", ctx as ExtensionCallerContext);
       if (withheldDenied) return withheldDenied;
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam; the store's own refusal sentences still ride through `reason()`, and a boot stall is rethrown for the shipped retry answer. */
+      try {
       const store = await getStore(ctx.cwd);
       const callerTaskId = (ctx as { taskId?: string }).taskId;
       const task = await store.deleteTask(params.id, {
@@ -4790,6 +5139,9 @@ export default function kbExtension(pi: ExtensionAPI) {
         content: [{ type: "text", text: `Deleted ${task.id}` }],
         details: { taskId: task.id },
       };
+      } catch (error) {
+        return writeFailureResult(`fn_task_delete on ${params.id}`, error);
+      }
     },
   });
 
@@ -4867,26 +5219,37 @@ export default function kbExtension(pi: ExtensionAPI) {
         const description = `${body}\n\nSource: ${sourceUrl}`;
 
         const source = dashboard.buildGitHubIssueSource(owner, repo, issue);
-        const task = await store.createTask({
-          title: title || undefined,
-          description,
-          /* FNXC:WorkflowLifecycleColumns 2026-07-29-20:15 (U11): no explicit column —
-             `createTaskImpl` resolves the WORKFLOW'S intake column, and `input.column` would
-             override it. Hard-coding `"triage"` created the card in a column the default
-             lineage no longer declares (#2515), i.e. straight into the stranded state. */
-          dependencies: [],
-          sourceIssue: source.sourceIssue,
-          source: {
-            sourceType: "github_import",
-            sourceMetadata: source.sourceMetadata,
-          },
-          ...(importedIssueGithubTracking ? { githubTracking: importedIssueGithubTracking } : {}),
-        });
+        /*
+        FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+        Batch import stops honestly: the cards created BEFORE the failure stay created, so the
+        outage answer must not claim "the board recorded nothing". It names how many landed and
+        tells the caller to check the board before re-running — the same honesty the wrapper gives
+        an abandoned write, applied to the partial batch.
+        */
+        try {
+          const task = await store.createTask({
+            title: title || undefined,
+            description,
+            /* FNXC:WorkflowLifecycleColumns 2026-07-29-20:15 (U11): no explicit column —
+               `createTaskImpl` resolves the WORKFLOW'S intake column, and `input.column` would
+               override it. Hard-coding `"triage"` created the card in a column the default
+               lineage no longer declares (#2515), i.e. straight into the stranded state. */
+            dependencies: [],
+            sourceIssue: source.sourceIssue,
+            source: {
+              sourceType: "github_import",
+              sourceMetadata: source.sourceMetadata,
+            },
+            ...(importedIssueGithubTracking ? { githubTracking: importedIssueGithubTracking } : {}),
+          });
 
-        await store.logEntry(task.id, "Imported from GitHub", sourceUrl);
-        createdTasks.push({ id: task.id, title: task.title || issue.title });
+          await store.logEntry(task.id, "Imported from GitHub", sourceUrl);
+          createdTasks.push({ id: task.id, title: task.title || issue.title });
 
-        existingTasks.push(task);
+          existingTasks.push(task);
+        } catch (error) {
+          return importPartialFailureResult("fn_task_import_github", error, createdTasks.length);
+        }
       }
 
       const summary = `✓ Imported ${createdTasks.length} tasks from ${owner}/${repo}`;
@@ -4967,24 +5330,29 @@ export default function kbExtension(pi: ExtensionAPI) {
       const importedIssueGithubTracking = await resolveImportedIssueGithubTracking(store);
 
       const source = dashboard.buildGitHubIssueSource(owner, repo, issue);
-      const task = await store.createTask({
-        title: title || undefined,
-        description,
-        /* FNXC:WorkflowLifecycleColumns 2026-07-29-20:15 (U11): no explicit column —
-           `createTaskImpl` resolves the WORKFLOW'S intake column, and `input.column` would
-           override it. Hard-coding `"triage"` created the card in a column the default
-           lineage no longer declares (#2515), i.e. straight into the stranded state. */
-        dependencies: [],
-        sourceIssue: source.sourceIssue,
-        source: {
-          sourceType: "github_import",
-          sourceMetadata: source.sourceMetadata,
-        },
-        ...(importedIssueGithubTracking ? { githubTracking: importedIssueGithubTracking } : {}),
-      });
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): single-item import; nothing was recorded before this call, so the write-typed seam's outage answer is accurate here. */
+      let task: { id: string; title?: string };
+      try {
+        task = await store.createTask({
+          title: title || undefined,
+          description,
+          /* FNXC:WorkflowLifecycleColumns 2026-07-29-20:15 (U11): no explicit column —
+             `createTaskImpl` resolves the WORKFLOW'S intake column, and `input.column` would
+             override it. Hard-coding `"triage"` created the card in a column the default
+             lineage no longer declares (#2515), i.e. straight into the stranded state. */
+          dependencies: [],
+          sourceIssue: source.sourceIssue,
+          source: {
+            sourceType: "github_import",
+            sourceMetadata: source.sourceMetadata,
+          },
+          ...(importedIssueGithubTracking ? { githubTracking: importedIssueGithubTracking } : {}),
+        });
+      } catch (error) {
+        return writeFailureResult("fn_task_import_github_issue", error);
+      }
 
       await store.logEntry(task.id, "Imported from GitHub", sourceUrl);
-
       return {
         content: [
           {
@@ -5115,10 +5483,15 @@ export default function kbExtension(pi: ExtensionAPI) {
       const provenance = dashboard.buildGitLabTaskProvenance({ auth: client.auth, resourceType, item, projectInput: resourceType !== "group_issue" ? target : undefined, groupInput: resourceType === "group_issue" ? target : undefined });
       if (existingTasks.some((task) => dashboard.isGitLabAlreadyImported(task, provenance))) continue;
       const title = resourceType === "merge_request" ? `Review MR !${item.iid}: ${item.title.slice(0, 180)}` : item.title.slice(0, 200);
-      const task = await store.createTask({ title: title || undefined, description: dashboard.buildGitLabTaskDescription(item), dependencies: [], sourceIssue: provenance.sourceIssue, gitlabTracking: provenance.gitlabTracking, source: { sourceType: "gitlab_import", sourceMetadata: provenance.sourceMetadata } });
-      await store.logEntry(task.id, resourceType === "merge_request" ? "Imported merge request from GitLab" : "Imported from GitLab", item.webUrl);
-      existingTasks.push(task);
-      createdTasks.push({ id: task.id, title: task.title || item.title });
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): batch import stops honestly; cards created before the failure stay created. */
+      try {
+        const task = await store.createTask({ title: title || undefined, description: dashboard.buildGitLabTaskDescription(item), dependencies: [], sourceIssue: provenance.sourceIssue, gitlabTracking: provenance.gitlabTracking, source: { sourceType: "gitlab_import", sourceMetadata: provenance.sourceMetadata } });
+        await store.logEntry(task.id, resourceType === "merge_request" ? "Imported merge request from GitLab" : "Imported from GitLab", item.webUrl);
+        existingTasks.push(task);
+        createdTasks.push({ id: task.id, title: task.title || item.title });
+      } catch (error) {
+        return importPartialFailureResult(`fn_task_import_${resourceType === "merge_request" ? "gitlab_merge_requests" : resourceType === "group_issue" ? "gitlab_group_issues" : "gitlab_project_issues"}`, error, createdTasks.length);
+      }
     }
     return createdTasks;
   }
@@ -5148,6 +5521,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       const { client } = await createGitLabClient(ctx);
       const issues = await client.listProjectIssues(params.project, { limit: clampImportBrowseLimit(params.limit, 30), labels: params.labels });
       const createdTasks = await importGitLabItems(ctx, "project_issue", params.project, issues);
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): a mid-batch store failure surfaces as the honest partial-import result, not a rethrow. */
+      if (!Array.isArray(createdTasks)) return createdTasks;
       return { content: [{ type: "text", text: `Imported ${createdTasks.length} GitLab project issue tasks.` }], details: { createdTasks } };
     },
   });
@@ -5177,6 +5552,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       const { client } = await createGitLabClient(ctx);
       const issues = await client.listGroupIssues(params.group, { limit: clampImportBrowseLimit(params.limit, 30), labels: params.labels });
       const createdTasks = await importGitLabItems(ctx, "group_issue", params.group, issues);
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): a mid-batch store failure surfaces as the honest partial-import result, not a rethrow. */
+      if (!Array.isArray(createdTasks)) return createdTasks;
       return { content: [{ type: "text", text: `Imported ${createdTasks.length} GitLab group issue tasks.` }], details: { createdTasks } };
     },
   });
@@ -5206,6 +5583,8 @@ export default function kbExtension(pi: ExtensionAPI) {
       const { client } = await createGitLabClient(ctx);
       const mergeRequests = await client.listMergeRequests(params.project, { limit: clampImportBrowseLimit(params.limit, 30), labels: params.labels });
       const createdTasks = await importGitLabItems(ctx, "merge_request", params.project, mergeRequests);
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): a mid-batch store failure surfaces as the honest partial-import result, not a rethrow. */
+      if (!Array.isArray(createdTasks)) return createdTasks;
       return { content: [{ type: "text", text: `Imported ${createdTasks.length} GitLab merge request tasks.` }], details: { createdTasks } };
     },
   });
@@ -5960,6 +6339,8 @@ export default function kbExtension(pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam for the mission writer. */
+      try {
       const store = await getStore(ctx.cwd);
       const missionStore = store.getMissionStore();
 
@@ -5989,6 +6370,10 @@ export default function kbExtension(pi: ExtensionAPI) {
           autoAdvance: createdMission.autoAdvance ?? false,
         },
       };
+      } catch (error) {
+        /* `what` renders into the answer, so it names the tool, never user content (title). */
+        return writeFailureResult("fn_mission_create", error);
+      }
     },
   });
 
@@ -6208,7 +6593,8 @@ export default function kbExtension(pi: ExtensionAPI) {
             details: { code: "ACTIVE_GOAL_LIMIT_EXCEEDED", limit, currentActive },
           };
         }
-        throw err;
+        /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam; a boot stall is rethrown for the shipped retry answer, everything else stops rethrowing into the generic wrapper branch. */
+        return writeFailureResult("fn_goal_create", err);
       }
     },
   });
@@ -6855,6 +7241,8 @@ export default function kbExtension(pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam for the milestone writer. */
+      try {
       const store = await getStore(ctx.cwd);
       const missionStore = store.getMissionStore();
 
@@ -6878,6 +7266,9 @@ export default function kbExtension(pi: ExtensionAPI) {
         ],
         details: { milestoneId: milestone.id, missionId: params.missionId, title: milestone.title },
       };
+      } catch (error) {
+        return writeFailureResult(`fn_milestone_add on ${params.missionId}`, error);
+      }
     },
   });
 
@@ -6900,6 +7291,8 @@ export default function kbExtension(pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam for the slice writer. */
+      try {
       const store = await getStore(ctx.cwd);
       const missionStore = store.getMissionStore();
 
@@ -6923,6 +7316,9 @@ export default function kbExtension(pi: ExtensionAPI) {
         ],
         details: { sliceId: slice.id, milestoneId: params.milestoneId, title: slice.title },
       };
+      } catch (error) {
+        return writeFailureResult(`fn_slice_add on ${params.milestoneId}`, error);
+      }
     },
   });
 
@@ -6948,6 +7344,8 @@ export default function kbExtension(pi: ExtensionAPI) {
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam for the feature writer. */
+      try {
       const store = await getStore(ctx.cwd);
       const missionStore = store.getMissionStore();
 
@@ -6972,6 +7370,9 @@ export default function kbExtension(pi: ExtensionAPI) {
         ],
         details: { featureId: feature.id, sliceId: params.sliceId, title: feature.title },
       };
+      } catch (error) {
+        return writeFailureResult(`fn_feature_add on ${params.sliceId}`, error);
+      }
     },
   });
 
@@ -7797,21 +8198,27 @@ export default function kbExtension(pi: ExtensionAPI) {
         ...(params.max_workflow_sessions !== undefined ? { maxWorkflowSessions: params.max_workflow_sessions } : {}),
         ...(params.message_response_mode !== undefined ? { messageResponseMode: params.message_response_mode } : {}),
       };
-      const created = await agentStore.createAgent({
-        name: params.name,
-        /*
-        FNXC:WorkflowAgentRouting 2026-08-07-07:56:
-        FN-8764 exposes canonical multi-role creation through the public CLI.
-        Singular `role` remains an input-only compatibility seam in AgentStore.
-        */
-        ...(params.roles !== undefined ? { roles: params.roles as AgentCapability[] } : {}),
-        ...(params.role !== undefined ? { role: params.role as AgentCapability } : {}),
-        ...(params.soul !== undefined ? { soul: params.soul } : {}),
-        ...(params.instructions_text !== undefined ? { instructionsText: params.instructions_text } : {}),
-        ...(params.instructions_path !== undefined ? { instructionsPath: params.instructions_path } : {}),
-        ...(params.reportsTo !== undefined ? { reportsTo: params.reportsTo } : {}),
-        ...(Object.keys(runtimeConfig).length > 0 ? { runtimeConfig } : {}),
-      });
+      /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): write-typed seam for the agent writer. */
+      let created: Awaited<ReturnType<typeof agentStore.createAgent>>;
+      try {
+        created = await agentStore.createAgent({
+          name: params.name,
+          /*
+          FNXC:WorkflowAgentRouting 2026-08-07-07:56:
+          FN-8764 exposes canonical multi-role creation through the public CLI.
+          Singular `role` remains an input-only compatibility seam in AgentStore.
+          */
+          ...(params.roles !== undefined ? { roles: params.roles as AgentCapability[] } : {}),
+          ...(params.role !== undefined ? { role: params.role as AgentCapability } : {}),
+          ...(params.soul !== undefined ? { soul: params.soul } : {}),
+          ...(params.instructions_text !== undefined ? { instructionsText: params.instructions_text } : {}),
+          ...(params.instructions_path !== undefined ? { instructionsPath: params.instructions_path } : {}),
+          ...(params.reportsTo !== undefined ? { reportsTo: params.reportsTo } : {}),
+          ...(Object.keys(runtimeConfig).length > 0 ? { runtimeConfig } : {}),
+        });
+      } catch (error) {
+        return writeFailureResult("fn_agent_create", error);
+      }
 
       return {
         content: [{ type: "text" as const, text: `Created agent ${created.name} (${created.id})` }],
@@ -8876,7 +9283,8 @@ export default function kbExtension(pi: ExtensionAPI) {
             details: { code: "AGENT_TEXT_CHARSET", field: error.field },
           };
         }
-        throw error;
+        /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): the remaining failures were store failures rethrown into the generic wrapper branch; route them through the write-typed seam instead. */
+        return writeFailureResult("fn_delegate_task", error);
       }
     },
   });

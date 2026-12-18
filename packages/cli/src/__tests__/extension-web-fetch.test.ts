@@ -56,6 +56,29 @@ vi.mock("@fusion/engine", () => ({
   })),
   dependencyDomainRefusal: vi.fn(() => null),
   dependencyRefusalResult: vi.fn(() => null),
+  /*
+  FNXC:AbandonedWriteOutcome 2026-12-18-11:35 (RUFU-1208):
+  extension.ts now imports the abandoned-write outcome composer and the planning-lifecycle lock
+  classifier/composer, so the isolated mock must carry the names too. The defaults are faithful,
+  not convenient: an error is never a planning-lock refusal here, and the composers answer the
+  same shape their real counterparts compose.
+  FNXC:AbandonedWriteOutcome 2026-12-18-11:32 (RUFU-1208, duplicate-key repair):
+  This block originally re-declared `renderQueueStanding` under a false premise: the factory above
+  already carried the name (RUFU-1205), and check-no-duplicate-test-object-keys refused the
+  shadowing pair. The collapse keeps the pre-existing declaration — these tests never dispatch the
+  standing tool, so no observed value changed.
+  */
+  abandonedWriteOutcomeResult: vi.fn((opts: { toolName: string; outcome: string }) => ({
+    content: [{ type: "text", text: `${opts.toolName}: abandoned write outcome ${opts.outcome}.` }],
+    details: { abandonedWriteOutcome: opts.outcome },
+    isError: true,
+  })),
+  isPlanningLifecycleLockFailure: vi.fn(() => false),
+  planningLockContentionResult: vi.fn((what: string, error: unknown) => ({
+    content: [{ type: "text", text: `ERROR: ${what} refused by the planning-lifecycle lock: ${String(error)}` }],
+    details: { code: "PLANNING_LIFECYCLE_LOCK_REFUSED" },
+    isError: true,
+  })),
   recordDependencyRefusal: vi.fn(async () => {}),
   ...workflowAuthoringEngineMock,
   // FNXC:ToolPermissionGates 2026-07-26-14:55: extension.ts now imports the agent action gate; mock completeness gate requires these names.

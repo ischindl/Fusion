@@ -19,6 +19,13 @@ export {
   recordDependencyRefusal,
   type DependencyRefusalCode,
   type DependencyRefusalFacts,
+  /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): the abandoned-write composer and the planning-lifecycle lock class the CLI wrapper consumes from here. */
+  abandonedWriteOutcomeResult,
+  isPlanningLifecycleLockFailure,
+  planningLockContentionResult,
+  PLANNING_LIFECYCLE_LOCK_GUIDANCE,
+  type AbandonedWriteOutcome,
+  type AbandonedWriteSlowLayer,
 } from "./tool-store-errors.js";
 export { clearWorktreeDependencyDeterministicStop } from "./worktree/worktree-dependency-install.js";
 export { isPlanningResetHoldClearingUpdate, PlanningResetFence, PLANNING_RESET_HOLD_MS } from "./planning-reset-fence.js";

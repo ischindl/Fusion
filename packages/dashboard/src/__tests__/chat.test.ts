@@ -118,6 +118,13 @@ vi.mock("@fusion/engine", () => ({
   createChatArtifactTools: vi.fn(() => []),
   createChatTaskDocumentTools: vi.fn(() => []),
   createChatTaskLogsReadTool: vi.fn(() => ({})),
+  /*
+  FNXC:MockCompletenessRepair 2026-12-18-11:45 (RUFU-1208, incidental):
+  This block originally re-declared `createTaskQueueStandingTool` under a false premise: the
+  factory below already carried the name (RUFU-1205) with a byte-identical value, and
+  check-no-duplicate-test-object-keys refused the shadowing pair. The duplicate declaration is
+  removed; the pre-existing entry and its note stand, and no observed value changed.
+  */
   createWorkflowAuthoringTools: vi.fn(() => []),
   createGoalRetrievalTools: vi.fn(() => []),
   createMissionTools: vi.fn(() => []),

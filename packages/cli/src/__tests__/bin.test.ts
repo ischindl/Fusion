@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1833,4 +1833,107 @@ describe("fn task text commands refuse invalid argv before any write", () => {
     expect(commandMocks.runTaskRefine.mock.calls[0][1]).toBe("Split the migration step");
   });
 });
+});
+
+/*
+FNXC:PartitionRekeyCauseWalk 2026-12-18-10:55 (RUFU-1208):
+The CLI exit classifier must see a partition-reconciliation refusal through `cause`, because
+`startup-factory.ts` throws a GENERIC Error whose message is the composed refusal sentence and
+whose `cause` carries the real `ProjectPartitionRekeyError`. A top-level-only `instanceof` check
+answered retryable (1) for a refusal the operator must never retry. These cases pin the bounded
+walk and, through the REAL refusal composer and error class imported from core source (bypassing
+this file's `@fusion/core` mock, the pattern backend-env-policy already uses), prove the
+classifier and the refusal shape agree — the same shape both startup-factory throw sites build.
+*/
+describe("isPartitionRekeyRefusal cause walk (RUFU-1208)", () => {
+  /*
+  FNXC:PartitionRekeyCauseWalk 2026-12-18-11:20 (RUFU-1208):
+  The skip-main env flag is scoped to THIS describe's execution via beforeAll/afterAll, never a
+  collection-time statement: a collection-time write would still be in force while the file's
+  earlier routing tests run, and those tests REQUIRE main() to execute (their runBin calls
+  reject through the mocked process.exit). Setting it at collection time resolved their promises
+  with undefined and failed 100 routing cases — the exact shape this comment now forbids.
+  */
+  const previousSkipMain = { value: process.env.FUSION_CLI_SKIP_MAIN };
+
+  beforeAll(() => {
+    process.env.FUSION_CLI_SKIP_MAIN = "1";
+  });
+
+  afterAll(() => {
+    if (previousSkipMain.value === undefined) delete process.env.FUSION_CLI_SKIP_MAIN;
+    else process.env.FUSION_CLI_SKIP_MAIN = previousSkipMain.value;
+  });
+
+  async function loadClassifier() {
+    vi.resetModules();
+    const binModule = await import("../bin.ts");
+    const stamping = await import("../../../core/src/postgres/migration-stamping.js");
+    return { isPartitionRekeyRefusal: binModule.isPartitionRekeyRefusal, stamping };
+  }
+
+  function makeRekey(stamping: { ProjectPartitionRekeyError: new (reason: never, ownership: never, details: string) => Error }) {
+    return new stamping.ProjectPartitionRekeyError(
+      "unknown" as never,
+      {
+        fallbackProjectId: "local-fixture",
+        registeredProjectId: "proj-fixture",
+        fallbackOwnedRows: true,
+        registeredOwnedRows: false,
+        ownershipByRelation: {},
+      } as never,
+      "fixture details",
+    );
+  }
+
+  it("sees a direct rekey error and the generic refusal wrapper startup-factory throws", async () => {
+    const { isPartitionRekeyRefusal, stamping } = await loadClassifier();
+    const rekey = makeRekey(stamping);
+    expect(isPartitionRekeyRefusal(rekey, stamping.ProjectPartitionRekeyError)).toBe(true);
+
+    /* The exact shape BOTH startup-factory throw sites build: a generic Error with the composed
+       refusal sentence and the real rekey error as `cause`. */
+    const wrapped = new Error(
+      stamping.describePartitionReconciliationRefusal({
+        rootDir: "/fixture/root",
+        fallbackProjectId: "local-fixture",
+        registeredProjectId: "proj-fixture",
+        decision: { target: "refuse", causeKind: "unknown", fallbackRows: "held" },
+      }),
+      { cause: rekey },
+    );
+    expect(wrapped.message).toContain("refusing project");
+    expect(isPartitionRekeyRefusal(wrapped, stamping.ProjectPartitionRekeyError)).toBe(true);
+  });
+
+  it("walks causes up to the depth-5 bound and never past it", async () => {
+    const { isPartitionRekeyRefusal, stamping } = await loadClassifier();
+    const rekey = makeRekey(stamping);
+
+    /* depth 1 wrapper -> true */
+    expect(isPartitionRekeyRefusal(new Error("w1", { cause: rekey }), stamping.ProjectPartitionRekeyError)).toBe(true);
+
+    /* depth 5 wrappers -> the rekey sits at depth 6 from the top: outside the bound -> false */
+    let deep: Error = rekey;
+    for (let i = 0; i < 5; i++) deep = new Error(`deep-${i}`, { cause: deep });
+    expect(isPartitionRekeyRefusal(deep, stamping.ProjectPartitionRekeyError)).toBe(false);
+
+    /* depth 4 wrappers -> the rekey sits at depth 5: inside the bound -> true */
+    let inside: Error = rekey;
+    for (let i = 0; i < 4; i++) inside = new Error(`inside-${i}`, { cause: inside });
+    expect(isPartitionRekeyRefusal(inside, stamping.ProjectPartitionRekeyError)).toBe(true);
+  });
+
+  it("terminates on a cyclic cause chain and refuses unrelated errors", async () => {
+    const { isPartitionRekeyRefusal, stamping } = await loadClassifier();
+    const cycleA: Error = new Error("cycle-a");
+    const cycleB: Error = new Error("cycle-b", { cause: cycleA });
+    (cycleA as { cause?: unknown }).cause = cycleB;
+    expect(isPartitionRekeyRefusal(cycleA, stamping.ProjectPartitionRekeyError)).toBe(false);
+
+    expect(isPartitionRekeyRefusal(new Error("unrelated"), stamping.ProjectPartitionRekeyError)).toBe(false);
+    expect(isPartitionRekeyRefusal(new Error("unrelated", { cause: "string cause" }), stamping.ProjectPartitionRekeyError)).toBe(false);
+    /* A non-class argument never matches, whatever the error chain holds. */
+    expect(isPartitionRekeyRefusal(new Error("x"), undefined)).toBe(false);
+  });
 });

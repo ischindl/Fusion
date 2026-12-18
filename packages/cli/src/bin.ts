@@ -1190,6 +1190,28 @@ function parsePrCreateOptions(args: string[]) {
  * the entrypoint and allocating another performance-cleanup interval per command.
  * Normal CLI startup still awaits this same function below.
  */
+/*
+FNXC:PartitionRekeyCauseWalk 2026-12-18-10:55 (RUFU-1208):
+The CLI exit classifier must see a partition-reconciliation refusal through the `cause` chain, not
+only at the top level. `startup-factory.ts` throws a GENERIC Error whose message is
+`describePartitionReconciliationRefusal({...})` and whose `cause` is the real
+`ProjectPartitionRekeyError`, so a top-level `instanceof` check alone answers 1 (retryable) for a
+refusal the operator must never retry. The walk is bounded at depth 5, mirroring
+`isPostgresUniqueError`'s own bounded cause walk in `packages/core/src/db/postgres-errors.ts`, so
+a cyclic cause chain cannot hang the exit path. This is an ADDITIVE companion: the existing
+top-level `instanceof` arm and the unique-violation arm are unchanged.
+*/
+export function isPartitionRekeyRefusal(err: unknown, RekeyError: unknown): boolean {
+  if (!(RekeyError instanceof Function)) return false;
+  let current: unknown = err;
+  for (let depth = 0; depth < 5; depth++) {
+    if (!(current instanceof Error)) return false;
+    if (current instanceof RekeyError) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 export async function main() {
   const { cleanedArgs: args, projectName, skipOnboarding, quiet } = extractGlobalProjectFlag(process.argv.slice(2));
 
@@ -3321,7 +3343,12 @@ export async function main() {
   } catch (err) {
     console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
     const { isPostgresUniqueError, ProjectPartitionRekeyError, FUSION_NON_RETRYABLE_EXIT_CODE } = await import("@fusion/core");
-    process.exit(isPostgresUniqueError(err) || err instanceof ProjectPartitionRekeyError
+    /*
+    FNXC:PartitionRekeyCauseWalk 2026-12-18-10:55 (RUFU-1208):
+    The rekey arm now also sees the refusal through `cause` (startup-factory wraps the real error
+    in a generic refusal Error); the unique-violation arm and the exit codes are unchanged.
+    */
+    process.exit(isPostgresUniqueError(err) || err instanceof ProjectPartitionRekeyError || isPartitionRekeyRefusal(err, ProjectPartitionRekeyError)
       ? FUSION_NON_RETRYABLE_EXIT_CODE
       : 1);
   }

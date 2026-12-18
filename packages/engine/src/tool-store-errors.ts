@@ -8,7 +8,7 @@ turns those three deterministic dependency codes back into a tool result, so no 
 wording and none re-detects a cycle the store already detected.
 */
 
-import { DependencyCycleError, summarizeErrorForOperator, classifyStoreQueryFailure } from "@fusion/core";
+import { DependencyCycleError, summarizeErrorForOperator, classifyStoreQueryFailure, PlanningLifecycleLockTransportError } from "@fusion/core";
 
 /*
 FNXC:SharedStoreErrorShape 2026-09-23-06:00:
@@ -500,5 +500,118 @@ export function stepLifecycleNoopResult(opts: {
       code: "STEP_LIFECYCLE_NOOP",
     },
     isError: true,
+  };
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+The abandoned-write outcome composer and the planning-lifecycle lock class. Measured incident: a
+board write whose whole-`execute` watchdog expired was answered with the wrapper's bare tool name
+plus a number, classified as a TaskStore boot stall, and told to retry — while the abandoned
+mutation kept running and committed, minting a duplicate card on every obeyed retry. These
+composers give the wrapper one honest sentence per outcome it can actually observe, and their
+guidance NEVER promises a retry for a mutation that may have landed: `landed` says do NOT resend,
+`unknown-in-flight` says check the board first, and only `not-landed` — where the store call itself
+rejected — may offer a retry. The planning-lifecycle lock refusal is contention against a named
+budget (composed core-side by `planningLifecycleLockTimeoutMessage`); it is not a boot stall and
+gets no holder-diagnosis round-trip, because piling a query onto a contended database is not the
+remedy. Additive only: `storeErrorResult`, `STORE_RETRY_GUIDANCE` and the bound-parameter rule are
+untouched so RUFU-1189's queued findings rebase cleanly.
+*/
+
+/** What the wrapper observed about the abandoned mutation after its own watchdog expired. */
+export type AbandonedWriteOutcome = "landed" | "not-landed" | "unknown-in-flight";
+
+/** Which layer the slow answer could be attributed to when the watchdog fired. */
+export type AbandonedWriteSlowLayer = "serving" | "booting" | "cold";
+
+/**
+ * The tool result for a mutating tool whose whole-`execute` watchdog expired. The wrapper decides
+ * the outcome by what it OBSERVED, never by the timeout prose: `landed` names an allowlisted id
+ * and forbids the resend; `not-landed` forwards the real rejection sentence, never the timeout;
+ * `unknown-in-flight` states that the store call had not returned and that repeating the call may
+ * duplicate the card. `timeoutMessage` stays in `details.error` so the shipped deadline sentence
+ * remains readable by existing assertions, but it is never the classification input.
+ */
+export function abandonedWriteOutcomeResult(opts: {
+  toolName: string;
+  outcome: AbandonedWriteOutcome;
+  budgetMs: number;
+  slowLayer: AbandonedWriteSlowLayer;
+  /** The wrapper's own watchdog sentence, kept verbatim in `details.error`. */
+  timeoutMessage: string;
+  /** Allowlist-extracted created id; present only on a `landed` observation that carried one. */
+  landedId?: string;
+  /** The real rejection; present only on a `not-landed` observation. */
+  rejection?: unknown;
+}) {
+  const layerNote = `Store layer at expiry: ${opts.slowLayer}.`;
+  let text: string;
+  const details: Record<string, unknown> = {
+    error: opts.timeoutMessage,
+    abandonedWriteOutcome: opts.outcome,
+    tool: opts.toolName,
+    budgetMs: opts.budgetMs,
+    slowLayer: opts.slowLayer,
+  };
+  if (opts.outcome === "landed") {
+    text =
+      `${opts.toolName}: the board write LANDED after the ${opts.budgetMs}ms tool watchdog expired. ` +
+      (opts.landedId !== undefined
+        ? `Created: ${opts.landedId}. Do NOT resend this call - resending would create a duplicate.`
+        : "The created id was not observable from the settled result. Do NOT resend this call - the write landed; check the board for the card before any repeat.") +
+      ` ${layerNote}`;
+    if (opts.landedId !== undefined) details.landedId = opts.landedId;
+  } else if (opts.outcome === "not-landed") {
+    const rejectionText = reason(opts.rejection);
+    text =
+      `${opts.toolName}: the board write did NOT land. The store call rejected after the ${opts.budgetMs}ms tool watchdog expired: ${rejectionText} ` +
+      `The board recorded nothing for this call, so it may be retried. ${layerNote}`;
+    details.rejection = rejectionText;
+  } else {
+    text =
+      `${opts.toolName}: outcome UNKNOWN - the store call had not returned when the ${opts.budgetMs}ms tool watchdog expired, and it is still in flight. ` +
+      "It may still land. Do NOT resend blindly: repeating a mutation that may have landed creates a duplicate. " +
+      "Check the board first (list or show the card this call would create) before any repeat. " +
+      `${layerNote}`;
+  }
+  return {
+    content: [{ type: "text" as const, text }],
+    details,
+    isError: true as const,
+  };
+}
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
+The planning-lifecycle lock refusal, matched by the typed identity core throws
+(`PlanningLifecycleLockTransportError`) or its `name`, never by the rendered sentence: the sentence
+carries a dynamic phase vocabulary and budget tail, and prose-matching it is exactly the defect
+this card removes. A matched refusal is contention with a named budget; nothing was persisted, a
+bounded retry is honest, and a persistent refusal belongs to an operator, not to more retries.
+*/
+/** Whether an error is a planning-lifecycle lock refusal (typed identity, never prose). */
+export function isPlanningLifecycleLockFailure(error: unknown): boolean {
+  return (
+    error instanceof PlanningLifecycleLockTransportError ||
+    (error instanceof Error && error.name === "PlanningLifecycleLockTransportError")
+  );
+}
+
+/** Guidance for a planning-lifecycle lock refusal: named budget, bounded retry, operator door. */
+export const PLANNING_LIFECYCLE_LOCK_GUIDANCE =
+  "Nothing was persisted for this write. The planning-lifecycle lock is a bounded contention budget, not a store boot: "
+  + "wait briefly and retry once. If the refusal persists, an operator should identify which planning session holds the lock before further retries.";
+
+/** The tool result for a planning-lifecycle lock refusal, naming the lock and its budget as its own class. */
+export function planningLockContentionResult(what: string, error: unknown) {
+  const detail = summarizeErrorForOperator(error);
+  return {
+    content: [{
+      type: "text" as const,
+      text: `ERROR: ${what} was refused by the planning-lifecycle lock: ${detail}. ${PLANNING_LIFECYCLE_LOCK_GUIDANCE}`,
+    }],
+    details: { code: "PLANNING_LIFECYCLE_LOCK_REFUSED" },
+    isError: true as const,
   };
 }

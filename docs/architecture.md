@@ -2451,10 +2451,42 @@ and its deadline are shared by all of them rather than paid per surface:
   store-boot sentence stays inside it. That prefix is also what rules out the permission-policy
   deny path: policy refusals (`taskstore-boot-unavailable`) are a different branch, and
   `fn_agent_show` is not a gated tool.
-- **Which budget expired is readable only from the message.** The agent-permission resolution
-  timeout (5 000 ms), this store-boot budget (30 000 ms), and the outer whole-`execute` tool
-  watchdog (60 000 ms, default 30 000 ms for shell tools) nest inside each other; only the message
-  subject names the one that fired.
+- **Which budget expired is decided by identity, not by prose (RUFU-1208).** The agent-permission
+  resolution timeout (5 000 ms), this store-boot budget (30 000 ms), and the outer whole-`execute`
+  tool watchdog (60 000 ms, default 30 000 ms for shell tools) nest inside each other; the message
+  used to be the only witness, and a message-matching classifier then answered the wrapper's OWN
+  watchdog expiry (`<tool> timed out after <N>ms`) as a boot stall — the shape that told a caller to
+  retry a mutation that had already landed and minted duplicate cards. The code-owned census
+  `packages/cli/src/extension-write-surfaces.ts` (`BUDGET_CENSUS`) now names every guarding budget
+  with its owner symbol, and each expiry is classified by the identity that produced it:
+  `EXTENSION_STORE_BOOT_TIMEOUT_MS` (store-open, 30 000 ms) and `BOOT_FAILURE_COOLDOWN_MS`
+  (boot-failure cooldown, 5 000 ms) type their rejections as `TaskStoreBootTransientError`;
+  `EXTENSION_TOOL_TIMEOUT_MS` (whole-`execute` watchdog, 60 000 ms) is tagged by the wrapper's own
+  `ExtensionToolWatchdogError`; the planning-lifecycle lock
+  (`DEFAULT_PLANNING_LIFECYCLE_LOCK_TIMEOUT_MS`, 5 000 ms, `packages/core/src/postgres/advisory-locks.ts`)
+  is matched by `PlanningLifecycleLockTransportError`, never by its rendered sentence; and the
+  duplicate-guard retry window (`FINGERPRINT_WINDOW_DEFAULT_MS`, 600 000 ms,
+  `packages/core/src/duplicates/duplicate-guard.ts`) guards the create path only — the refine path
+  runs no deterministic duplicate guard, a recorded census finding filed as a follow-up rather than
+  fixed here. No budget value changed: the census quotes the symbols and never re-declares them,
+  and `packages/cli/src/__tests__/extension-write-surface-census.test.ts` machine-checks that every
+  registered tool is classified write or read, with zero unclassified names in both directions.
+- **An abandoned mutation reports the outcome that was observed (RUFU-1208).** A mutating tool's
+  whole-`execute` watchdog expiring does not cancel the abandoned store call, which may still
+  commit, so the wrapper never answers it with a retry it cannot vouch for: it observes the
+  abandoned operation inside a bounded post-deadline grace window (`ABANDONED_OUTCOME_GRACE_MS`,
+  code-owned) and reports `landed` (naming a created id only through a code-owned allowlist, never
+  free text or user content), `not-landed` (forwarding the real rejection sentence), or
+  `unknown-in-flight` (stating the store call had not returned and telling the caller to check the
+  board before any repeat), plus which store layer was slow at expiry. Read tools keep today's
+  answer byte-identically — a read that ran out of time lost nothing, so its watchdog expiry stays
+  the shipped boot-stall retry instruction. The surfaces that preserve the invariant: the wrapper's
+  `ExtensionToolWatchdogError` branch (decided before any boot-stall fingerprint),
+  `abandonedWriteOutcomeResult` in `packages/engine/src/tool-store-errors.ts`, and the write-typed
+  seam (`storeWriteFailure`, `dependencyRefusalResult` precedence, `planningLockContentionResult`)
+  that every mutating tool's store failure now routes through — including honest partial-import
+  answers for the batch import tools, which name how many cards landed before the failure instead
+  of claiming the board recorded nothing.
 - **`[taskstore-boot]` is process-local console output, not telemetry.** It carries cause and
   duration and reaches the launching process only — it is never a run-audit event, so a historical
   stall cannot be attributed from that line. The attribution itself has ridden the durable record
@@ -2475,9 +2507,11 @@ and its deadline are shared by all of them rather than paid per surface:
   but the answer it produced for the caller: retrying a stranded card came back `denied: the agent
   permission policy could not be resolved (fn extension TaskStore boot timed out after 30000ms).
   Failing closed`, so a momentary store delay burned the one escape hatch an agent held while
-  reading itself to the agent as a permission refusal. `isTransientStoreBootFailure` fingerprints
-  exactly the two deadline-derived shapes — a bare budget expiry, and a cooldown armed from a
-  deadline (`fromDeadline`) — and `buildStoreBootStallResult` answers them with the shipped
+  reading itself to the agent as a permission refusal. `isTransientStoreBootFailure` classifies
+  exactly the two typed boot shapes — a `TaskStoreBootTransientError` boot expiry, and a cooldown
+  armed from a deadline (`fromDeadline`) — matched by identity since RUFU-1208 narrowed it off the
+  bare-message fingerprint that once captured the wrapper's own watchdog sentence — and
+  `buildStoreBootStallResult` answers them with the shipped
   `${toolName} failed: ` prefix, `details.transient: "taskstore-boot-timeout"`, and an explicit
   retry instruction. The shipped cooldown survives unchanged: a caller arriving inside the backoff
   is still refused immediately instead of re-paying the 30 000 ms boot, it is simply refused as

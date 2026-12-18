@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { DependencyCycleError, SelfDefeatingDependencyError, summarizeErrorForOperator } from "@fusion/core";
+import { DependencyCycleError, SelfDefeatingDependencyError, PlanningLifecycleLockTransportError, summarizeErrorForOperator } from "@fusion/core";
 import {
   DEPENDENCY_REFUSAL_GUIDANCE,
+  PLANNING_LIFECYCLE_LOCK_GUIDANCE,
   STEP_LIFECYCLE_GUIDANCE,
   STORE_RETRY_GUIDANCE,
+  abandonedWriteOutcomeResult,
   describeStoreQueryFailure,
   dependencyRefusalResult,
+  isPlanningLifecycleLockFailure,
+  planningLockContentionResult,
   stepLifecycleNoopResult,
   storeErrorResult,
   storeWriteFailure,
@@ -434,5 +438,96 @@ describe("typed refusals keep their exact wording (RUFU-1189)", () => {
       persistedStatus: "pending",
       code: "STEP_LIFECYCLE_NOOP",
     });
+  });
+});
+
+/*
+FNXC:AbandonedWriteOutcome 2026-12-18-11:25 (RUFU-1208):
+Composer coverage for the three abandoned-write outcomes and the planning-lifecycle lock class.
+The negative that matters most: the lock classifier matches TYPED IDENTITY, never the rendered
+sentence — a prose-only error carrying the same words must NOT classify, because prose-matching is
+the defect this card removes (the wrapper's own timeout sentence once matched the boot-stall
+fingerprint and told the caller to retry a mutation that had landed).
+*/
+describe("abandoned-write outcome composers (RUFU-1208)", () => {
+  const baseOpts = {
+    toolName: "fn_task_refine",
+    budgetMs: 25,
+    slowLayer: "booting" as const,
+    timeoutMessage: "fn_task_refine timed out after 25ms",
+  };
+
+  it("landed names the allowlisted id and forbids resending", () => {
+    const result = abandonedWriteOutcomeResult({ ...baseOpts, outcome: "landed", landedId: "STAS-515" });
+    expect(result.details).toMatchObject({
+      error: "fn_task_refine timed out after 25ms",
+      abandonedWriteOutcome: "landed",
+      landedId: "STAS-515",
+    });
+    expect(result.content[0]?.text).toContain("STAS-515");
+    expect(result.content[0]?.text).toContain("Do NOT resend");
+    expect(result.isError).toBe(true);
+  });
+
+  it("landed without an observable id still forbids resending and never invents one", () => {
+    const result = abandonedWriteOutcomeResult({ ...baseOpts, outcome: "landed" });
+    expect(result.details.landedId).toBeUndefined();
+    expect(result.content[0]?.text).toContain("Do NOT resend");
+    expect(result.content[0]?.text).not.toMatch(/created: [A-Z]+-\d+/i);
+  });
+
+  it("not-landed forwards the real rejection and permits a retry", () => {
+    const result = abandonedWriteOutcomeResult({
+      ...baseOpts,
+      outcome: "not-landed",
+      rejection: new Error("connection reset before any write"),
+    });
+    expect(result.details.abandonedWriteOutcome).toBe("not-landed");
+    expect(String(result.details.rejection)).toContain("connection reset before any write");
+    expect(result.content[0]?.text).toContain("may be retried");
+  });
+
+  it("unknown-in-flight never promises a safe retry and names the budget", () => {
+    const result = abandonedWriteOutcomeResult({ ...baseOpts, outcome: "unknown-in-flight" });
+    expect(result.details.abandonedWriteOutcome).toBe("unknown-in-flight");
+    expect(result.details.budgetMs).toBe(25);
+    const text = result.content[0]?.text ?? "";
+    expect(text).toContain("had not returned");
+    expect(text).toContain("Check the board first");
+    expect(text).not.toContain("Retry this same call");
+  });
+});
+
+describe("planning-lifecycle lock classification (RUFU-1208)", () => {
+  it("matches the typed error and its name, never the rendered sentence alone", () => {
+    const typed = new PlanningLifecycleLockTransportError(
+      "Planning lifecycle lock acquisition timed out after 5000ms",
+      { phase: "acquisition", reason: "contention", budgetMs: 5000 },
+    );
+    expect(isPlanningLifecycleLockFailure(typed)).toBe(true);
+
+    const crossRealm = new Error("Planning lifecycle lock acquisition timed out after 5000ms");
+    crossRealm.name = "PlanningLifecycleLockTransportError";
+    expect(isPlanningLifecycleLockFailure(crossRealm)).toBe(true);
+
+    /* The negative: the same words WITHOUT the identity are prose, not a classification. */
+    const proseOnly = new Error("Planning lifecycle lock acquisition timed out after 5000ms");
+    expect(isPlanningLifecycleLockFailure(proseOnly)).toBe(false);
+    expect(isPlanningLifecycleLockFailure(new Error("fn_task_refine timed out after 60000ms"))).toBe(false);
+    expect(isPlanningLifecycleLockFailure(undefined)).toBe(false);
+  });
+
+  it("composes the lock contention result with its own code and guidance, never a boot stall", () => {
+    const typed = new PlanningLifecycleLockTransportError(
+      "Planning lifecycle lock acquisition timed out after 5000ms",
+      { phase: "acquisition", reason: "contention", budgetMs: 5000 },
+    );
+    const result = planningLockContentionResult("fn_task_update", typed);
+    expect(result.details.code).toBe("PLANNING_LIFECYCLE_LOCK_REFUSED");
+    expect(result.isError).toBe(true);
+    const text = result.content[0]?.text ?? "";
+    expect(text).toContain("planning-lifecycle lock");
+    expect(text).toContain(PLANNING_LIFECYCLE_LOCK_GUIDANCE);
+    expect(text).not.toContain("Retry this same call");
   });
 });
