@@ -3981,6 +3981,20 @@ export async function runHoldReleaseSweep(
           // Pass what this pass measured; `publishWipAdmissionHold` decides what the verdict may keep.
           ...(facts ? { poolId: facts.poolId, occupants: facts.occupants, limit: facts.limit } : {}),
           ...(refusal?.holders !== undefined ? { heldBy: refusal.holders } : {}),
+          /*
+          FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+          Cache reads the pass already holds — no new listTasks, listAgents, or IR resolution. The
+          capacity facts for the audit row come from these prefetched inputs, never from a fresh
+          board walk (RUFU-807 owns sweep cost). Where the snapshot does not carry maxConcurrent,
+          leave settings absent — the classifier then cannot name the maxConcurrent gate, which is
+          an honest absence, not a defect.
+          */
+          ...(cachedWorkflowIr(heldEntry.taskId) !== undefined
+            ? { ir: cachedWorkflowIr(heldEntry.taskId) }
+            : {}),
+          ...(pass.settings?.maxConcurrent !== undefined
+            ? { settings: { maxConcurrent: pass.settings.maxConcurrent } }
+            : {}),
         }, deps.now());
         postLoop.observeSliceCost(postLoop.now() - publishStartedMs, 1);
         postLoop.spendWrites(1);

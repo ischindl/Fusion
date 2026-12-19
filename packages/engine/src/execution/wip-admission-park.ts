@@ -30,6 +30,16 @@ The three rules that make the marker safe to write on a hot path:
 3. **A human hold is not a capacity park.** A card behind `release: "manual"` or `"external-event"` is
    waiting for a person or an event, and labeling that `capacity` sends the operator to a limit slider
    that has nothing to do with the hold. `capacityParkEligible` is where that fact is enforced.
+
+FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+Both writer arms — the graph's suspended branch (`execute-workflow-graph.ts`) and the hold/release
+sweep publisher (`publishWipAdmissionHold`) — now emit exactly one `task:workflow-run-suspended`
+audit row per accepted episode write, through the FN-9175 bounded seam. `recordWipAdmissionPark`
+answers "is an audit row warranted for this write?" via `auditRowWarranted`; the graph arm consumes
+that answer at its emit site, and the sweep arm now owns its emit site INSIDE `publishWipAdmissionHold`
+so no future caller can silently discard the decision again. `auditRowWarranted: false` means the
+condition is unchanged inside the refresh floor and the caller stays silent — recording nothing is
+the correct outcome, not a failure to record.
 */
 import {
   ACTIVE_WORKFLOW_WORK_ITEM_STATES,
@@ -56,6 +66,8 @@ import {
   type WorkflowIrColumn,
   type WorkflowWorkItem,
   type WorkflowWorkItemKind,
+  type CapacityRejectionFacts,
+  type Settings,
 } from "@fusion/core";
 // FNXC:WorkItemClaimReadLiveness 2026-11-28-07:40 (RUFU-1222 clause 6): claim read 4 of the census in
 // `workflows/claim-liveness.ts`; it takes the same occupancy windows every other claim read uses, so this
@@ -81,6 +93,27 @@ is what lets the refusal-to-gate table below be `Record<WipAdmissionRejection, �
 construction - the compiler, not a test, is what makes an unmapped refusal impossible.
 */
 import type { WipAdmissionRejection } from "./hold-release.js";
+/*
+FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+The sweep arm of the WIP-admission park previously discarded `recordWipAdmissionPark`'s
+`{ accepted, auditRowWarranted, episode }` decision, so the durable episode was written with ZERO
+`task:workflow-run-suspended` audit rows fleet-wide. This module now owns the sweep arm's emit site
+inside `publishWipAdmissionHold` itself, so no future caller can silently drop the decision again.
+The emit goes through the FN-9175 bounded seam and is fire-and-forget: telemetry must never become
+a lifecycle dependency of the sweep.
+*/
+import { emitBoundedRunAudit } from "../util/emit-bounded-run-audit.js";
+import {
+  capacityGateFactsAuditMetadata,
+  safeComputeDeferralCapacityGateFacts,
+} from "../workflows/capacity-gate-facts.js";
+/*
+FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+Type-only import, deliberately: `workflow-column-boundary.ts` already VALUE-imports from THIS module
+(at workflow-column-boundary.ts:76), so a value import back across that edge is a real module cycle
+whose `export const` can land in TDZ. `import type` is erased, which is the cycle-free form.
+*/
+import type { WorkflowDeferralReason } from "../workflows/workflow-column-boundary.js";
 
 /*
 FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
@@ -456,8 +489,8 @@ export function wipAdmissionSignatureFrom(context: WipAdmissionParkContext): str
 /**
  * Record one withheld crossing on the card's row.
  *
- * Returns whether an audit row is warranted alongside the write, which is the ONLY reason the caller
- * still emits `task:workflow-run-suspended`: the durable episode is the dedupe authority, so exactly one
+ * Returns whether an audit row is warranted alongside the write, which is the reason the caller emits
+ * `task:workflow-run-suspended`: the durable episode is the dedupe authority, so exactly one
  * audit row accompanies exactly one accepted episode write and the in-process memo in
  * `run-suspended-notice.ts` never has to be trusted for this class again. A `false` means the condition
  * is unchanged inside the refresh floor and the caller must stay silent — recording nothing is the
@@ -739,6 +772,36 @@ export async function clearWipAdmissionPark(store: TaskStore, taskId: string): P
  */
 export const WIP_ADMISSION_SWEEP_NODE = "hold-release-sweep";
 
+/*
+FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+Total mapping from a park code onto the deferral `reason` vocabulary. Declared as
+`Record<TaskWipAdmissionStallCode, WorkflowDeferralReason>` so a new stall code without a mapping
+is a COMPILE ERROR, not a runtime lookup miss — the RUFU-758 totality shape. The table covers all
+ten current members of `WIP_ADMISSION_STALL_CODES`:
+
+- `downstream-full` -> `"capacity"`, `move-rejected-or-no-slot` -> `"capacity"`: transient resource
+  refusals whose remedy is a free slot.
+- `no-downstream-capacity-column`, `awaiting-planning`, `awaiting-approval`, `plan-premise-unmet`,
+  `reservation-gate-refused` -> `"scheduler-owned-seam"`: structural crossings only the release
+  sweep may make; the reservation gate's remedy is releasing a lease/lock, not a WIP slot.
+- Compile-required members this publisher's held-reason table never produces, mapped for totality:
+  `scheduler-seam` -> `"scheduler-owned-seam"` (by name), `column-capacity` -> `"capacity"`,
+  `capacity-rejection-without-facts` -> `"capacity"` (capacity-shaped refusals that merely arrived
+  without their facts triple).
+*/
+const SWEEP_PARK_CODE_TO_DEFERRAL_REASON: Readonly<Record<TaskWipAdmissionStallCode, WorkflowDeferralReason>> = {
+  "scheduler-seam": "scheduler-owned-seam",
+  "column-capacity": "capacity",
+  "capacity-rejection-without-facts": "capacity",
+  "downstream-full": "capacity",
+  "move-rejected-or-no-slot": "capacity",
+  "no-downstream-capacity-column": "scheduler-owned-seam",
+  "awaiting-planning": "scheduler-owned-seam",
+  "awaiting-approval": "scheduler-owned-seam",
+  "plan-premise-unmet": "scheduler-owned-seam",
+  "reservation-gate-refused": "scheduler-owned-seam",
+};
+
 /**
  * Publish one sweep verdict durably. `hold-release.ts` has computed a held reason per refused candidate
  * all along and fed it to `trackHeld`, an in-process memo that resets on restart and puts nothing on the
@@ -748,6 +811,14 @@ export const WIP_ADMISSION_SWEEP_NODE = "hold-release-sweep";
  * The refresh floor is what makes this safe to call from a poll: an unchanged verdict inside the window
  * performs no write at all. Arms outside the closed gate vocabulary (a timer not yet elapsed, a manual or
  * external-event hold) publish nothing — see `wipAdmissionParkCodeForHeldReason`.
+ *
+ * FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+ * Returns the recorder's decision `{ accepted, auditRowWarranted, episode? }`. When the recorder reports
+ * `auditRowWarranted: true` (exactly one accepted episode write), this function ALSO emits one
+ * `task:workflow-run-suspended` audit row through the FN-9175 bounded seam — the sweep arm's own emit
+ * site, so no future caller can silently discard the decision again. The row quotes the ACCEPTED
+ * EPISODE, never a re-derivation. `auditRowWarranted: false` means the caller stays silent: recording
+ * nothing is the correct outcome, not a failure to record.
  */
 export async function publishWipAdmissionHold(
   store: TaskStore,
@@ -769,11 +840,19 @@ export async function publishWipAdmissionHold(
     */
     gate?: TaskWipRefusalGate;
     heldBy?: string[];
+    /*
+    FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+    Cache reads the pass already holds — no new listTasks, listAgents, or IR resolution. The sweep
+    truncates its own budget when it overruns (RUFU-807), so the capacity facts for the audit row
+    come from these prefetched inputs, never from a fresh board walk.
+    */
+    ir?: WorkflowIr;
+    settings?: Partial<Pick<Settings, "maxConcurrent">>;
   },
   now: number,
-): Promise<void> {
+): Promise<{ accepted: boolean; auditRowWarranted: boolean; episode?: TaskWipAdmissionStallEpisode }> {
   const code = wipAdmissionParkCodeForHeldReason(observation.heldReason);
-  if (!code) return;
+  if (!code) return { accepted: false, auditRowWarranted: false };
   // The gate rides the held reason (`reservation-gate-refused:<gate>`), so it is parsed rather than trusted.
   const parsedGate = wipRefusalGateFromHeldReason(observation.heldReason);
   /*
@@ -798,7 +877,7 @@ export async function publishWipAdmissionHold(
   predicate on the same inputs — what changes is only that a measurement is no longer discarded before the
   label rule can see it.
   */
-  await recordWipAdmissionPark(
+  const parkDecision = await recordWipAdmissionPark(
     store,
     task,
     {
@@ -816,6 +895,102 @@ export async function publishWipAdmissionHold(
     },
     now,
   );
+
+  /*
+  FNXC:WipAdmissionSweepAudit 2026-12-19-02:41 (RUFU-1055):
+  The sweep arm's emit site. Reached ONLY when the recorder reported `auditRowWarranted: true` — i.e.
+  exactly one accepted episode write. The durable episode's refresh floor (`WIP_ADMISSION_STALL_REFRESH_FLOOR_MS`,
+  15 min) is the ONLY rate bound: at most 4 rows per hour per card at any poll cadence. No new in-process
+  memo, retry, queue, or backoff is added; `noteWorkflowRunSuspended` (the graph's dedupe helper) does not
+  gain the sweep population.
+
+  The row quotes the ACCEPTED EPISODE, never a re-derivation:
+  - `nodeId: episode.nodeId` — the inherited graph node when a graph episode exists, else
+    `hold-release-sweep` (the `WIP_ADMISSION_SWEEP_NODE` fallback inside the recorder call above).
+  - `fromColumn`/`toColumn` from the episode.
+  - Stall keys: `stallCode: episode.code`, `stallCount: episode.stallCount`, `stallFirstAt: episode.firstAt`.
+    `stallPoolId` is present ONLY when `episode.poolId !== undefined` — "no pool was consulted" is stated
+    by ABSENCE, never `null` (the graph arm's `episode.poolId ?? null` spelling is NOT copied).
+
+  Honest absence: `suspendSource`, `continuationId`, `continuationNodeId`, `continuationState`,
+  `capacityColumn`, `capacityOccupants`, `capacityAgentGateError` are ALL ABSENT — the sweep has no
+  graph run, no store rejection triple, and no agent surface to forward.
+
+  Capacity block (RUFU-372): built ONLY under the full-pool condition — park code is `downstream-full`,
+  the pass measured all of `poolId`/`occupants`/`limit`, and `toColumn` is a real column rather than
+  `"none"`. The measured triple is fed to `safeComputeDeferralCapacityGateFacts` as `carried`, with
+  `targetColumn`, `deferredTaskId`, `ir`, and `settings` from the pass's prefetched caches — deliberately
+  NO `store`, NO `agents`, NO `irResolver`, NO `sourceProvider` (the host-free path). The wrapper's
+  bounded await (default 750 ms, never throws) runs AFTER the `auditRowWarranted` check, inside the
+  publish item's already-charged slice. The block is rendered through `capacityGateFactsAuditMetadata`
+  only; when there is no block, the capacity keys are ABSENT, not null-filled.
+
+  Holder precedence: `capacityHeldBy`/`capacityOldestHolderAgeMs` from the classifier output first;
+  fill from `episode.heldBy`/`episode.oldestHolderAgeMs` ONLY where the classifier left them absent
+  AND the episode actually carries them. Never derive holders by re-walking the board.
+  */
+  if (parkDecision.auditRowWarranted && parkDecision.episode) {
+    const episode = parkDecision.episode;
+    const reason = SWEEP_PARK_CODE_TO_DEFERRAL_REASON[episode.code];
+
+    // Capacity block: only under the full-pool condition, host-free, rendered through the ONE mapper.
+    // The condition is INLINED (not an aliased boolean): control-flow narrowing of the optional
+    // observation.occupants/limit properties does not propagate through a const alias here, and the
+    // carried triple must be present-and-measured, never undefined-filled.
+    let capacityMetadata: Record<string, unknown> = {};
+    if (
+      episode.code === "downstream-full"
+      && observation.poolId !== undefined
+      && observation.occupants !== undefined
+      && observation.limit !== undefined
+      && observation.toColumn !== "none"
+    ) {
+      const carried: CapacityRejectionFacts = {
+        column: observation.toColumn,
+        occupants: observation.occupants,
+        limit: observation.limit,
+      };
+      const facts = await safeComputeDeferralCapacityGateFacts({
+        carried,
+        targetColumn: observation.toColumn,
+        deferredTaskId: task.id,
+        ...(observation.ir !== undefined ? { ir: observation.ir } : {}),
+        ...(observation.settings !== undefined ? { settings: observation.settings } : {}),
+        // Deliberately NO store, NO agents, NO irResolver, NO sourceProvider: host-free path.
+      });
+      capacityMetadata = capacityGateFactsAuditMetadata(facts);
+      // Holder precedence: fill from the episode ONLY where the classifier left them absent.
+      if (capacityMetadata.capacityHeldBy === undefined && episode.heldBy !== undefined) {
+        capacityMetadata.capacityHeldBy = episode.heldBy;
+      }
+      if (capacityMetadata.capacityOldestHolderAgeMs === undefined && episode.oldestHolderAgeMs !== undefined) {
+        capacityMetadata.capacityOldestHolderAgeMs = episode.oldestHolderAgeMs;
+      }
+    }
+
+    void emitBoundedRunAudit(store, {
+      taskId: task.id,
+      agentId: "scheduler",
+      runId: `hold-release:${task.id}`,
+      domain: "database",
+      mutationType: "task:workflow-run-suspended",
+      target: task.id,
+      metadata: {
+        taskId: task.id,
+        nodeId: episode.nodeId,
+        reason,
+        fromColumn: episode.fromColumn,
+        toColumn: episode.toColumn,
+        stallCode: episode.code,
+        stallCount: episode.stallCount,
+        stallFirstAt: episode.firstAt,
+        ...(episode.poolId !== undefined ? { stallPoolId: episode.poolId } : {}),
+        ...capacityMetadata,
+      },
+    });
+  }
+
+  return parkDecision;
 }
 
 /*

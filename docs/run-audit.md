@@ -1151,7 +1151,8 @@ sentence) and by `packages/dashboard/src/__tests__/chat-toolset-merge-recovery-w
 ## Suspended-run diagnostics
 
 `task:workflow-run-suspended` is emitted by the executor whenever a graph run ends in the `suspended`
-disposition. It carries no task error by design, so it is the only durable trace of a card that waits at
+disposition and, since RUFU-1055, by the hold/release sweep's park publisher for each accepted sweep episode
+write (the sweep-arm paragraph below). It carries no task error by design, so it is the only durable trace of a card that waits at
 the same node on every dispatch. Before RUFU-372 the row named the node and a `reason` of `capacity` and
 nothing else, which made a board that suspended 185 times in an hour across 27 cards countable but not
 diagnosable: a full WIP pool, a full worktree pool, and a scheduler-owned seam all read identically.
@@ -1193,8 +1194,10 @@ room. Three consequences now bind that producer:
   three from the same accepted write, so they cannot disagree. A `holders not recorded` History line beside a
   card whose own History already named a lease holder was the measured symptom this removed.
 
-The keys are emitted by ONE site (`execute-workflow-graph.ts`'s suspended branch) through the bounded
-wrapper, which owns a wall-clock bound, never rethrows, and resolves its own store/settings/IR reads inside
+The keys are emitted by TWO sites through the bounded
+wrapper: the graph arm (`execute-workflow-graph.ts`'s suspended branch) and, since RUFU-1055, the sweep arm
+(`publishWipAdmissionHold` in `packages/engine/src/execution/wip-admission-park.ts`, whose emit site lives
+INSIDE the publisher itself so no caller can silently discard the recorder's decision again). The wrapper owns a wall-clock bound, never rethrows, and resolves its own store/settings/IR reads inside
 that bound — a deferral `catch` may perform at most one await and it must be the wrapper's, because in this
 file a throw from that catch converts an explain-wait into a terminal `task:graph-failed` park. A refusal
 row never re-samples the pool: a second count would describe a different instant than the refusal it
@@ -1213,6 +1216,28 @@ own sub-budget**: for payloads without the IR (older producers, harnesses) the l
 sub-budget inside the compute, and its abandonment is visible as `partial` +
 `capacityStallPhase: "ir-resolve"` with the store facts the snapshot still proved, instead of silently
 consuming the wrapper's whole budget in front of the store read it sits in front of.
+
+**The sweep arm's row (RUFU-1055).** `publishWipAdmissionHold` emits its own `task:workflow-run-suspended`
+row inside the publisher itself, reached only when the recorder reported an accepted episode write
+(`auditRowWarranted`), so exactly one row accompanies exactly one accepted episode write and the 15-minute
+refresh floor remains the only rate bound (at most four rows an hour per card at any poll cadence). Its
+producer discriminator is `nodeId: "hold-release-sweep"` — or the inherited graph node when a graph episode
+already owns the signature, because both writers share one episode identity. Its `reason` comes from one
+total `Record<TaskWipAdmissionStallCode, WorkflowDeferralReason>`: `downstream-full`,
+`move-rejected-or-no-slot`, `column-capacity` and `capacity-rejection-without-facts` map to `capacity`;
+`scheduler-seam`, `no-downstream-capacity-column`, `awaiting-planning`, `awaiting-approval`,
+`plan-premise-unmet` and `reservation-gate-refused` map to `scheduler-owned-seam`. The capacity block is
+built host-free (no store, agents, IR resolver or source provider — only the pass's prefetched IR and
+settings snapshot), so it lands on the documented host-free pair `capacityStoreOutcome: "not-required"`
+beside the wrapper's own `capacityComputeOutcome`, never the `timed-out` pair RUFU-946 owns. Keys the sweep
+never measured are ABSENT, never null-filled: `suspendSource`, `continuationId`, `continuationNodeId`,
+`continuationState`, `capacityColumn`, `capacityOccupants` and `capacityAgentGateError` (the sweep has no
+graph run, no store rejection triple, and no agent surface), the capacity block itself unless the
+full-pool condition held (park code `downstream-full`, all of `poolId`/`occupants`/`limit` measured, and a
+real `toColumn`), and `stallPoolId` when no pool was consulted — the sweep omits the key rather than copying
+the graph arm's `?? null` spelling. Holder ids follow one precedence rule: `capacityHeldBy` and
+`capacityOldestHolderAgeMs` from the classifier first, filled from the accepted episode only where the
+classifier left them absent.
 
 Two rules keep the surface honest. **Absence is meaningful**: a non-capacity row carries no capacity block at
 all — `pause`, `hold`, and the principal-routing / human-merge sentinels. The sentinel test runs on the

@@ -13,6 +13,7 @@ const modules = [
   "plugins/plugin-runner.ts",
   "missions/mission-execution-loop.ts",
   "execution/hold-release.ts",
+  "execution/wip-admission-park.ts",
   "goals/goal-injection-diagnostics.ts",
   "goals/goal-anchoring-audit.ts",
   "overseer/overseer-advisor-service.ts",

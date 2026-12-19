@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
+import type { Task, TaskStore, WorkflowIr, RunAuditEvent, RunAuditEventInput } from "@fusion/core";
 import { WIP_ADMISSION_STALL_METADATA_KEY, WIP_ADMISSION_STALL_ESCALATION_FLOOR_MS, WIP_ADMISSION_STALL_REFRESH_FLOOR_MS } from "@fusion/core";
 /* FNXC:WipAdmissionReadinessArm 2026-11-28-03:11 (RUFU-1110): the loop below walks the closed vocabulary
  * itself, so an arm added to core's union is covered the moment it exists rather than when someone remembers
@@ -48,6 +48,27 @@ function makeStore(overrides: Partial<TaskStore> = {}) {
   const logEntry = vi.fn(async () => undefined);
   const store = { updateTask, logEntryOnce, logEntry, ...overrides } as unknown as TaskStore;
   return { store, updateTask, logEntryOnce, logEntry };
+}
+
+/*
+FNXC:WipAdmissionSweepAudit 2026-12-19-05:20 (RUFU-1055):
+The audit-sink mock declares the FULL TaskStore.recordRunAuditEvent signature and returns a real
+RunAuditEvent. A bare `vi.fn(async () => undefined)` is not assignable to
+`(input: RunAuditEventInput) => Promise<RunAuditEvent>` under typecheck, and a parameterless mock
+also erases `mock.calls` to empty tuples so `calls[0][0]` cannot be indexed. Declaring the parameter
+keeps both the assignment and the call-tuple typing honest.
+*/
+function makeRecordRunAuditEventMock() {
+  return vi.fn(async (input: RunAuditEventInput): Promise<RunAuditEvent> => ({
+    id: "audit-test-1",
+    timestamp: new Date().toISOString(),
+    agentId: input.agentId,
+    runId: input.runId,
+    domain: input.domain,
+    mutationType: input.mutationType,
+    target: input.target,
+    metadata: input.metadata,
+  }));
 }
 
 const seamContext = {
@@ -336,7 +357,7 @@ describe("publishWipAdmissionHold", () => {
       firstAt: new Date(T0 - 20 * 60_000).toISOString(),
       stallCount: 1,
     };
-    await publishWipAdmissionHold(
+    const decision = await publishWipAdmissionHold(
       store,
       card({ [WIP_ADMISSION_STALL_METADATA_KEY]: parkedByGraph }),
       { fromColumn: "todo", toColumn: "in-progress", heldReason: "downstream-full", poolId: "column:in-progress", occupants: 4, limit: 4 },
@@ -349,11 +370,15 @@ describe("publishWipAdmissionHold", () => {
     expect(episode.code).toBe("downstream-full");
     expect(episode.occupants).toBe(4);
     expect(episode.firstAt).toBe(parkedByGraph.firstAt);
+    // The publisher returns the recorder's decision.
+    expect(decision.accepted).toBe(true);
+    expect(decision.auditRowWarranted).toBe(true);
+    expect(decision.episode?.nodeId).toBe("parse");
   });
 
   it("names itself as the author when no graph episode exists to inherit", async () => {
     const { store, updateTask } = makeStore();
-    await publishWipAdmissionHold(
+    const decision = await publishWipAdmissionHold(
       store,
       card(),
       { fromColumn: "todo", toColumn: "in-progress", heldReason: "downstream-full", poolId: "column:in-progress", occupants: 2, limit: 2 },
@@ -361,12 +386,127 @@ describe("publishWipAdmissionHold", () => {
     );
     const patch = (updateTask.mock.calls[0][1] as { sourceMetadataPatch: Record<string, never> }).sourceMetadataPatch;
     expect((patch[WIP_ADMISSION_STALL_METADATA_KEY] as { nodeId: string }).nodeId).toBe(WIP_ADMISSION_SWEEP_NODE);
+    expect(decision.accepted).toBe(true);
+    expect(decision.auditRowWarranted).toBe(true);
+    expect(decision.episode?.nodeId).toBe(WIP_ADMISSION_SWEEP_NODE);
   });
 
   it("publishes nothing for an arm outside the closed gate vocabulary", async () => {
     const { store, updateTask } = makeStore();
-    await publishWipAdmissionHold(store, card(), { fromColumn: "todo", toColumn: "in-progress", heldReason: "timer-not-elapsed" }, T0);
+    const decision = await publishWipAdmissionHold(store, card(), { fromColumn: "todo", toColumn: "in-progress", heldReason: "timer-not-elapsed" }, T0);
     expect(updateTask).not.toHaveBeenCalled();
+    expect(decision.accepted).toBe(false);
+    expect(decision.auditRowWarranted).toBe(false);
+    expect(decision.episode).toBeUndefined();
+  });
+
+  it("returns auditRowWarranted: false inside the refresh floor for an unchanged condition", async () => {
+    const { store, updateTask } = makeStore();
+    // First call: accepted write.
+    const first = await publishWipAdmissionHold(
+      store,
+      card(),
+      { fromColumn: "todo", toColumn: "in-progress", heldReason: "downstream-full", poolId: "column:in-progress", occupants: 2, limit: 2 },
+      T0,
+    );
+    expect(first.accepted).toBe(true);
+    expect(first.auditRowWarranted).toBe(true);
+    // Second call inside the floor: the same condition, no accepted write, no row warranted.
+    const second = await publishWipAdmissionHold(
+      store,
+      card({ [WIP_ADMISSION_STALL_METADATA_KEY]: first.episode }),
+      { fromColumn: "todo", toColumn: "in-progress", heldReason: "downstream-full", poolId: "column:in-progress", occupants: 2, limit: 2 },
+      T0 + 5 * 60_000, // 5 minutes later — inside the 15-minute floor
+    );
+    expect(second.accepted).toBe(false);
+    expect(second.auditRowWarranted).toBe(false);
+    expect(second.episode).toBeUndefined();
+  });
+
+  it("emits no audit row for an unmapped heldReason (outside the closed vocabulary)", async () => {
+    const recordRunAuditEvent = makeRecordRunAuditEventMock();
+    const { store } = makeStore({ recordRunAuditEvent });
+    const decision = await publishWipAdmissionHold(
+      store,
+      card(),
+      { fromColumn: "todo", toColumn: "in-progress", heldReason: "reason-someone-adds-tomorrow" },
+      T0,
+    );
+    expect(decision.accepted).toBe(false);
+    expect(decision.auditRowWarranted).toBe(false);
+    // The publisher returned before recording or emitting.
+    expect(recordRunAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("emits exactly one audit row when the episode write is accepted", async () => {
+    const recordRunAuditEvent = makeRecordRunAuditEventMock();
+    const { store } = makeStore({ recordRunAuditEvent });
+    const decision = await publishWipAdmissionHold(
+      store,
+      card(),
+      { fromColumn: "todo", toColumn: "in-progress", heldReason: "downstream-full", poolId: "column:in-progress", occupants: 2, limit: 2 },
+      T0,
+    );
+    expect(decision.auditRowWarranted).toBe(true);
+    // emitBoundedRunAudit is fire-and-forget (void), so we need to flush microtasks.
+    await vi.waitFor(() => {
+      expect(recordRunAuditEvent).toHaveBeenCalledTimes(1);
+    });
+    const event = recordRunAuditEvent.mock.calls[0][0];
+    expect(event.mutationType).toBe("task:workflow-run-suspended");
+    expect(event.agentId).toBe("scheduler");
+    const metadata = event.metadata ?? {};
+    expect(metadata.nodeId).toBe(WIP_ADMISSION_SWEEP_NODE);
+    expect(metadata.reason).toBe("capacity");
+    expect(metadata.stallCode).toBe("downstream-full");
+  });
+
+  it("fills capacityHeldBy from the episode when the host-free classifier leaves holders absent", async () => {
+    const recordRunAuditEvent = makeRecordRunAuditEventMock();
+    const { store } = makeStore({ recordRunAuditEvent });
+    const decision = await publishWipAdmissionHold(
+      store,
+      card(),
+      {
+        fromColumn: "todo",
+        toColumn: "in-progress",
+        heldReason: "downstream-full",
+        poolId: "column:in-progress",
+        occupants: 2,
+        limit: 2,
+        // The refusal seam named the holders standing in the way; the host-free classifier cannot
+        // enumerate them, so the row must quote the ACCEPTED EPISODE's heldBy (precedence rule).
+        heldBy: ["agent-lease-1", "agent-lease-2"],
+      },
+      T0,
+    );
+    expect(decision.auditRowWarranted).toBe(true);
+    expect(decision.episode?.heldBy).toEqual(["agent-lease-1", "agent-lease-2"]);
+    await vi.waitFor(() => {
+      expect(recordRunAuditEvent).toHaveBeenCalledTimes(1);
+    });
+    const event = recordRunAuditEvent.mock.calls[0][0];
+    const metadata = event.metadata ?? {};
+    expect(metadata.capacityHeldBy).toEqual(["agent-lease-1", "agent-lease-2"]);
+  });
+
+  it("leaves capacityHeldBy ABSENT when neither the classifier nor the episode carries holders", async () => {
+    const recordRunAuditEvent = makeRecordRunAuditEventMock();
+    const { store } = makeStore({ recordRunAuditEvent });
+    const decision = await publishWipAdmissionHold(
+      store,
+      card(),
+      { fromColumn: "todo", toColumn: "in-progress", heldReason: "downstream-full", poolId: "column:in-progress", occupants: 2, limit: 2 },
+      T0,
+    );
+    expect(decision.auditRowWarranted).toBe(true);
+    await vi.waitFor(() => {
+      expect(recordRunAuditEvent).toHaveBeenCalledTimes(1);
+    });
+    const event = recordRunAuditEvent.mock.calls[0][0];
+    const metadata = event.metadata ?? {};
+    // "holders not recorded" is stated by ABSENCE, never an empty array.
+    expect("capacityHeldBy" in metadata).toBe(false);
   });
 });
 
