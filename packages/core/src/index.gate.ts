@@ -1132,6 +1132,29 @@ export {
   type WorktreePathReservation,
   type WorktreePathReservationOptions,
 } from "./tasks/worktree-path-reservation.js";
+/*
+FNXC:VerificationLeg 2026-12-18-19:33 (RUFU-1048):
+Mirrored into the reduced gate barrel: the engine-core gate lane aliases @fusion/core to this file,
+so a name missing here resolves to undefined in exactly the lane `pnpm test:gate` runs.
+*/
+export {
+  VERIFICATION_LEG_DIRNAME,
+  VERIFICATION_LEG_MAX_AGE_MS,
+  canonicalizeVerificationLegPath,
+  resolveVerificationLegContainerDir,
+  isVerificationLegRecordLive,
+  verificationLegRecordAgeMs,
+  createVerificationLegRecord,
+  lookupVerificationLegForPath,
+  listVerificationLegRecords,
+  listLiveVerificationLegsForPath,
+  listLiveVerificationLegsForTask,
+  writeVerificationLegRecord,
+  removeVerificationLegRecord,
+  type VerificationLegRecord,
+  type VerificationLegLookup,
+  type VerificationLegRecordWriteResult,
+} from "./tasks/verification-leg-record.js";
 export {
   setRunningAgentCountSource,
   getRunningAgentCountSource,

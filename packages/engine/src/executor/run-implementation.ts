@@ -1844,6 +1844,31 @@ export async function runImplementation(
                   return;
                 }
 
+                /*
+                FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+                A refused verification leg is the ABSENCE of a measurement — the same infrastructure
+                class as the lane-leg refusal above. This branch sits BEFORE the fix-agent loop on
+                purpose: a fix agent handed a "failing test" that never spawned would burn retries on
+                a measurement that does not exist. The shared seam already wrote the refusal's History
+                line and audit row; this branch adds only the park marker the promotion guard reads.
+                */
+                if (verificationResult?.verificationLegRefusal) {
+                  const refusal = verificationResult.verificationLegRefusal;
+                  const terminalError = `VERIFICATION_LEG_REFUSED: ${refusal.refusalCode}`;
+                  executorLog.log(`${task.id}: [verification] ${terminalError} — no command ran and no fix agent dispatched`);
+                  deps.clearCompletedTaskWatchdog(task.id);
+                  await deps.store.logEntry(
+                    task.id,
+                    `${task.id}: verification refused the measurement — ${terminalError}; the card already has a live verification leg`,
+                    undefined,
+                    deps.getRunContextFor(task.id),
+                  );
+                  // Marker before status, same crash-window reason as the lane-leg park above.
+                  await deps.store.updateTask(task.id, { status: "failed", error: terminalError });
+                  await deps.persistTokenUsage(task.id);
+                  return;
+                }
+
                 if (!verificationResult.allPassed) {
                   const failedType = verificationResult.failedCommand === "testCommand" ? "test" : "build";
                   const failedResult = failedType === "test" ? verificationResult.testResult! : verificationResult.buildResult!;

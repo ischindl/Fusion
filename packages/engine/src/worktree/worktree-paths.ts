@@ -7,6 +7,7 @@ import {
   resolveLegacyWorktreesDirLayout,
   resolveWorktreesDirCandidates,
   resolveWorktreesDirLayout,
+  VERIFICATION_LEG_DIRNAME,
   WORKSPACE_GROUP_MARKER_FILENAME,
   type Settings,
   type WorkspaceWorktreeContext,
@@ -28,8 +29,15 @@ export function isAiMergeContainerDir(name: string): boolean {
  * FNXC:TaskPinnedWorktrees 2026-08-10-01:12:
  * Cross-filesystem orphan recovery stores preserved task directories under a container inside the configured worktree root. Discovery, cleanup, and capacity scans must treat both internal containers as boundaries rather than task worktrees.
  */
+/*
+FNXC:VerificationLeg 2026-12-18-19:33:
+RUFU-1048 requires the new verification-leg container to be registered here: the worktrees root is
+scanned by the pool scans and the self-healing container-filter sweeps, and an unregistered container
+would read as a worktree candidate to every one of them. The name is imported from @fusion/core (the
+single source the record module writes under) so the registration cannot drift from the writer.
+*/
 export function isWorktreeContainerDir(name: string): boolean {
-  return isAiMergeContainerDir(name) || name === WORKTREE_RECOVERY_DIRNAME || name === WORKTREE_LOCKS_DIRNAME;
+  return isAiMergeContainerDir(name) || name === WORKTREE_RECOVERY_DIRNAME || name === WORKTREE_LOCKS_DIRNAME || name === VERIFICATION_LEG_DIRNAME;
 }
 
 /**

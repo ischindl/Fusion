@@ -51,7 +51,7 @@ vi.mock("../worktree/worktree-desktop-artifacts.js", () => ({
 vi.mock("../worktree/worktree-paths.js", () => ({
   isInsideConfiguredWorktreesDir: vi.fn(() => true),
   isReclaimableWorktreeCandidate: vi.fn().mockResolvedValue(true),
-  isWorktreeContainerDir: vi.fn((name: string) => name === ".ai-merge" || name === ".fusion-recovery" || name === ".fusion-worktree-locks"),
+  isWorktreeContainerDir: vi.fn((name: string) => name === ".ai-merge" || name === ".fusion-recovery" || name === ".fusion-worktree-locks" || name === ".fusion-verification-legs"),
   resolveWorktreesDirScanRoots: vi.fn((rootDir: string) => [`${rootDir}/.worktrees`]),
 }));
 
@@ -93,6 +93,18 @@ const mockedReadFileSync = vi.mocked(readFileSync);
 const mockedRmSync = vi.mocked(rmSync);
 const mockedPruneWorktreeAdminEntries = vi.mocked(worktreePrune.pruneWorktreeAdminEntries);
 const TEST_TASK_ID = "FN-test";
+
+/*
+FNXC:VerificationLeg 2026-12-18-21:35 (RUFU-1048):
+A fake worktrees root that exists on NO host. The removeWorktree live-leg fence and the reap
+orphan check read the durable leg record through the REAL fs (these tests stub node:fs but not
+node:fs/promises), and the old "/root" literal is a real mode-700 directory here: every lookup
+answered EACCES, which the fence correctly fails closed on ("unreadable"), turning every
+unconditional-removal expectation into a bogus refusal. The tests that exercise removal now name
+a root whose absence is the only truth their stubs can express. Tests that never reach a removal
+keep "/root" — their stubs are the whole filesystem.
+*/
+const NONEXISTENT_ROOT = "/fusion-worktree-pool-test-root";
 
 let errorSpy: ReturnType<typeof vi.spyOn>;
 let warnSpy: ReturnType<typeof vi.spyOn>;
@@ -189,7 +201,7 @@ describe("scanIdleWorktrees", () => {
 
     const idle = await scanIdleWorktrees("/root", store);
 
-    expect(store.listTasks).toHaveBeenCalledWith({ slim: true, includeArchived: false, startupMemo: true });
+    expect(store.listTasks).toHaveBeenCalledWith({ slim: true, includeArchived: false, startupMemo: true, excludeLog: true });
     expect(idle).toContain("/root/.worktrees/calm-river");
     expect(idle).toContain("/root/.worktrees/bold-eagle");
     expect(idle).not.toContain("/root/.worktrees/swift-falcon");
@@ -316,19 +328,19 @@ describe("cleanupOrphanedWorktrees", () => {
       makeDirEntry("orphan-1"),
       makeDirEntry("orphan-2"),
     ] as any);
-    mockRegisteredWorktrees("/root", ["orphan-1", "orphan-2"]);
+    mockRegisteredWorktrees(NONEXISTENT_ROOT, ["orphan-1", "orphan-2"]);
 
     const store = createMockStore([]);
 
-    const cleaned = await cleanupOrphanedWorktrees("/root", store);
+    const cleaned = await cleanupOrphanedWorktrees(NONEXISTENT_ROOT, store);
 
     expect(cleaned).toBe(2);
     const removeCalls = mockedExecSync.mock.calls.filter(
       (c) => typeof c[0] === "string" && (c[0] as string).includes("worktree remove"),
     );
     expect(removeCalls).toHaveLength(2);
-    expect(removeCalls[0][0]).toContain("/root/.worktrees/orphan-1");
-    expect(removeCalls[1][0]).toContain("/root/.worktrees/orphan-2");
+    expect(removeCalls[0][0]).toContain(`${NONEXISTENT_ROOT}/.worktrees/orphan-1`);
+    expect(removeCalls[1][0]).toContain(`${NONEXISTENT_ROOT}/.worktrees/orphan-2`);
   });
 
   it("preserves worktrees assigned to in-progress/in-review tasks", async () => {
@@ -336,13 +348,13 @@ describe("cleanupOrphanedWorktrees", () => {
       makeDirEntry("active-wt"),
       makeDirEntry("orphan-wt"),
     ] as any);
-    mockRegisteredWorktrees("/root", ["active-wt", "orphan-wt"]);
+    mockRegisteredWorktrees(NONEXISTENT_ROOT, ["active-wt", "orphan-wt"]);
 
     const store = createMockStore([
-      makeTask("FN-001", "in-progress", "/root/.worktrees/active-wt"),
+      makeTask("FN-001", "in-progress", `${NONEXISTENT_ROOT}/.worktrees/active-wt`),
     ]);
 
-    const cleaned = await cleanupOrphanedWorktrees("/root", store);
+    const cleaned = await cleanupOrphanedWorktrees(NONEXISTENT_ROOT, store);
 
     expect(cleaned).toBe(1);
     const removeCalls = mockedExecSync.mock.calls.filter(
@@ -363,15 +375,15 @@ describe("cleanupOrphanedWorktrees", () => {
     mockedExecSync.mockImplementation((cmd: any) => {
       if (String(cmd) === "git worktree list --porcelain") {
         return [
-          "worktree /root",
+          `worktree ${NONEXISTENT_ROOT}`,
           "HEAD abc123",
           "branch refs/heads/main",
           "",
-          "worktree /root/.worktrees/fail-wt",
+          `worktree ${NONEXISTENT_ROOT}/.worktrees/fail-wt`,
           "HEAD def456",
           "branch refs/heads/fusion/fail-wt",
           "",
-          "worktree /root/.worktrees/ok-wt",
+          `worktree ${NONEXISTENT_ROOT}/.worktrees/ok-wt`,
           "HEAD def456",
           "branch refs/heads/fusion/ok-wt",
           "",
@@ -385,7 +397,7 @@ describe("cleanupOrphanedWorktrees", () => {
 
     const store = createMockStore([]);
 
-    const cleaned = await cleanupOrphanedWorktrees("/root", store);
+    const cleaned = await cleanupOrphanedWorktrees(NONEXISTENT_ROOT, store);
 
     // Only 1 cleaned (the other failed), but no throw
     expect(cleaned).toBe(1);
@@ -509,18 +521,18 @@ describe("reapOrphanWorktrees", () => {
         ? { isDirectory: () => false, isSymbolicLink: () => false }
         : { isDirectory: () => true, isSymbolicLink: () => false }) as any,
     );
-    mockedReadFileSync.mockReturnValue("gitdir: /root/.git/worktrees/leaked-wt\n" as any);
+    mockedReadFileSync.mockReturnValue(`gitdir: ${NONEXISTENT_ROOT}/.git/worktrees/leaked-wt\n` as any);
     mockedExistsSync.mockImplementation((p) => {
       const s = String(p);
-      return s === "/root/.worktrees" || s === "/root/.worktrees/leaked-wt/.git";
+      return s === `${NONEXISTENT_ROOT}/.worktrees` || s === `${NONEXISTENT_ROOT}/.worktrees/leaked-wt/.git`;
     });
 
-    const removed = await reapOrphanWorktrees("/root", {
+    const removed = await reapOrphanWorktrees(NONEXISTENT_ROOT, {
       secretsEnv: { filename: ".runtime-secrets" },
     } as any);
 
     expect(removed).toBe(1);
-    expect(mockedRmSync).toHaveBeenCalledWith("/root/.worktrees/leaked-wt", { recursive: true, force: true });
+    expect(mockedRmSync).toHaveBeenCalledWith(`${NONEXISTENT_ROOT}/.worktrees/leaked-wt`, { recursive: true, force: true });
   });
 
   it("skips a dir with a valid .git pointer (admin gitdir exists)", async () => {

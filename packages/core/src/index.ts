@@ -1453,6 +1453,31 @@ export {
   type WorktreePathReservation,
   type WorktreePathReservationOptions,
 } from "./tasks/worktree-path-reservation.js";
+/*
+FNXC:VerificationLeg 2026-12-18-19:33 (RUFU-1048):
+The verification-leg record is the durable "this card has a process running here, under this pid"
+object both the single-flight claim and every reclaim fence read. Exported from the FULL barrel and
+the reduced gate barrel together — the two barrels have drifted before, and the engine-core gate lane
+resolves @fusion/core through the gate barrel.
+*/
+export {
+  VERIFICATION_LEG_DIRNAME,
+  VERIFICATION_LEG_MAX_AGE_MS,
+  canonicalizeVerificationLegPath,
+  resolveVerificationLegContainerDir,
+  isVerificationLegRecordLive,
+  verificationLegRecordAgeMs,
+  createVerificationLegRecord,
+  lookupVerificationLegForPath,
+  listVerificationLegRecords,
+  listLiveVerificationLegsForPath,
+  listLiveVerificationLegsForTask,
+  writeVerificationLegRecord,
+  removeVerificationLegRecord,
+  type VerificationLegRecord,
+  type VerificationLegLookup,
+  type VerificationLegRecordWriteResult,
+} from "./tasks/verification-leg-record.js";
 export {
   setRunningAgentCountSource,
   getRunningAgentCountSource,

@@ -28,6 +28,12 @@ import type { SandboxBackend, SandboxPolicy, SandboxStreamingResult } from "../s
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { executorLog } from "../logger.js";
 import { withVerificationSlot } from "../concurrency/verification-concurrency.js";
+import {withVerificationLeg, type NoteChildPid} from "../verification/verification-leg.js";
+import {
+  isVerificationLegRefusal,
+  verificationLegRefusalSentence,
+  type VerificationLegRefusalNotice,
+} from "../verification/verification-leg-refusal.js";
 import {
   applyVerificationResourceBound,
   describeAppliedVerificationResourceBound,
@@ -433,6 +439,14 @@ export interface VerificationResult {
   command: string;
   cwd: string;
   warnings: string[];
+  /*
+  FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+  Set when the per-card verification-leg claim REFUSED this attempt: another live leg of the same card
+  holds the claim, or the durable record is unreadable (fail closed). NO command was spawned — the
+  handler returns a refusal string for this shape and never assembles a failure summary, so the
+  refusal cannot be read as a test verdict.
+  */
+  legRefusal?: VerificationLegRefusalNotice;
 }
 
 // ---------------------------------------------------------------------------
@@ -715,6 +729,13 @@ export interface RunVerificationOptions {
   auditHost?: RunAuditSinkHost;
   /** Task id for bound audit metadata (ids/counts only — never command text). */
   taskId?: string;
+  /**
+   * FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+   * The worktree path the per-card leg claim keys on. Defaults to `cwd`; the handler passes the
+   * bound worktree (or the selected workspace member's worktree) so a command run in a subdirectory
+   * still claims the CARD's worktree — the path every removal and reclaim pass measures.
+   */
+  legKeyPath?: string;
 }
 
 /**
@@ -747,15 +768,53 @@ export async function runVerificationCommand(
   */
   const stopLiveness = startQuietLiveness(opts);
   try {
+    /*
+    FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+    The per-card single-flight claim composes around the slot without moving it: the slot counts slots,
+    the claim counts cards. A refused second leg returns a structured `legRefusal` result before any
+    spawn; the handler renders it as a refusal string, never as a verification verdict.
+    */
+    const legInput = {
+      taskId: opts.taskId,
+      path: opts.legKeyPath ?? opts.cwd,
+      lane: "tool",
+      auditHost: opts.auditHost,
+    };
     if (opts.bypassVerificationSlot) {
-      return await runVerificationCommandUnlocked(opts);
+      const outcome = await withVerificationLeg(legInput, (noteChildPid) => runVerificationCommandUnlocked(opts, noteChildPid));
+      return isVerificationLegRefusal(outcome) ? legRefusalResult(opts, outcome.notice) : outcome;
     }
-    return await withVerificationSlot(() => runVerificationCommandUnlocked(opts), opts.signal);
+    return await withVerificationSlot(async () => {
+      const outcome = await withVerificationLeg(legInput, (noteChildPid) => runVerificationCommandUnlocked(opts, noteChildPid));
+      return isVerificationLegRefusal(outcome) ? legRefusalResult(opts, outcome.notice) : outcome;
+    }, opts.signal);
   } finally {
     // No liveness leak: the timer can never outlive the pending call (resolve, timeout kill, abort,
     // spawn error, or a throw from the slot wrapper), and it cannot fire after the call has settled.
     stopLiveness();
   }
+}
+
+/*
+FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+A refused leg assembles NO failure summary and NO exit-code arithmetic: the result carries the
+structured notice and the handler's refusal branch renders it as plain prose. `success: false` here is
+the absence of a measurement, never a failing test.
+*/
+function legRefusalResult(opts: RunVerificationOptions, notice: VerificationLegRefusalNotice): VerificationResult {
+  return {
+    success: false,
+    exitCode: null,
+    durationMs: 0,
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    killed: false,
+    command: opts.command,
+    cwd: opts.cwd,
+    warnings: [],
+    legRefusal: notice,
+  };
 }
 
 /**
@@ -797,6 +856,12 @@ function startQuietLiveness(opts: RunVerificationOptions): () => void {
 
 async function runVerificationCommandUnlocked(
   opts: RunVerificationOptions,
+  /**
+   * FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+   * The claim's child-pid capture hook. Absent when the call runs cardless (no taskId) or in tests
+   * that bypass the claim; a missing pid never reads as "not live".
+   */
+  noteChildPid?: NoteChildPid,
 ): Promise<VerificationResult> {
   const { command, cwd, timeoutMs, expectFailure = false, onHeartbeat, onLine, sandboxBackend, sandboxPolicy } = opts;
   if (sandboxBackend) {
@@ -811,7 +876,7 @@ async function runVerificationCommandUnlocked(
     const bound = sandboxBackend.capabilities().id === "native"
       ? await applyBoundOrDegrade(opts)
       : undefined;
-    return runSandboxedVerificationCommand({ command, cwd, timeoutMs, expectFailure, onHeartbeat, sandboxBackend, signal: opts.signal, bound });
+    return runSandboxedVerificationCommand({ command, cwd, timeoutMs, expectFailure, onHeartbeat, sandboxBackend, signal: opts.signal, bound, onSpawn: noteChildPid });
   }
   const startMs = Date.now();
   const warnings: string[] = [];
@@ -847,6 +912,14 @@ async function runVerificationCommandUnlocked(
       maxLifetimeMs: timeoutMs > 0 ? timeoutMs + SIGKILL_GRACE_MS + 1_000 : undefined,
     });
     const child = supervised.child;
+    /*
+    FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+    The tool lane spawns directly (no backend in this branch), so it reports the real child pid to the
+    claim itself. Best-effort: a throwing hook must never break the run.
+    */
+    if (typeof child.pid === "number" && noteChildPid) {
+      try { noteChildPid(child.pid); } catch { /* capture is best-effort */ }
+    }
 
     let timedOut = false;
     let killed = false;
@@ -1051,7 +1124,7 @@ function sandboxOutcomeToResult(
 }
 
 /** Keep task-tool verification on the selected backend's streaming process path. */
-async function runSandboxedVerificationCommand(opts: Pick<RunVerificationOptions, "command" | "cwd" | "timeoutMs" | "expectFailure" | "onHeartbeat" | "signal"> & { sandboxBackend: SandboxBackend, bound?: AppliedVerificationResourceBound }): Promise<VerificationResult> {
+async function runSandboxedVerificationCommand(opts: Pick<RunVerificationOptions, "command" | "cwd" | "timeoutMs" | "expectFailure" | "onHeartbeat" | "signal"> & { sandboxBackend: SandboxBackend, bound?: AppliedVerificationResourceBound, onSpawn?: (pid: number) => void }): Promise<VerificationResult> {
   const startedAt = Date.now();
   opts.onHeartbeat();
   const result = await opts.sandboxBackend.runStreaming(opts.bound?.command ?? opts.command, {
@@ -1068,6 +1141,12 @@ async function runSandboxedVerificationCommand(opts: Pick<RunVerificationOptions
     stream, so a command that outlived `taskStuckTimeoutMs` (600 s) was scored as an idle agent.
     */
     onActivity: opts.onHeartbeat,
+    /*
+    FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+    Forward the pid-capture hook into the stream. A pass-through (native) backend invokes it; a
+    confining backend that ignores the optional hook leaves the in-process claim as the authority.
+    */
+    ...(opts.onSpawn !== undefined && { onSpawn: opts.onSpawn }),
   });
   const verification = sandboxOutcomeToResult(opts.command, opts.cwd, startedAt, opts.expectFailure === true, result);
   opts.bound?.reportCompletion(verification.durationMs);
@@ -1333,11 +1412,40 @@ export function createRunVerificationTool(
             auditHost,
             taskId,
             resourceLane: "tool",
+            /*
+            FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+            Key the per-card claim on the bound card's worktree (or the selected member's worktree),
+            not on a possibly-deeper `cwd`, so the record names the path every removal pass measures.
+            */
+            legKeyPath: selectedRepo?.worktreePath ?? worktreePath,
           });
         } finally {
           onVerificationEnd?.();
         }
       })();
+
+      /*
+      FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+      The refusal reader for the tool lane. A refused second leg is reported as plain prose at the
+      same position a spawn would have produced output: no failure summary, no exit-code line, and a
+      details shape that says the claim refused — never `success: true` over nothing and never a red
+      test the agent would "fix".
+      */
+      if (result.legRefusal) {
+        const refusalCode = result.legRefusal.refusalCode;
+        log.info(`[fn_run_verification] ${taskId}: leg refusal (${refusalCode}) — no command spawned`);
+        return {
+          content: [{ type: "text" as const, text: verificationLegRefusalSentence(result.legRefusal) }],
+          details: {
+            success: false,
+            legRefusal: true,
+            refusalCode,
+            command: result.command,
+            cwd: result.cwd,
+            ...(selectedRepo ? { repo: selectedRepo.repo } : {}),
+          },
+        };
+      }
 
       // ── Merge warnings from auto-bootstrap / scope check ─────────────────
       const allWarnings = [...warnings, ...result.warnings];

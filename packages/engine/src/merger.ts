@@ -184,6 +184,12 @@ import { AgentLogger } from "./agents/agent-logger.js";
 import { attachAgentUsageTelemetry, emitAgentSessionStart } from "./agents/agent-usage-telemetry.js";
 import { mergerLog } from "./logger.js";
 import { guardBoundWriteTarget } from "./task-write-target.js";
+/*
+FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+A refused verification leg stops the merge through this typed error (see the local
+runVerificationCommand wrapper): infra-class stop, never a red test verdict, never a terminalization.
+*/
+import {VerificationLegRefusalError} from "./verification/verification-leg-refusal.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { finalizeProvenAutoMergeTask } from "./merge/auto-merge-finalization.js";
 import { captureMergeContentDescriptor } from "./merge/merge-content-capture.js";
@@ -1019,7 +1025,18 @@ async function runVerificationCommand(
   timeoutMsOverride?: number,
 ): Promise<VerificationCommandResult> {
   throwIfAborted(signal, taskId);
-  return runVerificationCommandShared(store, rootDir, taskId, command, type, signal, mergerLog, "merger", VERIFICATION_EXTRA_ENV, timeoutMsOverride);
+  const result = await runVerificationCommandShared(store, rootDir, taskId, command, type, signal, mergerLog, "merger", VERIFICATION_EXTRA_ENV, timeoutMsOverride);
+  /*
+  FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+  A refused leg stops the merge with a typed infra-class error: no VerificationError is produced (so
+  no red test verdict and no terminalization), and the shared seam already wrote the refusal's History
+  line and audit row, so this adds no second sentence. Returning the refusal as a result would read
+  as either a pass or a failing test depending on the caller; a thrown stop is honest in both.
+  */
+  if (result.legRefusal) {
+    throw new VerificationLegRefusalError(result.legRefusal);
+  }
+  return result;
 }
 
 /**

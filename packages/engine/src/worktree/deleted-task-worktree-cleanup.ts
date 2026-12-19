@@ -15,7 +15,10 @@ import {
   type ActiveSessionPathLease,
 } from "../agents/active-session-registry.js";
 import { removeEmptyWorkspaceTaskDirectory } from "../merge/post-landing-worktree-cleanup.js";
-import { isInsideConfiguredWorktreesDir } from "./worktree-paths.js";
+import { isInsideConfiguredWorktreesDir, resolveWorktreesDirScanRoots } from "./worktree-paths.js";
+import {
+  verificationLegsLiveForTask,
+} from "../verification/verification-leg-liveness.js";
 import { RemovalReason, removeWorktree, resolveWorktreeBackend } from "./worktree-backend.js";
 import { canonicalizePath } from "./worktree-pool.js";
 
@@ -123,6 +126,14 @@ function taskHasLiveWork(taskId: string, input: CleanupDeletedTaskWorktreesInput
     || input.isPlanningActive?.(taskId) === true
     || input.getActiveMergeTaskId?.() === taskId
     || activeSessionRegistry.pathsForTask(taskId).length > 0) return true;
+  /*
+  FNXC:VerificationLegLiveness 2026-12-18-20:35 (RUFU-1048 Step 4):
+  A recorded live verification leg is work: the deleted-task cleanup must not discard a checkout a
+  verification process is still running in, even though the card row is already soft-deleted. The
+  check is synchronous (bounded container scan) and consults every configured worktrees root, the
+  same roots the reclaim scans enumerate.
+  */
+  if (verificationLegsLiveForTask(taskId, resolveWorktreesDirScanRoots(input.rootDir, input.settings))) return true;
   return Promise.resolve(input.isMergePending?.(taskId) ?? false);
 }
 

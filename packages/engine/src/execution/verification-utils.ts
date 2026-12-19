@@ -12,6 +12,12 @@ import {
   type AppliedVerificationResourceBound,
   type VerificationResourceBoundLane,
 } from "./verification-resource-bound.js";
+import {withVerificationLeg} from "../verification/verification-leg.js";
+import {
+  isVerificationLegRefusal,
+  verificationLegRefusalSentence,
+  type VerificationLegRefusalNotice,
+} from "../verification/verification-leg-refusal.js";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
@@ -89,6 +95,15 @@ export interface VerificationCommandResult {
    * infra outcome, not behavioral evidence.
    */
   executionError?: boolean;
+  /*
+  FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+  Set when the per-card verification-leg claim REFUSED this attempt: another live leg of the same card
+  holds the claim, or the durable record is unreadable (fail closed). NO command was spawned, so this
+  is an infra-class notice, never a test verdict — lanes branch on it BEFORE any success/exit-code
+  arithmetic (see the deterministic lane's `verificationLegRefusal` field and the tool lane's refusal
+  string). `success: false` here must never be read as a failing test.
+  */
+  legRefusal?: VerificationLegRefusalNotice;
 }
 
 /** Result of running all verification commands */
@@ -402,23 +417,56 @@ export async function runVerificationCommand(
   FNXC:VerificationConcurrency 2026-07-15-08:20:
   Pass signal into the slot wait so cancelled merge verification leaves the queue.
   Limit is process-wide from engine settings wiring, not re-set per call.
+
+  FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+  The per-card single-flight claim composes INSIDE the process-wide slot — the slot counts slots, never
+  cards, and stays untouched here; the claim refuses a second overlapping leg of one card BEFORE any
+  spawn and reports the refusal once on the card. The refusal is an infra-class notice (structured
+  `legRefusal`), never a red test result.
   */
   return withVerificationSlot(
-    () =>
-      runVerificationCommandUnlocked(
-        store,
-        rootDir,
-        taskId,
-        command,
-        type,
-        signal,
-        log,
-        agentLabel,
-        extraEnv,
-        timeoutMsOverride,
-        backend,
-        resourceLane,
-      ),
+    async () => {
+      const outcome = await withVerificationLeg(
+        {
+          taskId,
+          path: rootDir,
+          lane: resourceLane ?? "deterministic",
+          auditHost: store,
+          log: log ? {log: (message: string) => log.log(message), warn: (message: string) => log.warn(message)} : undefined,
+        },
+        (noteChildPid) =>
+          runVerificationCommandUnlocked(
+            store,
+            rootDir,
+            taskId,
+            command,
+            type,
+            signal,
+            log,
+            agentLabel,
+            extraEnv,
+            timeoutMsOverride,
+            backend,
+            resourceLane,
+            noteChildPid,
+          ),
+      );
+      if (isVerificationLegRefusal(outcome)) {
+        // Report the refusal once on the card. The audit row is emitted by the claim authority;
+        // the returned result carries the structured notice and NO exit code, so no lane can read
+        // it as a failing test.
+        await store.logEntry(taskId, `[verification] leg refusal: ${verificationLegRefusalSentence(outcome.notice)}`);
+        return {
+          command,
+          exitCode: null,
+          stdout: "",
+          stderr: "",
+          success: false,
+          legRefusal: outcome.notice,
+        } satisfies VerificationCommandResult;
+      }
+      return outcome;
+    },
     signal,
   );
 }
@@ -441,6 +489,12 @@ async function runVerificationCommandUnlocked(
   timeoutMsOverride?: number,
   backend?: SandboxBackend,
   resourceLane?: VerificationResourceBoundLane,
+  /**
+   * FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+   * The claim's child-pid capture hook, threaded into the spawn options so the backend reports the
+   * real child pid. Absent when the caller runs cardless or in tests that bypass the claim.
+   */
+  noteChildPid?: (pid: number) => void,
 ): Promise<VerificationCommandResult> {
   const logger = log ?? { log: console.log, error: console.error, warn: console.warn };
   const label = (agentLabel ?? "merger") as AgentRole;
@@ -525,6 +579,7 @@ async function runVerificationCommandUnlocked(
         maxBuffer: VERIFICATION_COMMAND_MAX_BUFFER,
         signal,
         ...(extraEnv !== undefined && { env: extraEnv }),
+        ...(noteChildPid !== undefined && { onSpawn: noteChildPid }),
       },
       activeBackend,
       command,

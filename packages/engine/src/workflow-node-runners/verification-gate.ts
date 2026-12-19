@@ -3,6 +3,7 @@ import { runExecutorDeterministicVerification } from "../executor/deterministic-
 import { truncateWithEllipsis } from "../execution/verification-utils.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { laneLegRefusalSentence } from "../worktree/lane-leg-refusal.js";
+import { verificationLegRefusalSentence } from "../verification/verification-leg-refusal.js";
 
 export type DeterministicVerificationGateDeps = {
   store: TaskStore;
@@ -79,6 +80,25 @@ export async function runDeterministicVerificationGate(
       contextPatch: {
         output: laneLegRefusalSentence(result.laneLegRefusal, "deterministic-verification"),
         verificationFailure: { commandLabel: "lane-legs", reason: "lane-legs-not-materialized" },
+      },
+    };
+  }
+
+  /*
+  FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+  A refused verification leg joins the same infrastructure class as the lane-leg refusal above: the
+  measurement is absent (another live leg of the card holds the claim, or the record is unreadable),
+  so there is nothing to fix and no evidence to merge on. Branching here — BEFORE the failed-command
+  arithmetic — is what keeps the refusal from collapsing into a red test that remediation would
+  "fix". The shared seam already wrote the card's History line and the audit row.
+  */
+  if (result.verificationLegRefusal) {
+    return {
+      outcome: "failure",
+      value: "verification-infrastructure-failure",
+      contextPatch: {
+        output: verificationLegRefusalSentence(result.verificationLegRefusal),
+        verificationFailure: { commandLabel: "verification-leg", reason: "verification-leg-refused" },
       },
     };
   }

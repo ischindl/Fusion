@@ -22,6 +22,13 @@ export interface SandboxRunOptions {
   env?: NodeJS.ProcessEnv;
   encoding?: BufferEncoding;
   signal?: AbortSignal;
+  /**
+   * FNXC:VerificationLeg 2026-12-18-19:44:
+   * Mirrors SandboxRunStreamingOptions.onSpawn (RUFU-1048): the non-streaming run path reports the
+   * spawned child pid through the same best-effort hook so both native superviseSpawn sites feed the
+   * verification-leg record identically.
+   */
+  onSpawn?: (pid: number) => void;
 }
 
 export interface SandboxRunResult {
@@ -53,6 +60,15 @@ export interface SandboxRunStreamingOptions {
    * stays backend-agnostic. Accumulation, `maxBuffer`, timeout, and abort behavior must not change.
    */
   onActivity?: () => void;
+  /**
+   * FNXC:VerificationLeg 2026-12-18-19:44:
+   * RUFU-1048: optional child-pid capture, invoked once immediately after the spawn produces a child,
+   * before any output is read. The verification-leg claim uses it to record the REAL child pid in the
+   * durable leg record, so a reclaim pass can probe the actual process instead of the engine. Optional
+   * and best-effort: a backend that never calls it leaves the in-process claim (enginePid) as the
+   * authority, and "no pid" must never be read as "not live".
+   */
+  onSpawn?: (pid: number) => void;
 }
 
 export type SandboxStreamingResult =

@@ -23,6 +23,10 @@ import {
   type WorkflowSelectionCache,
 } from "@fusion/core";
 import { FINGERPRINT_FILE } from "./secrets-env-writer.js";
+import {
+  describeVerificationLegBlock,
+  readVerificationLegPathLiveness,
+} from "../verification/verification-leg-liveness.js";
 
 export {
   NativeWorktreeBackend,
@@ -902,6 +906,19 @@ export async function reapOrphanWorktrees(
 
     if (hasSensitiveWorktreeArtifacts(resolvedFull, settings?.secretsEnv?.filename)) {
       worktreePoolLog.debug(`reapOrphanWorktrees: preserving ${name} (contains sensitive environment artifacts)`);
+      continue;
+    }
+
+    /*
+    FNXC:VerificationLegLiveness 2026-12-18-20:30 (RUFU-1048 Step 4):
+    The sharpest instance of the reported defect: boot-time reaping runs in a process that knows
+    nothing about any other process's sessions, and it deletes with rmSync without any liveness input.
+    A recorded live verification leg names this checkout as occupied — skip with the reason on the
+    log. Unreadable records fail closed (no evidence, no deletion).
+    */
+    const legLiveness = await readVerificationLegPathLiveness(resolvedFull);
+    if (legLiveness.blocked) {
+      worktreePoolLog.warn(`${describeVerificationLegBlock("reapOrphanWorktrees", resolvedFull, legLiveness)} — not reaping`);
       continue;
     }
 

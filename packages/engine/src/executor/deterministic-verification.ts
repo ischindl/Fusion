@@ -15,6 +15,7 @@ import { executorLog } from "../logger.js";
 import type { EngineRunContext } from "../util/run-audit.js";
 import { assessLaneLegs, laneLegRecordedPath } from "../worktree/lane-legs.js";
 import { recordLaneLegRefusal, type LaneLegRefusalNotice } from "../worktree/lane-leg-refusal.js";
+import { type VerificationLegRefusalNotice } from "../verification/verification-leg-refusal.js";
 
 export type DeterministicVerificationDeps = {
   store: TaskStore;
@@ -41,6 +42,14 @@ Two shapes here are load-bearing for other tests and must not drift:
 export type DeterministicVerificationResult = VerificationResult & {
   /** Set when a workspace leg made measurement impossible. No command was executed. */
   laneLegRefusal?: LaneLegRefusalNotice;
+  /**
+   * FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+   * Set when the shared verification seam REFUSED a second overlapping leg of this card: no command
+   * was spawned. Same infrastructure class as `laneLegRefusal` — branch on it BEFORE any
+   * failed-command arithmetic, or remediation is handed a red test that never ran. The shared seam
+   * already wrote the card's History line and the audit row, so this field adds no second sentence.
+   */
+  verificationLegRefusal?: VerificationLegRefusalNotice;
 };
 
 export async function runExecutorDeterministicVerification(
@@ -94,6 +103,17 @@ export async function runExecutorDeterministicVerification(
     );
     result.testResult = testResult;
 
+    /*
+    FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+    A refused leg is the ABSENCE of a measurement, exactly like the lane-leg refusal above: branch
+    before the success/exit-code arithmetic, return the structured notice, and dispatch nothing. The
+    shared seam already reported the refusal once on the card and emitted the audit row.
+    */
+    if (testResult.legRefusal) {
+      executorLog.log(`${task.id}: [verification] leg refusal (${testResult.legRefusal.refusalCode}) — no command executed`);
+      return { allPassed: false, verificationLegRefusal: testResult.legRefusal };
+    }
+
     if (!testResult.success) {
       result.allPassed = false;
       result.failedCommand = "testCommand";
@@ -108,6 +128,11 @@ export async function runExecutorDeterministicVerification(
       deps.store, worktreePath, task.id, buildCommand, "build", undefined, executorLog, "executor", extraEnv, settings.verificationCommandTimeoutMs,
     );
     result.buildResult = buildResult;
+
+    if (buildResult.legRefusal) {
+      executorLog.log(`${task.id}: [verification] leg refusal (${buildResult.legRefusal.refusalCode}) — no command executed`);
+      return { allPassed: false, verificationLegRefusal: buildResult.legRefusal };
+    }
 
     if (!buildResult.success) {
       result.allPassed = false;

@@ -100,6 +100,13 @@ describe("worktree-paths", () => {
     expect(isWorktreeContainerDir(AI_MERGE_DIRNAME)).toBe(true);
     expect(isWorktreeContainerDir(WORKTREE_RECOVERY_DIRNAME)).toBe(true);
     expect(isWorktreeContainerDir(WORKTREE_LOCKS_DIRNAME)).toBe(true);
+    /*
+    FNXC:VerificationLeg 2026-12-18-19:33:
+    RUFU-1048: the verification-leg container must be a member, or every worktree-root scan treats
+    the record files as worktree candidates.
+    */
+    expect(isWorktreeContainerDir(".fusion-verification-legs")).toBe(true);
+    expect(isWorktreeContainerDir(".fusion-verification-legs-child")).toBe(false);
     expect(isWorktreeContainerDir("fusion-ai-merge-fn-1-abc")).toBe(false);
     expect(isWorktreeContainerDir(".fusion-recovery-child")).toBe(false);
     expect(isWorktreeContainerDir("fn-1")).toBe(false);

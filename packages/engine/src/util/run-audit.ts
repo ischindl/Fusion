@@ -262,8 +262,33 @@ export type GitMutationType =
    * ```
    */
   | "worktree:admin-entry-pruned"
+  /*
+  FNXC:VerificationLeg 2026-12-18-19:44 (RUFU-1048):
+  `verification:leg-refused` records one refused second verification leg of a card: a live leg already
+  holds the per-card claim, or the durable record for the path is unreadable (fail closed). Emitted
+  through the bounded seam (FN-9175) from the single claim authority in
+  packages/engine/src/verification/verification-leg.ts, so every lane that composes the claim inherits
+  it. Metadata is ids/counts/fixed enums ONLY: `taskId`, `lane`, `refusalCode` (closed vocabulary in
+  verification-leg-refusal.ts), `priorLegAgeMs`, `hadChildPid`. Command text, cwd, holder leg ids, and
+  error prose NEVER enter the row. Deliberately OUTSIDE the curated delivery-pipeline catalogue
+  (`DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`); documented as prose in docs/run-audit.md.
+  */
+  | "verification:leg-refused"
   | "worktree:removal-refused-active-session"
   | "worktree:removal-forced-over-active-session"
+  /*
+  FNXC:VerificationLeg 2026-12-18-21:20 (RUFU-1048):
+  `worktree:removal-refused-verification-leg` records a removal the live-leg fence refused: a recorded
+  verification leg's pid is alive under the removal target, or the leg record is unreadable (fail
+  closed). `worktree:removal-forced-over-verification-leg` records the allowlisted-force disposition:
+  the leg's process tree was terminated before the delete. Both are emitted from the central
+  removeWorktree gate so every removal call site inherits them. Metadata is ids/fixed enums ONLY:
+  `taskId`, `reason`, `legId` (refusal rows), `hadChildPid`, `termination` (forced-over rows). Command
+  text, cwd, and error prose never enter the row. Deliberately OUTSIDE the curated delivery-pipeline
+  catalogue; documented as prose in docs/run-audit.md.
+  */
+  | "worktree:removal-refused-verification-leg"
+  | "worktree:removal-forced-over-verification-leg"
   /*
   FNXC:WorktreeCleanup 2026-09-01-06:09:
   FN-9233 records defensive preservation and regenerable-output discard outcomes without exposing

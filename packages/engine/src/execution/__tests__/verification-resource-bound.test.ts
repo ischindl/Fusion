@@ -9,6 +9,9 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import type { RunAuditEventInput } from "@fusion/core";
@@ -33,6 +36,30 @@ import {
   type ProbeRunner,
   type VerificationResourceCapabilities,
 } from "../verification-resource-bound.js";
+
+const legTempRoots: string[] = [];
+
+/*
+FNXC:VerificationLeg 2026-12-18-21:10 (RUFU-1048):
+Real setImmediate captured BEFORE any vi.useFakeTimers() call patches the global: the leg-claim
+flush loops below await real event-loop turns (bounded real fs I/O must settle), and a faked
+setImmediate would never resolve under fake timers.
+*/
+const realSetImmediate = globalThis.setImmediate.bind(globalThis);
+
+/*
+FNXC:VerificationLeg 2026-12-18-21:10 (RUFU-1048):
+Fresh temp directory for a verification-leg claim key. These fixtures spawn with `process.cwd()` or
+need only a path the record can live under, so WITHOUT an explicit claim key the claim's default
+derivation (the path's parent) would create a `.fusion-verification-legs` container inside the
+repository. The record's path is irrelevant to what these tests assert (spawn wrapping, resource
+bound, timeout escalation, signal wiring).
+*/
+function makeLegKeyPath(): string {
+  const dir = mkdtempSync(join(tmpdir(), "rufu-212-leg-key-"));
+  legTempRoots.push(dir);
+  return dir;
+}
 
 const SCOPE_CAPS: VerificationResourceCapabilities = {
   rung: "scope",
@@ -59,6 +86,10 @@ afterEach(() => {
   resetVerificationResourceProbeForTests();
   resetVerificationResourceProfileRegistryForTests();
   setVerificationResourceProbeRunnerForTests(null);
+  while (legTempRoots.length > 0) {
+    const root = legTempRoots.pop()!;
+    try { rmSync(root, {recursive: true, force: true}); } catch { /* best effort */ }
+  }
 });
 
 describe("resolveVerificationResourceProfile — built-in defaults", () => {
@@ -548,6 +579,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
       resourceLane: "tool",
       auditHost: { recordRunAuditEvent: vi.fn(async () => {}) },
       taskId: "RUFU-212",
+      legKeyPath: makeLegKeyPath(),
     });
 
     await vi.waitFor(() => expect(spawnCalls).toHaveLength(1), { timeout: 2_000 });
@@ -607,6 +639,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
       resourceBound: TOOL_BOUND_CONFIG,
       resourceLane: "tool",
       taskId: "RUFU-212",
+      legKeyPath: makeLegKeyPath(),
     });
 
     await vi.waitFor(() => expect(spawned).toBe(1), { timeout: 2_000 });
@@ -645,6 +678,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
       resourceBound: TOOL_BOUND_CONFIG,
       resourceLane: "tool",
       taskId: "RUFU-212",
+      legKeyPath: makeLegKeyPath(),
     });
 
     await vi.waitFor(() => expect(spawned).toBe(1), { timeout: 2_000 });
@@ -679,6 +713,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
       resourceBound: TOOL_BOUND_CONFIG,
       resourceLane: "tool",
       taskId: "RUFU-212",
+      legKeyPath: makeLegKeyPath(),
     });
 
     await vi.waitFor(() => expect(spawned).toBe(1), { timeout: 2_000 });
@@ -734,7 +769,19 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
         resourceBound: TOOL_BOUND_CONFIG,
         resourceLane: "tool",
         taskId: "RUFU-212",
+        legKeyPath: makeLegKeyPath(),
       });
+      /*
+      FNXC:VerificationLeg 2026-12-18-21:05 (RUFU-1048):
+      The per-card verification-leg claim performs bounded REAL filesystem I/O (durable record
+      lookup + write) before the spawn — real I/O is not flushed by advancing fake timers, which only
+      drain microtasks. Flush the event loop a bounded number of turns until the claim reaches the
+      spawn, then drive the clock. Before RUFU-1048 the chain was promise-only and the old
+      advance-then-assert order was sufficient.
+      */
+      for (let turn = 0; turn < 20 && spawnCalls.length === 0; turn++) {
+        await new Promise((resolve) => realSetImmediate(resolve));
+      }
       await vi.advanceTimersByTimeAsync(1_000);
       expect(spawnCalls).toHaveLength(1);
       expect(fake.kill).toHaveBeenCalledWith("SIGTERM");
@@ -771,6 +818,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
         resourceBound: TOOL_BOUND_CONFIG,
         resourceLane: "tool",
         taskId: "RUFU-212",
+        legKeyPath: makeLegKeyPath(),
       });
 
     const first = await runOnce();
@@ -805,6 +853,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
       resourceBound: TOOL_BOUND_CONFIG,
       resourceLane: "tool",
       taskId: "RUFU-212",
+      legKeyPath: makeLegKeyPath(),
     });
 
     expect(fake.calls).toHaveLength(1);
@@ -851,6 +900,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
       resourceBound: TOOL_BOUND_CONFIG,
       resourceLane: "tool",
       taskId: "RUFU-212",
+      legKeyPath: makeLegKeyPath(),
     });
 
     await vi.waitFor(() => expect(streamingOptions).toBeDefined(), { timeout: 2_000 });
@@ -871,7 +921,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
   ) {
     return utils.runVerificationCommand(
       store,
-      process.cwd(),
+      makeLegKeyPath(),
       "RUFU-212",
       "pnpm test",
       "test",
@@ -1030,7 +1080,7 @@ describe("verification lanes bind their spawn (RUFU-212 Step 4)", () => {
 
     const promise = utils.runVerificationCommand(
       store.store,
-      process.cwd(),
+      makeLegKeyPath(),
       "RUFU-212",
       "pnpm test",
       "test",

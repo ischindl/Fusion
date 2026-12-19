@@ -40,7 +40,7 @@ vi.mock("node:child_process", async () => {
 vi.mock("../worktree/worktree-paths.js", () => ({
   isInsideConfiguredWorktreesDir: vi.fn(() => true),
   isReclaimableWorktreeCandidate: vi.fn().mockResolvedValue(true),
-  isWorktreeContainerDir: vi.fn((name: string) => name === ".ai-merge" || name === ".fusion-recovery"),
+  isWorktreeContainerDir: vi.fn((name: string) => name === ".ai-merge" || name === ".fusion-recovery" || name === ".fusion-worktree-locks" || name === ".fusion-verification-legs"),
   resolveWorktreesDirScanRoots: vi.fn((rootDir: string) => [`${rootDir}/.worktrees`]),
 }));
 

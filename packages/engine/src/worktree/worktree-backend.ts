@@ -11,6 +11,22 @@ superseded-root registration with the SAME gate the rebase sweep uses, so one de
 "Fusion-managed" serves both.
 */
 import { classifySupersededWorktreeRegistration } from "@fusion/core";
+/*
+FNXC:VerificationLeg 2026-12-18-21:20 (RUFU-1048):
+The central removal gate reads the durable verification-leg record so a checkout a live leg names is
+never deleted under a running process. The record shape and the pid probe live in core; the
+forced-over termination helper lives beside the claim authority.
+*/
+import {
+  isVerificationLegRecordLive,
+  lookupVerificationLegForPath,
+  removeVerificationLegRecord,
+  type VerificationLegRecord,
+} from "@fusion/core";
+import {
+  resolveVerificationLegRootForPath,
+  terminateVerificationLegProcessTree,
+} from "../verification/verification-leg.js";
 import {
   activeSessionRegistry,
   reconcileSelfOwnedActiveSessionForRemoval,
@@ -1475,6 +1491,29 @@ export class ActiveSessionWorktreeRemovalError extends Error {
 }
 
 /*
+FNXC:VerificationLeg 2026-12-18-21:20 (RUFU-1048):
+The typed refusal for the live-leg fence, mirroring ActiveSessionWorktreeRemovalError's shape. A
+record whose pid is alive (or whose record is unreadable — fail closed) names the removal target as
+occupied by a verification process; callers discriminate by type, never by message text.
+*/
+export class VerificationLegWorktreeRemovalError extends Error {
+  constructor(public readonly details: {
+    worktreePath: string;
+    taskId: string;
+    legId?: string;
+    childPid?: number;
+    reason: RemovalReason;
+    /** True when the record exists but could not be parsed (fail-closed refusal). */
+    recordUnreadable: boolean;
+  }) {
+    super(
+      `cannot remove worktree ${details.worktreePath}: live verification leg ${details.legId ?? "(unreadable record)"} (${details.taskId})`,
+    );
+    this.name = "VerificationLegWorktreeRemovalError";
+  }
+}
+
+/*
 FNXC:WorktreeCleanup 2026-09-25-19:30:
 A preservation refusal is a deliberate policy outcome, not a removal failure — but while both surface as a
 bare `Error` no caller can tell them apart. RUFU-278 measured the cost: pinned-worktree reclaim terminalised
@@ -2192,6 +2231,91 @@ export async function removeWorktree(input: {
       target: input.worktreePath,
       metadata: { taskId: active.taskId, reason: input.reason, kind: active.kind },
     });
+  }
+
+  /*
+  FNXC:VerificationLeg 2026-12-18-21:20 (RUFU-1048 Step 3):
+  The live-leg fence. A recorded verification leg whose pid is alive names this checkout as occupied:
+  refuse, with the typed error and one audit row, so the reclaim passes cannot delete a directory a
+  process is still running in. The worktrees root is the canonicalized parent of the removal target —
+  the SAME derivation the claim uses, so gate and claim share one path identity. Unreadable records
+  fail CLOSED (a destructive decision without evidence must refuse). The bypass reuses the computed
+  force decision: only an allowlisted force (already validated at the top of this function against
+  ALLOWED_FORCE_REASONS) proceeds, a maintenance reason in DEFENSIVE_REMOVAL_REASONS can never force
+  past it, and the forced-over path terminates the leg's process tree before the delete and records
+  the disposition. A stale (dead-pid) record is released so a reclaimed checkout never preserves
+  itself.
+  */
+  const legWorktreesDir = resolveVerificationLegRootForPath(input.worktreePath);
+  const legLookup = await lookupVerificationLegForPath({worktreesDir: legWorktreesDir, path: input.worktreePath});
+  const legRecord: VerificationLegRecord | null = legLookup.status === "record" ? legLookup.record : null;
+  const legBlocksRemoval = legLookup.status === "unreadable"
+    || (legRecord !== null && isVerificationLegRecordLive(legRecord));
+  if (legBlocksRemoval) {
+    // Force bypasses the fence ONLY on the allowlisted-force channel; maintenance reasons never do.
+    const mayBypassLeg = input.force === true && !DEFENSIVE_REMOVAL_REASONS.has(input.reason);
+    if (!mayBypassLeg) {
+      await input.audit?.git({
+        type: "worktree:removal-refused-verification-leg",
+        target: input.worktreePath,
+        metadata: {
+          taskId: input.taskId ?? legRecord?.taskId,
+          reason: input.reason,
+          legId: legRecord?.legId,
+          hadChildPid: typeof legRecord?.childPid === "number",
+          recordUnreadable: legLookup.status === "unreadable",
+        },
+      }).catch(() => undefined);
+      throw new VerificationLegWorktreeRemovalError({
+        worktreePath: input.worktreePath,
+        taskId: input.taskId ?? legRecord?.taskId ?? "",
+        legId: legRecord?.legId,
+        childPid: legRecord?.childPid,
+        reason: input.reason,
+        recordUnreadable: legLookup.status === "unreadable",
+      });
+    }
+    // Forced-over: terminate the leg's process tree BEFORE the delete, and record the disposition.
+    if (legRecord) {
+      const termination = await terminateVerificationLegProcessTree(legRecord);
+      await input.audit?.git({
+        type: "worktree:removal-forced-over-verification-leg",
+        target: input.worktreePath,
+        metadata: {
+          taskId: input.taskId ?? legRecord.taskId,
+          reason: input.reason,
+          legId: legRecord.legId,
+          hadChildPid: typeof legRecord.childPid === "number",
+          termination: termination.signalOutcome,
+        },
+      }).catch(() => undefined);
+    } else {
+      await input.audit?.git({
+        type: "worktree:removal-forced-over-verification-leg",
+        target: input.worktreePath,
+        metadata: {
+          taskId: input.taskId,
+          reason: input.reason,
+          hadChildPid: false,
+          termination: "no-pid",
+          recordUnreadable: true,
+        },
+      }).catch(() => undefined);
+    }
+    /*
+    FNXC:VerificationLeg 2026-12-18-23:35 (RUFU-1048 review B1):
+    Release only the parsed record this gate read, under its token. The forced-over path awaits a
+    process-tree termination grace window, so a successor may have written a fresh record meanwhile.
+    An unreadable record has no ownership token: leave it in place rather than unconditionally
+    unlinking a successor and switching the fence off.
+    */
+    if (legRecord) {
+      await removeVerificationLegRecord({worktreesDir: legWorktreesDir, path: input.worktreePath, token: legRecord.token});
+    }
+  } else if (legRecord) {
+    // Stale record (dead pid, foreign host, aged out): release it now so it cannot pile up. Same
+    // token gate: a takeover that replaced the record between the lookup and this release survives.
+    await removeVerificationLegRecord({worktreesDir: legWorktreesDir, path: input.worktreePath, token: legRecord.token});
   }
 
   const backend = resolveWorktreeBackend(input.settings, { logger, audit: input.audit });

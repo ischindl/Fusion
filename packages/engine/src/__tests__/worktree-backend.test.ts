@@ -1,6 +1,17 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import {
+  VERIFICATION_LEG_DIRNAME,
+  canonicalizeVerificationLegPath,
+  createVerificationLegRecord,
+  lookupVerificationLegForPath,
+  writeVerificationLegRecord,
+} from "@fusion/core";
 import {
   ActiveSessionWorktreeRemovalError,
+  VerificationLegWorktreeRemovalError,
   classifyWorktreeRemovalContent,
   isRegenerableScratchDirectory,
   InvalidPostLandingProofUsageError,
@@ -55,7 +66,16 @@ const {
 
 vi.mock("node:child_process", () => ({ exec: execMock, execFile: execFileMock }));
 vi.mock("node:fs", () => ({ existsSync: existsSyncMock }));
-vi.mock("node:fs/promises", () => ({ access: accessMock, chmod: chmodMock, readdir: readdirMock, rm: rmMock }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  /*
+  FNXC:VerificationLeg 2026-12-18-21:30 (RUFU-1048):
+  Spread the REAL module: the removeWorktree live-leg fence reads the durable leg record through
+  core's readFile/rename/unlink, and a wholesale stub without those functions would turn every
+  absent record into a bogus "unreadable" refusal. Only the four probes below stay mocked.
+  */
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, access: accessMock, chmod: chmodMock, readdir: readdirMock, rm: rmMock };
+});
 vi.mock("../execution/branch-conflicts.js", () => ({
   inspectBranchConflict: vi.fn().mockResolvedValue({ kind: "stale" }),
 }));
@@ -1769,6 +1789,299 @@ describe("removeWorktree", () => {
     ).rejects.toBeInstanceOf(ActiveSessionWorktreeRemovalError);
   });
 });
+
+/*
+FNXC:VerificationLeg 2026-12-18-21:30 (RUFU-1048 Step 3):
+The live-leg fence in the central removeWorktree gate. A recorded leg whose pid is alive (or an
+unreadable record — fail closed) refuses the removal with the typed error and one audit row; only an
+allowlisted force proceeds, terminating the leg's process tree first. A stale (dead-pid) record
+releases and proceeds. Every case runs against a REAL temp worktree directory so the record's path
+identity (canonicalized parent = worktrees root) is the production derivation, not a fixture lie.
+*/
+describe("removeWorktree — live verification-leg fence", async () => {
+  /*
+  FNXC:VerificationLeg 2026-12-18-21:30 (RUFU-1048 Step 3):
+  This file stubs node:fs down to existsSync and node:fs/promises to four probes, so the fixture
+  takes its REAL filesystem helpers through importActual instead of the module-level imports.
+  */
+  const realFs = await vi.importActual<typeof import("node:fs")>("node:fs");
+  const tempRoots: string[] = [];
+
+  function makeWorktree(): {worktreesDir: string; worktreePath: string; rootDir: string} {
+    const rootDir = realFs.mkdtempSync(join(tmpdir(), "rufu-1048-backend-fence-"));
+    tempRoots.push(rootDir);
+    const worktreesDir = join(rootDir, ".worktrees");
+    const worktreePath = join(worktreesDir, "fn-1");
+    realFs.mkdirSync(worktreePath, {recursive: true});
+    return {rootDir, worktreesDir, worktreePath};
+  }
+
+  async function seedLiveRecord(worktreesDir: string, worktreePath: string, overrides: Record<string, unknown> = {}) {
+    const record = createVerificationLegRecord({
+      taskId: "FN-1",
+      cwd: worktreePath,
+      lane: "tool",
+      enginePid: process.pid,
+      ...overrides,
+    });
+    const result = await writeVerificationLegRecord({worktreesDir, path: worktreePath, record});
+    expect(result.ok).toBe(true);
+    return record;
+  }
+
+  afterEach(() => {
+    while (tempRoots.length > 0) {
+      const root = tempRoots.pop()!;
+      try { realFs.rmSync(root, {recursive: true, force: true}); } catch { /* best effort */ }
+    }
+  });
+
+  it("refuses every defensive maintenance reason while a leg is live", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    for (const reason of [
+      RemovalReason.SelfHealingIdleSweep,
+      RemovalReason.PoolPrune,
+      RemovalReason.CompletionLandedCleanup,
+      RemovalReason.SelfHealingReclaim,
+      RemovalReason.MergerCleanup,
+    ] as const) {
+      const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+      const record = await seedLiveRecord(worktreesDir, worktreePath);
+      const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+      await expect(
+        removeWorktree({
+          rootDir,
+          worktreePath,
+          settings: {},
+          audit,
+          taskId: "FN-1",
+          reason,
+        }),
+      ).rejects.toBeInstanceOf(VerificationLegWorktreeRemovalError);
+
+      expect(audit.git).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "worktree:removal-refused-verification-leg",
+          target: worktreePath,
+          metadata: expect.objectContaining({ legId: record.legId, reason }),
+        }),
+      );
+      // The record survives the refusal: nothing was reclaimed.
+      expect((await lookupVerificationLegForPath({worktreesDir, path: worktreePath})).status).toBe("record");
+    }
+  });
+
+  it("refuses an unreadable record even for a force-allowed reason (fail closed without force)", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+    const canonical = canonicalizeVerificationLegPath(worktreePath);
+    const key = createHash("sha256").update(canonical).digest("hex");
+    const container = join(worktreesDir, VERIFICATION_LEG_DIRNAME);
+    realFs.mkdirSync(container, {recursive: true});
+    realFs.writeFileSync(join(container, `${key}.json`), "{ truncated,,,");
+    const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+    await expect(
+      removeWorktree({
+        rootDir,
+        worktreePath,
+        settings: {},
+        audit,
+        taskId: "FN-1",
+        reason: RemovalReason.ExecutorDispose,
+      }),
+    ).rejects.toBeInstanceOf(VerificationLegWorktreeRemovalError);
+
+    expect(audit.git).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "worktree:removal-refused-verification-leg",
+        metadata: expect.objectContaining({ recordUnreadable: true }),
+      }),
+    );
+  });
+
+  it("proceeds plus forced-over row when an allowlisted force reason bypasses a live leg", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+    // A REAL short-lived child so the forced-over termination has something genuine to signal.
+    const { spawn: realSpawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    const child = realSpawn(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"]);
+    const record = await seedLiveRecord(worktreesDir, worktreePath, { childPid: child.pid });
+    const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+    try {
+      const outcome = await removeWorktree({
+        rootDir,
+        worktreePath,
+        settings: {},
+        audit,
+        taskId: "FN-1",
+        reason: RemovalReason.ExecutorDispose,
+        force: true,
+      });
+      expect(outcome).toMatchObject({ removed: true });
+
+      expect(audit.git).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "worktree:removal-forced-over-verification-leg",
+          target: worktreePath,
+          metadata: expect.objectContaining({ legId: record.legId, termination: "signalled" }),
+        }),
+      );
+      // The record is released so the reclaimed checkout does not preserve itself.
+      expect(await lookupVerificationLegForPath({worktreesDir, path: worktreePath})).toEqual({status: "absent"});
+      // The leg's process tree is gone.
+      let alive = true;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        try { process.kill(child.pid!, 0); } catch { alive = false; break; }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(alive).toBe(false);
+    } finally {
+      try { child.kill("SIGKILL"); } catch { /* already dead */ }
+    }
+  });
+
+  it("keeps a successor leg record written during the forced-over termination window (review B1 token gate)", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+    const { spawn: realSpawn } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    // A child that IGNORES SIGTERM keeps the termination grace loop open — exactly the window in
+    // which a successor leg could write a FRESH record for this path after the gate read the old one.
+    // It announces readiness first: SIGTERM sent during node startup would hit the DEFAULT handler
+    // before process.on(SIGTERM) is registered and kill the child outright.
+    const marker = join(rootDir, "sigterm-received");
+    const ready = join(rootDir, "child-ready");
+    const child = realSpawn(process.execPath, ["-e",
+      "require('fs').writeFileSync(process.env.LEG_READY,'r');process.on('SIGTERM',()=>require('fs').writeFileSync(process.env.LEG_MARKER,'t'));setInterval(()=>{},1000);",
+    ], {env: {...process.env, LEG_READY: ready, LEG_MARKER: marker}});
+    // Bounded wait for the handler to be registered before anything can signal the child.
+    const readyDeadline = Date.now() + 5_000;
+    while (!realFs.existsSync(ready) && Date.now() < readyDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    expect(realFs.existsSync(ready)).toBe(true);
+    await seedLiveRecord(worktreesDir, worktreePath, { childPid: child.pid });
+    const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+    try {
+      const removal = removeWorktree({
+        rootDir,
+        worktreePath,
+        settings: {},
+        audit,
+        taskId: "FN-1",
+        reason: RemovalReason.ExecutorDispose,
+        force: true,
+      });
+      // Bounded wait for the termination loop to actually signal the child. The marker can only
+      // appear AFTER the gate has read the original record, so everything after it is inside the
+      // forced-over window.
+      const deadline = Date.now() + 5_000;
+      while (!realFs.existsSync(marker) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(realFs.existsSync(marker)).toBe(true);
+      // A successor leg takes over the path DURING the window and writes its own fresh record.
+      const successor = createVerificationLegRecord({taskId: "FN-1", cwd: worktreePath, lane: "tool", enginePid: process.pid});
+      const written = await writeVerificationLegRecord({worktreesDir, path: worktreePath, record: successor});
+      expect(written.ok).toBe(true);
+
+      const outcome = await removal;
+      expect(outcome).toMatchObject({ removed: true });
+
+      // The gate releases only the record it read (token gate): the successor's record survives,
+      // so a later reclaim pass still sees a live leg instead of reading "absent" and deleting
+      // under the successor's process.
+      const after = await lookupVerificationLegForPath({worktreesDir, path: worktreePath});
+      expect(after.status).toBe("record");
+      if (after.status === "record") expect(after.record.token).toBe(successor.token);
+    } finally {
+      try { child.kill("SIGKILL"); } catch { /* already dead */ }
+    }
+  });
+
+  it("keeps a successor written over an unreadable record during forced-over cleanup (review B1)", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+    const canonical = canonicalizeVerificationLegPath(worktreePath);
+    const key = createHash("sha256").update(canonical).digest("hex");
+    const container = join(worktreesDir, VERIFICATION_LEG_DIRNAME);
+    realFs.mkdirSync(container, {recursive: true});
+    realFs.writeFileSync(join(container, `${key}.json`), "{ truncated,,,");
+    const successor = createVerificationLegRecord({
+      taskId: "FN-1",
+      cwd: worktreePath,
+      lane: "tool",
+      enginePid: process.pid,
+    });
+    const audit = {
+      git: vi.fn().mockImplementation(async (event: {type?: string}) => {
+        if (event.type === "worktree:removal-forced-over-verification-leg") {
+          // The successor arrives after the gate read the unreadable record but before cleanup.
+          await writeVerificationLegRecord({worktreesDir, path: worktreePath, record: successor});
+        }
+      }),
+    } as any;
+
+    const outcome = await removeWorktree({
+      rootDir,
+      worktreePath,
+      settings: {},
+      audit,
+      taskId: "FN-1",
+      reason: RemovalReason.ExecutorDispose,
+      force: true,
+    });
+    expect(outcome).toMatchObject({ removed: true });
+    const after = await lookupVerificationLegForPath({worktreesDir, path: worktreePath});
+    expect(after.status).toBe("record");
+    if (after.status === "record") expect(after.record.token).toBe(successor.token);
+  });
+
+  it("proceeds and releases the record when the recorded pid is dead", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+    await seedLiveRecord(worktreesDir, worktreePath, { childPid: 2 ** 30 - 1, enginePid: 2 ** 30 - 1 });
+    const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+    const outcome = await removeWorktree({
+      rootDir,
+      worktreePath,
+      settings: {},
+      audit,
+      taskId: "FN-1",
+      reason: RemovalReason.SelfHealingIdleSweep,
+    });
+    expect(outcome).toMatchObject({ removed: true });
+    expect(audit.git).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "worktree:removal-refused-verification-leg" }),
+    );
+    expect(await lookupVerificationLegForPath({worktreesDir, path: worktreePath})).toEqual({status: "absent"});
+  });
+
+  it("proceeds and cleans up when the record is absent", async () => {
+    execMock.mockResolvedValue({ stdout: "", stderr: "" });
+    const {rootDir, worktreesDir, worktreePath} = makeWorktree();
+    const audit = { git: vi.fn().mockResolvedValue(undefined) } as any;
+
+    const outcome = await removeWorktree({
+      rootDir,
+      worktreePath,
+      settings: {},
+      audit,
+      taskId: "FN-1",
+      reason: RemovalReason.SelfHealingIdleSweep,
+    });
+    expect(outcome).toMatchObject({ removed: true });
+    expect(audit.git).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "worktree:removal-refused-verification-leg" }),
+    );
+  });
+});
+
 
 describe("resolveWorktreeBackend", () => {
   it("uses native for undefined worktrunk", () => {

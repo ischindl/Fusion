@@ -50,6 +50,14 @@ export class NativeSandboxBackend implements SandboxBackend {
         maxLifetimeMs: options.timeoutMs > 0 ? options.timeoutMs + FORCE_KILL_DELAY_MS + 1_000 : undefined,
       });
       const child = supervised.child;
+      /*
+      FNXC:VerificationLeg 2026-12-18-19:44:
+      RUFU-1048: report the real child pid through the optional capture hook (non-streaming site).
+      Best-effort: a throwing hook must never break the run, and no pid is never read as "not live".
+      */
+      if (typeof child.pid === "number") {
+        try { options.onSpawn?.(child.pid); } catch { /* capture is best-effort */ }
+      }
 
       const encoding = options.encoding ?? "utf-8";
       let stdout = "";
@@ -158,6 +166,15 @@ export class NativeSandboxBackend implements SandboxBackend {
         maxLifetimeMs: options.timeout + 6_000,
       });
       const child = supervised.child;
+      /*
+      FNXC:VerificationLeg 2026-12-18-19:44:
+      RUFU-1048: report the real child pid through the optional capture hook (streaming site — the path
+      every task-lane verification takes). Best-effort: a throwing hook must never break the run, and
+      no pid is never read as "not live" (the in-process claim stays the authority).
+      */
+      if (typeof child.pid === "number") {
+        try { options.onSpawn?.(child.pid); } catch { /* capture is best-effort */ }
+      }
 
       let stdout = "";
       let stderr = "";

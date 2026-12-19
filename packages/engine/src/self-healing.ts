@@ -703,6 +703,9 @@ The detached verification owner for aged chat-requested verification rows. The m
 reject/reclaim logic; this file owns the sweep registration and the pass-level failure audit.
 */
 import { runDetachedVerificationSweep } from "./execution/detached-verification-runner.js";
+import {
+  readVerificationLegPathLiveness,
+} from "./verification/verification-leg-liveness.js";
 import { shouldReclaimWedgedMerge, MERGING_PHASE_STATUSES, resolveMergingPhaseSilenceFloorMs } from "./merge/merge-reclaim-policy.js";
 import { resolveRemediationCheckout } from "./executor/resolve-remediation-checkout.js";
 import { isDefiniteEmptyCodeReviewRevise } from "./executor/review-empty-content-close.js";
@@ -10452,10 +10455,47 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         return canonicalRecordedWorktree === canonicalCandidate
           || scanRoots.some((root) => join(resolve(root), entry.id.toLowerCase()) === canonicalCandidate);
       });
-      return task ? Boolean(await this.preReleaseWorktreeLiveness(task, canonicalCandidate, settings)) : false;
+      /*
+      FNXC:VerificationLegLiveness 2026-12-18-20:25 (RUFU-1048 Step 4):
+      "Say which" is an acceptance criterion: when the liveness fence names a live verification leg,
+      the skip is narrated on the card through the durable once-seam (six-hour refresh floor) so the
+      operator reads WHY the checkout survived, not just that it did. One site serves both idle sweeps
+      (the cleanupOrphans and cap-enforcement hooks both flow through here).
+      */
+      const liveness = task ? await this.preReleaseWorktreeLiveness(task, canonicalCandidate, settings) : null;
+      if (liveness === "verification-leg" && task) {
+        await this.narrateVerificationLegReclaimSkip(task.id, canonicalCandidate);
+      }
+      return task ? Boolean(liveness) : false;
     } catch (error) {
       log.warn(`[self-healing] refusing idle worktree reclaim because task liveness is unreadable: ${String(error)}`);
       return true;
+    }
+  }
+
+  /*
+  FNXC:VerificationLegLiveness 2026-12-18-20:25 (RUFU-1048 Step 4):
+  One deduped History line per (card, window) for the verification-leg reclaim skip, through the
+  durable once-seam where the store offers it (the RUFU-351 house pattern): the card face is the
+  surface the operator reads, and a decline visible only in an engine log is a decline nobody can
+  act on. The line names the pass evidence (path + reason class), never the leg's cwd.
+  */
+  private async narrateVerificationLegReclaimSkip(taskId: string, candidatePath: string): Promise<void> {
+    const action = `[self-healing] reclaim deferred: ${candidatePath} is held by a live verification leg (pid recorded in the leg record)`;
+    const dedupeKey = `verification-leg-reclaim-skip:${taskId}:${Math.floor(Date.now() / WEDGE_RENOTIFY_COOLDOWN_MS)}`;
+    try {
+      if (typeof this.store.logEntryOnce === "function") {
+        await this.store.logEntryOnce(taskId, {
+          action,
+          outcome: "deferred (verification-leg)",
+          dedupeKey,
+          windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+        });
+        return;
+      }
+      await this.store.logEntry(taskId, action);
+    } catch {
+      // Narration is bounded telemetry on a refusal path; a refused write changes no disposition.
     }
   }
 
@@ -10469,7 +10509,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return [...new Set(roots.map((root) => join(root, task.id.toLowerCase())))];
   }
 
-  private async preReleaseWorktreeLivenessForCandidates(task: Task, candidatePaths: readonly string[], settings: Settings): Promise<"active-session" | "workflow-lease" | "path-reservation" | null> {
+  private async preReleaseWorktreeLivenessForCandidates(task: Task, candidatePaths: readonly string[], settings: Settings): Promise<"active-session" | "workflow-lease" | "path-reservation" | "verification-leg" | null> {
     for (const candidatePath of candidatePaths) {
       const liveness = await this.preReleaseWorktreeLiveness(task, candidatePath, settings);
       if (liveness) return liveness;
@@ -10477,7 +10517,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     return null;
   }
 
-  private async preReleaseWorktreeLiveness(task: Task, candidatePath: string, settings: Settings): Promise<"active-session" | "workflow-lease" | "path-reservation" | null> {
+  private async preReleaseWorktreeLiveness(task: Task, candidatePath: string, settings: Settings): Promise<"active-session" | "workflow-lease" | "path-reservation" | "verification-leg" | null> {
     if (activeSessionRegistry.pathsForTask(task.id).some((path) => activeSessionRegistry.isPathActive(path))) return "active-session";
 
     try {
@@ -10555,6 +10595,22 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     } catch (error) {
       log.warn(`[self-healing] refusing pre-release worktree reclaim for ${task.id}: reservation liveness is unreadable: ${String(error)}`);
       return "path-reservation";
+    }
+
+    /*
+    FNXC:VerificationLegLiveness 2026-12-18-20:25 (RUFU-1048 Step 4):
+    The fourth liveness class. A recorded verification leg whose pid is alive (or whose record is
+    unreadable — fail closed) names the candidate checkout as occupied: the branch and worktree
+    reclaim fences inherit it through this one method, and the deferred-reclaim audit lane reports
+    it under its own reason. The OS pid probe (in the core record reader) is the authority; this
+    arm only routes the verdict.
+    */
+    try {
+      const legLiveness = await readVerificationLegPathLiveness(candidatePath);
+      if (legLiveness.blocked) return "verification-leg";
+    } catch (error) {
+      log.warn(`[self-healing] refusing pre-release worktree reclaim for ${task.id}: verification-leg liveness is unreadable: ${String(error)}`);
+      return "verification-leg";
     }
     return null;
   }
@@ -10766,7 +10822,7 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
         }
         if (activeTaskIds.has(task.id.toUpperCase())) continue;
 
-        const emitDeferredReclaimAudit = async (reason: "active-session" | "workflow-lease" | "path-reservation" | "recent-execution-started" | "worktree-has-uncommitted-changes", hasActiveSession: boolean, hasUncommittedChanges: boolean): Promise<void> => {
+        const emitDeferredReclaimAudit = async (reason: "active-session" | "workflow-lease" | "path-reservation" | "verification-leg" | "recent-execution-started" | "worktree-has-uncommitted-changes", hasActiveSession: boolean, hasUncommittedChanges: boolean): Promise<void> => {
           log.debug(`[self-healing] deferring stale-active-branch reclaim for ${task.id}: reason=${reason}`);
           try {
             const auditor = createRunAuditor(this.store, {
