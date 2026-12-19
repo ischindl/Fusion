@@ -201,14 +201,31 @@ describe("formatStashWikiRecallBlock", () => {
     expect(block).not.toContain("excluded");
   });
 
+  /*
+  FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): updated to state the new truth. The old pin
+  accepted the anonymous " [...]" suffix - a visible-but-figure-free cut. The wiki body now clamps
+  through the shared bounded-excerpt helper: same 600-char budget, but the marker names the omitted
+  character count and the retrieval path, so a clipped curator page cannot be quoted as the whole page.
+  */
   it("caps a long body with a visible marker instead of an invisible cut", () => {
     const block = formatStashWikiRecallBlock({
       outcome: "answered",
       pages: [{ pageId: "p1", name: "Long", content: "x".repeat(STASH_WIKI_RECALL_SNIPPET_CHARS + 400), contentType: "markdown", updatedAt: "", folderId: FOLDER_ID, score: 1, truncated: false }],
       filteredOutCount: 0,
     });
-    expect(block).toContain("[...]");
     expect(block.length).toBeLessThan(STASH_WIKI_RECALL_SNIPPET_CHARS + 200);
+    // The cut announces itself: omitted count + retrieval path, inside the same budget.
+    // The old anonymous " [...]" suffix is gone by design (RUFU-822): a visible marker with no
+    // figures let a clipped page be quoted as the whole page.
+    expect(block).toMatch(/\u2026\[truncated; \d+ chars omitted; fn_memory_get for the full entry\]/);
+    // Within budget the body is byte-identical to the source (no marker on a short page).
+    const short = formatStashWikiRecallBlock({
+      outcome: "answered",
+      pages: [{ pageId: "p1", name: "Short", content: "Trunk is the truth.", contentType: "markdown", updatedAt: "", folderId: FOLDER_ID, score: 1, truncated: false }],
+      filteredOutCount: 0,
+    });
+    expect(short).toContain("Trunk is the truth.");
+    expect(short).not.toContain("truncated;");
   });
 
   it("says when pages matched but belong to another folder — the premise check for curation attribution", () => {

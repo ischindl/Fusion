@@ -109,6 +109,7 @@ export const ALLOWLIST = [
   { pattern: "packages/dashboard/src/__tests__/diff-counts.test.ts", reason: "diff-count tests feed CJK UI-copy fixtures" },
   { pattern: "packages/dashboard/src/__tests__/import-translate-service.test.ts", reason: "translation-service import test feeds Korean corpus fixtures" },
   { pattern: "packages/engine/src/__tests__/agent-instructions.test.ts", reason: "instructions tests feed a CJK sample fixture" },
+  { pattern: "packages/engine/src/__tests__/agent-memory-index.test.ts", reason: "RUFU-822 index tests feed Japanese heading fixtures to prove cuts never split a code point" },
   { pattern: "packages/engine/src/__tests__/chat-context-guard.test.ts", reason: "context-guard test feeds a CJK sample fixture" },
   { pattern: "packages/engine/src/__tests__/mission-execution-loop.test.ts", reason: "execution-loop test feeds Greek-letter and CJK content fixtures" },
   { pattern: "packages/engine/src/__tests__/triage.test.ts", reason: "triage tests feed a Korean description corpus fixture" },

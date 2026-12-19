@@ -172,100 +172,219 @@ export {
  * Which long-term memory file a measurement or rewrite is about. */
 export type LongTermMemoryScope = "project" | "agent";
 
-/**
- * One `## ` section of a memory file, kept as raw source lines so a rewrite can reproduce untouched
- * sections byte-for-byte.
- */
-export type MemorySection = {
-  /** Heading text after `## `, trimmed. */
-  heading: string;
-  /** Raw source lines including the heading line, in original order. */
-  lines: string[];
-  /** Raw section text (lines joined with the file's newline). */
+/*
+FNXC:MemoryRenderTruth 2026-12-17-23:05 (RUFU-822):
+The parse/render helpers and their types moved verbatim into the dependency-free leaf
+`./memory-file-parse.ts` so the relocated order-aware clamp calls ONE parse binding that a test can
+intercept (RUFU-1143's work measurement mocks that binding's module). This module re-exports the
+whole surface, so every existing importer (stash-file-index, long-term-consolidation, memory-health,
+agent-tools, the tests) keeps binding the same functions from this same path.
+*/
+import { parseMemoryFile, renderMemoryFile } from "./memory-file-parse.js";
+
+export {
+  parseMemoryFile,
+  renderMemoryFile,
+  normalizeMemoryBody,
+  type MemoryFileParts,
+  type MemorySection,
+} from "./memory-file-parse.js";
+
+
+/*
+FNXC:MemoryRenderTruth 2026-12-17-22:50 (RUFU-822):
+The order-aware inline clamp, its result type, its tail-keep helper, and its notice formatter were
+relocated here from `agents/agent-instructions.ts` (RUFU-443 / RUFU-822 Step 3). Reason: the
+maintenance pass must compute the SAME numbers the render emits, and importing them from the prompt
+module would drag the whole prompt machinery (including `agent-tools.ts`) into a maintenance sweep.
+This module already owns `parseMemoryFile`/`renderMemoryFile`, already carries only the import-free
+`@fusion/core` archive-filename re-export, and is already imported by the prompt module, so the
+dependency direction stays clean: no prompt-module import may ever be added here. The relocation is
+behavior-preserving by construction - every function body moved verbatim, every existing RUFU-443
+assertion stays green without editing its expectations. `MAX_MEMORY_LENGTH` stays the
+`agents/memory-limits.ts` leaf constant and is passed in as a parameter exactly as before.
+*/
+
+/** Result of the order-aware inline memory clamp (see {@link clampMemoryKeepingNewest}). */
+export type MemoryClampResult = {
+  /** Content safe to render: at most `maxLength` characters, newest entries always present. */
   text: string;
-  /** Comparison key for the body: per-line trailing whitespace and trailing blank lines removed. */
-  normalizedBody: string;
-  /** Comparison key for the heading: case-folded, whitespace-collapsed. */
-  normalizedHeading: string;
+  /** Character length of the trimmed input before clamping. */
+  totalChars: number;
+  /** `## ` section count of the input (0 for a heading-less blob). */
+  totalSections: number;
+  /** Sections entirely absent from {@link text}. */
+  omittedSections: number;
+  /** Characters of the trimmed input that did not make it into {@link text}. */
+  omittedChars: number;
 };
 
-/** A memory file split into the lines before the first heading plus its `## ` sections. */
-export type MemoryFileParts = {
-  /** Lines before the first `## ` heading (front-matter, title, blank lines). */
-  preamble: string[];
-  /** Sections in file order. */
-  sections: MemorySection[];
-  /** Line separator used by the file, preserved so re-render is byte-identical. */
-  newline: string;
-  /**
-   * Whether the file ended in a line break. `split(/\r?\n/)` discards it, so a re-render that ignored
-   * this would silently drop the final newline of every rewritten memory file — churn that has nothing
-   * to do with the duplicate collapse and shows up in every later diff.
-   */
-  trailingNewline: boolean;
-};
+const EMPTY_CLAMP: MemoryClampResult = { text: "", totalChars: 0, totalSections: 0, omittedSections: 0, omittedChars: 0 };
 
 /**
- * FNXC:MemoryBudget 2026-09-29-23:56:
- * Heading counting must agree with the index that agents actually see, or the reported entry count
- * silently disagrees with the `## ` list rendered into context.
- * `buildAgentMemoryIndex`'s `parseHeadings` (`packages/engine/src/agents/agent-memory-index.ts`) is
- * the authoritative reader but is module-private, so this is a byte-for-byte mirror of its recognition
- * rule — a trimmed line starting with `## ` whose remainder is non-empty — rather than a re-derivation.
- * `memory-budget.test.ts` pins the parity rule against the sibling module's real output so the two
- * cannot drift.
+ * Keep the LAST `maxChars` characters of `value`, cut on a code-point boundary.
+ *
+ * This is the tail-side mirror of `clampUtf8` (`../agents/agent-memory-index.ts`) with one deliberate
+ * difference: the unit is JS string length (UTF-16 code units), the same unit the inline memory
+ * budget is expressed and compared in (`trimmed.length <= maxLength`, per
+ * `FNXC:ChatContextBudget 2026-09-16-12:40`, which fixed the byte-vs-code-unit disagreement in the
+ * chat demote branch). Mixing bytes and chars here would re-open that defect. A leading low
+ * surrogate is dropped so a cut never renders `\uFFFD`.
  */
-export function parseMemoryFile(content: string): MemoryFileParts {
-  const newline = content.includes("\r\n") ? "\r\n" : "\n";
-  const trailingNewline = content.endsWith("\n");
-  const lines = content.split(/\r?\n/);
-  // The final empty element is the split artifact of the file's closing line break, not a blank line
-  // inside a section: `renderMemoryFile` restores it from `trailingNewline`, so keeping it here would
-  // double the newline whenever the last section is the one dropped as a duplicate.
-  if (trailingNewline) lines.pop();
-  const preamble: string[] = [];
-  const sections: MemorySection[] = [];
-  let heading: string | null = null;
-  let current: string[] | null = null;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("## ") && trimmed.slice(3).trim()) {
-      if (current && heading) sections.push(buildSection(heading, current, newline));
-      heading = trimmed.slice(3).trim();
-      current = [line];
-      continue;
-    }
-    if (current) current.push(line);
-    else preamble.push(line);
-  }
-  if (current && heading) sections.push(buildSection(heading, current, newline));
-
-  return { preamble, sections, newline, trailingNewline };
+export function keepNewestChars(value: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (value.length <= maxChars) return value;
+  const tail = value.slice(value.length - maxChars);
+  const first = tail.charCodeAt(0);
+  return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
 }
 
-function buildSection(heading: string, lines: string[], newline: string): MemorySection {
+/**
+ * Order-aware inline memory clamp: prefer the NEWEST entries instead of the oldest.
+ *
+ * FNXC:MemoryInlineClamp 2026-10-29-12:55 (RUFU-443):
+ * The former `trimAndClamp` (`agents/agent-instructions.ts`) returned `trimmed.slice(0, maxLength)`,
+ * i.e. the HEAD of the file. Because `fn_memory_append` writes at the END of a long-term memory file,
+ * that head-slice inverts recency: the freshest lesson is structurally guaranteed to be the first
+ * thing dropped. Measured on production `.fusion/agent-memory/agent-6774b4e6/MEMORY.md` (365,204
+ * chars): the render cut at exactly 50,000 chars mid-sentence, 174 of 205 sections (85%) never
+ * reached the prompt, and nothing in the prompt said they existed - the only trace was a server-side
+ * log line.
+ *
+ * Contract:
+ * - Fits (chars) -> byte-identical pass-through, zero omissions (no notice may ever fire here).
+ * - Over budget, structured -> keep the file preamble plus the NEWEST suffix of `## ` sections that
+ *   fits, in original relative order, reusing `parseMemoryFile`/`renderMemoryFile` so kept sections
+ *   are byte-for-byte source (no re-derivation of `## ` parsing, and no dedupe - collapsing is
+ *   RUFU-279's maintenance lane).
+ * - Over budget, newest section alone too large -> keep that section's tail (preamble first, when it
+ *   fits): the newest content is never dropped wholesale.
+ * - Over budget, no `## ` headings -> keep the tail characters, not the head.
+ *
+ * Pure and deterministic (no Date, no randomness, no I/O) so a repeated same-role build stays
+ * byte-stable; the omission is reported by the caller in-prompt, never only in the log.
+ *
+ * Cost: the over-budget path parses the whole file once to reuse `parseMemoryFile` rather than
+ * re-deriving `## ` parsing. That is the same order as the file read + `.trim()` already paid
+ * upstream, and the append tool parses these files on every write via `countMemoryEntries`. The
+ * within-budget path never parses. The canonical statement of what the clamp costs and why the price
+ * is accepted lives in the RUFU-1143 note of the same name in the git history of
+ * `agents/agent-instructions.ts`; the guard is a LENGTH guard on the INPUT, so the parse and the
+ * render have different bounds, and only the render's bound is `maxLength`.
+ *
+ * Deliberately NOT changed here (forbidden dispositions of RUFU-443): `MAX_MEMORY_LENGTH` is not
+ * raised (`FNXC:ChatContextBudget 2026-08-20-11:56` records why 50,000 chars is the chat-window-safe
+ * number), `fn_memory_append` does not refuse writes, and no memory file on disk is reordered or
+ * trimmed without RUFU-279's backup gate.
+ */
+export function clampMemoryKeepingNewest(trimmed: string, maxLength: number): MemoryClampResult {
+  if (!trimmed) return EMPTY_CLAMP;
+  if (maxLength <= 0) return { ...EMPTY_CLAMP, totalChars: trimmed.length, omittedChars: trimmed.length };
+  if (trimmed.length <= maxLength) {
+    return { text: trimmed, totalChars: trimmed.length, totalSections: 0, omittedSections: 0, omittedChars: 0 };
+  }
+
+  const parts = parseMemoryFile(trimmed);
+  if (parts.sections.length === 0) {
+    const text = keepNewestChars(trimmed, maxLength);
+    return {
+      text,
+      totalChars: trimmed.length,
+      totalSections: 0,
+      omittedSections: 0,
+      omittedChars: trimmed.length - text.length,
+    };
+  }
+
+  const totalSections = parts.sections.length;
+  const allLines = [...parts.preamble, ...parts.sections.flatMap((section) => section.lines)];
+  const lineCount = allLines.length;
+  const preambleLines = parts.preamble.length;
+  const newlineLen = parts.newline.length;
+  const trailing = parts.trailingNewline ? newlineLen : 0;
+
+  // Prefix sums over line lengths -> the exact rendered length of any section suffix, so the search
+  // never allocates a candidate string per section (production files carry 890+ sections).
+  const prefix = new Array<number>(lineCount + 1).fill(0);
+  for (let i = 0; i < lineCount; i += 1) prefix[i + 1] = prefix[i] + allLines[i]!.length;
+
+  const sectionStart: number[] = [];
+  let cursor = preambleLines;
+  for (const section of parts.sections) {
+    sectionStart.push(cursor);
+    cursor += section.lines.length;
+  }
+
+  // `renderMemoryFile(parts, sections.slice(i))` renders preamble + lines[i..end] joined by the
+  // file's newline, so its length is the two line sums plus (keptLines - 1) separators.
+  const renderedLength = (sectionIndex: number): number => {
+    const start = sectionStart[sectionIndex]!;
+    const keptLines = preambleLines + (lineCount - start);
+    const separators = Math.max(0, keptLines - 1) * newlineLen;
+    return prefix[preambleLines] + (prefix[lineCount] - prefix[start]) + separators + trailing;
+  };
+
+  // Suffixes only grow as the start index moves older, so the first index that breaks the budget
+  // ends the search; the smallest still-fitting index keeps the most history without exceeding it.
+  let keptFrom = -1;
+  for (let i = totalSections - 1; i >= 0; i -= 1) {
+    if (renderedLength(i) > maxLength) break;
+    keptFrom = i;
+  }
+
+  if (keptFrom < 0) {
+    // Even the newest section alone (plus preamble) exceeds the budget: keep that section's tail.
+    const newest = parts.sections[totalSections - 1]!;
+    const preambleBlock = preambleLines > 0 ? parts.preamble.join(parts.newline) : "";
+    const tail = keepNewestChars(newest.text, maxLength - (preambleBlock ? preambleBlock.length + newlineLen : 0));
+    const text = preambleBlock && tail ? `${preambleBlock}${parts.newline}${tail}` : keepNewestChars(newest.text, maxLength);
+    return {
+      text,
+      totalChars: trimmed.length,
+      totalSections,
+      omittedSections: totalSections - 1,
+      omittedChars: trimmed.length - text.length,
+    };
+  }
+
+  const text = renderMemoryFile(parts, parts.sections.slice(keptFrom));
   return {
-    heading,
-    lines,
-    text: lines.join(newline),
-    normalizedHeading: heading.trim().replace(/\s+/g, " ").toLowerCase(),
-    normalizedBody: normalizeMemoryBody(lines.slice(1)),
+    text,
+    totalChars: trimmed.length,
+    totalSections,
+    omittedSections: keptFrom,
+    omittedChars: trimmed.length - text.length,
   };
 }
 
-/** Body comparison form: per-line trailing whitespace removed, then leading/trailing blank lines trimmed. */
-export function normalizeMemoryBody(bodyLines: string[]): string {
-  return bodyLines
-    .map((line) => line.replace(/\s+$/, ""))
-    .join("\n")
-    .trim();
-}
-
-/** Re-render parsed parts; with no sections dropped this returns the original bytes. */
-export function renderMemoryFile(parts: MemoryFileParts, sections: MemorySection[]): string {
-  const body = [...parts.preamble, ...sections.flatMap((section) => section.lines)].join(parts.newline);
-  return parts.trailingNewline ? `${body}${parts.newline}` : body;
+/**
+ * Render the agent-visible omission notice for one clamped memory input.
+ *
+ * FNXC:MemoryInlineClamp 2026-10-29-12:55 (RUFU-443): AC1 - an omission must never be silent. The
+ * numbers come from the same {@link MemoryClampResult} that produced the render, so the notice cannot
+ * disagree with what the prompt actually contains, and it names the retrieval path (`fn_memory_search`
+ * then `fn_memory_get`) instead of leaving the agent to guess that the file is longer than what it sees.
+ *
+ * FNXC:MemoryInlineClamp 2026-10-29-13:26 (RUFU-443): the first number is the ACTUAL kept length
+ * (`totalChars - omittedChars`), not `maxLength`. A kept section suffix lands short of the budget
+ * whenever the next-oldest section does not fit (whole sections are kept, never split), so quoting the
+ * budget as if it were the retained size overstated how much of the file the agent has - the same
+ * class of imprecision this card exists to remove. The budget is still stated, as its own number.
+ *
+ * FNXC:MemoryRenderTruth 2026-12-17-22:50 (RUFU-822): relocated here verbatim; the maintenance pass
+ * quotes these same figures in the over-budget audit row, so the audit row and the agent-visible
+ * notice are computed by ONE function and cannot disagree (RUFU-822's agreement rule).
+ */
+export function formatMemoryClampNotice(scopeLabel: string, clamp: MemoryClampResult, maxLength: number): string {
+  const keptChars = clamp.totalChars - clamp.omittedChars;
+  const omitted =
+    clamp.totalSections > 0
+      ? `${clamp.omittedSections} of ${clamp.totalSections} older sections (${clamp.omittedChars} chars) are NOT in this prompt`
+      : `${clamp.omittedChars} chars of heading-less text are NOT in this prompt`;
+  return (
+    `_${scopeLabel}: kept the newest ${keptChars} of ${clamp.totalChars} chars within the ${maxLength}-char inline memory budget, so ${omitted}._ ` +
+    `The newest entries are always kept; read the omitted ones with fn_memory_search, then fn_memory_get._`
+  );
 }
 
 /** Count the `## ` entries a reader would see in this content. */

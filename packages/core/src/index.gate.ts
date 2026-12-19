@@ -3655,6 +3655,12 @@ export {
   MAX_MEMORY_GET_LINES,
   resolveMemoryWindow,
   formatMemoryWindowNotice,
+  // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): mirror of index.ts - the shared
+  // bounded-excerpt helper. The engine-core merge-gate project aliases @fusion/core to the bundle
+  // built from THIS barrel, so a name added only to index.ts binds undefined there.
+  clampMemoryExcerpt,
+  buildMemoryOmissionMarker,
+  type BoundedMemoryExcerpt,
 } from "./memory/memory-backend.js";
 
 export {
@@ -4375,6 +4381,11 @@ export {
   __resetPerTurnRecallDedupForTests,
   PER_TURN_RECALL_CUE_MAX_CHARS,
   PER_TURN_RECALL_LANE_T_SHARE_MAX_CHARS,
+  // FNXC:MemoryTruncationNotice 2026-12-17-21:01 (RUFU-822): mirror of recall/index.ts - the cue's
+  // omission-notice reserve and formatter. An export added but not listed in this barrel is
+  // invisible to the engine-core merge-gate consumer.
+  PER_TURN_RECALL_OMISSION_NOTICE_RESERVE_CHARS,
+  formatPerTurnRecallOmissionNotice,
   PER_TURN_RECALL_SNIPPET_MAX_CHARS,
   PER_TURN_RECALL_TOPIC_MAX_CHARS,
   PER_TURN_RECALL_TOPK_DEFAULT,

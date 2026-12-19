@@ -3102,6 +3102,41 @@ pins that the streaming module names no event literal and emits nothing of its o
 became is a memory budget: the per-chunk retire buffer is at most the bound's worth, and the scan keeps
 O(1) state, so a 13 MB file costs the same scan memory as a 13 KB one.
 
+**The row reports what the agent actually receives, not only what is on disk** (RUFU-822). The over-budget
+row used to describe disk facts (bytes, budget, entry count) while the agent-visible prompt clamp carried
+its own omission notice - two records of one file that could disagree, because only one of them mentioned
+the loss. `memory:long-term-over-budget` now gains a closed render-truth key set, computed through the SAME
+pure functions the shipped renders consume, so row and notice agree by construction:
+
+- `renderSurface` names the surface whose counts are primary on the row: `agent-inline` (agent rows) or
+  `project-section-index` (project rows).
+- `agent-inline` keys, all in **characters** (never mixed with the byte counts below): `clampBudgetChars`
+  (the `MAX_MEMORY_LENGTH` injection budget), `injectedChars` (kept), `totalChars`, `omittedChars`,
+  `totalSections`, `omittedSections` - the relocated order-aware clamp applied to that file.
+- Agent rows additionally carry the **combined-index** block, all in **bytes**: `combinedIndexBudgetBytes`
+  (the shipped 800-byte index budget), `combinedIndexTotalHeadings`, `combinedIndexKeptHeadings`,
+  `combinedIndexOmittedHeadings`, `combinedIndexDroppedSectionCount`. Measured per consuming AGENT, never
+  per project file: the shipped renderer clamps the joined agent+project block against ONE budget, so the
+  counts describe what that agent's index-mode prompt actually renders (project headings included,
+  whole-section-drop included). A row carrying no `combinedIndex*` keys for an agent means the agentId did
+  not sanitize to the target's own path - the fit did not reproduce this file, and a row never reports
+  counts for a render it did not reproduce.
+- `project-section-index` keys, in **bytes**: `sectionIndexBudgetBytes` (the named floor of the chat
+  project-memory branch, `PROJECT_MEMORY_INDEX_BUDGET_BYTES` = 512), `totalHeadings`, `omittedHeadings`,
+  plus the fixed enum `combinedIndexOwnership: "agent-rows"` and **no** combined keys: the joined index for
+  a shared project file is a per-consuming-agent render, so its counts live on each consuming agent's row.
+  Absent combined keys on a project row mean "measured on the agent rows", never "nothing dropped".
+- The streamed and too-large arms carry **no** render keys: those files were never parsed into render
+  truth. As everywhere in this family, an absent count means "not measured", never "nothing dropped"
+  (the same honesty rule RUFU-372 records for capacity counts).
+- The measurement runs only when the finding will actually be emitted (past the signature/cooldown gate),
+  so the existing six-hour bound also bounds its cost; a failed measurement degrades to the pre-RUFU-822
+  key set and never fails the finding. Units never mix inside one row: `agent-inline` counts are
+  characters, every index count is bytes (a diacritic-heavy file measured 1,361,351 chars vs 1,370,586
+  bytes), so numeric agreements are never checked across incommensurate units.
+
+`memory:long-term-consolidated` and `memory:long-term-consolidation-failed` are unchanged by this.
+
 **Both false is also a Mailbox notice now, not only a row** (RUFU-965). No board surface can read
 run-audit, so the one verdict in this family that says *an operator has to act* was the one fact the rows
 could not deliver: a file the automation cannot fix reported its own un-fixability to a table nobody

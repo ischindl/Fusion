@@ -32,8 +32,16 @@ const { parsedArgs, logger } = vi.hoisted(() => ({
 
 vi.mock("../logger.js", () => ({ createLogger: vi.fn(() => logger) }));
 
-vi.mock("../memory/memory-budget.js", async () => {
-  const actual = await vi.importActual<typeof import("../memory/memory-budget.js")>("../memory/memory-budget.js");
+/*
+FNXC:MemoryRenderTruth 2026-12-17-23:05 (RUFU-822):
+RUFU-822 Step 3 moved the order-aware clamp into `memory/memory-budget.ts`, so the parse binding the
+clamp calls is now the LEAF's (`memory/memory-file-parse.ts`), which memory-budget re-exports. The
+mock therefore wraps the leaf - the exact binding the clamp calls - and every measurement assertion
+below (call counts and parsed-argument lengths) is unchanged: importers of memory-budget receive the
+re-exported wrapper through the same module graph.
+*/
+vi.mock("../memory/memory-file-parse.js", async () => {
+  const actual = await vi.importActual<typeof import("../memory/memory-file-parse.js")>("../memory/memory-file-parse.js");
   return {
     ...actual,
     parseMemoryFile: (content: string) => {

@@ -53,6 +53,7 @@ import {
   MEMORY_LONG_TERM_HOT_TARGET_BYTES,
   MEMORY_LONG_TERM_MAINTENANCE_MAX_BYTES,
   archiveMemoryFileName,
+  clampMemoryKeepingNewest,
   countMemoryEntries,
   evaluateLongTermMemoryWrite,
   parseMemoryFile,
@@ -61,6 +62,29 @@ import {
   type LongTermMemoryWriteDecision,
   type MemorySection,
 } from "./memory-budget.js";
+/*
+FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822):
+The maintenance pass now reports what the agent ACTUALLY RECEIVES, not only what is on disk. The
+render-truth inputs are the SAME pure functions the shipped renders consume: the relocated order-aware
+clamp + notice figures (`clampMemoryKeepingNewest` via memory-budget.ts), the shipped combined-index
+fit (`fitMemoryIndexFromRoot` - the exact entry `buildMemoryIndex` wraps), and the single-section fit
+(`fitMemoryHeadingIndex`). Import direction stays clean: `agents/agent-memory-index.ts` imports only
+node built-ins, so this module pulls no prompt machinery in, and `memory-limits.ts` is a dependency-free
+leaf. The over-budget row gains ids/counts/fixed enums only - never headings, entry text, paths, or
+error prose - and an absent count means "not measured", never "nothing dropped" (see docs/run-audit.md).
+*/
+import { fitMemoryHeadingIndex, fitMemoryIndexFromRoot, sanitizeAgentMemoryId } from "../agents/agent-memory-index.js";
+import { MAX_MEMORY_LENGTH } from "../agents/memory-limits.js";
+/*
+FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822):
+The NAMED budget for the project-scope single-section fit: the shipped floor of
+`Math.max(512, options.memoryCapChars)` in the chat project-memory branch
+(`agents/agent-instructions.ts`). The chat cap is a per-session setting, so the row measures the floor
+the render can never go below; the actual session budget may be larger. Unit: BYTES (every index
+count on this row is bytes; the agent-inline counts are characters - the units never mix inside one
+row, and docs/run-audit.md names the unit per key).
+*/
+export const PROJECT_MEMORY_INDEX_BUDGET_BYTES = 512;
 /*
  * FNXC:MemoryBudget 2026-12-14-00:34 (RUFU-1163):
  * The bounded streaming retirement path for files above the cost bound. The import direction is one-way
@@ -991,6 +1015,15 @@ export async function runLongTermMemoryMaintenance(
      */
     retirementMode: "whole-file" | "streamed";
     collapseEvaluated: boolean;
+    /*
+     * FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822):
+     * Lazy render-truth metadata for the over-budget row: ids/counts/fixed enums only, computed
+     * AFTER the signature/cooldown gate below has decided the row will be emitted, so the existing
+     * six-hour bound also bounds the cost of the measurement. A throwing measurement emits NO render
+     * keys (absent means "not measured", never "nothing dropped") and never fails the finding: the
+     * audit row's disk facts stand on their own.
+     */
+    renderTruth?: () => Promise<Record<string, number | string>> | Record<string, number | string>;
   }): Promise<void> {
     /*
      * FNXC:MemoryBudget 2026-11-23 (RUFU-965):
@@ -1028,6 +1061,22 @@ export async function runLongTermMemoryMaintenance(
     }
     state.set(signature, now());
     result.findingsEmitted += 1;
+    /*
+    FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822):
+    The render truth is computed here - past the cooldown early-return - so a suppressed finding
+    pays no measurement cost, and a measurement failure degrades to the pre-RUFU-822 key set
+    instead of losing the finding. The row and the agent-visible notice then quote the same
+    numbers by construction: both read the same pure functions over the same disk bytes.
+    */
+    let renderKeys: Record<string, number | string> = {};
+    if (input.renderTruth) {
+      try {
+        renderKeys = await input.renderTruth();
+      } catch (error) {
+        options.log?.warn?.(`long-term memory render-truth measurement failed for ${input.target.path}: ${describe(error)}`);
+        renderKeys = {};
+      }
+    }
     await safeAudit(options.audit, LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget, {
       target: auditTargetFor(input.target),
       metadata: {
@@ -1043,8 +1092,79 @@ export async function runLongTermMemoryMaintenance(
         retirementCanConverge: input.retirementCanConverge,
         retirementMode: input.retirementMode,
         collapseEvaluated: input.collapseEvaluated,
+        ...renderKeys,
       },
     });
+  }
+
+  /*
+  FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822):
+  The per-target render truth, computed from the DISK bytes this pass read (never from a
+  prompt-rendered memory: a silent injection must never become the consolidator's only view of the
+  file - if a future revision derives this input from a render path, that render must carry the same
+  self-announcing loss notice as the agent-visible render). Two honest surfaces, one per scope:
+
+  - agent rows (`renderSurface: "agent-inline"`, counts in CHARACTERS): the relocated order-aware
+    clamp applied to that file, plus - guarded by target identity - the combined-index block in
+    BYTES measured through the SAME fit `buildMemoryIndex` ships. The combined render is NOT
+    per-file: it clamps the joined agent+project block against one budget, so its counts live on
+    each consuming agent's row only when the fit reproduces THIS target's file. If the agentId
+    sanitizes to a path other than the target being measured, the combined keys are omitted: a row
+    never reports counts for a render it did not reproduce.
+  - project rows (`renderSurface: "project-section-index"`, counts in BYTES): the single-section
+    fit at the named floor budget, plus `combinedIndexOwnership: "agent-rows"` and NO combined
+    keys - the joined 800-byte index for a shared project file is a per-consuming-agent render, so
+    its counts live on each consuming agent's row, never on the project row.
+
+  The streamed and too-large arms carry NO render keys: those files were never parsed into render
+  truth, and an absent count means "not measured" (docs/run-audit.md).
+  */
+  function computeRenderTruth(target: LongTermMemoryTarget, content: string): () => Promise<Record<string, number | string>> {
+    return async () => {
+      if (target.scope === "agent") {
+        const clamp = clampMemoryKeepingNewest(content.trim(), MAX_MEMORY_LENGTH);
+        const keys: Record<string, number | string> = {
+          renderSurface: "agent-inline",
+          clampBudgetChars: MAX_MEMORY_LENGTH,
+          injectedChars: clamp.totalChars - clamp.omittedChars,
+          totalChars: clamp.totalChars,
+          omittedChars: clamp.omittedChars,
+          totalSections: clamp.totalSections,
+          omittedSections: clamp.omittedSections,
+        };
+        if (target.agentId) {
+          // Identity guard: the combined render reads .fusion/agent-memory/<sanitized>/MEMORY.md.
+          // Only when that path IS this target may the row carry the combined block.
+          const rendersThisTarget =
+            join(options.rootDir, ".fusion", "agent-memory", sanitizeAgentMemoryId(target.agentId), "MEMORY.md") === target.path;
+          if (rendersThisTarget) {
+            const combined = await fitMemoryIndexFromRoot({ rootDir: options.rootDir, agentId: target.agentId });
+            const totalHeadings = combined.sections.reduce((sum, section) => sum + section.totalHeadings, 0);
+            const keptHeadings = combined.sections.reduce((sum, section) => sum + section.keptHeadings, 0);
+            keys.combinedIndexBudgetBytes = combined.budgetBytes;
+            keys.combinedIndexTotalHeadings = totalHeadings;
+            keys.combinedIndexKeptHeadings = keptHeadings;
+            keys.combinedIndexOmittedHeadings = totalHeadings - keptHeadings;
+            keys.combinedIndexDroppedSectionCount = combined.droppedSectionCount;
+          }
+        }
+        return keys;
+      }
+      const fit = fitMemoryHeadingIndex({
+        sectionHeader: "## Project Memory Index (use fn_memory_search / fn_memory_get to read)",
+        displayPath: ".fusion/memory/MEMORY.md",
+        content: content.trim(),
+        maxBytes: PROJECT_MEMORY_INDEX_BUDGET_BYTES,
+      });
+      const section = fit.sections[0];
+      return {
+        renderSurface: "project-section-index",
+        sectionIndexBudgetBytes: fit.budgetBytes,
+        totalHeadings: section?.totalHeadings ?? 0,
+        omittedHeadings: section?.omittedHeadings ?? 0,
+        combinedIndexOwnership: "agent-rows",
+      };
+    };
   }
 
   const pending: PendingRewrite[] = [];
@@ -1214,6 +1334,9 @@ export async function runLongTermMemoryMaintenance(
         retirementCanConverge: rollup.changed && rollup.converged,
         retirementMode: "whole-file",
         collapseEvaluated: true,
+        // FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822): the ONLY arm that measured render
+        // truth from parsed disk bytes; streamed/too-large arms intentionally carry no render keys.
+        renderTruth: computeRenderTruth(target, content),
       });
       if (planned.changed || rollup.changed) {
         pending.push({

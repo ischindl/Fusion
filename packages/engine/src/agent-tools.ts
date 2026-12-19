@@ -37,7 +37,7 @@ The tool body below owns schema-shaped refusals only; candidacy, content proof, 
 import { HEARTBEAT_REVIEW_VERDICTS, recordHeartbeatReviewVerdict, type HeartbeatReviewVerdict } from "./review/record-review-verdict.js";
 import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { STORE_RETRY_GUIDANCE, dependencyDomainRefusal, dependencyRefusalResult, recordDependencyRefusal, stepLifecycleNoopResult, storeErrorResult, storeWriteFailure } from "./tool-store-errors.js";
-import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, DEFAULT_MEMORY_GET_LINES, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, formatMemoryWindowNotice, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, MAX_MEMORY_GET_LINES, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, searchProjectMemoryWikiPages, formatStashWikiRecallBlock, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashWikiRecallResult, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError, resolveMemoryWindow } from "@fusion/core";
+import { computeCrossParentDiagnosticClaim, computeCrossParentDiagnosticClaimId, computeParentIntentClaimId, DASHBOARD_USER_ID, dailyMemoryPath, DEFAULT_MEMORY_GET_LINES, describeMemoryProjectLaneVerdict, ensureOpenClawMemoryFiles, evaluateImplementationTaskBind, extractAgentProvisioningRequest, findSameAgentDuplicates, formatMemoryWindowNotice, getMemoryBackendCapabilities, getProjectMemory, isEphemeralAgent, MAX_MEMORY_GET_LINES, memoryLongTermPath, normalizeMessageParticipant, reconcileDeterministicDuplicate, resolveAgentProvisioningPolicy, resolveMemoryBackend, resolveMemorySearchTopic, resolveResearchSettings, resolveTaskGithubTracking, runDeterministicDuplicateGuard, scheduleQmdProjectMemoryRefresh, searchProjectMemory, searchProjectMemoryWikiPages, formatStashWikiRecallBlock, shouldSkipBackgroundQmdRefresh, stashPageOrderNote, type MemoryProjectLaneVerdict, type StashWikiRecallResult, type StashSecretsReader, AgentTextCharsetError, assertAgentTextAllowed, describeCreateTaskTitleRejection, isDuplicatedPromptSectionError, isPromptDocumentUnpublishableError, isPromptShrinkRejectedError, PLAN_PREMISES_BULLETS_ONLY_RULE, largestPriorPromptBytes, MEMORY_SNIPPET_STRIDE_LINES, MEMORY_SNIPPET_WINDOW_LINES, countMemoryTermMatches, deriveMemoryQueryTerms, dropLineOverlappingMemoryHits, hasProjectMemoryContent, MemoryBackendError, resolveMemoryWindow, clampMemoryExcerpt } from "@fusion/core";
 import { scheduleStashMemoryFileIndexRefresh } from "./memory/stash-file-index-refresh.js";
 import { formatLongTermMemoryAppendReport, formatMemorySize, measureLongTermMemory, evaluateLongTermMemoryWrite, formatLongTermMemoryWriteRefusal, type LongTermMemoryScope, type LongTermMemoryWriteDecision } from "./memory/memory-budget.js";
 /*
@@ -1405,7 +1405,10 @@ async function searchAgentMemoryFile(rootDir: string, agentMemory: AgentMemoryCo
         path: file.displayPath,
         lineStart: index + 1,
         lineEnd: Math.min(index + MEMORY_SNIPPET_WINDOW_LINES, lines.length),
-        snippet: chunk.slice(0, 1200),
+        // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): the 1200-char cap is unchanged
+        // (RUFU-1012 pinned it deliberately), but the cut now announces the omitted count and the
+        // retrieval path inside the same budget instead of ending silently.
+        snippet: clampMemoryExcerpt(chunk, 1200).text,
         score: score + AGENT_MEMORY_SCOPE_TIEBREAK,
         backend: "agent-memory",
       });
@@ -1550,7 +1553,8 @@ async function searchAgentMemoryWithQmd(rootDir: string, agentMemory: AgentMemor
         path: normalizeQmdAgentMemoryResultPath(rootDir, agentMemory.agentId, rawPath),
         lineStart: Number(result.lineStart ?? result.startLine ?? 1),
         lineEnd: Number(result.lineEnd ?? result.endLine ?? result.startLine ?? 1),
-        snippet: String(result.snippet ?? result.text ?? result.content ?? "").slice(0, 1200),
+        // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): same 1200-char cap, self-announcing cut.
+        snippet: clampMemoryExcerpt(String(result.snippet ?? result.text ?? result.content ?? ""), 1200).text,
         score: Number(result.score ?? 1) + AGENT_MEMORY_SCOPE_TIEBREAK,
         backend: "qmd-agent-memory",
       };
@@ -8248,6 +8252,14 @@ export function createMemorySearchTool(rootDir: string, settings?: MemoryToolSet
     label: "Search Memory",
     description:
       "Search durable project memory and this agent's own memory, returning small snippets with file paths and line ranges. " +
+      /*
+      FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+      The snippet bound is disclosed where a caller reads what an answer MEANS: a snippet is a
+      bounded excerpt, and a cut one says so on its own face (omitted count + retrieval path), so
+      "the snippet was the whole entry" can never again be an available reading. Stated as a fact
+      about the payload, not an instruction.
+      */
+      "Snippets are bounded excerpts: a snippet that was cut to fit says so on its own face with the number of characters omitted, and the full entry is read with fn_memory_get. " +
       "Use this before fn_memory_get; do not read all memory by default. " +
       // FNXC:MemoryBudget 2026-11-20-11:35 (RUFU-665): the cold tier must be named where a caller decides
       // what a search covers, otherwise "I thought my note was gone" is the only available reading of an

@@ -92,7 +92,15 @@ export function classifyStashRow(text: string | undefined, eventType: string | u
   return "usable";
 }
 
-/** The text a row delivers to a caller, in the order each lane already uses. */
+/**
+ * The text a row delivers to a caller, in the order each lane already uses.
+ *
+ * FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+ * This 500-char cut is RANKING-INPUT, not delivery: classifyStashRow and the dedup key judge the
+ * row on this text, and appending the omission marker here would let boilerplate participate in the
+ * junk judgment. The DELIVERED rows carry the marker (memory-backend-stash.ts delivery sites), so
+ * the marker lives exactly where the agent sees the row. Never leave such a site unclassified.
+ */
 function rowText(item: StashHygieneItem): string {
   return (item.snippet ?? item.content ?? "").substring(0, 500);
 }

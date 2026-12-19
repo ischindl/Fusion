@@ -21,6 +21,14 @@ import { createHash } from "node:crypto";
 // public surface is unchanged.
 import { MemoryBackendError } from "./memory-backend-error.js";
 /*
+FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+Every bounded-excerpt site in this file (the file-walk search snippet and the qmd result mapper)
+now clamps through the ONE shared helper instead of a silent slice, so a cut snippet announces
+the omitted character count and the retrieval path inside the same budget. The helper lives in a
+dependency-free module for the same ESM reason as MemoryBackendError above.
+*/
+import { clampMemoryExcerpt } from "./memory-excerpt.js";
+/*
 FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
 Whole-file memory rewrites are REPORT, never REFUSE: a rewrite may carry pre-existing or human
 content, and refusing it would wedge memory maintenance — the deadlock RUFU-307 avoided on PROMPT.md.
@@ -354,6 +362,13 @@ export {
   MemoryBackendError,
   type MemoryBackendErrorCode,
 } from "./memory-backend-error.js";
+
+/*
+FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+Re-exported from this module so the established memory import surface (and the gate barrel that
+mirrors it) carries the shared bounded-excerpt helper beside the backend it serves.
+*/
+export { clampMemoryExcerpt, buildMemoryOmissionMarker, type BoundedMemoryExcerpt } from "./memory-excerpt.js";
 
 /**
  * Capture event kind. Exported as the contract union that capture-capable
@@ -1413,7 +1428,9 @@ export async function searchMemoryFiles(rootDir: string, options: MemorySearchOp
         path: file.displayPath,
         lineStart: index + 1,
         lineEnd: Math.min(index + chunkLines.length, lines.length),
-        snippet: snippet.slice(0, MAX_MEMORY_SNIPPET_CHARS),
+        // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): the cap is unchanged; the cut now
+        // announces itself inside the same budget instead of ending silently.
+        snippet: clampMemoryExcerpt(snippet, MAX_MEMORY_SNIPPET_CHARS).text,
         score,
         backend,
       });
@@ -1584,10 +1601,11 @@ async function searchWithQmd(rootDir: string, options: MemorySearchOptions): Pro
           path: normalizeQmdSearchResultPath(rootDir, rawPath) || String(rawPath),
           lineStart: Number(result.lineStart ?? result.startLine ?? 1),
           lineEnd: Number(result.lineEnd ?? result.endLine ?? result.startLine ?? 1),
-          snippet: String(result.snippet ?? result.text ?? result.content ?? "").slice(
-            0,
+          // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): same cap, self-announcing cut.
+          snippet: clampMemoryExcerpt(
+            String(result.snippet ?? result.text ?? result.content ?? ""),
             MAX_MEMORY_SNIPPET_CHARS,
-          ),
+          ).text,
           score: Number(result.score ?? 1),
           backend: "qmd",
         };

@@ -4460,6 +4460,11 @@ export {
   MAX_MEMORY_GET_LINES,
   resolveMemoryWindow,
   formatMemoryWindowNotice,
+  // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): the shared bounded-excerpt helper, so
+  // the engine's retrieval tools clamp through the ONE marker shape instead of a rival silent cut.
+  clampMemoryExcerpt,
+  buildMemoryOmissionMarker,
+  type BoundedMemoryExcerpt,
 } from "./memory/memory-backend.js";
 
 /*

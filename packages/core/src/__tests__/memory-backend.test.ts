@@ -47,6 +47,9 @@ import {
   captureMemory,
 } from "../memory/memory-backend.js";
 import type { MemoryBackend } from "../memory/memory-backend.js";
+// FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): the shared bounded-excerpt helper is
+// asserted next to the backend it serves, and the barrel parity below proves both barrels carry it.
+import { clampMemoryExcerpt, buildMemoryOmissionMarker, type BoundedMemoryExcerpt } from "../memory/memory-backend.js";
 // FNXC:MemoryIndexTruth 2026-11-24-06:40 (RUFU-927): the verdict classification is asserted next to the
 // command list it must agree with, so the qmd lane and the closed vocabulary cannot drift apart silently.
 import { evaluateQmdCollectionBinding, parseQmdCollectionPath } from "../memory/memory-surface-truth.js";
@@ -1517,5 +1520,88 @@ describe("memory-backend", () => {
       const _t4: MemoryBackendErrorCodeIndex | MemoryBackendErrorCodeGate | undefined = undefined;
       expect([_t1, _t2, _t3, _t4]).toHaveLength(4);
     });
+  });
+});
+
+/*
+FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+The shared bounded-excerpt helper is the ONE marker shape every retrieval surface appends. These
+pins cover its whole contract: within-budget byte identity, the marker fitting inside the bound,
+the omitted count, code-point safety, and idempotency under re-clamp. The barrel-parity case
+mirrors the capture-seam pattern above: a name missing from either barrel binds undefined for the
+gate consumer.
+*/
+describe("clampMemoryExcerpt (shared bounded-excerpt helper)", () => {
+  it("returns within-budget input byte-identical with no marker", () => {
+    const text = "a decision worth keeping, fully inside the bound";
+    const result = clampMemoryExcerpt(text, text.length);
+    expect(result.text).toBe(text);
+    expect(result.truncated).toBe(false);
+    expect(result.omittedChars).toBe(0);
+    // One char of headroom behaves the same way.
+    expect(clampMemoryExcerpt(text, text.length + 1).text).toBe(text);
+  });
+
+  it("marks an over-bound excerpt inside the bound with the omitted count and retrieval path", () => {
+    const text = "x".repeat(1000);
+    const result = clampMemoryExcerpt(text, 200);
+    expect(result.text.length).toBeLessThanOrEqual(200);
+    expect(result.truncated).toBe(true);
+    expect(result.text).toContain("\u2026[truncated;");
+    expect(result.text).toContain("chars omitted; fn_memory_get for the full entry]");
+    // The count is the characters actually dropped: source length minus the kept text before the marker.
+    const kept = result.text.slice(0, result.text.lastIndexOf("\u2026[truncated;"));
+    expect(result.omittedChars).toBe(text.length - kept.length);
+    expect(result.omittedChars).toBeGreaterThan(0);
+  });
+
+  it("never splits a code point and never emits a replacement character", () => {
+    // Astral characters are 2 code units each; a bound that lands mid-pair must stop before it.
+    const text = `${"y".repeat(90)}\u{1D49C}${"z".repeat(200)}`;
+    const result = clampMemoryExcerpt(text, 120);
+    expect(result.text).not.toContain("\uFFFD");
+    expect(result.text.length).toBeLessThanOrEqual(120);
+    // The marker's digits are stable for the same input (deterministic fixed point).
+    expect(clampMemoryExcerpt(text, 120).text).toBe(result.text);
+  });
+
+  it("is idempotent: re-clamping a marked excerpt at a smaller bound adds no second marker", () => {
+    const text = "x".repeat(1000);
+    const first = clampMemoryExcerpt(text, 200);
+    const second = clampMemoryExcerpt(first.text, 120);
+    expect(second.text).toContain("\u2026[truncated;");
+    expect(second.text.match(/\u2026\[truncated;/g)).toHaveLength(1);
+    // Re-clamping at a LARGER bound than the marker's own input keeps the single marker too.
+    const wider = clampMemoryExcerpt(first.text, 5000);
+    expect(wider.text.match(/\u2026\[truncated;/g)).toHaveLength(1);
+  });
+
+  it("buildMemoryOmissionMarker is the single marker shape the helper appends", () => {
+    const marker = buildMemoryOmissionMarker(42);
+    expect(marker).toContain("42 chars omitted");
+    expect(marker).toContain("fn_memory_get for the full entry");
+    // A bound that leaves room for the marker: the appended text IS the shared marker shape with
+    // the actual omitted count.
+    const result: BoundedMemoryExcerpt = clampMemoryExcerpt("x".repeat(200), 120);
+    expect(result.text.endsWith(buildMemoryOmissionMarker(result.omittedChars))).toBe(true);
+    expect(result.text.length).toBeLessThanOrEqual(120);
+  });
+
+  it("honors degenerate bounds without overflowing them", () => {
+    const result = clampMemoryExcerpt("x".repeat(100), 0);
+    expect(result.text).toBe("");
+    expect(result.truncated).toBe(true);
+    // A bound smaller than any usable marker falls back to a plain slice that fits the bound.
+    const tiny = clampMemoryExcerpt("x".repeat(100), 5);
+    expect(tiny.text.length).toBeLessThanOrEqual(5);
+  });
+
+  it("is re-exported from both barrels (gate-parity)", async () => {
+    const indexModule = await import("../index.js");
+    const gateModule = await import("../index.gate.js");
+    expect(typeof indexModule.clampMemoryExcerpt).toBe("function");
+    expect(typeof indexModule.buildMemoryOmissionMarker).toBe("function");
+    expect(typeof gateModule.clampMemoryExcerpt).toBe("function");
+    expect(typeof gateModule.buildMemoryOmissionMarker).toBe("function");
   });
 });

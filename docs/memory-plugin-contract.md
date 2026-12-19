@@ -51,6 +51,13 @@ Fusion currently has two related but distinct memory systems:
 | `MEMORY_BACKUP_REFUSAL_TOKEN` | `memory-backup-refused-disk-space` — the one exported literal the refusal error, the automation output, the CLI output, and the tests all consume, so no second copy of the sentence can drift | `packages/core/src/memory/memory-backup-capacity.ts` |
 | `MEMORY_BACKUP_PROJECTION_SAFETY_PERCENT` | `10` — headroom percent applied to the retention projection, so an under-estimate becomes a refusal rather than a full disk | `packages/core/src/memory/memory-backup-capacity.ts` |
 | `MAX_MEMORY_LENGTH` | `50000` characters (UTF-16 code units, not bytes) | `packages/engine/src/agents/memory-limits.ts` (re-exported from `packages/engine/src/agents/agent-instructions.ts`; also imported by `packages/engine/src/agent-tools.ts`) |
+| `MAX_INDEX_BYTES` | `800` bytes (UTF-8) for the joined agent+project index | `packages/engine/src/agents/agent-memory-index.ts` |
+| `PROJECT_MEMORY_INDEX_BUDGET_BYTES` | `512` bytes (UTF-8), the named single-section project-index floor | `packages/engine/src/memory/long-term-consolidation.ts` |
+| `MAX_MEMORY_SNIPPET_CHARS` | `700` characters (UTF-16 code units) for file/qmd search snippets | `packages/core/src/memory/memory-backend.ts` |
+| `STASH_WIKI_RECALL_SNIPPET_CHARS` | `600` characters for the auto-recall excerpt | `packages/core/src/memory/project-memory.ts` |
+| `PER_TURN_RECALL_CUE_MAX_CHARS` | `800` characters for the complete per-turn recall cue | `packages/core/src/memory/recall/per-turn-recall.ts` |
+| `PER_TURN_RECALL_SNIPPET_MAX_CHARS` | `160` characters per recalled hit snippet | `packages/core/src/memory/recall/per-turn-recall.ts` |
+| `PER_TURN_RECALL_TOPIC_MAX_CHARS` | `80` characters for the caller's query phrase in the cue header | `packages/core/src/memory/recall/per-turn-recall.ts` |
 
 ### 1.3 Exported Surface (Post-Migration)
 
@@ -166,10 +173,20 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
      clamp this is where recency is honoured; for a source under it the clamp is a pass-through and the
      index is byte-identical to what it always was.
    - **Layer 2 — the index's own byte clamp.** `buildMemoryHeadingIndex` emits headings in source order and
-     then front-clamps its own assembly to `maxBytes`, so inside the newest window a small cap shows the
-     **oldest headings of that window** and ends in the `…` marker. This is unchanged on purpose: flipping it
-     would flip the project-memory index and the helper's own unit tests at the same time. "Newest window"
-     therefore does not mean "newest headings always visible".
+     keeps a contiguous prefix that fits `maxBytes`; the joined `buildMemoryIndex` uses the same fit against
+     its single 800-byte budget. Over budget the announcement is reserved inside that budget and names the
+     kept/total heading counts, the byte budget, the `fn_memory_search` / `fn_memory_get` retrieval path,
+     and any offered section whose whole heading list vanished. Within budget the render is byte-identical
+     and emits no notice. The fit describes the existing cut rather than moving it: RUFU-824's newest-window
+     input and source ordering stay unchanged, so "newest window" still does not mean "newest headings always
+     visible".
+   RUFU-822 adds the fourth no-silent-cut rule: **every memory cut names itself**. The index surfaces announce
+   omitted headings; file, qmd and Stash search snippets and the auto-recall excerpt announce omitted
+   characters inside their existing bounds; the per-turn recall cue announces both a cut 160-character
+   snippet and whole dropped entries inside its 800-character budget. The over-budget
+   `memory:long-term-over-budget` row now carries the render-truth counts from the same fit the agent-visible
+   render uses, including the joined per-agent index measurement. The header topic clamp is a deliberate
+   exclusion below because it elides the caller's query phrase, not stored memory.
    One consequence of a newest-kept input is contract, not defect: a file whose single newest section is
    itself over 50,000 characters yields a window with no `## ` line at all, so the index renders its
    `(no headings; use fn_memory_search / fn_memory_get to read)` pointer and lists no title (no window that
@@ -180,7 +197,7 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
    section no longer carries two opposite ones: the slice keeps the **newest** bytes of the newest-kept
    window — the clamp input is the window (`inlineClamp.text`), never the head slice, whose tail is the
    character at the 50,000 mark rather than the newest content — marks the dropped head with a
-   **leading** `…`, and announces the omission in-prompt with byte figures and the
+   **leading** cut marker, and announces the omission in-prompt with byte figures and the
    `fn_memory_search` / `fn_memory_get` retrieval path. The slice budget is measured in **bytes** while
    the full-render clamp stays in **characters**, and a byte cut does not respect `## ` boundaries, so the
    capped notice reports bytes only and its omitted figure counts every byte left out across both layers,
@@ -193,6 +210,16 @@ Runtime backend resolution uses an internal `MemorySettings` shape with `memoryB
    content, and wherever the derived floor decides the share the block grows. What stays unchanged:
    the index side's own byte floor stays 256, the project-memory index floor stays 512, layer 2 is
    unchanged, and the 3:1 index/inline ratio is unchanged.
+   One deliberate exclusion from the no-silent-cut rule (RUFU-822): the recall cue's **header topic
+   clamp** (`PER_TURN_RECALL_TOPIC_MAX_CHARS` = 80 characters, applied to the caller's own query
+   phrase) keeps its existing bare ellipsis. It elides the caller's own query phrase, not stored
+   memory, and nothing retrievable sits behind the cut - the invariant binds content that came from a
+   memory file, and the cue's stored-memory surfaces (per-entry snippets, whole-entry drops) announce
+   their omissions with kept/omitted counts and the `fn_memory_search` / `fn_memory_get` retrieval
+   path, inside their own budgets.
+   The Stash backend's 500-character hygiene-probe input is also deliberately unmarked: it feeds ranking
+   and junk/dedup classification, not agent delivery. Appending boilerplate would contaminate that judgment;
+   the delivered keyword and semantic rows carry the omission marker instead.
    RUFU-965 adds a **fourth** number, the write ceiling, and it sits *between* two of the three above, which is
    the whole point of its value: `MEMORY_LONG_TERM_HOT_TARGET_BYTES` (24,576) < `MEMORY_LONG_TERM_BYTE_BUDGET`
    (32,768) < `MEMORY_LONG_TERM_WRITE_CEILING_BYTES` (49,152) <= `MAX_MEMORY_LENGTH` expressed in bytes (50,000).

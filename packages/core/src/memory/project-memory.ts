@@ -46,6 +46,13 @@ import-free leaf the writer and the file API use — not re-declared here, and n
 `memory-backend.js`, which consumes the predicate without re-exporting it.
 */
 import { isArchiveMemoryFileName } from "./memory-archive-filename.js";
+/*
+FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+The two recall excerpt sites here (the wiki page body and the auto-recalled context block) clamp
+through the ONE shared helper: same budget, self-announcing cut. Dependency-free import, so no
+ESM circular-init risk against memory-backend.js.
+*/
+import { clampMemoryExcerpt } from "./memory-excerpt.js";
 import { resolveStashMemorySettings } from "./stash-settings.js";
 import {
   reportStashReadOutcome,
@@ -714,9 +721,13 @@ export async function searchProjectMemoryWikiPages(
 export function formatStashWikiRecallBlock(result: StashWikiRecallResult): string {
   if (result.outcome === "answered") {
     const lines = result.pages.slice(0, STASH_WIKI_RECALL_PAGE_LIMIT).map((page) => {
-      const body = page.content.length > STASH_WIKI_RECALL_SNIPPET_CHARS
-        ? `${page.content.slice(0, STASH_WIKI_RECALL_SNIPPET_CHARS).trimEnd()} [...]`
-        : page.content;
+      /*
+      FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+      Replaces the silent `slice + " [...]"` shape: the same 600-char budget now carries a marker
+      that names the omitted character count and the retrieval path, so a clipped curator page can
+      never be quoted as the whole page. Within budget the body is byte-identical to the source.
+      */
+      const body = clampMemoryExcerpt(page.content, STASH_WIKI_RECALL_SNIPPET_CHARS).text;
       const flags = [page.truncated ? "server-truncated" : "", page.folderId ? "" : "folder-unreported"]
         .filter(Boolean)
         .join(", ");
@@ -945,7 +956,9 @@ export async function buildProactiveMemoryCueBlock(
           typeof r.score === "number" && Number.isFinite(r.score) && r.rankingSource === undefined
             ? ` (score ${r.score.toFixed(2)})`
             : "";
-        const snippet = (r.snippet ?? r.path ?? "").replace(/\s+/g, " ").trim().slice(0, 600);
+        // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): same 600-char bound, the cut
+        // announces itself instead of ending silently (this block is injected into a lane's context).
+        const snippet = clampMemoryExcerpt((r.snippet ?? r.path ?? "").replace(/\s+/g, " ").trim(), 600).text;
         return snippet === "" ? null : `- ${src}${score}: ${snippet}`;
       })
       .filter((line): line is string => line !== null);

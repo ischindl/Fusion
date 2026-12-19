@@ -14,7 +14,15 @@ import {
   type LongTermMemoryAuditEmit,
   type LongTermMemoryBackupReceipt,
 } from "../long-term-consolidation.js";
-import { MEMORY_LONG_TERM_HOT_TARGET_BYTES, MEMORY_LONG_TERM_WRITE_CEILING_BYTES } from "../memory-budget.js";
+import { MEMORY_LONG_TERM_HOT_TARGET_BYTES, MEMORY_LONG_TERM_WRITE_CEILING_BYTES, clampMemoryKeepingNewest } from "../memory-budget.js";
+/*
+FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822): the render-truth inputs are imported from the
+SAME modules the production pass consumes, so these pins assert the audit row against the shipped
+render functions rather than a re-derivation.
+*/
+import { fitMemoryHeadingIndex, fitMemoryIndexFromRoot, sanitizeAgentMemoryId } from "../../agents/agent-memory-index.js";
+import { MAX_MEMORY_LENGTH } from "../../agents/memory-limits.js";
+import { PROJECT_MEMORY_INDEX_BUDGET_BYTES } from "../long-term-consolidation.js";
 import { buildLongTermMemoryNoticeId, notifyLongTermMemoryNonConvergence } from "../long-term-memory-notice.js";
 
 /**
@@ -2096,5 +2104,163 @@ describe("RUFU-1162 write-ceiling findings (AC9)", () => {
       refusal: "file-over-ceiling" as const,
     };
     expect(buildLongTermMemoryNoticeId(nonConvergent, NOW)).not.toBe(buildLongTermMemoryNoticeId(ceiling, NOW));
+  });
+});
+
+/*
+FNXC:MemoryRenderTruth 2026-12-17-23:20 (RUFU-822):
+The over-budget row now reports what the agent ACTUALLY receives, not only what is on disk: the
+render-truth keys are computed through the SAME pure functions the shipped renders consume, so the
+row and the agent-visible notice quote the same numbers by construction. These pins own the key
+contract per scope, the identity guard on the combined block, the absent-count rule on the
+streamed/too-large arms, and the disk-input ratchet.
+*/
+describe("over-budget render truth (RUFU-822)", () => {
+  /** Many small distinct sections, newest written last; over the 32 KiB budget and over MAX_MEMORY_LENGTH. */
+  function oversizedSectionedMemory(sectionCount: number): string {
+    const lines = ["# Agent Memory", ""];
+    for (let i = 0; i < sectionCount; i += 1) {
+      lines.push(`## Lesson ${String(i).padStart(3, "0")}`, `Durable detail ${i}: ${"padding ".repeat(30)}`, "");
+    }
+    return `${lines.join("\n")}\n`;
+  }
+
+  it("agent rows carry the inline clamp counts measured from disk bytes plus the combined-index block", async () => {
+    const root = await makeTempProject();
+    const content = oversizedSectionedMemory(220);
+    await writeAgentMemory(root, "agent-822", content);
+    const audit = collectAudit();
+
+    // Computed BEFORE the pass runs: the fit reads disk, and the pass rewrites the file afterwards.
+    const expectedFit = await fitMemoryIndexFromRoot({ rootDir: root, agentId: "agent-822" });
+
+    await runLongTermMemoryMaintenance({
+      rootDir: root,
+      audit: audit.emit,
+      now: CLOCK_2026_09_30,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    const row = audit.rows.find((entry) => entry.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
+    expect(row).toBeDefined();
+
+    // The inline surface: the SAME clamp the render uses, over the SAME disk bytes (the ratchet:
+    // a future revision that derives this input from a render path must announce its loss too).
+    const expectedClamp = clampMemoryKeepingNewest(content.trim(), MAX_MEMORY_LENGTH);
+    expect(expectedClamp.omittedChars).toBeGreaterThan(0); // the fixture genuinely omits
+    expect(row!.metadata).toMatchObject({
+      scope: "agent",
+      renderSurface: "agent-inline",
+      clampBudgetChars: MAX_MEMORY_LENGTH,
+      injectedChars: expectedClamp.totalChars - expectedClamp.omittedChars,
+      totalChars: expectedClamp.totalChars,
+      omittedChars: expectedClamp.omittedChars,
+      totalSections: expectedClamp.totalSections,
+      omittedSections: expectedClamp.omittedSections,
+    });
+
+    // The combined-index block: the SAME fit `buildMemoryIndex` ships, over the same rootDir/agentId.
+    const totalHeadings = expectedFit.sections.reduce((sum, section) => sum + section.totalHeadings, 0);
+    const keptHeadings = expectedFit.sections.reduce((sum, section) => sum + section.keptHeadings, 0);
+    expect(row!.metadata).toMatchObject({
+      combinedIndexBudgetBytes: expectedFit.budgetBytes,
+      combinedIndexTotalHeadings: totalHeadings,
+      combinedIndexKeptHeadings: keptHeadings,
+      combinedIndexOmittedHeadings: totalHeadings - keptHeadings,
+      combinedIndexDroppedSectionCount: expectedFit.droppedSectionCount,
+    });
+  });
+
+  it("project rows carry the single-section fit at the named budget, no combined keys, and the ownership enum", async () => {
+    const root = await makeTempProject();
+    // 40 sections: the heading lines alone overflow the named 512-byte floor, so the fit omits.
+    const content = memoryContent(40);
+    await writeProjectMemory(root, content);
+    const audit = collectAudit();
+
+    await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      audit: audit.emit,
+      now: CLOCK_2026_09_30,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    const row = audit.rows.find((entry) => entry.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
+    expect(row).toBeDefined();
+
+    const expectedFit = fitMemoryHeadingIndex({
+      sectionHeader: "## Project Memory Index (use fn_memory_search / fn_memory_get to read)",
+      displayPath: ".fusion/memory/MEMORY.md",
+      content: content.trim(),
+      maxBytes: PROJECT_MEMORY_INDEX_BUDGET_BYTES,
+    });
+    expect(expectedFit.sections[0]!.omittedHeadings).toBeGreaterThan(0); // the fixture genuinely omits
+    expect(row!.metadata).toMatchObject({
+      scope: "project",
+      renderSurface: "project-section-index",
+      sectionIndexBudgetBytes: PROJECT_MEMORY_INDEX_BUDGET_BYTES,
+      totalHeadings: expectedFit.sections[0]!.totalHeadings,
+      omittedHeadings: expectedFit.sections[0]!.omittedHeadings,
+      combinedIndexOwnership: "agent-rows",
+    });
+    // NO combined keys on a project row: the joined index is a per-consuming-agent render.
+    const combinedKeys = Object.keys(row!.metadata).filter(
+      (key) => key.startsWith("combinedIndex") && key !== "combinedIndexOwnership",
+    );
+    expect(combinedKeys).toEqual([]);
+  });
+
+  it("the too-large arm carries no render keys: an absent count means not measured", async () => {
+    const root = await makeTempProject();
+    // Two sections, the oldest alone above the 100 B bound: the scan proves the refusal.
+    const content = `# Project Memory\n\n## The enormous one\n${"u".repeat(500)}\n\n## Small\nok\n`;
+    await writeProjectMemory(root, content);
+    const audit = collectAudit();
+
+    await runLongTermMemoryMaintenance({
+      rootDir: root,
+      budgetBytes: 200,
+      hotTargetBytes: 50,
+      maxBytes: 100,
+      audit: audit.emit,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    const finding = audit.rows.find((row) => row.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
+    expect(finding).toBeDefined();
+    expect(finding!.metadata.tooLarge).toBe(true);
+    // The file was never parsed into render truth: the whole render-truth key set is absent.
+    expect(finding!.metadata.renderSurface).toBeUndefined();
+    expect(finding!.metadata.omittedChars).toBeUndefined();
+    expect(finding!.metadata.combinedIndexOwnership).toBeUndefined();
+  });
+
+  it("an agentId that sanitizes away from the target's own path carries no combined keys", async () => {
+    const root = await makeTempProject();
+    // A directory name that sanitizeAgentMemoryId rewrites: the combined render reads a DIFFERENT
+    // path than this target, so the row must not report counts for a render it did not reproduce.
+    const content = oversizedSectionedMemory(120);
+    await writeAgentMemory(root, "agent test", content);
+    const audit = collectAudit();
+
+    await runLongTermMemoryMaintenance({
+      rootDir: root,
+      audit: audit.emit,
+      now: CLOCK_2026_09_30,
+      createBackup: async () => ({ scope: "all" }) satisfies LongTermMemoryBackupReceipt,
+    });
+
+    const row = audit.rows.find((entry) => entry.event === LONG_TERM_MEMORY_AUDIT_EVENTS.overBudget);
+    expect(row).toBeDefined();
+    expect(row!.metadata.scope).toBe("agent");
+    // The inline surface is per-file and stays; the combined block is withheld.
+    expect(row!.metadata.renderSurface).toBe("agent-inline");
+    expect(row!.metadata.combinedIndexBudgetBytes).toBeUndefined();
+    expect(row!.metadata.combinedIndexTotalHeadings).toBeUndefined();
+    expect(row!.metadata.combinedIndexOmittedHeadings).toBeUndefined();
+    expect(row!.metadata.combinedIndexDroppedSectionCount).toBeUndefined();
+    // The guard itself is the sanitization identity, pinned explicitly.
+    expect(sanitizeAgentMemoryId("agent test")).not.toBe("agent test");
   });
 });

@@ -56,6 +56,13 @@ import {
   type StashSecretsReader,
 } from "./stash-settings.js";
 import { hygieneStashItems, labelStashRanking } from "./stash-result-hygiene.js";
+/*
+FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+Runtime-safe import: memory-excerpt.ts is dependency-free (the memory-backend-error.ts discipline),
+so this does not create the ESM circular-init break against memory-backend.ts. The two DELIVERY
+snippet builders clamp through it; the hygiene probe's own cut deliberately does not (see its site).
+*/
+import { clampMemoryExcerpt } from "./memory-excerpt.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
@@ -2562,7 +2569,9 @@ export class StashMemoryBackend implements MemoryBackend {
         path: it.session_id ? `stash://session/${it.session_id}` : `stash://event/${it.id ?? idx}`,
         lineStart: 1,
         lineEnd: 1,
-        snippet: (it.snippet ?? it.content ?? "").substring(0, 500),
+        // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): delivery site - the 500-char cap
+        // is unchanged, but the cut now announces the omitted count and the retrieval path.
+        snippet: clampMemoryExcerpt(it.snippet ?? it.content ?? "", 500).text,
         score: ranked[idx]!.score,
         backend: this.type,
         ...(ranked[idx]!.rankingSource ? { rankingSource: ranked[idx]!.rankingSource } : {}),
@@ -2732,6 +2741,13 @@ export class StashMemoryBackend implements MemoryBackend {
       );
       // FNXC:StashResultHygiene 2026-11-21-12:56 (RUFU-1088): same hygiene pass as the keyword route,
       // with THIS lane's text order (`content` first) so a row is judged on the text it would deliver.
+      /*
+      FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822):
+      This cut stays UNMARKED on purpose: it is the hygiene probe's ranking input, not a delivery.
+      The probe judges a row on the memory text it would deliver; appending the omission marker
+      (boilerplate, not memory content) to the probe input would let the marker itself participate
+      in the junk judgment. The delivered rows below carry the marker.
+      */
       const own = hygieneStashItems(
         scoped.kept,
         limit,
@@ -2766,7 +2782,9 @@ export class StashMemoryBackend implements MemoryBackend {
           : `stash://event/${h.item.id ?? h.idx}`,
         lineStart: 1,
         lineEnd: 1,
-        snippet: (h.item.content ?? h.item.snippet ?? "").substring(0, 500),
+        // FNXC:MemoryExcerptMarker 2026-12-17-21:01 (RUFU-822): delivery site - same cap,
+        // self-announcing cut.
+        snippet: clampMemoryExcerpt(h.item.content ?? h.item.snippet ?? "", 500).text,
         score: ranked[i]!.score,
         backend: this.type,
         ...(ranked[i]!.rankingSource ? { rankingSource: ranked[i]!.rankingSource } : {}),
