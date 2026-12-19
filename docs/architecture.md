@@ -693,13 +693,27 @@ The seam asks two different questions and only the lane's own role decides which
   ever touch a card in this lane-class? Pre-existing RUFU-272 owner; RUFU-766 made it pick the bar from the wake's
   `wakePurpose` (review purpose on a review-owned card is scored by the reviewer tag, everything else keeps the
   implementation verdict byte-for-byte).
+<!--
+FNXC:ReviewerWakeCandidacy 2026-12-19-15:41 (RUFU-1138):
+The exclusion list below is exactly the implemented `isReviewWakeCandidate` conjuncts, with unknown workflow and
+delivery-census states failing open. The reviewer-run ledger is an output of the dispatch path and a decline settles
+it, not an admission input; the former absence-of-evidence and open-run admission claims were never implemented.
+-->
 - **Candidacy** (`review-candidacy-mismatch`, RUFU-369): for a **reviewer-only** lane, does this card owe a review
-  *right now*? A recorded `code-review` verdict, a plan-declared `noCommitsExpected: true`, a terminal lane, a
-  plan-only fast lane awaiting human approval, or zero board evidence (no reviewer run, no code-review result row,
-  no execution lane) each exclude the wake. Positive evidence — the card sits in a review-class column or an open
-  reviewer run exists — admits it. Lanes that can also execute (`reviewer` + `executor`/`engineer`) are never
-  candidacy-declined and cost no extra store read, because an over-broad refusal here is the RUFU-682/SANE-484
-  failure shape that silences legitimate review dispatch.
+  *right now*? The wake is excluded only when its column is not a review-class lane of the card's own workflow (a
+  terminal lane and a plan-only fast lane awaiting human approval are instances of this conjunct),
+  `isCodeReviewExcluded(task)` (review level 0 or an explicit `enabledWorkflowSteps` list omitting the code-review
+  group), the card declares `noCommitsExpected: true`, a recorded `code-review` verdict exists (counting the
+  merge-authority-accepted stale-callback waiver as satisfying the gate, as described below), or the delivery census
+  is `nothing-to-review` (RUFU-1263; see the mechanism paragraph below). An unreadable workflow yields
+  `{ known: false }`, and an unanswerable delivery census yields `undefined` and pushes no fact; both fail open to
+  the pre-existing wake. Admission is the absence of all five exclusions. `resolveWakeReviewCandidacyContext` reads
+  the workflow gate, the merge-authority waiver question, and the delivery census, never the reviewer-run ledger;
+  the dispatch sweep opens that ledger and a decline settles it downstream. Lanes that can also execute
+  (`reviewer` + `executor`/`engineer`) are never candidacy-declined and cost no extra store read, because an
+  over-broad refusal here is the RUFU-682/SANE-484 failure shape that silences legitimate review dispatch. Widening
+  this list with an absence-of-evidence rule would decline the very cards whose review the dispatch sweep exists to
+  seed.
 
 A withheld wake reuses the existing decline mechanics (deduped `task:lane-capability-declined` audit row with the
 class in its `code`, plus the reviewer-run refusal witness) and mutates nothing: no `moveTask`, no `status: "failed"`,

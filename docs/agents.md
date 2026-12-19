@@ -506,6 +506,11 @@ Re-assigning or un-assigning a card that already has a live execution session us
 
 **A terminal-until-human park is refused the wake itself (RUFU-648).** The two mechanisms above are different and must not be merged in reading: the skip-list is a list of *suppressions*, so a card matching it is not declined — it falls back to the pre-existing wake and still runs. A card carrying `externalBlock.origin: "operator-closure"` is therefore handled strictly *before* that list, by dropping the resolved `taskId` so the wake neither runs the card nor declines the lane, then falls through to inbox/auto-claim like an unbound wake. It runs no decline ceremony at all: `task:lane-capability-declined` asserts that the **lane** is unable, which is false here (the lane is fine, the card is finished), and its implementation branch ends by trying to release the card into Workflow Executor admission — a second door into admission around a disposition whose whole content is that only a human opens it. It also writes nothing per wake (no History line, no audit row, no move, no unbind), so the refusal cannot itself become per-heartbeat churn; the binding stays put for `reconcile-lane-capability-misbind`, the only mutation owner. A fresh operator comment on a parked card earns no session either, which is the point: the operator's two doors — Retry on the Blocked panel, or closing the card — both clear or retire the fence first. See **Operator closure park** in `docs/run-audit.md`. The mutation owner is the self-healing sweep `reconcile-lane-capability-misbind` (registered after the agent-link mirror sweeps): it re-binds stranded cards via the `TaskStore.updateTask(..., { assignedAgentId })` assignment seam only — branch, worktree, and step progress preserved, no lifecycle column move — choosing among lanes that are auto-eligible for the card (deterministic order: idle first, then id), and when no eligible lane exists it freezes the card **once** with the named `lane-capability-mismatch` external-block decline (resumable through the ordinary external-block resume surface) instead of looping silently. See `docs/solutions/reliability/implementation-card-bound-to-audit-only-lane.md`.
 
+<!--
+FNXC:ReviewerWakeCandidacy 2026-12-19-15:41 (RUFU-1138):
+The exclusion bullet below mirrors `isReviewWakeCandidate`: five implemented exclusions plus fail-open unknowns.
+A reviewer-run row is written by the dispatch sweep and settled by a decline, never required for admission.
+-->
 **Reviewer candidacy is the second question at that one seam (RUFU-369).** Capability answers whether a lane may ever
 touch a card of this kind; it cannot answer whether *this card owes this lane work now*, and conflating the two is what
 burned whole reviewer sessions on cards that could not carry an open `code-review` gate (RUFU-350: `done`, landed, gate
@@ -518,10 +523,15 @@ mis-bound reviewer cannot be re-woken every tick on a bind the seam already refu
 - Only a **reviewer-only** lane is put through candidacy. A lane that can also execute (`reviewer` + `executor` or
   `engineer`) is never candidacy-declined and pays no extra store read, because refusing those lanes is the RUFU-682 /
   SANE-484 over-refusal shape that silences legitimate review dispatch.
-- Exclusions, each verified against board state before any session opens: a recorded `code-review` verdict (a verdict is
-  an exclusion, never a wake reason), `noCommitsExpected: true` on the card, a terminal lane, a plan-only fast lane
-  waiting on human plan approval, or zero board evidence. Positive admission is a review-class column (resolved from the
-  card's own workflow, so renamed boards are first-class) or an open reviewer run.
+- Exclusions, each resolved before any session opens: the card's column is not a review-class lane of its own workflow
+  (a terminal lane and a plan-only fast lane waiting on human plan approval are instances of this conjunct),
+  `isCodeReviewExcluded(task)` (review level 0 or an explicit `enabledWorkflowSteps` list omitting the code-review
+  group), `noCommitsExpected: true`, a recorded `code-review` verdict (a verdict is an exclusion, never a wake reason;
+  the merge-authority-accepted stale-callback waiver is described in `docs/architecture.md`), or the
+  `nothing-to-review` delivery census (RUFU-1263; see `docs/architecture.md` for its mechanism). An unreadable workflow
+  yields `{ known: false }`, and an unanswerable census pushes no fact; both fail open. Admission is the absence of all
+  five exclusions. The review-class column is resolved from the card's own workflow, so renamed boards are first-class.
+  The reviewer-run ledger is opened by the dispatch sweep and settled by a decline, never required for admission.
 - A wake carrying genuinely new comment evidence, and any `automation` wake, is never candidacy-declined — comment
   delivery stays delivered and the review-dispatch sweep's own dispatch is never swallowed by the seam that guards it.
 - A withheld wake reuses the RUFU-272 decline mechanics with `code: "review-candidacy-mismatch"` and mutates nothing: no
