@@ -337,6 +337,28 @@ export { MAX_TASK_LIST_TEXT_CHARS, clampTaskListText, formatTaskListText } from 
 /* FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): the search surfaces' own narrowing hint. */
 export { TASK_SEARCH_TRUNCATION_HINT } from "./tasks/task-list-format.js";
 /*
+FNXC:TaskOwnershipRead 2026-12-18-19:46 (RUFU-1096):
+Mirrored from index.ts — the engine-core merge-gate project resolves @fusion/core through THIS
+barrel, so the ownership derivation must be exported here too or every engine surface resolves
+`undefined` in the gate project.
+*/
+export {
+  deriveTaskOwnership,
+  formatTaskOwnershipToken,
+  formatTaskOwnershipLine,
+  decideTaskOwnershipRebind,
+  formatTaskOwnershipRebindRefusal,
+  MAX_TASK_OWNERSHIP_TOKEN_CHARS,
+  type TaskOwnership,
+  type TaskOwnershipState,
+  type TaskOwnershipUnknownReason,
+  type TaskOwnershipInput,
+  type TaskOwnershipWorkItem,
+  type TaskOwnershipEnrichment,
+  type TaskOwnershipRebindDecision,
+  type DeriveTaskOwnershipOptions,
+} from "./tasks/task-ownership.js";
+/*
 FNXC:TaskListNarrowingHonesty 2026-12-15-01:05 (RUFU-1338):
 The engine-core merge-gate project resolves @fusion/core to this barrel, so an engine test that imports
 applyTaskListNarrowing would fail here without this line (a red gate, not a missing symbol).

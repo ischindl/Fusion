@@ -613,6 +613,9 @@ import {
   taskListParams,
   taskListNarrowingRequested,
   renderNarrowedTaskListText,
+  taskOwnershipCompactSuffix,
+  taskOwnershipShowLine,
+  readTaskOwnershipEnrichment,
 } from "./agent-tools.js";
 import {
   getResearchGuidanceForSurface,
@@ -1099,14 +1102,21 @@ async function settleAbortWithinBound(
  * Exported and pure so the projection contract is testable without a planner session, and so this surface
  * cannot drift from the four other `fn_task_show` renderings - all five print the same
  * `@fusion/core` renderer's string verbatim.
+ *
+ * FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the Owner line is an OPTIONAL argument rendered
+ * beside Column. It is computed by the SAME core formatter the other four surfaces use, and the registration
+ * supplies it from a single-card enrichment read; the pure function stays pure so its projection contract
+ * remains testable without a store.
  */
 export function formatTriageTaskShowText(
   task: Task,
   commentIds?: readonly string[],
+  ownershipLine?: string,
 ): string {
   const parts = [
     `ID: ${task.id}`,
     `Column: ${task.column}`,
+    ownershipLine ? ownershipLine : null,
     fusionCore.renderTaskGateEvidenceSection(task),
     `Description: ${task.description}`,
     task.dependencies.length
@@ -6900,6 +6910,7 @@ export class TriageProcessor {
       label: "List Tasks",
       description:
         "List all tasks that aren't done. Returns ID, label, column, " +
+        "owner (the derived ownership answer: agent, lease, lane, none, or unknown), " +
         "and dependencies for each. Use to check for duplicates before planning. " +
         TASK_BOARD_READ_CAVEAT,
       /*
@@ -6942,7 +6953,8 @@ export class TriageProcessor {
           const deps = t.dependencies.length
             ? ` [deps: ${t.dependencies.join(", ")}]`
             : "";
-          return `${t.id} (${t.column}): ${desc}${deps}`;
+          // FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the same compact owner token every row carries.
+          return `${t.id} (${t.column}): ${desc}${deps}${taskOwnershipCompactSuffix(t)}`;
         });
         /*
         FNXC:TaskListOutput 2026-06-16-17:47:
@@ -7031,7 +7043,8 @@ export class TriageProcessor {
           const deps = t.dependencies.length
             ? ` [deps: ${t.dependencies.join(", ")}]`
             : "";
-          return `${t.id} (${t.column}): ${desc}${deps}`;
+          // FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): same compact owner token as the list rows.
+          return `${t.id} (${t.column}): ${desc}${deps}${taskOwnershipCompactSuffix(t)}`;
         });
         /*
         FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338):
@@ -7072,8 +7085,10 @@ export class TriageProcessor {
       ) => {
         try {
           const task = await store.getTask(params.id);
+          // FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): single-card enrichment, same as the engine factory.
+          const ownershipEnrichment = await readTaskOwnershipEnrichment(store, task.id);
           return {
-            content: [{ type: "text" as const, text: formatTriageTaskShowText(task, params.commentIds) }],
+            content: [{ type: "text" as const, text: formatTriageTaskShowText(task, params.commentIds, taskOwnershipShowLine(task, ownershipEnrichment)) }],
             details: {},
           };
         } catch (err: unknown) {

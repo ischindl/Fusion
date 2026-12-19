@@ -17,6 +17,7 @@ import {join} from "node:path";
 import type {Task, RunAuditEvent, MergeQueueEntry, MergeRequestRecord, CompletionHandoffMarker, WorkflowWorkItem, PrEntity, PrConflictState, PrChecksRollup, PrReviewDecision} from "../types.js";
 import "../builtin-traits.js";
 import { normalizeTaskQueueBoost } from "../tasks/task-queue-order.js";
+import { deriveTaskOwnership } from "../tasks/task-ownership.js";
 import {fromJson} from "../db/db.js";
 import {generateTaskLineageId} from "../tasks/task-lineage.js";
 import {type TaskRow, type TaskPersistSerializationContext, type TaskColumnDescriptor, TASK_COLUMN_DESCRIPTORS, TASK_COLUMN_DESCRIPTOR_BY_COLUMN} from "../task-store/persistence.js";
@@ -178,7 +179,21 @@ export async function writeTaskJsonFileImpl(store: TaskStore, dir: string, task:
     const tmpPath = join(dir, `task.json.${process.pid}.${randomUUID()}.tmp`);
     store.suppressWatcher(taskJsonPath);
     await mkdir(dir, { recursive: true });
-    await writeFile(tmpPath, JSON.stringify(task));
+    /*
+    FNXC:TaskOwnershipRead 2026-12-18-19:46 (RUFU-1096):
+    The mirror is the one object that carries the derived `ownership` key, recomputed from the row's
+    ownership sources on EVERY write — the row-to-Task mapper turns a cleared `assignedAgentId` into
+    an absent JSON key, so without this projection the card an executor demonstrably held read as
+    identical to an unclaimed one at exactly the moment the answer mattered. A stale `ownership` key
+    carried by a re-imported mirror is DROPPED and recomputed, never echoed: a mirror read must never
+    write an old answer into a new file. The raw `assignedAgentId` emission is deliberately untouched
+    — it already mirrors when valued, and a present raw key is not evidence that ownership was answered.
+    `ownership` is NOT added to the Task domain interface and is not computed in rowToTask: hydrating
+    it onto every row would change every task payload and every task fixture in the suite for one read.
+    */
+    const {ownership: _staleOwnership, ...mirrorFields} = task as Task & {ownership?: unknown};
+    const mirrorPayload = {...mirrorFields, ownership: deriveTaskOwnership(mirrorFields)};
+    await writeFile(tmpPath, JSON.stringify(mirrorPayload));
     try {
       await rename(tmpPath, taskJsonPath);
     } catch (err) {

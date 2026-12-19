@@ -787,12 +787,27 @@ export const delegateTaskParams = Type.Object({
   */
   mission_lineage: Type.Optional(missionLineageParams),
   override: Type.Optional(Type.Boolean({ description: "Set true to bypass executor-role assignment policy" })),
+  /*
+  FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): the explicit opt-in for the
+  duplicate-canonical routing guard. Delegation normally creates a NEW card; when the duplicate guard
+  links an EXISTING canonical instead, overwriting its assignment is refused with the current holder
+  named unless the caller says takeOwnership: true.
+  */
+  takeOwnership: Type.Optional(Type.Boolean({ description: "Set true to re-bind an existing duplicate canonical card's agent even when the derived ownership answer names a current holder (another durable agent, a checkout lease, a live execution lane, or an unanswerable read). Without it, that re-bind is refused with the holder named." })),
 });
 
 export const taskAssignParams = Type.Object({
   task_id: Type.String({ description: "Task ID to assign (e.g. FN-001)" }),
   agent_id: Type.String({ description: "Durable agent ID to assign to the task" }),
   override: Type.Optional(Type.Boolean({ description: "Set true to bypass executor-role assignment policy" })),
+  /*
+  FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096):
+  The explicit opt-in that performs a re-bind of a card another agent or lane already holds. Without it
+  the tool refuses with the named holder instead of silently overwriting the assignment — the read half
+  of the RUFU-353 mis-bind shape. `override` stays the ROLE bypass it always was; this is the ownership
+  bypass, and the two are independent.
+  */
+  takeOwnership: Type.Optional(Type.Boolean({ description: "Set true to re-bind the card even when the derived ownership answer names a current holder (another durable agent, a checkout lease, or a live execution lane) OR when the ownership read could not answer (unknown). Without it, a re-bind of a held or unreadable card is refused with the holder named." })),
 });
 
 export const getAgentConfigParams = Type.Object({
@@ -1662,6 +1677,12 @@ type AgentTaskCreationOptions = {
   bypassDuplicateCheck?: boolean;
   acknowledgedDuplicates?: string[];
   /*
+  FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): the explicit opt-in that lets a
+  duplicate-canonical routing overwrite an existing card's assignment even when the derived ownership
+  answer names a current holder. Without it the shared re-bind guard refuses with the holder named.
+  */
+  takeOwnership?: boolean;
+  /*
   FNXC:EphemeralAgentTaskCreation 2026-07-01-00:00:
   Set true when fn_task_create is registered for an ephemeral/runtime task-worker session (executor-FN-XXXX). The tool then honors the project `ephemeralAgentsCanCreateTasks` toggle and rejects creation when it is disabled. Permanent-agent sessions leave this unset and are never gated.
   */
@@ -1867,16 +1888,55 @@ async function resolveDelegationReadyColumn(
   }
 }
 
+/*
+FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 code-review remediation B4):
+The duplicate-canonical routing path used to overwrite `assignedAgentId` on an EXISTING canonical card
+with no ownership check at all — `fn_delegate_task` (and the pi `fn_task_create` assignee path, which
+also reaches `createAgentTask`) could silently re-bind a card another agent or lane holds. The guard
+below runs the SAME shared core decision as `fn_task_assign` and the pi `fn_task_update` guard: a
+canonical whose derived ownership names another durable holder, a checkout lease, a live lane, or an
+unanswerable (`unknown`) read refuses the overwrite with a typed error naming the holders, unless the
+caller explicitly passed `takeOwnership`. The typed error lets each tool lane convert the refusal into
+its own `ERROR:` result shape instead of crashing.
+*/
+export class TaskOwnershipRebindRefusedError extends Error {
+  readonly code = "task-ownership-rebind-refused" as const;
+  constructor(
+    public readonly taskId: string,
+    public readonly sentence: string,
+  ) {
+    super(sentence);
+    this.name = "TaskOwnershipRebindRefusedError";
+  }
+}
+
 async function carryCanonicalTaskRouting(
   store: TaskStore,
   canonical: Task,
   input: TaskCreateInput,
+  options?: Pick<AgentTaskCreationOptions, "takeOwnership">,
 ): Promise<Task> {
   // Task creation without an explicit assignee must not mutate an existing duplicate.
   if (input.assignedAgentId === undefined) return canonical;
 
   let task = canonical;
   if (input.assignedAgentId !== canonical.assignedAgentId) {
+    /*
+    FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): before overwriting the
+    canonical's assignment, derive who holds it (with the single-card enrichment) and refuse through
+    the shared decision unless the caller declared takeOwnership. A planner-scratch canonical
+    (branch + worktree, no execution stamp) answers unassigned and is re-routed exactly as before.
+    */
+    const ownershipInput = taskOwnershipInputForTask(canonical);
+    const enrichment = await readTaskOwnershipEnrichment(store, canonical.id);
+    const ownership = fusionCore.deriveTaskOwnership(ownershipInput, { enrichment });
+    const decision = fusionCore.decideTaskOwnershipRebind(ownershipInput, ownership, input.assignedAgentId);
+    if (decision.refused && options?.takeOwnership !== true) {
+      throw new TaskOwnershipRebindRefusedError(
+        canonical.id,
+        fusionCore.formatTaskOwnershipRebindRefusal(canonical.id, ownershipInput, decision, input.assignedAgentId),
+      );
+    }
     task = await store.updateTask(canonical.id, { assignedAgentId: input.assignedAgentId });
   }
   if (input.column !== undefined && input.column !== task.column) {
@@ -2059,7 +2119,7 @@ export async function createAgentTask(
     if (guard.action === "duplicate" && guard.existing) {
       await validateDuplicateCanonical?.(guard.existing);
       return {
-        task: await carryCanonicalTaskRouting(store, guard.existing, input),
+        task: await carryCanonicalTaskRouting(store, guard.existing, input, options),
         wasDuplicate: true,
       };
     }
@@ -2091,7 +2151,7 @@ export async function createAgentTask(
         const canonical = candidates[0];
         if (canonical) {
           await validateDuplicateCanonical?.(canonical);
-          return { task: await carryCanonicalTaskRouting(store, canonical, input), wasDuplicate: true };
+          return { task: await carryCanonicalTaskRouting(store, canonical, input, options), wasDuplicate: true };
         }
       } catch (error) {
         log.warn("Cross-parent diagnostic duplicate pre-check failed; aborting creation", {
@@ -2124,7 +2184,7 @@ export async function createAgentTask(
         const canonical = match ? candidates.find((candidate) => candidate.id === match.id) : undefined;
         if (canonical) {
           await validateDuplicateCanonical?.(canonical);
-          return { task: await carryCanonicalTaskRouting(store, canonical, input), wasDuplicate: true };
+          return { task: await carryCanonicalTaskRouting(store, canonical, input, options), wasDuplicate: true };
         }
       } catch (error) {
         log.warn("Parent-scoped task duplicate pre-check failed; aborting creation", {
@@ -2146,7 +2206,7 @@ export async function createAgentTask(
       const duplicate = await findDefinedFeatureBootstrapDuplicate(store, input, sourceAgentId, sourceParentTaskId);
       if (duplicate) {
         await validateDuplicateCanonical(duplicate);
-        return { task: await carryCanonicalTaskRouting(store, duplicate, input), wasDuplicate: true };
+        return { task: await carryCanonicalTaskRouting(store, duplicate, input, options), wasDuplicate: true };
       }
     }
 
@@ -2219,9 +2279,9 @@ export async function createAgentTask(
 
     const wasDuplicate = proposalClaimConflict || reconcile.outcome === "removed" || reconcile.outcome === "kept-duplicate";
     const canonical = proposalClaimConflict
-      ? await carryCanonicalTaskRouting(store, createdTask, input)
+      ? await carryCanonicalTaskRouting(store, createdTask, input, options)
       : reconcile.outcome === "removed"
-      ? await carryCanonicalTaskRouting(store, reconcile.canonical, input)
+      ? await carryCanonicalTaskRouting(store, reconcile.canonical, input, options)
       : reconcile.canonical;
     /*
     FNXC:MissionAdmission 2026-07-23-17:20:
@@ -2579,11 +2639,98 @@ the raw first 80 characters of its description, so a spec-shaped card read to th
 so an agent reasons about the same label a human reads. A genuinely blank description keeps its
 explicit `(no description)` sentinel rather than the generic untitled label.
 */
-function formatTaskSummaryLine(task: { id: string; column: string; title?: string | null; description: string; dependencies: string[] }): string {
+/*
+FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096):
+Every agent-facing row and show renders the SAME derived ownership answer through the two `@fusion/core`
+formatters (`deriveTaskOwnership` + `formatTaskOwnershipToken` / `formatTaskOwnershipLine`), so no surface can
+state ownership differently. The row-shape helpers below extract the ownership sources from a task row and
+apply the guards the FN-6573 pattern established: a stale `@fusion/core` dist without the new symbols must
+degrade to the previous line shape, never crash a board read (`(0, _core.deriveTaskOwnership) is not a
+function` is the recorded failure class). `branch` and `worktree` are deliberately NOT in the source row:
+they are planner scratch, never holder evidence (see the derivation's own header).
+*/
+export interface TaskOwnershipSourceRow {
+  id: string;
+  column: string;
+  assignedAgentId?: string;
+  checkedOutBy?: string;
+  status?: string;
+  firstExecutionAt?: string;
+  executionStartedAt?: string;
+}
+
+/** Extract the derivation input from a task row. Every source key is always present, so a fully-read row never hits the partial-projection rung. */
+export function taskOwnershipInputForTask(task: TaskOwnershipSourceRow): fusionCore.TaskOwnershipInput {
+  return {
+    assignedAgentId: task.assignedAgentId,
+    checkedOutBy: task.checkedOutBy,
+    column: task.column,
+    status: task.status,
+    firstExecutionAt: task.firstExecutionAt,
+    executionStartedAt: task.executionStartedAt,
+  };
+}
+
+/** Whether the runtime `@fusion/core` exposes the ownership derivation (the FN-6573 stale-dist guard). */
+function hasTaskOwnershipFormatter(): boolean {
+  return typeof fusionCore.deriveTaskOwnership === "function"
+    && typeof fusionCore.formatTaskOwnershipToken === "function"
+    && typeof fusionCore.formatTaskOwnershipLine === "function";
+}
+
+/** The compact owner suffix for a list/search row: ` owner:...`, or `""` on a stale core dist. */
+export function taskOwnershipCompactSuffix(task: TaskOwnershipSourceRow): string {
+  try {
+    if (!hasTaskOwnershipFormatter()) return "";
+    return ` ${fusionCore.formatTaskOwnershipToken(fusionCore.deriveTaskOwnership(taskOwnershipInputForTask(task)))}`;
+  } catch {
+    return "";
+  }
+}
+
+/** The human-readable Owner line for a show rendering, given optional single-card enrichment. */
+export function taskOwnershipShowLine(
+  task: TaskOwnershipSourceRow,
+  enrichment?: fusionCore.TaskOwnershipEnrichment,
+): string {
+  try {
+    if (!hasTaskOwnershipFormatter()) return "";
+    const input = taskOwnershipInputForTask(task);
+    return fusionCore.formatTaskOwnershipLine(
+      fusionCore.deriveTaskOwnership(input, enrichment ? { enrichment } : {}),
+      input,
+    );
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The store-aware single-card enrichment read for `fn_task_show` and the re-bind guard: ONE indexed work-item
+ * read for ONE card. A throw or a missing method is `{ unavailable: true }` — never `unassigned`, because a read
+ * that could not answer must not read as an invitation to re-bind live work.
+ */
+export async function readTaskOwnershipEnrichment(
+  store: Partial<Pick<TaskStore, "listWorkflowWorkItemsForTask">>,
+  taskId: string,
+): Promise<fusionCore.TaskOwnershipEnrichment> {
+  try {
+    if (typeof store.listWorkflowWorkItemsForTask !== "function") {
+      return { unavailable: true };
+    }
+    const items = await store.listWorkflowWorkItemsForTask(taskId);
+    return { workItems: items };
+  } catch {
+    return { unavailable: true };
+  }
+}
+
+function formatTaskSummaryLine(task: { id: string; column: string; title?: string | null; description: string; dependencies: string[]; assignedAgentId?: string; checkedOutBy?: string; status?: string; firstExecutionAt?: string; executionStartedAt?: string }): string {
   const desc = task.title?.trim()
     || (task.description.trim() ? fusionCore.deriveTaskLabelFromDescription(task.description, 80) : "(no description)");
   const deps = task.dependencies.length ? ` [deps: ${task.dependencies.join(", ")}]` : "";
-  return `${task.id} (${task.column}): ${desc}${deps}`;
+  /* FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the compact owner token rides on every list/search row. */
+  return `${task.id} (${task.column}): ${desc}${deps}${taskOwnershipCompactSuffix(task)}`;
 }
 
 /**
@@ -2678,6 +2825,7 @@ export function createTaskListTool(store: TaskStore): ToolDefinition {
     label: "List Tasks",
     description:
       "List active tasks that have not reached their workflow's Complete column. Returns ID, label, column, " +
+      "owner (the derived ownership answer: agent, lease, lane, none, or unknown), " +
       "and dependencies for each. Use to discover work and check for duplicates. " +
       TASK_BOARD_READ_CAVEAT,
     parameters: taskListParams,
@@ -2891,6 +3039,14 @@ export function createTaskShowTool(store: TaskStore): ToolDefinition {
       */
       const commentSection = renderTaskCommentSection(task, params.commentIds);
       /*
+      FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096):
+      Single-card enrichment: one indexed work-item read for one card, so a card an execution lane holds
+      (assignment cleared by the handoff, no checkout lease) answers `lane-held` here and never reads as
+      unclaimed. A throw or a missing method is `{ unavailable: true }`, never `unassigned`.
+      */
+      const ownershipEnrichment = await readTaskOwnershipEnrichment(store, task.id);
+      const ownershipLine = taskOwnershipShowLine(task, ownershipEnrichment);
+      /*
       FNXC:GateEvidenceRead 2026-12-01-19:40 (RUFU-606):
       The evidence block is placed BEFORE the PROMPT.md body on purpose. `trimSemanticToolRead` tail-cuts at
       SEMANTIC_TOOL_READ_MAX_CHARS, so on a card whose spec alone exceeds that budget a block rendered after
@@ -2903,6 +3059,7 @@ export function createTaskShowTool(store: TaskStore): ToolDefinition {
         task.title ? `Title: ${task.title}` : null,
         `Column: ${task.column}`,
         `Status: ${task.status ?? task.column}`,
+        ownershipLine || null,
         task.dependencies.length ? `Dependencies: ${task.dependencies.join(", ")}` : null,
         renderTaskGateEvidenceSection(task),
         `Description: ${task.description || "(no description)"}`,
@@ -10204,7 +10361,7 @@ export function createDelegateTaskTool(
               ...(override ? { executorRoleOverride: true } : {}),
             },
           },
-        }, options);
+        }, { ...options, takeOwnership: params.takeOwnership === true });
 
         const deps = task.dependencies.length ? ` (depends on: ${task.dependencies.join(", ")})` : "";
         const workflow = workflowId ? ` (workflow: ${workflowId})` : "";
@@ -10247,6 +10404,18 @@ export function createDelegateTaskTool(
             isError: true,
           };
         }
+        /*
+        FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): the duplicate-canonical
+        re-bind guard refuses with the current holder named; the caller retries with
+        takeOwnership: true when it intends to take over.
+        */
+        if (err instanceof TaskOwnershipRebindRefusedError) {
+          return {
+            content: [{ type: "text" as const, text: `ERROR: ${err.sentence}` }],
+            details: { taskId: err.taskId, code: err.code },
+            isError: true,
+          };
+        }
         // FNXC:TaskTitleCreationFloor 2026-11-25-16:35 (RUFU-864): same blank-title refusal as `fn_task_create`.
         if (err instanceof Error && (err as { code?: string }).code === TASK_TITLE_BLANK_CODE) {
           return {
@@ -10279,7 +10448,7 @@ export function createTaskAssignTool(
   return {
     name: "fn_task_assign",
     label: "Assign Task",
-    description: "Assign an existing task to a durable agent by task ID. Use this to correct or change task ownership.",
+    description: "Assign an existing task to a durable agent by task ID. Use this to correct or change task ownership. Before writing, the tool derives who currently holds the card (durable assignee, checkout lease, or a live execution lane) and REFUSES a re-bind of a held card with the holder named — including when the ownership read could not answer (unknown is never an invitation to re-bind). Pass takeOwnership: true only when you intend to take over a held card.",
     parameters: taskAssignParams,
     execute: async (_id: string, params: Static<typeof taskAssignParams>) => {
       const agent = await agentStore.getAgent(params.agent_id);
@@ -10316,10 +10485,51 @@ export function createTaskAssignTool(
         return { content: [{ type: "text" as const, text: `ERROR: ${verdict.reason}` }], details: {} };
       }
 
+      /*
+      FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 code-review remediation B1/B2):
+      The re-bind guard, now driven by the SHARED core decision so the engine and pi guards cannot
+      disagree. B1: an `unknown` answer REFUSES the re-bind unless the caller says `takeOwnership:
+      true` — an unreadable ownership read is never an invitation to overwrite a live holder, and no
+      store write happens on refusal. B2: BOTH durable sources are evaluated independently through
+      `decideTaskOwnershipRebind` — a request from the checkout-lease holder still refuses when a
+      DIFFERENT durable assignee exists, because the derivation's single holder field keeps lease
+      precedence for the read answer only. The refusal sentence comes from the shared formatter and
+      names every holder plus the evidence field names. `unassigned` and a re-assign of the current
+      holder proceed; a planner-scratch card (branch + worktree, no execution stamp) stays bindable
+      because branch/worktree presence is never holder evidence.
+      */
+      const ownershipEnrichment = await readTaskOwnershipEnrichment(taskStore, task.id);
+      const ownershipInput = taskOwnershipInputForTask(task);
+      const ownership = fusionCore.deriveTaskOwnership(ownershipInput, { enrichment: ownershipEnrichment });
+      const rebindDecision = fusionCore.decideTaskOwnershipRebind(ownershipInput, ownership, agent.id);
+      if (rebindDecision.refused && params.takeOwnership !== true) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `ERROR: ${fusionCore.formatTaskOwnershipRebindRefusal(params.task_id, ownershipInput, rebindDecision, agent.id)}`,
+          }],
+          details: {
+            taskId: params.task_id,
+            ownershipState: ownership.state,
+            holders: rebindDecision.otherHolders,
+            ...(ownership.holder ? { holder: ownership.holder } : {}),
+          },
+          isError: true,
+        };
+      }
+
       const assigned = await taskStore.updateTask(task.id, { assignedAgentId: agent.id });
+      const ownershipAnswer = params.takeOwnership === true
+        ? ` Ownership before the bind: ${fusionCore.formatTaskOwnershipToken(ownership)}.`
+        : ` Ownership answer acted on: ${fusionCore.formatTaskOwnershipToken(ownership)}.`;
       return {
-        content: [{ type: "text" as const, text: `Assigned ${assigned.id} to ${agent.name} (${agent.id}).` }],
-        details: { taskId: assigned.id, agentId: agent.id, agentName: agent.name },
+        content: [{ type: "text" as const, text: `Assigned ${assigned.id} to ${agent.name} (${agent.id}).${ownershipAnswer}` }],
+        details: {
+          taskId: assigned.id,
+          agentId: agent.id,
+          agentName: agent.name,
+          ownership: { state: ownership.state, ...(ownership.holder ? { holder: ownership.holder } : {}), evidence: ownership.evidence },
+        },
       };
     },
   };

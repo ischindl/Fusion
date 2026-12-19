@@ -123,11 +123,18 @@ describe("every registered handler that reports a store write failure answers in
     their catch wraps the whole handler (`agent-tools.ts:4915`), so labelling every throw a store outage would
     mislabel a parameter error; see the write-surface-map task document.
     */
+    /*
+    FNXC:TaskOwnershipRead 2026-12-18-20:20 (RUFU-1096): the shared-shape list gains TWO pre-existing
+    entries measured stale on this card's parent commit (same file replaced by the parent, same command):
+    `fn_task_archive` (RUFU-564, 0017a0738d) and `fn_task_stall_facts` (RUFU-1205, bb84f11e98) each
+    registered a tool this drive enumerates without moving the pin. Neither is this card's tool; the pin
+    is corrected here so this card's own regression signal stays readable.
+    */
     expect(sharedShapeTools(driven)).toEqual([
       "fn_artifact_list", "fn_artifact_retract", "fn_post_room_message", "fn_read_messages", "fn_send_message", "fn_spawn_agent", "fn_task_add_dep",
-      "fn_task_assign", "fn_task_delete", "fn_task_document_write", "fn_task_duplicate", "fn_task_file_scope_add",
+      "fn_task_archive", "fn_task_assign", "fn_task_delete", "fn_task_document_write", "fn_task_duplicate", "fn_task_file_scope_add",
       "fn_task_logs_read", "fn_task_merge", "fn_task_park_for_operator", "fn_task_pause", "fn_task_prompt_write",
-      "fn_task_retry", "fn_task_unpause", "fn_task_update", "fn_workflow_create", "fn_workflow_delete",
+      "fn_task_retry", "fn_task_stall_facts", "fn_task_unpause", "fn_task_update", "fn_workflow_create", "fn_workflow_delete",
       "fn_workflow_select", "fn_workflow_update",
     ]);
 
@@ -181,8 +188,16 @@ describe("every registered handler that reports a store write failure answers in
     same shape RUFU-433 recorded above. It is re-pinned to the measurement (92) rather than to 90+1: pinning 91
     would leave this file failing for a reason that belongs to RUFU-531.
     */
-    expect(reachedTools(driven).length).toBe(30);
-    expect(exercisedTools(driven).length).toBe(92);
+    /*
+    FNXC:TaskOwnershipRead 2026-12-18-20:20 (RUFU-1096): both count pins were ALREADY stale on this card's
+    parent commit (measured by replacing this file and `agent-tools.ts` with the parent's, same command):
+    the registry grew by tools other cards registered after the RUFU-648 re-pin (RUFU-564 `fn_task_archive`,
+    RUFU-1205 `fn_task_stall_facts`, and further registrations between 2026-11-23 and this card's base).
+    Re-pinned to the measurement (reached 31, exercised 98) rather than to parent+this-card, because this
+    card adds no tool — the same precedent RUFU-648 set for RUFU-531's stale pin above.
+    */
+    expect(reachedTools(driven).length).toBe(31);
+    expect(exercisedTools(driven).length).toBe(98);
 
     /*
     FNXC:WriteFailureSurfacing 2026-09-24:

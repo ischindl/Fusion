@@ -236,25 +236,37 @@ describe("RUFU-803 both board surfaces read one reader and print one text", () =
   */
   it("blank description is the one known divergence, and both sides of it are pinned", async () => {
     const { agentText, triageText } = await surfaceTexts();
-    expect(lineFor(agentText, "RUFU-803C")).toBe("RUFU-803C (in-progress): (no description)");
-    expect(lineFor(triageText, "RUFU-803C")).toBe("RUFU-803C (in-progress): Untitled task");
+    // FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B3): both rows now carry the derived
+    // owner token. These fixtures sit in a WIP lane with no execution stamp and no agent field, so a
+    // row-fields-only list read cannot rule a live hold out — the gap rule answers `owner:unknown`,
+    // never `owner:none`. The label divergence below is unchanged.
+    expect(lineFor(agentText, "RUFU-803C")).toBe("RUFU-803C (in-progress): (no description) owner:unknown");
+    expect(lineFor(triageText, "RUFU-803C")).toBe("RUFU-803C (in-progress): Untitled task owner:unknown");
   });
 
   it("the whole rendered board is byte-stable against the captured pre-change text", async () => {
+    /*
+    FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B3): the captured text is re-captured
+    WITH the derived owner token on every row. These fixtures sit in a WIP lane with no execution stamp
+    and no agent field, so a row-fields-only list read cannot rule a live hold out — the gap rule answers
+    `owner:unknown`, never `owner:none`. The RUFU-803 contract this test owns (one reader, one text across
+    both copies) is unchanged: byte-stability still compares the two surfaces against each other AND
+    against the literal.
+    */
     const { agentText, triageText } = await surfaceTexts();
     expect(agentText).toBe([
-      "RUFU-803A (in-progress): titled card alpha",
-      "RUFU-803B (in-progress): beta has no title so its label is derived from its description",
-      "RUFU-803C (in-progress): (no description)",
-      "RUFU-803D (in-progress): titled card delta [deps: RUFU-803A]",
-      "RUFU-803F (in-progress): malformed prompt card",
+      "RUFU-803A (in-progress): titled card alpha owner:unknown",
+      "RUFU-803B (in-progress): beta has no title so its label is derived from its description owner:unknown",
+      "RUFU-803C (in-progress): (no description) owner:unknown",
+      "RUFU-803D (in-progress): titled card delta [deps: RUFU-803A] owner:unknown",
+      "RUFU-803F (in-progress): malformed prompt card owner:unknown",
     ].join("\n"));
     expect(triageText).toBe([
-      "RUFU-803A (in-progress): titled card alpha",
-      "RUFU-803B (in-progress): beta has no title so its label is derived from its description",
-      "RUFU-803C (in-progress): Untitled task",
-      "RUFU-803D (in-progress): titled card delta [deps: RUFU-803A]",
-      "RUFU-803F (in-progress): malformed prompt card",
+      "RUFU-803A (in-progress): titled card alpha owner:unknown",
+      "RUFU-803B (in-progress): beta has no title so its label is derived from its description owner:unknown",
+      "RUFU-803C (in-progress): Untitled task owner:unknown",
+      "RUFU-803D (in-progress): titled card delta [deps: RUFU-803A] owner:unknown",
+      "RUFU-803F (in-progress): malformed prompt card owner:unknown",
     ].join("\n"));
   });
 

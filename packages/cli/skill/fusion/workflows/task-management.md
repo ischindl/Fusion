@@ -55,6 +55,38 @@ Use `fn_task_show` with the task ID:
 - Shows steps with progress indicators (✓ done, ▸ in-progress, – skipped)
 - Shows prompt preview (truncated to 500 chars)
 - Shows recent log entries (last 5)
+- Shows an `Owner:` line answering "who owns this card right now" (RUFU-1096)
+
+**Answering "is this card owned?" before routing:**
+
+Every task read now carries one derived ownership answer from a single shared source — `fn_task_show`'s
+`Owner:` line, the `fn_task_list` row token, and the `task.json` mirror's `ownership` object all agree.
+The closed five-state vocabulary:
+
+- `agent-assigned` — a durable agent holds the card; the `Owner:` line names that agent id
+- `checkout-lease` — a checkout lease is held; the line names the lease holder
+- `lane-held` — a live execution lane holds the card (a live workflow work item or an execution stamp)
+- `unassigned` — nobody owns it; this is a measured fact, not an absent field
+- `unknown` — the read could not answer; never treat `unknown` as `unassigned`. The reason is carried in
+  `unknownReason`: `partial-projection`, `enrichment-unavailable`, `lane-read-unavailable` (a row-fields-only
+  surface such as a list row cannot consult the live lane in a non-planner lane, so a live hold cannot be
+  ruled out — it answers `owner:unknown`, never `owner:none`), or `terminal-lane` (a finished/archived card
+  claims no live owner and is not a routing invitation).
+
+Two rules when routing work:
+
+1. **Never route from an absent or unreadable key.** `agentId` is not a mirror key and an absent
+   `assignedAgentId` means "cleared or never assigned", not "unowned". Read the derived owner answer instead.
+2. **Never treat a planner's branch/worktree as someone holding the card.** A `branch`/`worktree` with no
+   execution stamp (`firstExecutionAt`/`executionStartedAt`) is the planner's leftover checkout — most
+   `todo` cards carry one. Only a live lane work item or an execution stamp outside a planner lane and
+   outside a finished lane counts as lane evidence.
+
+Before assigning or delegating, read the card's owner answer first. `fn_task_assign`,
+`fn_task_update(agentId=...)`, and the duplicate-canonical routing of `fn_delegate_task` /
+`fn_task_create(agentId=...)` refuse to re-bind a card another agent or lane holds — the refusal names the
+holder — unless you pass `takeOwnership: true` to say you intend to take over. An `unknown` owner answer is
+refused the same way: an unreadable read is never an invitation to overwrite a live holder.
 
 **Managing task state:**
 

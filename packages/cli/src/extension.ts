@@ -113,6 +113,9 @@ import {
   abandonedWriteOutcomeResult,
   isPlanningLifecycleLockFailure,
   planningLockContentionResult,
+  readTaskOwnershipEnrichment,
+  taskOwnershipInputForTask,
+  TaskOwnershipRebindRefusedError,
 } from "@fusion/engine";
 /*
 FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208):
@@ -1866,12 +1869,22 @@ function formatRevealedSecretContent(confirmation: string, plaintextValue: strin
  *
  * Rejects unknown agents and ephemeral/runtime-managed agents — mirrors fn_delegate
  * so callers can't park hallucinated or task-worker IDs in `task.assignedAgentId`.
+ *
+ * FNXC:TaskOwnershipRead 2026-12-18-20:20 (RUFU-1096):
+ * The optional `ownership` argument arms the re-bind guard for the caller that supplies it (the
+ * `fn_task_update(agentId)` path): a card whose derived ownership answer names a CURRENT holder other
+ * than the requested agent — another durable agent, a checkout lease, or a live execution lane — is
+ * refused with the holder named unless the caller passes `takeOwnership: true`. `unassigned` and
+ * `unknown` pass exactly as before, and a planner-scratch card (branch + worktree with no execution
+ * stamp) stays bindable because branch/worktree presence is never holder evidence. Callers that do not
+ * arm the guard keep the pre-existing behavior byte-identically.
  */
 async function validateAssignableAgentId(
   cwd: string,
   agentId: string,
   task?: Pick<Task, "id" | "column"> | null,
   override = false,
+  ownership?: { takeOwnership?: boolean; store?: TaskStore },
 ): Promise<string | null> {
   const agentStore = await getAgentStore(cwd);
   await agentStore.init();
@@ -1891,8 +1904,68 @@ async function validateAssignableAgentId(
     if (!verdict.allowed) {
       return verdict.reason;
     }
+    if (ownership) {
+      const refusal = await taskOwnershipRebindRefusal(agentId, task as Task, ownership);
+      if (refusal) {
+        return refusal;
+      }
+    }
   }
   return null;
+}
+
+/**
+ * FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 code-review remediation B1/B2):
+ * The pi-side re-bind guard, now driven by the SAME shared core decision as the engine `fn_task_assign`
+ * guard, so the two surfaces cannot disagree. B1: an `unknown` derivation answer REFUSES the re-bind
+ * unless the caller says `takeOwnership: true` — an unreadable ownership read is never an invitation to
+ * overwrite a live holder, and no store write happens on refusal. B2: BOTH durable sources are
+ * evaluated independently through `decideTaskOwnershipRebind` — a request from the checkout-lease
+ * holder still refuses when a DIFFERENT durable assignee exists (the derivation's single holder field
+ * keeps lease precedence for the read answer only). The refusal sentence comes from the shared core
+ * formatter and names every holder plus the evidence field names.
+ *
+ * FNXC:TaskOwnershipRead 2026-12-18-23:30 (RUFU-1096 remediation, B1 fail-closed):
+ * A derivation that cannot run at all — a stale @fusion/core dist without the helpers (the FN-6573
+ * class) — fails open rather than blocking every assignment. But an exception INSIDE the derivation
+ * (a bug, an unexpected input shape) must NOT fail open: that silently disables the guard and lets a
+ * re-bind overwrite a live holder, which is exactly the RUFU-1096 defect. The stale-core check is
+ * therefore a separate early return before the try; the catch below now refuses with a generic
+ * sentence instead of returning null, so a derivation that throws is treated as `unknown` — never as
+ * "nobody owns it".
+ */
+async function taskOwnershipRebindRefusal(
+  agentId: string,
+  task: Task,
+  opts: { takeOwnership?: boolean; store?: TaskStore },
+): Promise<string | null> {
+  /* Stale core dist (FN-6573): the helpers are absent, so the guard cannot run. Fail open on this
+     one named condition only — every other failure below fails closed. */
+  if (typeof fusionCore.deriveTaskOwnership !== "function"
+    || typeof fusionCore.decideTaskOwnershipRebind !== "function"
+    || typeof fusionCore.formatTaskOwnershipRebindRefusal !== "function") {
+    return null;
+  }
+  try {
+    let enrichment: fusionCore.TaskOwnershipEnrichment | undefined;
+    if (opts.store && typeof opts.store.listWorkflowWorkItemsForTask === "function") {
+      try {
+        enrichment = { workItems: await opts.store.listWorkflowWorkItemsForTask(task.id) };
+      } catch {
+        enrichment = { unavailable: true };
+      }
+    }
+    const input = taskOwnershipInputForTask(task);
+    const ownership = fusionCore.deriveTaskOwnership(input, enrichment ? { enrichment } : {});
+    const decision = fusionCore.decideTaskOwnershipRebind(input, ownership, agentId);
+    if (!decision.refused || opts.takeOwnership === true) {
+      return null;
+    }
+    return fusionCore.formatTaskOwnershipRebindRefusal(task.id, input, decision, agentId);
+  } catch {
+    /* The derivation threw: this is `unknown`, never "unassigned". Refuse closed. */
+    return `Task ${task.id} could not be read for ownership — the derivation failed, which is NOT "nobody owns it". Re-binding without evidence could overwrite a live holder; pass takeOwnership: true if you intend to take over.`;
+  }
 }
 
 /*
@@ -2560,7 +2633,78 @@ export function formatTaskLine(t: Task): string {
      here as the degraded fallback for the historical sentinel column. */
   const isTerminalColumn = t.column === "done" || t.column === "archived";
   const paused = t.paused && !isTerminalColumn ? " (paused)" : "";
-  return `${t.id}  ${label}${sourceSuffix}${deps}${paused}`;
+  /* FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the compact owner token every row carries, via the
+     same guarded core derivation the other four surfaces use. */
+  return `${t.id}  ${label}${sourceSuffix}${deps}${paused}${taskOwnershipCompactSuffix(t)}`;
+}
+
+/*
+FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096):
+The pi extension is standalone (no @fusion/engine import), so this guarded copy of the row-level ownership
+helpers exists here exactly as it does in the engine factory and the dashboard: the SAME `@fusion/core`
+derivation and formatters, with the FN-6573 stale-dist guards (a runtime `@fusion/core` without the new
+symbols degrades to the previous line shape, never crashes a board read). `branch`/`worktree` are deliberately
+not sources — planner scratch, never holder evidence.
+*/
+export interface TaskOwnershipSourceRow {
+  id: string;
+  column: string;
+  assignedAgentId?: string;
+  checkedOutBy?: string;
+  status?: string;
+  firstExecutionAt?: string;
+  executionStartedAt?: string;
+}
+
+export function taskOwnershipCompactSuffix(task: TaskOwnershipSourceRow): string {
+  try {
+    if (typeof fusionCore.deriveTaskOwnership !== "function"
+      || typeof fusionCore.formatTaskOwnershipToken !== "function"
+      || typeof fusionCore.formatTaskOwnershipLine !== "function") {
+      return "";
+    }
+    const input: fusionCore.TaskOwnershipInput = {
+      assignedAgentId: task.assignedAgentId,
+      checkedOutBy: task.checkedOutBy,
+      column: task.column,
+      status: task.status,
+      firstExecutionAt: task.firstExecutionAt,
+      executionStartedAt: task.executionStartedAt,
+    };
+    return ` ${fusionCore.formatTaskOwnershipToken(fusionCore.deriveTaskOwnership(input))}`;
+  } catch {
+    return "";
+  }
+}
+
+/** The human-readable Owner line for a show rendering, via the same guarded core formatter. When the
+ * caller passes a single-card enrichment read, the line answers from the live lane too — this is the
+ * code-review B3 fix: the pi show surface no longer renders a different owner answer than the
+ * enrichment-aware engine/dashboard shows for the same card. */
+export function taskOwnershipShowLine(
+  task: TaskOwnershipSourceRow,
+  enrichment?: fusionCore.TaskOwnershipEnrichment,
+): string {
+  try {
+    if (typeof fusionCore.deriveTaskOwnership !== "function"
+      || typeof fusionCore.formatTaskOwnershipLine !== "function") {
+      return "";
+    }
+    const input: fusionCore.TaskOwnershipInput = {
+      assignedAgentId: task.assignedAgentId,
+      checkedOutBy: task.checkedOutBy,
+      column: task.column,
+      status: task.status,
+      firstExecutionAt: task.firstExecutionAt,
+      executionStartedAt: task.executionStartedAt,
+    };
+    return fusionCore.formatTaskOwnershipLine(
+      fusionCore.deriveTaskOwnership(input, enrichment ? { enrichment } : {}),
+      input,
+    );
+  } catch {
+    return "";
+  }
 }
 
 interface GitHubIssueApiResult {
@@ -2912,6 +3056,18 @@ export default function kbExtension(pi: ExtensionAPI) {
           description: "Agent ID to assign this task to (e.g. 'agent-abc123')",
         }),
       ),
+      /*
+      FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): the explicit opt-in for the
+      duplicate-canonical routing guard. When the duplicate guard links an EXISTING canonical card
+      instead of creating a new one, overwriting its assignment is refused with the current holder
+      named (another durable agent, a checkout lease, a live execution lane, or an unanswerable
+      read) unless the caller says takeOwnership: true.
+      */
+      takeOwnership: Type.Optional(
+        Type.Boolean({
+          description: "Set true to re-bind an existing duplicate canonical card's agent even when the derived ownership answer names a current holder. Without it, that re-bind is refused with the holder named.",
+        }),
+      ),
       /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 removed the `priority` parameter. Tasks run in
          arrival order; an operator raises one explicitly with Boost on the card. */
       workflow_id: Type.Optional(
@@ -3087,7 +3243,7 @@ export default function kbExtension(pi: ExtensionAPI) {
             : params.github_tracking === false
               ? { enabled: false }
               : undefined,
-        }, { rootDir: ctx.cwd, sourceAgentId: fnCtx.agentId, sourceTaskId: fnCtx.taskId });
+        }, { rootDir: ctx.cwd, sourceAgentId: fnCtx.agentId, sourceTaskId: fnCtx.taskId, takeOwnership: params.takeOwnership === true });
 
         /*
         FNXC:PlatformHandoff 2026-12-10-18:00 (RUFU-227):
@@ -3205,6 +3361,19 @@ export default function kbExtension(pi: ExtensionAPI) {
             details: { code: "AGENT_TEXT_CHARSET", field: error.field },
           };
         }
+        /*
+        FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): the duplicate-canonical
+        re-bind guard refuses with the current holder named; the caller retries with
+        takeOwnership: true when it intends to take over. Same `ERROR:` + `isError` shape as the
+        neighbouring charset refusal so the session survives to retry.
+        */
+        if (error instanceof TaskOwnershipRebindRefusedError) {
+          return {
+            content: [{ type: "text", text: `ERROR: ${error.sentence}` }],
+            isError: true,
+            details: { code: error.code, taskId: error.taskId },
+          };
+        }
         /* FNXC:AbandonedWriteOutcome 2026-12-18-09:20 (RUFU-1208): the remaining failures were store failures rethrown into the generic wrapper branch; route them through the write-typed seam instead. */
         return writeFailureResult("fn_task_create", error);
       }
@@ -3243,6 +3412,12 @@ export default function kbExtension(pi: ExtensionAPI) {
           description: "Agent ID to assign this task to, or null to clear (e.g. 'agent-abc123')",
         }),
       ),
+      /*
+      FNXC:TaskOwnershipRead 2026-12-18-20:20 (RUFU-1096):
+      The explicit opt-in for the re-bind guard on `agentId`: without it, setting `agentId` on a card
+      another agent, a checkout lease, or a live execution lane holds is refused with the holder named.
+      */
+      takeOwnership: Type.Optional(Type.Boolean({ description: "Set true to re-bind this task's agentId even when the derived ownership answer names a current holder (another durable agent, a checkout lease, or a live execution lane) OR when the ownership read could not answer (unknown). Without it, re-binding a held or unreadable card is refused with the holder named." })),
       nodeId: Type.Optional(
         Type.Union([Type.String(), Type.Null()], {
           description: "Node ID override for this task, or null to clear",
@@ -3347,7 +3522,12 @@ export default function kbExtension(pi: ExtensionAPI) {
       if (params.agentId !== undefined) {
         const normalizedAgentId = normalizeNullableStringInput(params.agentId);
         if (typeof normalizedAgentId === "string") {
-          const error = await validateAssignableAgentId(ctx.cwd ?? process.cwd(), normalizedAgentId, task);
+          /*
+          FNXC:TaskOwnershipRead 2026-12-18-20:20 (RUFU-1096): the ownership guard is armed ONLY here —
+          the fn_task_update(agentId) path — so the create and delegate call sites of the validator keep
+          their pre-existing behavior byte-identically.
+          */
+          const error = await validateAssignableAgentId(ctx.cwd ?? process.cwd(), normalizedAgentId, task, false, { takeOwnership: params.takeOwnership === true, store });
           if (error) {
             return {
               content: [{ type: "text", text: error }],
@@ -3532,9 +3712,7 @@ export default function kbExtension(pi: ExtensionAPI) {
     keep teaching the truncated label as if it were the card. Keep the wording in step with
     `packages/core/src/agent-tool-descriptions.ts`.
     */
-    description:
-      "List all tasks on the Fusion board, grouped by column. " +
-      "Each row shows a one-line label (the card's title, or the first 80 characters of its intake stub), not the card's plan. Call fn_task_show to read a candidate's full description and PROMPT.md before judging duplicates, status, or scope.",
+    description: "List all tasks on the Fusion board, grouped by column. Each row shows a one-line label (the card's title, or the first 80 characters of its intake stub), not the card's plan. Call fn_task_show to read a candidate's full description and PROMPT.md before judging duplicates, status, or scope. Each row also carries a derived owner token (owner:agent-…, owner:lease(…), owner:lane(…), owner:none, or owner:unknown) answering who holds the card right now; an absent owner answer is never an invitation to re-bind a held card.",
     promptSnippet: "List all tasks on the Fusion board grouped by column",
     parameters: Type.Object({
       column: Type.Optional(
@@ -3663,6 +3841,33 @@ export default function kbExtension(pi: ExtensionAPI) {
           (task.size ? ` · Size: ${task.size}` : "") +
           (task.reviewLevel !== undefined ? ` · Review: ${task.reviewLevel}` : ""),
       );
+      /*
+      FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 code-review remediation B3):
+      The pi show surface now takes the SAME single-card enrichment read as the engine factory's show
+      (one indexed `listWorkflowWorkItemsForTask` for one card), so the Owner line and the derived
+      `ownership` object answer from the live lane exactly like the engine/triage/dashboard shows.
+      Before this fix the pi body was row-fields-only and admitted in its own comment that a
+      handoff-cleared card with no execution stamp read `unassigned` here while the engine show
+      answered `lane-held` — the same card reading two different owners on two surfaces. The execute
+      body is async, so the enrichment read is feasible here; a read that cannot answer degrades to
+      `{ unavailable: true }`, which the core derivation renders as `unknown`, never `unassigned`.
+      */
+      const ownershipEnrichment = await readTaskOwnershipEnrichment(store, task.id);
+      const ownershipLine = taskOwnershipShowLine(task, ownershipEnrichment);
+      if (ownershipLine) {
+        lines.push(ownershipLine);
+      }
+      let ownershipDetails: fusionCore.TaskOwnership | undefined;
+      try {
+        if (typeof fusionCore.deriveTaskOwnership === "function") {
+          ownershipDetails = fusionCore.deriveTaskOwnership(
+            taskOwnershipInputForTask(task),
+            { enrichment: ownershipEnrichment },
+          );
+        }
+      } catch {
+        ownershipDetails = undefined;
+      }
       if (task.dependencies.length) {
         lines.push(`Dependencies: ${task.dependencies.join(", ")}`);
       }
@@ -3742,7 +3947,7 @@ export default function kbExtension(pi: ExtensionAPI) {
 
       return {
         content: [{ type: "text", text: lines.join("\n").trimEnd() }],
-        details: { task },
+        details: { task, ...(ownershipDetails ? { ownership: ownershipDetails } : {}) },
       };
     },
   });

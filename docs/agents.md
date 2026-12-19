@@ -1616,10 +1616,10 @@ Why the disk route was never a shortcut:
 
 **Legitimate exception, a different task ID.** Forensic and reconciliation guidance aimed at *another* card, and the executor's attachment and sibling-task-spec exceptions, read that folder on purpose and are unchanged. `packages/engine/src/__tests__/heartbeat-task-dir-instruction.test.ts` carries them as an architectural keep-list (the same class as `legacy-tombstones.test.ts`) so the ratchet cannot later eat them.
 
-**Known projection gap, recorded not fixed.** `fn_task_show`'s text projection renders `column` and `status` but not `userPaused`, `pausedReason`, `error`, or `assignedAgentId`, although all four are declared on the `Task` model. The pi-extension result carries the whole row in `details.task`, but an agent turn is fed `content`. Deleting a disk-read workaround that relied on those fields would have removed a real if imprecise capability, so the gap is tracked as its own follow-up rather than absorbed silently here.
+**Known projection gap, partially closed (RUFU-1096).** `fn_task_show`'s text projection renders `column` and `status` but not `userPaused`, `pausedReason`, or `error`, although all three are declared on the `Task` model. The pi-extension result carries the whole row in `details.task`, but an agent turn is fed `content`. Deleting a disk-read workaround that relied on those fields would have removed a real if imprecise capability, so the remaining gap is tracked as its own follow-up rather than absorbed silently here. The ownership-adjacent field (`assignedAgentId`) IS now covered — see the ownership read below.
 
 <!-- FNXC:GateEvidenceRead 2026-12-01-21:26 (RUFU-606): the gate/merge half of this gap class is closed; the
-     four fields above are not. -->
+     three pause/error fields above are not. -->
 
 The gate-and-merge half of that same gap class **is** closed: `workflowStepResults`, `enabledWorkflowSteps`,
 and `mergeDetails` were invisible to every agent-reachable read while being exactly what decides retry,
@@ -1628,8 +1628,62 @@ onto the card as a fact. `fn_task_show` and `fn task show` now carry one always-
 `Gate & merge evidence` block on every card of any size — gate statuses, verdicts, an operator waiver, a
 remediation archive, a retired planning episode marked as not current, an enabled gate with zero result rows
 versus unrecorded enablement, and `mergedAt` / `mergeConfirmed` / `commitSha`. Read the vocabulary in
-[`docs/workflow-steps.md`](workflow-steps.md) → *Where an agent reads gate results*. The four pause- and
-ownership-adjacent fields above remain open and this paragraph stays accurate about them.
+[`docs/workflow-steps.md`](workflow-steps.md) → *Where an agent reads gate results*. The three pause- and
+error-adjacent fields above remain open and this paragraph stays accurate about them.
+
+**The ownership read (RUFU-1096).** Every agent-facing task read now answers "who owns this card right now"
+from ONE shared derivation (`deriveTaskOwnership` in `@fusion/core`), so no surface can disagree:
+
+- `fn_task_list` / `fn_task_search` rows carry a compact owner token (for example `owner:none`,
+  `owner:agent-<id>`, `owner:lane(executor)`, `owner:unknown`, `owner:lease(agent-<id>)`). Row-fields-only
+  surfaces never query the live lane per row (RUFU-803), so in a non-planner lane without stamps or durable
+  holders they answer `owner:unknown` (`lane-read-unavailable`) — never `owner:none` (code-review B3 gap
+  rule).
+- `fn_task_show`, `fn task show`, and the pi `fn_task_show` carry a human-readable `Owner:` line embedding
+  the same token plus the holder detail. All three take the same single-card enrichment read, so a live lane
+  hold answers `owner:lane(...)` on every show surface (code-review B3).
+- The `.fusion/tasks/<id>/task.json` mirror carries the same derived answer in an `ownership` object,
+  recomputed on every write.
+
+The closed five-state vocabulary:
+
+- `agent-assigned` — a durable agent holds the card (`assignedAgentId` valued); `holder` names that agent.
+- `checkout-lease` — a checkout lease is held; `holder` names the lease holder.
+- `lane-held` — a live execution lane holds the card, proven by a live workflow work item (`running`/`held`)
+  or by execution stamps (`firstExecutionAt` / `executionStartedAt`) on a card outside a planner lane, outside
+  a finished (terminal) lane, with a non-planning status. The ephemeral executor lane never takes a checkout
+  lease, so this rung is what makes a live-held card readable at all.
+- `unassigned` — nobody owns it; this is a MEASURED fact, not an absent field. A surface answers it only
+  where a live hold is POSITIVELY ruled out: a planner lane, a `planning`/`needs-replan` status, or an
+  enrichment read that found no live work item.
+- `unknown` — the read could not answer. `unknown` is NEVER collapsed into `unassigned`: a read that could
+  not answer must not read as an invitation to re-bind live work. The `unknownReason` field names why:
+  `partial-projection` (no ownership source keys present), `enrichment-unavailable` (the live-lane read
+  failed), `lane-read-unavailable` (a row-fields-only surface — list/search rows, the mirror, the CLI show
+  renderer — cannot consult the live lane in a non-planner lane, so a live hold cannot be ruled out; this is
+  the code-review B3 gap rule), or `terminal-lane` (the card sits in a finished/archived lane, so no live
+  owner is claimed and the card is NOT a routing invitation — code-review B5).
+
+Three rules for routing decisions, all enforced by tests:
+
+1. **`agentId` is not a mirror key.** It has never existed in `task.json`. The real raw column is
+   `assignedAgentId`, and it is mirrored only while valued — `releaseTaskFromAgent` clears it on every
+   executor handoff, so an ABSENT `assignedAgentId` key means "cleared or never assigned" and is NOT an
+   ownership answer. Read the derived `ownership` answer instead.
+2. **A `branch`/`worktree` with no execution stamp is the planner's leftover checkout, not a holder.** The
+   task worktree and its `fusion/<id>` branch are acquired at PLANNING time and survive as planner scratch
+   (the self-healing pre-execution sweep treats exactly that shape as a removal candidate). Most of a live
+   `todo` backlog carries them; presence-as-holder would invent holders and refuse the coordinator's own
+   binds.
+3. **Never route from an absent or unreadable key.** Before assigning or delegating, read the card's owner
+   answer (`fn_task_show` → `Owner:` line, or the list row token). `fn_task_assign`, the pi
+   `fn_task_update(agentId)` path, and the duplicate-canonical routing of `fn_delegate_task` / the pi
+   `fn_task_create(agentId)` all refuse a re-bind of a held card with the holder named unless you pass
+   `takeOwnership: true` — and they ALSO refuse an `unknown` answer without it, because an unreadable
+   ownership read is never an invitation to overwrite a live holder (code-review B1). The guard evaluates
+   BOTH durable sources independently: a request from the checkout-lease holder still refuses when a
+   DIFFERENT durable assignee exists (code-review B2), and the refusal sentence names every holder plus the
+   evidence field names.
 
 **Propagation limit.** Riding Critical Rules is what makes the pointer survive an agent's own `HEARTBEAT.md`, which otherwise fully replaces the built-in procedure. The converse is the limit: instruction text and durable agent long-term memory that still command those reads live outside this constant, `POST /api/agents/:id/upgrade-heartbeat-procedure` is the only route that re-seeds an already-written per-agent procedure file and it overwrites operator edits, and the memory seam is append-only, so a superseding rule is published beside the stale one instead of replacing it.
 
@@ -2034,7 +2088,9 @@ Delete a non-ephemeral direct-report agent. Deletion is blocked when the target 
 
 ### Engine-session task reassignment
 
-Engine-managed agent sessions (executor, heartbeat, triage, workflow-step, and dashboard chat) expose `fn_task_assign(task_id, agent_id, override?)` to retarget an existing task by ID. It uses the same durable-agent and role/assignment-policy checks as `fn_delegate_task`; ephemeral agents and `assignmentPolicy: "none"` cannot be selected, and `override` only bypasses the role check.
+Engine-managed agent sessions (executor, heartbeat, triage, workflow-step, and dashboard chat) expose `fn_task_assign(task_id, agent_id, override?, takeOwnership?)` to retarget an existing task by ID. It uses the same durable-agent and role/assignment-policy checks as `fn_delegate_task`; ephemeral agents and `assignmentPolicy: "none"` cannot be selected, and `override` only bypasses the role check.
+
+**Holder refusal (RUFU-1096).** Before writing, the tool derives who owns the card through the same ownership read every task read renders (`fn_task_show`, `fn_task_list`, `fn task show`, and the `task.json` mirror all carry the same answer). A card whose derived ownership names a CURRENT holder other than the requested agent — another durable agent (`agent-assigned`), a checkout lease (`checkout-lease`), or a live execution lane (`lane-held`) — is **refused with the holder named**, the qualifying evidence field names, and the card id, and performs NO store write. `unassigned` and `unknown` proceed exactly as before: an unreadable card is a failed read, never a claimed holder, and a planner-scratch card (a `branch`/`worktree` with no execution stamp) stays bindable because branch/worktree presence is never holder evidence. Re-assigning the card's CURRENT holder is a no-op, not a takeover. Pass **`takeOwnership: true`** only when you intend to take over a held card; the existing `Agent task link synced: <previous> -> <new>` History line remains the durable record of the re-bind. `override` stays the ROLE bypass it always was — it is independent of `takeOwnership`, the ownership bypass.
 
 `fn_task_update` in engine sessions remains lifecycle-only. In the CLI/pi extension, use the existing `fn_task_update(id, agentId)` reassignment field instead; there is no redundant CLI `fn_task_assign` alias. If engine `fn_delegate_task` finds a deterministic duplicate, it updates the canonical task's requested owner and column before returning and reports the actual owner rather than promising an incorrect heartbeat pickup.
 

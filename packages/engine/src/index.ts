@@ -162,6 +162,16 @@ export {
   createListAgentsTool,
   createDelegateTaskTool,
   createTaskAssignTool,
+  /*
+  FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the row-level ownership read helpers are re-exported
+  so the dashboard planning-board lane renders the SAME owner answer without duplicating the derivation or
+  the stale-dist guards (it already consumes @fusion/engine for `storeErrorResult`).
+  */
+  taskOwnershipCompactSuffix,
+  taskOwnershipShowLine,
+  taskOwnershipInputForTask,
+  readTaskOwnershipEnrichment,
+  type TaskOwnershipSourceRow,
   createGetAgentConfigTool,
   createWebFetchTool,
   createGoalRetrievalTools,
@@ -295,6 +305,11 @@ export {
   createWorkflowValidateTool,
   validateWorkflowIrDryRun,
   type WorkflowValidateDryRunError,
+  /*
+  FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 remediation B4): the typed refusal thrown by the
+  duplicate-canonical routing guard; the pi `fn_task_create` lane catches it through the engine barrel.
+  */
+  TaskOwnershipRebindRefusedError,
 } from "./agent-tools.js";
 export {
   POSTGRES_MIGRATION_HELP_URL,

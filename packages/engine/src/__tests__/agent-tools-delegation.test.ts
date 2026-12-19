@@ -284,7 +284,10 @@ describe("createDelegateTaskTool", () => {
     expect(text).toContain("picked up by Bob on their next heartbeat cycle");
   });
 
-  it("reassigns and moves a duplicate canonical task before reporting delegation", async () => {
+  it("reassigns and moves a duplicate canonical task before reporting delegation (with takeOwnership, B4)", async () => {
+    /* Code-review B4: the duplicate-canonical routing used to overwrite `assignedAgentId` with no
+       ownership check. The shared re-bind guard now refuses unless the delegation explicitly says
+       takeOwnership — this test states that intent instead of encoding the unguarded overwrite. */
     const agent = createAgent({ id: "agent-002", name: "Rita" });
     const existing = {
       id: "FN-duplicate",
@@ -310,6 +313,7 @@ describe("createDelegateTaskTool", () => {
       agent_id: "agent-002",
       description: "Write tests",
       mission_lineage: APPROVED_LINEAGE,
+      takeOwnership: true,
     }, undefined as any, undefined as any, undefined as any);
 
     expect(taskStore.updateTask).toHaveBeenCalledWith("FN-duplicate", { assignedAgentId: "agent-002" });
@@ -349,6 +353,7 @@ describe("createDelegateTaskTool", () => {
       description: "Write tests",
       workflow_id: "WF-renamed",
       mission_lineage: APPROVED_LINEAGE,
+      takeOwnership: true,
     }, undefined as any, undefined as any, undefined as any);
 
     expect(taskStore.moveTask).toHaveBeenCalledWith("FN-duplicate-renamed", "backlog");
@@ -380,6 +385,53 @@ describe("createDelegateTaskTool", () => {
     expect(result.task).toBe(existing);
     expect(taskStore.updateTask).not.toHaveBeenCalled();
     expect(taskStore.moveTask).not.toHaveBeenCalled();
+  });
+
+  it("refuses to re-bind a duplicate canonical held by another agent unless takeOwnership is declared (B4)", async () => {
+    /* Code-review B4: the duplicate-canonical path used to overwrite assignedAgentId with no guard.
+       The shared re-bind guard now refuses with the holder named and NO store write; the explicit
+       takeOwnership opt-in takes over. */
+    const agent = createAgent({ id: "agent-002", name: "Rita" });
+    const existing = {
+      id: "FN-duplicate",
+      description: "Write tests",
+      mission_lineage: APPROVED_LINEAGE,
+      dependencies: [],
+      column: "triage" as const,
+      assignedAgentId: "agent-001",
+      steps: [],
+      currentStep: 0,
+      log: [],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    vi.mocked(agentStore.getAgent).mockResolvedValue(agent);
+    vi.mocked(taskStore.findRecentTasksByContentFingerprint).mockResolvedValue([existing]);
+    vi.mocked(taskStore.updateTask).mockResolvedValue({ ...existing, assignedAgentId: "agent-002" });
+    vi.mocked(taskStore.moveTask).mockResolvedValue({ ...existing, assignedAgentId: "agent-002", column: "todo" as const });
+    const tool = createDelegateTaskTool(agentStore, taskStore);
+
+    const refused = await tool.execute("session-1", {
+      agent_id: "agent-002",
+      description: "Write tests",
+      mission_lineage: APPROVED_LINEAGE,
+    }, undefined as any, undefined as any, undefined as any);
+    expect(taskStore.updateTask).not.toHaveBeenCalled();
+    expect(taskStore.createTask).not.toHaveBeenCalled();
+    const text = (refused.content[0] as { text: string }).text;
+    expect(text).toContain("ERROR:");
+    expect(text).toContain("durable assignee agent-001");
+    expect(text).toContain("takeOwnership: true");
+    expect(refused.isError).toBe(true);
+
+    const taken = await tool.execute("session-1", {
+      agent_id: "agent-002",
+      description: "Write tests",
+      mission_lineage: APPROVED_LINEAGE,
+      takeOwnership: true,
+    }, undefined as any, undefined as any, undefined as any);
+    expect(taskStore.updateTask).toHaveBeenCalledWith("FN-duplicate", { assignedAgentId: "agent-002" });
+    expect((taken.content[0] as { text: string }).text).toContain("Linked existing FN-duplicate");
   });
 
   it("reuses paraphrased follow-ups from the same parent without collapsing distinct sibling intents", async () => {
@@ -1011,7 +1063,7 @@ describe("createDelegateTaskTool", () => {
       column: "todo",
       assignedAgentId: "agent-002",
       validateDuplicateCanonical,
-    } as TaskCreateInput & { validateDuplicateCanonical: (task: Task) => Promise<void> });
+    } as TaskCreateInput & { validateDuplicateCanonical: (task: Task) => Promise<void> }, { takeOwnership: true });
 
     expect(result.wasDuplicate).toBe(true);
     expect(result.task).toBe(moved);

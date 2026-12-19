@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { MAX_TASK_LIST_TEXT_CHARS, TaskNotFoundError, renderTaskGateEvidenceSection, type Task, type TaskStore } from "@fusion/core";
+import { MAX_TASK_LIST_TEXT_CHARS, TaskNotFoundError, renderTaskGateEvidenceSection, deriveTaskOwnership, formatTaskOwnershipToken, type Task, type TaskStore } from "@fusion/core";
 import { createPlanningBoardTools, resolveTaskListFormatter } from "../planning-board-tools.js";
 
 function createStoreMock(overrides?: {
@@ -65,7 +65,11 @@ describe("createPlanningBoardTools", () => {
     expect(taskList).toBeDefined();
     await expect(taskList!.execute("c1", {})).resolves.not.toThrow();
     const result = await taskList!.execute("c1", {});
-    expect(result.content[0]?.text).toBe("FN-1 (todo): Task one [deps: FN-0]");
+    /*
+    FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the row now carries the derived owner token;
+    these fixtures name no holder, so the answer is the explicit `owner:none`.
+    */
+    expect(result.content[0]?.text).toBe("FN-1 (todo): Task one [deps: FN-0] owner:none");
 
     const emptyStore = createStoreMock({ listTasks: vi.fn(async () => []) as TaskStore["listTasks"] });
     const emptyResult = await createPlanningBoardTools(emptyStore)
@@ -113,8 +117,13 @@ describe("createPlanningBoardTools", () => {
     /*
     Asserting the exact line rather than just "does not contain FN-2": a filter that dropped
     everything would also satisfy the negative on its own.
+
+    FNXC:TaskOwnershipRead 2026-12-18-22:32 (RUFU-1096 code-review remediation B3): the "building"
+    lane is a WIP (non-planner) column and this row-fields-only list read carries no execution stamp
+    and no agent field, so a live hold cannot be ruled out — the gap rule answers `owner:unknown`,
+    never `owner:none`. The card is not claimed unowned on a surface that cannot consult the lane.
     */
-    expect(result.content[0]?.text).toBe("FN-1 (building): Live");
+    expect(result.content[0]?.text).toBe("FN-1 (building): Live owner:unknown");
   });
 
   /*
@@ -158,8 +167,9 @@ describe("createPlanningBoardTools", () => {
     });
     const taskList = createPlanningBoardTools(store).find((tool) => tool.name === "fn_task_list")!;
     const result = await taskList.execute("c-plain", {});
-    /* Exactly what the un-narrowed surface returned before this card: no header, no totals keys. */
-    expect(result.content[0]?.text).toBe("FN-1 (todo): Task one [deps: FN-0]");
+    /* Exactly what the un-narrowed surface returned before this card, plus the RUFU-1096 owner token:
+       no header, no totals keys, and the explicit `owner:none` for a holder-free fixture. */
+    expect(result.content[0]?.text).toBe("FN-1 (todo): Task one [deps: FN-0] owner:none");
     expect(result.details).toEqual({});
   });
 
@@ -357,5 +367,93 @@ describe("planning-board fn_task_show renders a fallback-hydrated approved plan 
   it("negative control: a genuinely unplanned card (empty prompt) still prints the placeholder", async () => {
     const text = await showBoardText(boardCard());
     expect(text).toContain("(not yet specified)");
+  });
+});
+
+/*
+FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096):
+The dashboard half of AC2: this surface's list row and show output carry the byte-identical
+`formatTaskOwnershipToken` value the engine factory and the core derivation compute. The lane-held
+fixture is the RUFU-454 shape (execution lane + branch + worktree + execution stamp, no agent field);
+the planner-scratch fixture is the same branch + worktree with NO stamp and must answer the explicit
+`owner:none`, never the lane token.
+*/
+describe("planning-board ownership read (RUFU-1096)", () => {
+  const STAMP = "2026-11-18T19:00:00.000Z";
+
+  function laneHeldCard(): Task {
+    return {
+      id: "RUFU-454",
+      title: "Held by the lane",
+      description: "Execution-lane card after its assignment was cleared by the handoff.",
+      column: "in-progress",
+      dependencies: [],
+      branch: "fusion/rufu-454",
+      worktree: ".fusion/worktrees/rufu-454",
+      firstExecutionAt: STAMP,
+    } as Task;
+  }
+
+  function plannerScratchCard(): Task {
+    return {
+      id: "RUFU-500",
+      title: "Planner scratch",
+      description: "Intake card carrying a planning-time worktree.",
+      column: "todo",
+      dependencies: [],
+      branch: "fusion/rufu-500",
+      worktree: ".fusion/worktrees/rufu-500",
+    } as Task;
+  }
+
+  function expectedToken(card: Task): string {
+    return formatTaskOwnershipToken(deriveTaskOwnership({
+      assignedAgentId: card.assignedAgentId,
+      checkedOutBy: card.checkedOutBy,
+      column: card.column,
+      status: card.status,
+      firstExecutionAt: card.firstExecutionAt,
+      executionStartedAt: card.executionStartedAt,
+    }));
+  }
+
+  function tokenIn(line: string): string | undefined {
+    return line.match(/owner:\S+/)?.[0];
+  }
+
+  it("fn_task_list rows carry the core-derived owner token", async () => {
+    const held = laneHeldCard();
+    const scratch = plannerScratchCard();
+    const store = createStoreMock({
+      listTasks: vi.fn(async () => [held, scratch]) as TaskStore["listTasks"],
+      listWorkflowWorkItemsForTask: vi.fn(async () => []) as unknown as TaskStore["listWorkflowWorkItemsForTask"],
+    });
+    const text = (await createPlanningBoardTools(store)
+      .find((tool) => tool.name === "fn_task_list")!
+      .execute("own-list", {})).content[0]?.text ?? "";
+    const heldLine = text.split("\n").find((line) => line.includes("RUFU-454"))!;
+    const scratchLine = text.split("\n").find((line) => line.includes("RUFU-500"))!;
+    expect(tokenIn(heldLine)).toBe(expectedToken(held));
+    expect(tokenIn(heldLine)).toBe("owner:lane(executor)");
+    expect(tokenIn(scratchLine)).toBe(expectedToken(scratch));
+    expect(tokenIn(scratchLine)).toBe("owner:none");
+    // The regression pair: the two shapes must never share an answer.
+    expect(tokenIn(heldLine)).not.toBe(tokenIn(scratchLine));
+  });
+
+  it("fn_task_show prints the identical token as the row", async () => {
+    for (const card of [laneHeldCard(), plannerScratchCard()]) {
+      // A store WITH a working work-item read: an unavailable read would honestly answer `unknown`
+      // (createStoreMock only merges listTasks/getTask, so this store is built directly).
+      const store = {
+        getTask: vi.fn(async () => card),
+        listWorkflowWorkItemsForTask: vi.fn(async () => []),
+      } as unknown as TaskStore;
+      const text = (await createPlanningBoardTools(store)
+        .find((tool) => tool.name === "fn_task_show")!
+        .execute("own-show", { id: card.id })).content[0]?.text ?? "";
+      expect(text).toContain("Owner:");
+      expect(tokenIn(text)).toBe(expectedToken(card));
+    }
   });
 });

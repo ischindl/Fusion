@@ -369,6 +369,29 @@ export { MAX_TASK_LIST_TEXT_CHARS, clampTaskListText, formatTaskListText } from 
 /* FNXC:TaskListNarrowingHonesty 2026-12-15-01:20 (RUFU-1338): the search surfaces' own narrowing hint. */
 export { TASK_SEARCH_TRUNCATION_HINT } from "./tasks/task-list-format.js";
 /*
+FNXC:TaskOwnershipRead 2026-12-18-19:46 (RUFU-1096):
+One derived owner answer for every agent-facing task read. Exported from BOTH barrels: the
+engine-core merge-gate project resolves @fusion/core through the reduced gate barrel, so a
+one-barrel-only export binds `undefined` there (the recorded failure shapes are the
+reviewer.test.ts TypeError and missing-export "is not a function" failures).
+*/
+export {
+  deriveTaskOwnership,
+  formatTaskOwnershipToken,
+  formatTaskOwnershipLine,
+  decideTaskOwnershipRebind,
+  formatTaskOwnershipRebindRefusal,
+  MAX_TASK_OWNERSHIP_TOKEN_CHARS,
+  type TaskOwnership,
+  type TaskOwnershipState,
+  type TaskOwnershipUnknownReason,
+  type TaskOwnershipInput,
+  type TaskOwnershipWorkItem,
+  type TaskOwnershipEnrichment,
+  type TaskOwnershipRebindDecision,
+  type DeriveTaskOwnershipOptions,
+} from "./tasks/task-ownership.js";
+/*
 FNXC:TaskListNarrowingHonesty 2026-12-15-01:05 (RUFU-1338):
 Exported so all three non-pi fn_task_list copies execute one pure narrowing helper instead of each
 inventing its own; the engine tests import it from this barrel, so it must live here and in index.gate.ts.

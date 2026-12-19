@@ -1,6 +1,7 @@
 import * as fusionCore from "@fusion/core";
 import { storeErrorResult } from "@fusion/engine";
 import { MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskStore } from "@fusion/core";
+import { taskOwnershipCompactSuffix, taskOwnershipShowLine, readTaskOwnershipEnrichment } from "@fusion/engine";
 import { completeColumnsForTask } from "./task-lifecycle-lanes.js";
 import type { WorkflowIr } from "@fusion/core";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -65,6 +66,7 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
     label: "List Tasks",
     description:
       "List all tasks that aren't done. Returns ID, label, column, " +
+      "owner (the derived ownership answer: agent, lease, lane, none, or unknown), " +
       "and dependencies for each. Use to check for duplicates before planning. " +
       TASK_BOARD_READ_CAVEAT,
     /*
@@ -146,7 +148,10 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
         // canonical derived label instead of a raw 80-character description prefix.
         const desc = t.title?.trim() || fusionCore.deriveTaskLabelFromDescription(t.description, 80);
         const deps = t.dependencies.length ? ` [deps: ${t.dependencies.join(", ")}]` : "";
-        return `${t.id} (${t.column}): ${desc}${deps}`;
+        // FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): the same compact owner token every other
+        // row renders, through the same guarded derivation (a stale @fusion/core dist degrades to the
+        // previous row shape — the FN-6573 pattern — never crashes the board read).
+        return `${t.id} (${t.column}): ${desc}${deps}${taskOwnershipCompactSuffix(t)}`;
       });
       /*
       FNXC:TaskListOutput 2026-06-16-17:47:
@@ -198,9 +203,18 @@ export function createPlanningBoardTools(store: TaskStore): ToolDefinition[] {
     execute: async (_callId: string, params: { id: string; commentIds?: string[] }) => {
       try {
         const task = await store.getTask(params.id);
+        /*
+        FNXC:TaskOwnershipRead 2026-12-18-20:03 (RUFU-1096): single-card enrichment (one indexed work-item
+        read for one card) through the guarded core formatter, so a card an execution lane holds never reads
+        as unclaimed on this surface either. A missing formatter or a failed read degrades to no Owner line /
+        `unknown`, never to a fabricated "nobody".
+        */
+        const ownershipEnrichment = await readTaskOwnershipEnrichment(store, task.id);
+        const ownershipLine = taskOwnershipShowLine(task, ownershipEnrichment);
         const parts = [
           `ID: ${task.id}`,
           `Column: ${task.column}`,
+          ownershipLine || null,
           fusionCore.renderTaskGateEvidenceSection(task),
           `Description: ${task.description}`,
           task.dependencies.length ? `Dependencies: ${task.dependencies.join(", ")}` : null,
