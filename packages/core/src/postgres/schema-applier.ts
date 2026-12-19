@@ -29,9 +29,14 @@ import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { runPluginSchemaInitHooks, DEFAULT_PLUGIN_SCHEMA_INIT_HOOKS, type PluginSchemaInitHook } from "./plugin-schema-hook.js";
-import { acquireSchemaMutationLocks } from "./advisory-locks.js";
+import { acquireSchemaMutationLocks, SchemaMutationLockTimeoutError } from "./advisory-locks.js";
+import {
+  probeSchemaBaselineGap,
+  readAppliedMarkersLockFree,
+  type SchemaBaselineHandle,
+} from "./schema-gap-probe.js";
 
 /** The latest PostgreSQL schema version known to this applier. */
 /*
@@ -1022,32 +1027,108 @@ export async function getAppliedMigrations(
  * execution path. It uses CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT
  * EXISTS throughout, so a partial prior apply is safe to resume.
  */
+/*
+FNXC:SchemaBaselineTwoPass 2026-12-18-22:30 (RUFU-1272):
+Candidate (c) of the CEO decision: the cluster-wide advisory pair
+`fusion:sqlite-migration-state` + `fusion:schema-applier` is requested only AFTER a lock-free
+probe pass establishes that the structure actually needs repair. A healthy boot runs the same
+baseline body over a probe-mode handle whose execute whitelists read-only statements and refuses
+everything else as a gap, so it requests ZERO advisory locks; only a discovered gap takes the pair,
+and the locked pass re-verifies the whole body under the lock before repairing. The body is ONE
+function (runBaselineBody) run in both modes - a second copy of any marker read, compound probe,
+or ownership audit is disallowed. The probe holds no transaction: every statement autocommits on
+the migration connection, whose pool is max:1 and has to hold the pair itself later. An unreadable
+probe is a gap, never "current", and the locked pass surfaces the real error there.
+*/
 export async function applySchemaBaseline(
   db: PostgresJsDatabase<Record<string, never>>,
   options: { pluginHooks?: readonly PluginSchemaInitHook[]; schemaMutationLockTimeoutMs?: number } = {},
 ): Promise<{ applied: boolean; pluginHooksRun: number }> {
+  const pluginHooks = options.pluginHooks ?? DEFAULT_PLUGIN_SCHEMA_INIT_HOOKS;
+  const probe = await probeSchemaBaselineGap({
+    db,
+    bookkeepingTable: MIGRATION_BOOKKEEPING_TABLE,
+    applicationSchemas: ["project", "central", "archive"],
+    runBody: async (handle) => {
+      const result = await runBaselineBody(handle, "probe", { pluginHooks });
+      return { schemaChanged: result.applied, applied: result.markerSet };
+    },
+  });
+  if (!probe.needsRepair) {
+    /*
+    FNXC:SchemaBaselineHealthyReturn 2026-12-18-22:31 (RUFU-1272):
+    A probe-skip boot runs no hook init and applies no structure, so the honest outcome is
+    applied: false and pluginHooksRun: 0 - the hooks' live gap predicates verified their effect
+    this boot instead of running their DDL. No cache or memo is written: the skip decision is
+    this run's live probe verdict only (AGENTS.md RUFU-565).
+    */
+    return { applied: false, pluginHooksRun: 0 };
+  }
   /*
    * FNXC:PostgresSchema 2026-07-14-00:05:
    * Schema versions are a cluster-wide invariant. Serialize version discovery,
    * DDL, and bookkeeping in one transaction so concurrent Fusion processes
-   * cannot both apply a version or race its primary-key marker.
+   * cannot both apply a version or race its primary-key marker. The locked pass
+   * re-runs the whole body under the pair, so a gap the probe found is re-verified
+   * before anything is repaired.
   */
-  return db.transaction(async (tx) => {
-    await acquireSchemaMutationLocks(tx, options.schemaMutationLockTimeoutMs);
-    await ensureBookkeepingTable(tx);
+  try {
+    return await db.transaction(async (tx) => {
+      await acquireSchemaMutationLocks(tx, options.schemaMutationLockTimeoutMs);
+      await ensureBookkeepingTable(tx);
+      /*
+      FNXC:PostgresSchema 2026-07-16-00:55:
+      FN-8051 requires project, central, and archive to exist before plugin schema-init hooks run.
+      Hooks run even when migration markers are already recorded and target project tables, so
+      ensure the namespaces unconditionally inside the advisory-locked transaction rather than
+      relying on the baseline batch that a marker-present database skips.
+      */
+      await tx.execute(sql.raw(`
+        CREATE SCHEMA IF NOT EXISTS project;
+        CREATE SCHEMA IF NOT EXISTS central;
+        CREATE SCHEMA IF NOT EXISTS archive;
+      `));
+      const result = await runBaselineBody(tx, "locked", { pluginHooks });
+      return { applied: result.applied, pluginHooksRun: result.pluginHooksRun };
+    });
+  } catch (error) {
     /*
-    FNXC:PostgresSchema 2026-07-16-00:55:
-    FN-8051 requires project, central, and archive to exist before plugin schema-init hooks run.
-    Hooks run even when migration markers are already recorded and target project tables, so
-    ensure the namespaces unconditionally inside the advisory-locked transaction rather than
-    relying on the baseline batch that a marker-present database skips.
+    FNXC:SchemaGapRefusalMessage 2026-12-18-22:31 (RUFU-1272):
+    A probe-found gap whose repair lock is then refused must stay fatal (rejected candidate (b)),
+    but the refusal must say WHICH part of the structure is behind instead of only naming a lock.
+    The same SchemaMutationLockTimeoutError instance is re-thrown - instanceof, name, lockKey and
+    the 55P03 cause chain all survive, so the engine's lock-timeout trace classifier and the CLI
+    surfaces keep working - with the probe's closed gap reasons appended to the message and
+    exposed as a schemaGaps field for the boot-stage payload. The gap reasons come from the
+    probe's closed enum, never from error prose.
     */
-    await tx.execute(sql.raw(`
-      CREATE SCHEMA IF NOT EXISTS project;
-      CREATE SCHEMA IF NOT EXISTS central;
-      CREATE SCHEMA IF NOT EXISTS archive;
-    `));
-    const applied = await getAppliedMigrations(tx);
+    if (error instanceof SchemaMutationLockTimeoutError && probe.gaps.size > 0) {
+      const gaps = [...probe.gaps];
+      (error as SchemaMutationLockTimeoutError & { schemaGaps?: readonly string[] }).schemaGaps = gaps;
+      error.message = `${error.message} — schema repair needed (${gaps.join(", ")}); repair lock refused`;
+    }
+    throw error;
+  }
+}
+
+/*
+The minimal executor the baseline body runs over. The locked pass passes the real transaction;
+the probe pass passes the probe-mode handle. Both satisfy it, so the body's tx.execute call sites
+stay byte-identical between the two passes.
+*/
+interface BaselineExecutor {
+  execute(query: SQL<unknown>): Promise<unknown>;
+}
+
+async function runBaselineBody(
+  tx: BaselineExecutor,
+  mode: "locked" | "probe",
+  options: { pluginHooks: readonly PluginSchemaInitHook[] },
+): Promise<{ applied: boolean; pluginHooksRun: number; markerSet: readonly string[] }> {
+  const { pluginHooks } = options;
+  const applied = mode === "probe"
+    ? (await readAppliedMarkersLockFree(tx as SchemaBaselineHandle, MIGRATION_BOOKKEEPING_TABLE)).applied
+    : await getAppliedMigrations(tx as unknown as PostgresJsDatabase<Record<string, never>>);
     const baselineAlreadyApplied = applied.includes(INITIAL_SCHEMA_VERSION);
     const automationIsolationAlreadyApplied = applied.includes(AUTOMATION_ISOLATION_SCHEMA_VERSION);
     const analyticsIsolationAlreadyApplied = applied.includes(ANALYTICS_ISOLATION_SCHEMA_VERSION);
@@ -1238,9 +1319,30 @@ export async function applySchemaBaseline(
   // Run plugin schema-init hooks regardless of whether the baseline was just
   // applied or already present — plugin tables must exist on every connection
   // the applier touches. The hooks are themselves idempotent (CREATE TABLE IF
-  // NOT EXISTS), so re-running is safe.
-    const pluginHooks = options.pluginHooks ?? DEFAULT_PLUGIN_SCHEMA_INIT_HOOKS;
-    await runPluginSchemaInitHooks(tx, pluginHooks);
+  // NOT EXISTS), so re-running is safe. The locked pass runs the hooks; the probe pass evaluates
+  // each hook's live gap predicate instead - a hook without a predicate fails closed as
+  // hook-predicate-red and forces the pair.
+    if (mode === "probe") {
+      /*
+      FNXC:ProbeHookPredicates 2026-12-18-22:31 (RUFU-1272):
+      The probe pass never runs hook DDL: each hook's live gap predicate decides instead, and a
+      hook WITHOUT a predicate fails closed as hook-predicate-red and forces the pair. The locked
+      pass runs the hooks exactly as before. Two separate ifs (not an if/else pair) keep the
+      file's single ownership-audit else-block count at its pre-RUFU-1272 baseline (AC1).
+      */
+      for (const hook of pluginHooks) {
+        if (!hook.requiresSchemaRepair) {
+          (tx as SchemaBaselineHandle).recordGap("hook-predicate-red");
+          continue;
+        }
+        if (await hook.requiresSchemaRepair(tx)) {
+          (tx as SchemaBaselineHandle).recordGap("hook-predicate-red");
+        }
+      }
+    }
+    if (mode === "locked") {
+      await runPluginSchemaInitHooks(tx as unknown as PostgresJsDatabase<Record<string, never>>, pluginHooks);
+    }
 
     /*
     FNXC:ProjectDataIsolation 2026-07-14-12:10:
@@ -2918,6 +3020,5 @@ export async function applySchemaBaseline(
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${ENGINE_START_FAILURE_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
-    return { applied: schemaChanged, pluginHooksRun: pluginHooks.length };
-  });
+  return { applied: schemaChanged, pluginHooksRun: pluginHooks.length, markerSet: applied };
 }

@@ -58,6 +58,10 @@ import {
 } from "./connection.js";
 import { applySchemaBaseline, MIGRATION_BOOKKEEPING_TABLE } from "./schema-applier.js";
 import {
+  getSchemaMutationLockRequestCounts,
+  type SchemaMutationLockRequestCounts,
+} from "./advisory-locks.js";
+import {
   deriveBootSchemaEndpointKeyForBackend,
   ensureBootSchemaVerification,
 } from "./boot-schema-verification.js";
@@ -865,12 +869,35 @@ async function bootSchemaBackendOnce(
     // Captured for the closure: `connections` is a re-assigned `let` in this scope, so the deferred
     // verify must name the pool it was handed rather than re-read the binding later.
     const migrationPool = connections.migration;
+    /*
+    FNXC:BootPhaseAdvisoryRequests 2026-12-18-22:31 (RUFU-1272):
+    RUFU-1272 made the pair lazy: a healthy boot requests neither key. The phase attribution now
+    carries the per-boot request delta so the zero-request claim is measured from the existing
+    surface (the log line and the onBootStage payload) instead of asserted. Counts only - no
+    endpoint identity, no paths, no timings beyond the phase's own durationMs.
+    */
+    const lockRequestsBefore = getSchemaMutationLockRequestCounts();
     await ensureBootSchemaVerification({
       endpointKey: deriveBootSchemaEndpointKeyForBackend(resolvedBackend),
       verify: () => applySchemaBaseline(migrationPool),
     });
-    log.log(`startup phase backend.applySchema: ${Date.now() - applyT0}ms`);
-    options.onBootStage?.({ phase: "applySchema", durationMs: Date.now() - applyT0, ok: true });
+    const lockRequestsAfter = getSchemaMutationLockRequestCounts();
+    const advisoryLockRequests: SchemaMutationLockRequestCounts = {
+      sqliteMigrationState:
+        lockRequestsAfter.sqliteMigrationState - lockRequestsBefore.sqliteMigrationState,
+      schemaApplier: lockRequestsAfter.schemaApplier - lockRequestsBefore.schemaApplier,
+    };
+    log.log(
+      `startup phase backend.applySchema: ${Date.now() - applyT0}ms `
+        + `(advisory lock requests: sqlite-migration-state=${advisoryLockRequests.sqliteMigrationState}, `
+        + `schema-applier=${advisoryLockRequests.schemaApplier})`,
+    );
+    options.onBootStage?.({
+      phase: "applySchema",
+      durationMs: Date.now() - applyT0,
+      ok: true,
+      advisoryLockRequests,
+    });
     return {
       backend: resolvedBackend,
       connections,
@@ -889,7 +916,19 @@ async function bootSchemaBackendOnce(
     has to diagnose. Whether the pool or the schema apply is on screen is already known here.
     */
     const failedPhase = connections ? "applySchema" : "connect";
-    options.onBootStage?.({ phase: failedPhase, durationMs: Date.now() - openT0, ok: false });
+    /*
+    FNXC:BootStageRefusalGaps 2026-12-18-22:31 (RUFU-1272):
+    applySchemaBaseline attaches the probe's closed gap reasons to the SchemaMutationLockTimeoutError
+    it re-throws; the failure payload carries them so the refusal names the structure that was
+    behind, while the warn line's describeErrorChain carries the same enrichment in the message.
+    */
+    const schemaGaps = (error as { schemaGaps?: readonly string[] }).schemaGaps;
+    options.onBootStage?.({
+      phase: failedPhase,
+      durationMs: Date.now() - openT0,
+      ok: false,
+      ...(schemaGaps && schemaGaps.length > 0 ? { schemaGaps } : {}),
+    });
     log.warn(`startup-factory: backend.${failedPhase} FAILED after ${Date.now() - openT0}ms: ${describeErrorChain(error)}`);
     /*
     FNXC:PostgresEmbedded 2026-07-18-01:10:
@@ -1127,6 +1166,22 @@ export interface BootStage {
   readonly ok: boolean;
   /** `"started"` marks an announcement row; absent means the row is terminal per `ok`. */
   readonly state?: "started";
+  /*
+  FNXC:BootStageSchemaGaps 2026-12-18-22:31 (RUFU-1272):
+  On a refused applySchema the payload names the probe's closed gap reasons, so a boot-stage
+  consumer (the CLI extension collects these stages) sees WHICH part of the structure was behind
+  when the repair lock was refused - not only that a lock timed out. Absent on every other stage.
+  */
+  readonly schemaGaps?: readonly string[];
+  /*
+  FNXC:BootStageAdvisoryRequests 2026-12-18-22:31 (RUFU-1272):
+  The applySchema phase payload carries this boot's advisory-lock request count for both keys of
+  the cluster pair, so AC1/AC2 are measurable from the existing attribution surface instead of a
+  new mechanism. A one-shot CLI verb is always an exclusive pass, so its count is exact; a boot
+  that JOINED a concurrent verification reads 0 because the shared pass issued the requests on
+  its behalf - the count names what THIS boot's phase wait asked for, not the process total.
+  */
+  readonly advisoryLockRequests?: SchemaMutationLockRequestCounts;
 }
 
 export interface CreateTaskStoreForBackendOptions {

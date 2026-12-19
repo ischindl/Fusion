@@ -16,9 +16,17 @@
  */
 
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { acquireSchemaMutationLocks } from "./advisory-locks.js";
 import type { PluginPostgresSchemaDefinition } from "../plugins/plugin-types.js";
+
+/**
+ * Minimal read surface a plugin schema gap predicate runs on: the probe handle of
+ * schema-gap-probe.ts or a real Drizzle connection both satisfy it.
+ */
+export interface PluginSchemaProbeDb {
+  execute(query: SQL<unknown>): Promise<unknown>;
+}
 
 export interface LoadedPluginSchemaContract {
   pluginId: string;
@@ -37,6 +45,19 @@ export type PluginSchemaInitHook = {
   pluginId: string;
   /** Async function that runs the plugin's idempotent schema DDL. */
   init(db: PostgresJsDatabase<Record<string, never>>): Promise<void>;
+  /*
+  FNXC:PluginSchemaGapPredicate 2026-12-18-21:55 (RUFU-1272):
+  Optional live gap predicate for the lock-free probe pass (RUFU-1272 candidate c). It answers,
+  with catalog reads only and no DDL, whether running init would change anything: created tables
+  and indexes exist, and every non-IF NOT EXISTS statement is covered by a predicate over what it
+  changes (the CE hook's ALTER COLUMN ... TYPE bigint needs a column-data-type check, a bare
+  existence check is not enough). A hook WITHOUT a predicate means "repair may be needed" and
+  therefore always forces the advisory lock - the fail-closed default that keeps every existing
+  test passing its own hook object behaving exactly as today. The drift ratchet in
+  __tests__/postgres/plugin-schema-hook.test.ts goes red when a hook gains an object its
+  predicate does not cover, so a skipped hook can never silently lose a table.
+  */
+  requiresSchemaRepair?(db: PluginSchemaProbeDb): Promise<boolean>;
 };
 
 type ProjectIndexDefinition = {
@@ -45,6 +66,18 @@ type ProjectIndexDefinition = {
   readonly columns: string;
   readonly unique?: boolean;
 };
+
+/*
+FNXC:PluginIndexExpectedDef 2026-12-18-21:55 (RUFU-1272):
+One construction of the expected pg_indexes.indexdef string, shared by ensureProjectIndexes and
+the gap predicates so the freshness comparison cannot drift between the two.
+*/
+function expectedProjectIndexDef(definition: ProjectIndexDefinition): string {
+  const catalogName = /^[a-z_][a-z0-9_]*$/.test(definition.name)
+    ? definition.name
+    : `"${definition.name}"`;
+  return `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX ${catalogName} ON project.${definition.table} USING btree (${definition.columns})`;
+}
 
 async function ensureProjectIndexes(
   db: PostgresJsDatabase<Record<string, never>>,
@@ -55,11 +88,7 @@ async function ensureProjectIndexes(
   `)) as unknown as Array<{ indexname: string; indexdef: string }>;
   const actual = new Map(rows.map((row) => [row.indexname, row.indexdef]));
   const stale = definitions.filter((definition) => {
-    const catalogName = /^[a-z_][a-z0-9_]*$/.test(definition.name)
-      ? definition.name
-      : `"${definition.name}"`;
-    const expected = `CREATE ${definition.unique ? "UNIQUE " : ""}INDEX ${catalogName} ON project.${definition.table} USING btree (${definition.columns})`;
-    return actual.get(definition.name) !== expected;
+    return actual.get(definition.name) !== expectedProjectIndexDef(definition);
   });
   if (stale.length === 0) return;
 
@@ -82,6 +111,7 @@ async function ensureProjectIndexes(
  */
 export const roadmapPluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-roadmap",
+  requiresSchemaRepair: roadmapRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.roadmaps (
@@ -292,6 +322,7 @@ export const roadmapPluginSchemaInit: PluginSchemaInitHook = {
  */
 export const cePluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-compound-engineering",
+  requiresSchemaRepair: ceRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.ce_sessions (
@@ -457,6 +488,7 @@ export const cePluginSchemaInit: PluginSchemaInitHook = {
  */
 export const whatsappPluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-whatsapp-chat",
+  requiresSchemaRepair: whatsappRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.whatsapp_chat_sessions (
@@ -500,6 +532,7 @@ export const whatsappPluginSchemaInit: PluginSchemaInitHook = {
  */
 export const evenRealitiesPluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-even-realities-glasses",
+  requiresSchemaRepair: evenRealitiesRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.even_realities_seen_tasks (
@@ -544,6 +577,7 @@ export const evenRealitiesPluginSchemaInit: PluginSchemaInitHook = {
  */
 export const reportsPluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-reports",
+  requiresSchemaRepair: reportsRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.reports (
@@ -648,6 +682,7 @@ export const reportsPluginSchemaInit: PluginSchemaInitHook = {
  */
 export const cliPressPluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-cli-printing-press",
+  requiresSchemaRepair: cliPressRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.cli_press_services (
@@ -889,6 +924,7 @@ export const cliPressPluginSchemaInit: PluginSchemaInitHook = {
  */
 export const telegramPluginSchemaInit: PluginSchemaInitHook = {
   pluginId: "fusion-plugin-telegram",
+  requiresSchemaRepair: telegramRequiresSchemaRepair,
   async init(db) {
     await db.execute(sql.raw(`
       CREATE TABLE IF NOT EXISTS project.telegram_project_topics (
@@ -1162,4 +1198,365 @@ export async function runPluginSchemaInitHooks(
   for (const hook of hooks) {
     await hook.init(db);
   }
+}
+
+/*
+FNXC:PluginSchemaGapPredicate 2026-12-18-21:55 (RUFU-1272):
+The seven default hooks carry a live gap predicate for the lock-free probe pass (RUFU-1272
+candidate c). Each predicate is derived statement class by statement class from the hook's own
+init SQL: created tables and IF NOT EXISTS indexes are catalog existence checks, the
+ensureProjectIndexes-managed indexes are checked by name AND definition freshness, the
+ALTER ... ADD COLUMN IF NOT EXISTS statements are information_schema column checks, the CE hook's
+ALTER COLUMN ... TYPE bigint is a column-data-type check, and a readiness-gated upgrade block is
+covered by replicating its readiness query (legacy rows plus expected constraint definitions).
+The RLS/policy/trigger/grant envelopes of the even-realities and telegram hooks are covered by
+catalog checks gated on the function and role they condition on. Every object name appears as a
+literal in the predicate body so the drift ratchet in
+__tests__/postgres/plugin-schema-hook.test.ts can verify coverage. The init bodies are untouched;
+the predicates duplicate their object lists on purpose and the ratchet polices the duplication.
+
+FNXC:PluginSchemaGapPredicate 2026-12-18-22:05 (RUFU-1272):
+The policy-expression and indexdef comparisons pin the exact catalog strings the predicates expect
+(empirically read from a hook-built database on the test PostgreSQL server): the isolation policy
+qual/with_check normalizes to
+((current_setting('fusion.project_bypass'::text, true) = 'on'::text) OR (project_id = current_setting('fusion.project_id'::text, true)))
+and ensureProjectIndexes-managed indexdefs follow the CREATE [UNIQUE] INDEX ... USING btree (...) shape.
+Exact catalog-string comparison is fail-closed: a formatting difference across PostgreSQL major
+versions can over-trigger (an extra advisory lock on a healthy boot) but can never under-trigger
+(a skipped repair), matching the existing ensureProjectIndexes freshness comparison.
+*/
+
+async function roadmapRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.roadmaps') IS NOT NULL AS roadmaps_present,
+      to_regclass('project.roadmap_milestones') IS NOT NULL AS milestones_present,
+      to_regclass('project.roadmap_features') IS NOT NULL AS features_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'roadmaps' AND column_name = 'project_id') AS roadmaps_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'roadmap_milestones' AND column_name = 'project_id') AS milestones_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'roadmap_features' AND column_name = 'project_id') AS features_project_id_present
+  `)) as unknown as Array<Record<string, boolean>>;
+  const row = state[0] ?? {};
+  if (!row.roadmaps_present || !row.milestones_present || !row.features_present) return true;
+  if (!row.roadmaps_project_id_present || !row.milestones_project_id_present || !row.features_project_id_present) return true;
+
+  const indexRows = (await db.execute(sql`
+    SELECT indexname, indexdef FROM pg_indexes
+     WHERE schemaname = 'project'
+       AND indexname IN ('idxRoadmapMilestonesRoadmapOrder', 'idxRoadmapFeaturesMilestoneOrder', 'idxRoadmapsProject', 'idxRoadmapMilestonesProject', 'idxRoadmapFeaturesProject')
+  `)) as unknown as Array<{ indexname: string; indexdef: string }>;
+  const actual = new Map(indexRows.map((r) => [r.indexname, r.indexdef]));
+  const definitions: ProjectIndexDefinition[] = [
+    { name: "idxRoadmapMilestonesRoadmapOrder", table: "roadmap_milestones", columns: "project_id, roadmap_id, order_index, created_at, id" },
+    { name: "idxRoadmapFeaturesMilestoneOrder", table: "roadmap_features", columns: "project_id, milestone_id, order_index, created_at, id" },
+    { name: "idxRoadmapsProject", table: "roadmaps", columns: "project_id, created_at, id" },
+    { name: "idxRoadmapMilestonesProject", table: "roadmap_milestones", columns: "project_id, roadmap_id, order_index, id" },
+    { name: "idxRoadmapFeaturesProject", table: "roadmap_features", columns: "project_id, milestone_id, order_index, id" },
+  ];
+  if (definitions.some((d) => actual.get(d.name) !== expectedProjectIndexDef(d))) return true;
+
+  const readiness = (await db.execute(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM project.roadmaps WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.roadmap_milestones WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.roadmap_features WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+      )
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.roadmaps'::regclass AND conname = 'roadmaps_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, id)')
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.roadmap_milestones'::regclass AND conname = 'roadmap_milestones_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, id)')
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.roadmap_features'::regclass AND conname = 'roadmap_features_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, id)')
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.roadmap_milestones'::regclass AND conname = 'roadmap_milestones_roadmap_id_fkey' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (project_id, roadmap_id) REFERENCES project.roadmaps(project_id, id) ON DELETE CASCADE%')
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.roadmap_features'::regclass AND conname = 'roadmap_features_milestone_id_fkey' AND pg_get_constraintdef(oid) LIKE 'FOREIGN KEY (project_id, milestone_id) REFERENCES project.roadmap_milestones(project_id, id) ON DELETE CASCADE%')
+      AS needs_upgrade
+  `)) as unknown as Array<{ needs_upgrade: boolean }>;
+  return readiness[0]?.needs_upgrade !== false;
+}
+
+async function ceRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.ce_sessions') IS NOT NULL AS sessions_present,
+      to_regclass('project.ce_plan_handoff_claims') IS NOT NULL AS claims_present,
+      to_regclass('project.ce_pipeline_links') IS NOT NULL AS links_present,
+      to_regclass('project.ce_pipeline_state') IS NOT NULL AS state_present,
+      to_regclass('project.ce_pipeline_sync_queue') IS NOT NULL AS queue_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'ce_pipeline_links' AND column_name = 'project_id') AS links_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'ce_pipeline_state' AND column_name = 'project_id') AS state_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'ce_pipeline_sync_queue' AND column_name = 'project_id') AS queue_project_id_present,
+      (SELECT data_type FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'ce_sessions' AND column_name = 'last_activity_at') AS last_activity_at_type
+  `)) as unknown as Array<Record<string, unknown>>;
+  const row = state[0] ?? {};
+  if (!row.sessions_present || !row.claims_present || !row.links_present || !row.state_present || !row.queue_present) return true;
+  if (!row.links_project_id_present || !row.state_project_id_present || !row.queue_project_id_present) return true;
+  // covers the preserved ALTER COLUMN last_activity_at TYPE bigint statement
+  if (row.last_activity_at_type !== "bigint") return true;
+
+  const indexRows = (await db.execute(sql`
+    SELECT indexname, indexdef FROM pg_indexes
+     WHERE schemaname = 'project'
+       AND indexname IN ('idxCeSessionsStatusUpdated', 'idxCeSessionsStageCreated', 'idxCeSessionsProject', 'idxCePipelineLinksPipeline', 'idxCePipelineLinksTask', 'idxCePipelineStateStatus', 'idxCePipelineSyncQueuePending', 'idxCePipelineSyncQueuePipeline')
+  `)) as unknown as Array<{ indexname: string; indexdef: string }>;
+  const actual = new Map(indexRows.map((r) => [r.indexname, r.indexdef]));
+  const definitions: ProjectIndexDefinition[] = [
+    { name: "idxCeSessionsStatusUpdated", table: "ce_sessions", columns: "project_id, status, updated_at DESC, id" },
+    { name: "idxCeSessionsStageCreated", table: "ce_sessions", columns: "project_id, stage, created_at DESC, id" },
+    { name: "idxCeSessionsProject", table: "ce_sessions", columns: "project_id, updated_at DESC, id" },
+    { name: "idxCePipelineLinksPipeline", table: "ce_pipeline_links", columns: "project_id, ce_pipeline_id, created_at DESC, id" },
+    { name: "idxCePipelineLinksTask", table: "ce_pipeline_links", columns: "project_id, task_id", unique: true },
+    { name: "idxCePipelineStateStatus", table: "ce_pipeline_state", columns: "project_id, status, updated_at DESC, ce_pipeline_id" },
+    { name: "idxCePipelineSyncQueuePending", table: "ce_pipeline_sync_queue", columns: "project_id, processed_at, enqueued_at, id" },
+    { name: "idxCePipelineSyncQueuePipeline", table: "ce_pipeline_sync_queue", columns: "project_id, ce_pipeline_id, enqueued_at, id" },
+  ];
+  if (definitions.some((d) => actual.get(d.name) !== expectedProjectIndexDef(d))) return true;
+
+  const readiness = (await db.execute(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM project.ce_pipeline_links WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.ce_pipeline_state WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.ce_pipeline_sync_queue WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+      )
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.ce_pipeline_links'::regclass AND conname = 'ce_pipeline_links_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, id)')
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.ce_pipeline_state'::regclass AND conname = 'ce_pipeline_state_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, ce_pipeline_id)')
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.ce_pipeline_sync_queue'::regclass AND conname = 'ce_pipeline_sync_queue_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, id)')
+      AS needs_upgrade
+  `)) as unknown as Array<{ needs_upgrade: boolean }>;
+  return readiness[0]?.needs_upgrade !== false;
+}
+
+async function whatsappRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.whatsapp_chat_sessions') IS NOT NULL AS sessions_present,
+      to_regclass('project.whatsapp_chat_dedupe') IS NOT NULL AS dedupe_present,
+      to_regclass('project.whatsapp_auth_creds') IS NOT NULL AS creds_present,
+      to_regclass('project.whatsapp_auth_keys') IS NOT NULL AS keys_present,
+      EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'project' AND indexname = 'idxWhatsAppDedupeRetention') AS retention_index_present
+  `)) as unknown as Array<Record<string, boolean>>;
+  const row = state[0] ?? {};
+  return !row.sessions_present || !row.dedupe_present || !row.creds_present || !row.keys_present || !row.retention_index_present;
+}
+
+async function evenRealitiesRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.even_realities_seen_tasks') IS NOT NULL AS table_present,
+      EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'project' AND indexname = 'idxEvenRealitiesSeenTasksProjectUpdated') AS index_present,
+      to_regprocedure('project.fusion_assign_project_id()') IS NOT NULL AS assign_function_present,
+      EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fusion_runtime') AS runtime_role_present
+  `)) as unknown as Array<Record<string, boolean>>;
+  const row = state[0] ?? {};
+  if (!row.table_present || !row.index_present) return true;
+
+  const envelope = (await db.execute(sql`
+    SELECT
+      c.relrowsecurity AS rls_enabled,
+      c.relforcerowsecurity AS rls_forced,
+      EXISTS (
+        SELECT 1 FROM pg_policy p
+         WHERE p.polrelid = c.oid AND p.polname = 'fusion_project_isolation'
+           AND pg_get_expr(p.polqual, p.polrelid) = '((current_setting(''fusion.project_bypass''::text, true) = ''on''::text) OR (project_id = current_setting(''fusion.project_id''::text, true)))'
+           AND pg_get_expr(p.polwithcheck, p.polrelid) = '((current_setting(''fusion.project_bypass''::text, true) = ''on''::text) OR (project_id = current_setting(''fusion.project_id''::text, true)))'
+      ) AS policy_present,
+      EXISTS (
+        SELECT 1 FROM pg_trigger t
+         WHERE t.tgrelid = c.oid AND t.tgname = 'fusion_assign_project_id' AND NOT t.tgisinternal
+           AND t.tgfoid = to_regprocedure('project.fusion_assign_project_id()')
+      ) AS trigger_present
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'project' AND c.relname = 'even_realities_seen_tasks'
+  `)) as unknown as Array<{ rls_enabled: boolean; rls_forced: boolean; policy_present: boolean; trigger_present: boolean }>;
+  const env = envelope[0];
+  if (!env || !env.rls_enabled || !env.rls_forced || !env.policy_present) return true;
+  if (row.assign_function_present && !env.trigger_present) return true;
+
+  if (row.runtime_role_present) {
+    const grants = (await db.execute(sql`
+      SELECT
+        has_table_privilege('fusion_runtime', 'project.even_realities_seen_tasks', 'SELECT') AS can_select,
+        has_table_privilege('fusion_runtime', 'project.even_realities_seen_tasks', 'INSERT') AS can_insert,
+        has_table_privilege('fusion_runtime', 'project.even_realities_seen_tasks', 'UPDATE') AS can_update,
+        has_table_privilege('fusion_runtime', 'project.even_realities_seen_tasks', 'DELETE') AS can_delete
+    `)) as unknown as Array<{ can_select: boolean; can_insert: boolean; can_update: boolean; can_delete: boolean }>;
+    const g = grants[0] ?? {};
+    if (!g.can_select || !g.can_insert || !g.can_update || !g.can_delete) return true;
+  }
+  return false;
+}
+
+async function reportsRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.reports') IS NOT NULL AS table_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'reports' AND column_name = 'project_id') AS project_id_present
+  `)) as unknown as Array<Record<string, boolean>>;
+  const row = state[0] ?? {};
+  if (!row.table_present || !row.project_id_present) return true;
+
+  const indexRows = (await db.execute(sql`
+    SELECT indexname, indexdef FROM pg_indexes
+     WHERE schemaname = 'project'
+       AND indexname IN ('idxReportsCadenceCreated', 'idxReportsStatusUpdated', 'idxReportsPeriod')
+  `)) as unknown as Array<{ indexname: string; indexdef: string }>;
+  const actual = new Map(indexRows.map((r) => [r.indexname, r.indexdef]));
+  const definitions: ProjectIndexDefinition[] = [
+    { name: "idxReportsCadenceCreated", table: "reports", columns: "project_id, cadence, created_at DESC, id" },
+    { name: "idxReportsStatusUpdated", table: "reports", columns: "project_id, status, updated_at DESC, id" },
+    { name: "idxReportsPeriod", table: "reports", columns: "project_id, period_start, period_end, id" },
+  ];
+  if (definitions.some((d) => actual.get(d.name) !== expectedProjectIndexDef(d))) return true;
+
+  const readiness = (await db.execute(sql`
+    SELECT
+      EXISTS (SELECT 1 FROM project.reports WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__'))
+      OR NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.reports'::regclass AND conname = 'reports_pkey' AND pg_get_constraintdef(oid) = 'PRIMARY KEY (project_id, id)')
+      AS needs_upgrade
+  `)) as unknown as Array<{ needs_upgrade: boolean }>;
+  return readiness[0]?.needs_upgrade !== false;
+}
+
+async function cliPressRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.cli_press_services') IS NOT NULL AS services_present,
+      to_regclass('project.cli_press_cli_specs') IS NOT NULL AS specs_present,
+      to_regclass('project.cli_press_artifacts') IS NOT NULL AS artifacts_present,
+      to_regclass('project.cli_press_credentials') IS NOT NULL AS credentials_present,
+      to_regclass('project.cli_press_service_settings') IS NOT NULL AS settings_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'cli_press_services' AND column_name = 'project_id') AS services_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'cli_press_cli_specs' AND column_name = 'project_id') AS specs_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'cli_press_artifacts' AND column_name = 'project_id') AS artifacts_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'cli_press_credentials' AND column_name = 'project_id') AS credentials_project_id_present,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'project' AND table_name = 'cli_press_service_settings' AND column_name = 'project_id') AS settings_project_id_present
+  `)) as unknown as Array<Record<string, boolean>>;
+  const row = state[0] ?? {};
+  if (!row.services_present || !row.specs_present || !row.artifacts_present || !row.credentials_present || !row.settings_present) return true;
+  if (!row.services_project_id_present || !row.specs_project_id_present || !row.artifacts_project_id_present || !row.credentials_project_id_present || !row.settings_project_id_present) return true;
+
+  const indexRows = (await db.execute(sql`
+    SELECT indexname, indexdef FROM pg_indexes
+     WHERE schemaname = 'project'
+       AND indexname IN ('idx_cli_press_specs_service', 'idx_cli_press_artifacts_spec', 'idx_cli_press_credentials_service', 'idx_cli_press_settings_service')
+  `)) as unknown as Array<{ indexname: string; indexdef: string }>;
+  const actual = new Map(indexRows.map((r) => [r.indexname, r.indexdef]));
+  const definitions: ProjectIndexDefinition[] = [
+    { name: "idx_cli_press_specs_service", table: "cli_press_cli_specs", columns: "project_id, service_id, created_at, id" },
+    { name: "idx_cli_press_artifacts_spec", table: "cli_press_artifacts", columns: "project_id, cli_spec_id, created_at, id" },
+    { name: "idx_cli_press_credentials_service", table: "cli_press_credentials", columns: "project_id, service_id, created_at, id" },
+    { name: "idx_cli_press_settings_service", table: "cli_press_service_settings", columns: "project_id, service_id, created_at, id" },
+  ];
+  if (definitions.some((d) => actual.get(d.name) !== expectedProjectIndexDef(d))) return true;
+
+  const readiness = (await db.execute(sql`
+    SELECT
+      EXISTS (
+        SELECT 1 FROM project.cli_press_services WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.cli_press_cli_specs WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.cli_press_artifacts WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.cli_press_credentials WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+        UNION ALL SELECT 1 FROM project.cli_press_service_settings WHERE project_id IS NULL OR project_id IN ('', '__legacy_unscoped__')
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM (VALUES
+          ('project.cli_press_services', 'cli_press_services_pkey', 'PRIMARY KEY (project_id, id)'),
+          ('project.cli_press_services', 'uq_cli_press_services_project_slug', 'UNIQUE (project_id, slug)'),
+          ('project.cli_press_cli_specs', 'cli_press_cli_specs_pkey', 'PRIMARY KEY (project_id, id)'),
+          ('project.cli_press_cli_specs', 'uq_cli_press_specs_service_name', 'UNIQUE (project_id, service_id, name)'),
+          ('project.cli_press_cli_specs', 'cli_press_cli_specs_service_id_fkey', 'FOREIGN KEY (project_id, service_id) REFERENCES project.cli_press_services(project_id, id) ON DELETE CASCADE'),
+          ('project.cli_press_artifacts', 'cli_press_artifacts_pkey', 'PRIMARY KEY (project_id, id)'),
+          ('project.cli_press_artifacts', 'cli_press_artifacts_cli_spec_id_fkey', 'FOREIGN KEY (project_id, cli_spec_id) REFERENCES project.cli_press_cli_specs(project_id, id) ON DELETE CASCADE'),
+          ('project.cli_press_credentials', 'cli_press_credentials_pkey', 'PRIMARY KEY (project_id, id)'),
+          ('project.cli_press_credentials', 'uq_cli_press_credentials_service_name', 'UNIQUE (project_id, service_id, name)'),
+          ('project.cli_press_credentials', 'cli_press_credentials_service_id_fkey', 'FOREIGN KEY (project_id, service_id) REFERENCES project.cli_press_services(project_id, id) ON DELETE CASCADE'),
+          ('project.cli_press_service_settings', 'cli_press_service_settings_pkey', 'PRIMARY KEY (project_id, id)'),
+          ('project.cli_press_service_settings', 'uq_cli_press_settings_service_key_scope', 'UNIQUE (project_id, service_id, key, scope)'),
+          ('project.cli_press_service_settings', 'cli_press_service_settings_service_id_fkey', 'FOREIGN KEY (project_id, service_id) REFERENCES project.cli_press_services(project_id, id) ON DELETE CASCADE')
+        ) AS expected(table_name, constraint_name, definition)
+        WHERE NOT EXISTS (
+          SELECT 1 FROM pg_constraint
+          WHERE conrelid = expected.table_name::regclass
+            AND conname = expected.constraint_name
+            AND pg_get_constraintdef(oid) LIKE expected.definition || '%'
+        )
+      )
+      -- The upgrade block drops the legacy single-column unique key unconditionally, so its
+      -- presence is a repair trigger even though the readiness gate does not name it.
+      OR EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'project.cli_press_services'::regclass AND conname = 'cli_press_services_slug_key')
+      AS needs_upgrade
+  `)) as unknown as Array<{ needs_upgrade: boolean }>;
+  return readiness[0]?.needs_upgrade !== false;
+}
+
+async function telegramRequiresSchemaRepair(db: PluginSchemaProbeDb): Promise<boolean> {
+  const state = (await db.execute(sql`
+    SELECT
+      to_regclass('project.telegram_project_topics') IS NOT NULL AS topics_present,
+      to_regclass('project.telegram_questions') IS NOT NULL AS questions_present,
+      to_regclass('project.telegram_processed_updates') IS NOT NULL AS updates_present,
+      to_regclass('project.telegram_inbound_state') IS NOT NULL AS inbound_present,
+      to_regclass('project.telegram_token_lease') IS NOT NULL AS lease_present,
+      EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'project' AND indexname = 'uqTelegramQuestionsOpenTask') AS open_task_index_present,
+      to_regprocedure('project.fusion_assign_project_id()') IS NOT NULL AS assign_function_present,
+      EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fusion_runtime') AS runtime_role_present
+  `)) as unknown as Array<Record<string, boolean>>;
+  const row = state[0] ?? {};
+  if (!row.topics_present || !row.questions_present || !row.updates_present || !row.inbound_present || !row.lease_present) return true;
+  if (!row.open_task_index_present) return true;
+
+  const indexRows = (await db.execute(sql`
+    SELECT indexname, indexdef FROM pg_indexes
+     WHERE schemaname = 'project'
+       AND indexname IN ('idxTelegramQuestionsTask', 'idxTelegramQuestionsMessage', 'idxTelegramProcessedUpdatesRetention')
+  `)) as unknown as Array<{ indexname: string; indexdef: string }>;
+  const actual = new Map(indexRows.map((r) => [r.indexname, r.indexdef]));
+  const definitions: ProjectIndexDefinition[] = [
+    { name: "idxTelegramQuestionsTask", table: "telegram_questions", columns: "project_id, task_id, status, created_at, question_id" },
+    { name: "idxTelegramQuestionsMessage", table: "telegram_questions", columns: "project_id, chat_id, bot_message_id" },
+    { name: "idxTelegramProcessedUpdatesRetention", table: "telegram_processed_updates", columns: "project_id, received_at, update_id" },
+  ];
+  if (definitions.some((d) => actual.get(d.name) !== expectedProjectIndexDef(d))) return true;
+
+  const envelope = (await db.execute(sql`
+    SELECT
+      c.relname,
+      c.relrowsecurity AS rls_enabled,
+      c.relforcerowsecurity AS rls_forced,
+      EXISTS (
+        SELECT 1 FROM pg_policy p
+         WHERE p.polrelid = c.oid AND p.polname = 'fusion_project_isolation'
+           AND pg_get_expr(p.polqual, p.polrelid) = '((current_setting(''fusion.project_bypass''::text, true) = ''on''::text) OR (project_id = current_setting(''fusion.project_id''::text, true)))'
+           AND pg_get_expr(p.polwithcheck, p.polrelid) = '((current_setting(''fusion.project_bypass''::text, true) = ''on''::text) OR (project_id = current_setting(''fusion.project_id''::text, true)))'
+      ) AS policy_present,
+      EXISTS (
+        SELECT 1 FROM pg_trigger t
+         WHERE t.tgrelid = c.oid AND t.tgname = 'fusion_assign_project_id' AND NOT t.tgisinternal
+           AND t.tgfoid = to_regprocedure('project.fusion_assign_project_id()')
+      ) AS trigger_present
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'project'
+      AND c.relname IN ('telegram_project_topics', 'telegram_questions', 'telegram_processed_updates', 'telegram_inbound_state', 'telegram_token_lease')
+  `)) as unknown as Array<{ relname: string; rls_enabled: boolean; rls_forced: boolean; policy_present: boolean; trigger_present: boolean }>;
+  const expected = ["telegram_project_topics", "telegram_questions", "telegram_processed_updates", "telegram_inbound_state", "telegram_token_lease"];
+  if (envelope.length !== expected.length) return true;
+  for (const env of envelope) {
+    if (!env.rls_enabled || !env.rls_forced || !env.policy_present) return true;
+    if (row.assign_function_present && !env.trigger_present) return true;
+  }
+
+  if (row.runtime_role_present) {
+    const grants = (await db.execute(sql`
+      SELECT
+        bool_and(has_table_privilege('fusion_runtime', 'project.' || c.relname, 'SELECT')) AS can_select,
+        bool_and(has_table_privilege('fusion_runtime', 'project.' || c.relname, 'INSERT')) AS can_insert,
+        bool_and(has_table_privilege('fusion_runtime', 'project.' || c.relname, 'UPDATE')) AS can_update,
+        bool_and(has_table_privilege('fusion_runtime', 'project.' || c.relname, 'DELETE')) AS can_delete
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'project'
+        AND c.relname IN ('telegram_project_topics', 'telegram_questions', 'telegram_processed_updates', 'telegram_inbound_state', 'telegram_token_lease')
+    `)) as unknown as Array<{ can_select: boolean; can_insert: boolean; can_update: boolean; can_delete: boolean }>;
+    const g = grants[0] ?? {};
+    if (!g.can_select || !g.can_insert || !g.can_update || !g.can_delete) return true;
+  }
+  return false;
 }

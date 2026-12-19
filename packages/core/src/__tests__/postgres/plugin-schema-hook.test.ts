@@ -353,3 +353,46 @@ describe("PostgreSQL plugin schema registry", () => {
     expect(upgrade).not.toContain("current_setting('fusion.project_id'");
   });
 });
+
+describe("plugin schema gap predicate drift ratchet", () => {
+  // Objects a hook's own DDL creates or alters. Parsed from the recorded statement text in the
+  // same spirit as pluginStatementTable: a hook that gains one of these without extending its
+  // gap predicate goes red here instead of silently losing the object on a healthy boot.
+  const OBJECT_PATTERNS: Array<RegExp> = [
+    /CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?project\.(\w+)/gi,
+    /ALTER\s+TABLE\s+project\.(\w+)/gi,
+    /CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?"?(\w+)"?\s+ON\s+project\.\w+/gi,
+    /ADD\s+CONSTRAINT\s+(\w+)/gi,
+    /DROP\s+CONSTRAINT\s+IF\s+EXISTS\s+(\w+)/gi,
+    /CREATE\s+POLICY\s+(\w+)/gi,
+    /DROP\s+POLICY\s+IF\s+EXISTS\s+(\w+)/gi,
+    /CREATE\s+TRIGGER\s+(\w+)/gi,
+  ];
+
+  function extractCreatedObjects(statements: string): string[] {
+    const names = new Set<string>();
+    for (const pattern of OBJECT_PATTERNS) {
+      for (const match of statements.matchAll(pattern)) names.add(match[1]);
+    }
+    return [...names].sort();
+  }
+
+  it.each(DEFAULT_PLUGIN_SCHEMA_INIT_HOOKS.map((hook) => [hook.pluginId, hook] as const))(
+    "predicate covers every object its init SQL creates or alters: %s",
+    async (_pluginId, hook) => {
+      expect(hook.requiresSchemaRepair, `${hook.pluginId} must implement requiresSchemaRepair`).toBeTypeOf("function");
+
+      // Record the hook's own DDL with an everything-empty connection so the full write path runs.
+      const initExecute = vi.fn().mockResolvedValue([]);
+      await hook.init({ execute: initExecute } as never);
+      const objects = extractCreatedObjects(executedSql(initExecute));
+      expect(objects.length).toBeGreaterThan(0);
+
+      // Every extracted object name must appear as a literal in the predicate body.
+      const predicateSource = hook.requiresSchemaRepair!.toString();
+      for (const object of objects) {
+        expect(predicateSource, `predicate for ${hook.pluginId} does not cover object ${object}`).toContain(object);
+      }
+    },
+  );
+});

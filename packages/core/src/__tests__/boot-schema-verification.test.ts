@@ -419,7 +419,12 @@ describe("startup-factory routes its boot schema work through the shared seam", 
 
   it("keeps the boot phase timing and stage callback around the seam", () => {
     expect(source).toContain("startup phase backend.applySchema:");
-    expect(source).toContain('{ phase: "applySchema"');
+    /*
+    RUFU-1272 reshaped the success payload into a multi-line object (it now carries the
+    advisoryLockRequests count), so the wiring assertion matches the onBootStage call carrying
+    the applySchema phase instead of the old single-line `{ phase: "applySchema"` literal.
+    */
+    expect(source).toMatch(/onBootStage\?\.\(\{[^}]*phase: "applySchema"/);
   });
 
   it("leaves every non-boot applySchemaBaseline caller unshared", () => {

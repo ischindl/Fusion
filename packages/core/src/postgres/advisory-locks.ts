@@ -18,6 +18,33 @@ export const SCHEMA_MUTATION_LOCK_TIMEOUT_MS = 20_000;
 const SQLITE_MIGRATION_STATE_LOCK_KEY = "fusion:sqlite-migration-state";
 const SCHEMA_APPLIER_LOCK_KEY = "fusion:schema-applier";
 
+/*
+FNXC:SchemaLockRequestCount 2026-12-18-21:50 (RUFU-1272):
+Counts-only observation seam for advisory-lock REQUESTS, so the lazy-acquisition card proves a
+healthy boot asks for neither key of the pair instead of merely asserting it. The counter is
+incremented at the single point acquireBoundedAdvisoryXactLock issues pg_advisory_xact_lock, so
+every request counts - granted or timed out alike - and a boot that never reaches that statement
+leaves its delta at zero. Counts only: no endpoint identity, no paths, no timings. There is no
+operator-facing reset; the test-only reset lets one process run several measured boots.
+*/
+export interface SchemaMutationLockRequestCounts {
+  readonly sqliteMigrationState: number;
+  readonly schemaApplier: number;
+}
+
+const schemaMutationLockRequests = { sqliteMigrationState: 0, schemaApplier: 0 };
+
+/** Counts-only view of the advisory-lock requests this process has issued, per key of the pair. */
+export function getSchemaMutationLockRequestCounts(): SchemaMutationLockRequestCounts {
+  return { ...schemaMutationLockRequests };
+}
+
+/** Test-only: zero the request counters, modelling a fresh process. */
+export function __resetSchemaMutationLockRequestCountsForTests(): void {
+  schemaMutationLockRequests.sqliteMigrationState = 0;
+  schemaMutationLockRequests.schemaApplier = 0;
+}
+
 /**
  * PostgreSQL `lock_not_available` — raised when `lock_timeout` cancels the wait. Drizzle wraps
  * the driver error, so the code has to be read from the chain, not just the outer error.
@@ -57,6 +84,13 @@ async function acquireBoundedAdvisoryXactLock(
     keeping the name in the statement text is what lets lock-order tests and `pg_stat_activity`
     readers see which lock a waiting session is queueing for.
     */
+    /* FNXC:SchemaLockRequestCount 2026-12-18-21:50 (RUFU-1272): count the request at the one
+    point the pair is actually asked for, before the driver call, so a refusal still counts. */
+    if (lockKey === SQLITE_MIGRATION_STATE_LOCK_KEY) {
+      schemaMutationLockRequests.sqliteMigrationState += 1;
+    } else {
+      schemaMutationLockRequests.schemaApplier += 1;
+    }
     await tx.execute(sql.raw(`SELECT pg_advisory_xact_lock(hashtext('${lockKey}'))`));
   } catch (error) {
     if (isLockTimeoutError(error)) {

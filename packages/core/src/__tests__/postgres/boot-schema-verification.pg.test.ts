@@ -57,7 +57,8 @@ pgDescribe("boot schema verification is shared per endpoint, never queued (RUFU-
 
   beforeEach(async () => {
     // A baselined database, so every later applySchemaBaseline is what a real second project's boot
-    // does: the exclusive path runs, finds the markers present, and re-runs the plugin hooks.
+    // does. Since RUFU-1272 a healthy boot probe-skips the advisory pair; the refusal cases below
+    // first create a real structure gap (makeSchemaGapped) so the locked pass is actually reached.
     fixture = await createBaselinedPgTestDatabase("fusion_boot_schema_pg");
     admin = postgres(fixture.testUrl, { max: 8, prepare: false, onnotice: () => {} });
     const client = admin;
@@ -131,7 +132,21 @@ pgDescribe("boot schema verification is shared per endpoint, never queued (RUFU-
     }
   }
 
+  /*
+  FNXC:BootSchemaVerificationGap 2026-12-18-22:45 (RUFU-1272):
+  Candidate (c) made a healthy boot probe-skip the advisory pair, so a foreign holder can no longer
+  refuse a healthy boot - that is the point of the change. A refusal is now only reachable on a
+  database the lock-free probe proves NEEDS repair, so every refusal case below first drops the
+  table migration 0106 owns. The probe's relation-presence compound check detects the gap, the
+  locked pass re-creates the table (the migration is CREATE TABLE IF NOT EXISTS) once the holder
+  releases, and the fan-out/memo semantics this file pins are unchanged.
+  */
+  async function makeSchemaGapped(): Promise<void> {
+    await db().execute(sql.raw(`DROP TABLE IF EXISTS central.project_engine_start_failure`));
+  }
+
   it("refuses every waiter of a concurrent boot fan-out on the raw exclusive path", async () => {
+    await makeSchemaGapped();
     const holder = await holdMigrationStateLock();
     expect(await exclusiveVerificationIsRefused()).toBe(true);
 
@@ -157,6 +172,7 @@ pgDescribe("boot schema verification is shared per endpoint, never queued (RUFU-
   });
 
   it("does not remember a refused boot verification, so the next caller re-attempts it", async () => {
+    await makeSchemaGapped();
     const holder = await holdMigrationStateLock();
     const endpointKey = deriveBootSchemaEndpointKey(url());
 
@@ -188,7 +204,9 @@ pgDescribe("boot schema verification is shared per endpoint, never queued (RUFU-
   version whose bookkeeping marker is missing is re-run, its GRANTs re-issued, drifted schema
   re-added), so a verification that finished in the past must never answer for a later boot. The
   subject is the proof: while a holder stands, an isolated boot on an endpoint this process already
-  verified must still be refused, because it really did walk into the lock.
+  verified must still be refused, because it really did walk into the lock. Since RUFU-1272 the
+  refusal is only reachable on a gapped database (makeSchemaGapped), because a healthy boot
+  probe-skips the pair and never walks into the lock at all.
   */
   it("never lets a completed verification answer for a later boot, so the repair pass still runs", async () => {
     const endpointKey = deriveBootSchemaEndpointKey(url());
@@ -203,7 +221,9 @@ pgDescribe("boot schema verification is shared per endpoint, never queued (RUFU-
     expect(first).toMatchObject({ pluginHooksRun: expect.any(Number) });
     expect(verifyCalls).toBe(1);
 
-    // A holder now stands, and the exclusive pass the next boot must run is refused by it.
+    // RUFU-1272: boot #1 probe-skipped on the healthy database. A refusal is only reachable on a
+    // database the probe proves needs repair, so the gap goes in before the holder stands.
+    await makeSchemaGapped();
     const holder = await holdMigrationStateLock();
     expect(await exclusiveVerificationIsRefused()).toBe(true);
 
@@ -228,6 +248,7 @@ pgDescribe("boot schema verification is shared per endpoint, never queued (RUFU-
 
   it("succeeds on the refused path once the holder releases", async () => {
     const endpointKey = deriveBootSchemaEndpointKey(url());
+    await makeSchemaGapped();
     const holder = await holdMigrationStateLock();
 
     const refused = await ensureBootSchemaVerification({

@@ -39,6 +39,14 @@ applies_when:
   - "a process-level memo is proposed for work that also WRITES or repairs, not only reads"
 ---
 
+> **Update (RUFU-1272, 2026-12-18):** this document describes the per-process boot burst only -
+> RUFU-1235 never crossed process boundaries, so a one-shot CLI verb still ran its own exclusive
+> pass and always paid the pair. RUFU-1272 made that exclusive pass lazy:
+> `applySchemaBaseline` now probes lock-free first and a green boot requests **neither key** of the
+> pair (measured 0+0 request delta), so the sentence "a boot outside the burst performs its own
+> uncontended exclusive pass" below still holds, but that pass no longer necessarily asks for the
+> advisory pair. See `one-shot-cli-boot-asks-no-ddl-advisory-lock-rufu-1272.md`.
+
 # Symptom
 
 Five of seven projects on one production host lost their engine lanes on an engine restart. Measured
