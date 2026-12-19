@@ -273,6 +273,7 @@ import {
 import {
   FUSION_PROJECT_ID_TRAILER_KEY,
   resolveProjectNamespace,
+  taskBirthMs,
 } from "./merge/commit-trailer-evidence.js";
 
 export {
@@ -4044,10 +4045,13 @@ export async function commitOrAmendMergeWithFixes(
 
         if (currentHead === preAttemptHeadSha) {
           let lineageId: string | undefined;
+          let taskCreatedAtMs: number | null = null;
           if (store) {
-            const existingTask = await store.getTask(taskId);
+            const existingTask = await store.getTask(taskId).catch(() => null);
             lineageId = existingTask?.lineageId;
+            taskCreatedAtMs = taskBirthMs(existingTask);
           }
+          const ownershipRefusals: { reason: "foreign-project" | "anachronistic"; sha: string }[] = [];
           const landed = await detectAlreadyLandedOnMain({
             rootDir,
             taskId,
@@ -4057,7 +4061,16 @@ export async function commitOrAmendMergeWithFixes(
             baseCommitSha: preAttemptHeadSha,
             // FNXC:CommitOwnership 2026-11-19-15:48: a recovery that declares a card already landed
             // is a delivery claim, so it must be asked in this board's namespace.
-            ownership: { projectNamespace: resolveProjectNamespace(store) },
+            // FNXC:CommitOwnership 2026-12-19-07:18 (RUFU-1113): it must also be asked against the
+            // card's own birth time — one store read supplies both lineageId and createdAt, and the
+            // birth axis is what stops a commit that predates the card being credited as its delivery.
+            // Unknown facts skip, never refuse: a missing store, an unreadable row or an absent
+            // createdAt leaves taskCreatedAtMs null and the birth check is skipped, so legacy
+            // history keeps delivering exactly as before.
+            ownership: { projectNamespace: resolveProjectNamespace(store), taskCreatedAtMs },
+            onOwnershipRefusal: (reason, sha) => {
+              ownershipRefusals.push({ reason, sha });
+            },
           });
           if (landed) {
             mergerLog.debug(
@@ -4075,6 +4088,12 @@ export async function commitOrAmendMergeWithFixes(
               },
             });
             return { ok: true, reason: "branch-already-merged-on-main", mergeSha: landed.sha, strategy: landed.strategy };
+          }
+          if (ownershipRefusals.length > 0) {
+            const refusal = ownershipRefusals[ownershipRefusals.length - 1];
+            mergerLog.warn(
+              `${taskId}: already-landed recovery refused candidate commit ${refusal.sha}; ownership axis refused: ${refusal.reason}. No delivery is credited.`,
+            );
           }
         }
 

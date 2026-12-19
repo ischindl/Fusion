@@ -39,7 +39,7 @@ Events that close a task's delivery: blocked/advanced completion parks, already-
 | `task:completed-blocked-parked` | A fully implemented task is parked instead of advancing to review because a live completion blocker applies. |
 | `task:completed-blocked-advanced` | The parked completed task's blocker cleared and its work advances to review. |
 | `task:auto-recover-already-merged` | Self-healing finds a task already merged into main and records the no-recovery-needed outcome. |
-| `task:auto-recover-finalize-already-on-main` | A finalize attempt is skipped because the task's changes are already present on main. |
+| `task:auto-recover-finalize-already-on-main` | A finalize no-content recovery credits an ownership-proven landing already present on main; a refused candidate emits no row. |
 | `task:auto-merge-skipped-already-done` | Auto-merge is skipped because the task is already done/landed. |
 | `task:auto-merge-finalize-column-mismatch-reconciled` | Finalize found the task in a different live column than its target and reconciled the column. |
 | `task:auto-merge-finalize-column-mismatch-no-action` | Finalize found a column mismatch but took no action (e.g. blocked/no-action per triple-proof). Bounded restatement: recorded once per (task, refusal-identity) transition — RUFU-431 keys it on the refusal's discriminating metadata and RUFU-450 on a durable episode — while terminal outcomes always write. |

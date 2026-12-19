@@ -30,6 +30,14 @@ export interface AlreadyMergedLookupInput {
   never be named as this card's delivery. Absent or null on either half skips only that check.
   */
   ownership?: CommitOwnershipProofContext;
+  /*
+  FNXC:CommitOwnership 2026-12-19-07:18: a recovery that refuses must say which axis refused, and
+  today commitOwnershipRejectsDelivery computes the rejectionReason and throws it away. This optional
+  reporter surfaces "foreign-project"/"anachronistic" (with the refused sha) to the asking surface;
+  it cannot change the lookup outcome — it is invoked inside a swallowing try/catch and every other
+  caller keeps working with the boolean contract unchanged.
+  */
+  onOwnershipRefusal?: (refusal: "foreign-project" | "anachronistic", sha: string) => void;
 }
 
 export type AlreadyMergedOwnershipProof =
@@ -96,6 +104,8 @@ interface DetectAlreadyLandedInput {
   baseCommitSha?: string;
   /** See `AlreadyMergedLookupInput.ownership` — the same evidence the detector's anchors require. */
   ownership?: CommitOwnershipProofContext;
+  /** See `AlreadyMergedLookupInput.onOwnershipRefusal` — forwarded verbatim by detectAlreadyLandedOnMain. */
+  onOwnershipRefusal?: (refusal: "foreign-project" | "anachronistic", sha: string) => void;
 }
 
 function shellQuote(value: string): string {
@@ -317,6 +327,7 @@ async function commitOwnershipRejectsDelivery(
   taskId: string,
   lineageId: string | undefined,
   ownership?: CommitOwnershipProofContext,
+  onOwnershipRefusal?: (refusal: "foreign-project" | "anachronistic", sha: string) => void,
 ): Promise<boolean> {
   const facts = await readCommitOwnershipFacts(repoDir, sha).catch(() => null);
   if (!facts) return false;
@@ -325,7 +336,24 @@ async function commitOwnershipRejectsDelivery(
     taskCreatedAtMs: ownership?.taskCreatedAtMs,
     committerEpochMs: facts.committerEpochMs,
   });
-  return ownershipVerdict.rejectionReason !== undefined;
+  const { rejectionReason } = ownershipVerdict;
+  /*
+  FNXC:CommitOwnership 2026-12-19-07:18: only the two ownership-axis refusals are surfaced —
+  foreign-task/foreign-lineage/foreign-subject/unknown-task-id already have their own narration in
+  self-healing-git-evidence.ts and stay untouched. The reporter runs inside a swallowing try/catch:
+  telemetry must never alter the boolean verdict, and a throwing reporter cannot change the outcome.
+  */
+  if (
+    onOwnershipRefusal &&
+    (rejectionReason === "foreign-project" || rejectionReason === "anachronistic")
+  ) {
+    try {
+      onOwnershipRefusal(rejectionReason, sha);
+    } catch {
+      // Reporter is best-effort telemetry; the refusal verdict stands regardless.
+    }
+  }
+  return rejectionReason !== undefined;
 }
 
 async function commitHasForeignTaskOwnership(
@@ -361,7 +389,7 @@ async function branchHasNoUniqueDiff(repoDir: string, branchTip: string, baseBra
 export async function findAlreadyMergedTaskCommit(
   input: AlreadyMergedLookupInput,
 ): Promise<AlreadyMergedLookupResult | null> {
-  const { taskId, lineageId, repoDir, baseBranch, taskBranch, baseCommitSha, ownership } = input;
+  const { taskId, lineageId, repoDir, baseBranch, taskBranch, baseCommitSha, ownership, onOwnershipRefusal } = input;
 
   try {
     if (lineageId) {
@@ -386,7 +414,7 @@ export async function findAlreadyMergedTaskCommit(
       why the grep is bounded rather than `--max-count=1`.
       */
       for (const lineageSha of lineage.stdout.split("\n").map((line) => line.trim()).filter(Boolean)) {
-        if (await commitOwnershipRejectsDelivery(repoDir, lineageSha, taskId, lineageId, ownership)) continue;
+        if (await commitOwnershipRejectsDelivery(repoDir, lineageSha, taskId, lineageId, ownership, onOwnershipRefusal)) continue;
         return { sha: lineageSha, strategy: "trailer", ownershipProof: "lineage-trailer" };
       }
     }
@@ -411,7 +439,7 @@ export async function findAlreadyMergedTaskCommit(
     to RUFU-391 with no ownership check ever running.
     */
     for (const sha of stdout.split("\n").map((line) => line.trim()).filter(Boolean)) {
-      if (await commitOwnershipRejectsDelivery(repoDir, sha, taskId, lineageId, ownership)) continue;
+      if (await commitOwnershipRejectsDelivery(repoDir, sha, taskId, lineageId, ownership, onOwnershipRefusal)) continue;
       return { sha, strategy: "trailer", ownershipProof: "task-trailer" };
     }
   } catch {
@@ -629,5 +657,6 @@ export async function detectAlreadyLandedOnMain(
     taskBranch: input.taskBranch,
     baseCommitSha: input.baseCommitSha,
     ownership: input.ownership,
+    onOwnershipRefusal: input.onOwnershipRefusal,
   });
 }
