@@ -71,7 +71,7 @@ const CLOSED_METADATA_KEYS = [
 type LaneStep = {
   lane: string;
   stepId: string;
-  phase: "pre-merge" | "post-merge";
+  phase: "pre-merge" | "post-merge" | "unspecified";
   step: Record<string, unknown>;
 };
 
@@ -134,6 +134,24 @@ const LANE_STEPS: LaneStep[] = [
       id: "graph:custom-decision",
       name: "Custom Decision",
       phase: "pre-merge",
+      gateMode: "advisory",
+    },
+  },
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * Pre-merge Browser Verification, spelled the way the built-in authors it. The group declares no
+   * phase, so this fixture leaves it unset too; the durable row must carry the seam's unspecified
+   * phase value instead of claiming a placement the node never authored.
+   * APPENDED at the end: other cases index LANE_STEPS[0]/[1] positionally.
+   */
+  {
+    lane: "browser-verification",
+    stepId: "browser-verification",
+    phase: "unspecified",
+    step: {
+      id: "graph:browser-verification-step",
+      name: "Browser Verification",
+      optionalGroupId: "browser-verification",
       gateMode: "advisory",
     },
   },

@@ -155,6 +155,21 @@ vi.mock("@fusion/engine", () => ({
     isError: true,
   })),
   recordDependencyRefusal: vi.fn(async () => {}),
+  /*
+  FNXC:CliMockCompleteness 2026-12-19-03:15:
+  RUFU-1096 added these engine barrel imports after this fixture was written. Keep the isolated
+  mock complete so the static gate can load the extension; unavailable enrichment never invents
+  ownership evidence and these tests do not exercise ownership routing.
+  */
+  readTaskOwnershipEnrichment: vi.fn(async () => ({ unavailable: true })),
+  taskOwnershipInputForTask: vi.fn((task: any) => ({
+    assignedAgentId: task.assignedAgentId,
+    checkedOutBy: task.checkedOutBy,
+    column: task.column,
+    status: task.status,
+    firstExecutionAt: task.firstExecutionAt,
+    executionStartedAt: task.executionStartedAt,
+  })),
   ...workflowAuthoringEngineMock,
   // FNXC:ToolPermissionGates 2026-07-26-14:55: extension.ts now imports the agent action gate; mock completeness gate requires these names.
   evaluateAgentActionGate: vi.fn(() => ({ disposition: "allow", category: "exempt", toolName: "", operation: "", summary: "", resourceType: "other", approvalDedupeKey: "", metadata: {} })),

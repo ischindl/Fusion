@@ -18,12 +18,17 @@ import {
   DEFAULT_WORKFLOW_REVIEW_STEP_TIMEOUT_MS,
   DEFAULT_WORKFLOW_STEP_TIMEOUT_MS,
 } from "../workflows/builtin-workflow-settings.js";
+import {
+  BROWSER_VERIFICATION_GROUP_ID,
+  browserVerificationOptionalGroupNode,
+} from "../workflows/builtin-browser-verification-group.js";
 
 describe("classifyWorkflowPromptStepLane", () => {
   it("exposes the closed lane vocabulary the audit row and the census both spell", () => {
     expect(WORKFLOW_STEP_TIMEOUT_LANES).toEqual([
       "plan-review",
       "code-review",
+      "browser-verification",
       "post-merge-verification",
       "completion-summary",
       "other-prompt-step",
@@ -62,7 +67,35 @@ describe("classifyWorkflowPromptStepLane", () => {
 
   it("keeps every other prompt-mode step in the catch-all lane", () => {
     expect(classifyWorkflowPromptStepLane({ nodeId: "graph:docs-delivery", name: "Documentation & Delivery" })).toBe("other-prompt-step");
-    expect(classifyWorkflowPromptStepLane({ stepId: "browser-verification", name: "Browser Verification" })).toBe("other-prompt-step");
+  });
+
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * The pre-merge Browser Verification step is armed with the REVIEW budget (isReviewTypePromptStep
+   * matches its group id, and its authored name matches REVIEW_TYPE_NAME_RE) but the classifier had no
+   * branch for it, so its durable rows landed in other-prompt-step - the residual bucket RUFU-684
+   * documents as non-review. These are the three shapes a caller actually holds: the engine's live
+   * graph node, the census ledger row (stepId + name, no ids), and a History line (name only). Each
+   * must resolve the lane whose budget was armed, not a residual label.
+   */
+  it("names the pre-merge Browser Verification lane in every caller shape and agrees with the armed knob", () => {
+    const settings = { workflowStepTimeoutMs: 900_000, workflowReviewStepTimeoutMs: 1_800_000 };
+    const shapes = [
+      // Engine shape: live graph node with the owning optional group.
+      { nodeId: "graph:browser-verification-step", stepId: "browser-verification", optionalGroupId: "browser-verification", name: "Browser Verification" },
+      // Census ledger shape: persisted stepId + name, no nodeId/optionalGroupId.
+      { stepId: "browser-verification", name: "Browser Verification" },
+      // History-line shape: name only.
+      { name: "Browser Verification" },
+    ];
+    for (const input of shapes) {
+      expect(classifyWorkflowPromptStepLane(input)).toBe("browser-verification");
+      expect(resolveWorkflowStepTimeoutBudget(settings, input)).toMatchObject({
+        lane: "browser-verification",
+        reviewType: true,
+        knob: "workflowReviewStepTimeoutMs",
+      });
+    }
   });
 
   it("classifies the review-type predicate over the same surfaces, including author flags", () => {
@@ -71,6 +104,59 @@ describe("classifyWorkflowPromptStepLane", () => {
     expect(isReviewTypePromptStep({ name: "Spec verification" })).toBe(true);
     expect(isReviewTypePromptStep({ name: "Ship it", reviewCanFixInline: true })).toBe(true);
     expect(isReviewTypePromptStep({ name: "Summarize the change" })).toBe(false);
+  });
+
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * The browser-verification branch sits AFTER the post-merge branch on purpose: a post-merge
+   * validation surface is its own lane even if a custom author ever puts the browser-verification
+   * group in a post-merge region.
+   */
+  it("keeps a post-merge validation surface in its own lane even when it carries the browser-verification group", () => {
+    expect(classifyWorkflowPromptStepLane({ optionalGroupId: "browser-verification", name: "Browser Verification", phase: "post-merge" })).toBe("post-merge-verification");
+  });
+
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * The new branch matches the browser-verification name EXACTLY, never by prefix, so the built-in
+   * remediation prompt nodes - whose names start with the same words - stay in the residual lane
+   * and keep the budget they have today (review-ness there comes from the name predicate alone).
+   */
+  it("keeps the built-in remediation prompt nodes in the residual lane on the budget they have today", () => {
+    const settings = { workflowStepTimeoutMs: 900_000, workflowReviewStepTimeoutMs: 1_800_000 };
+    const cases = [
+      { name: "Plan Replan", knob: "workflowStepTimeoutMs" },
+      { name: "Browser Verification Remediation", knob: "workflowReviewStepTimeoutMs" },
+      { name: "Verification remediation", knob: "workflowReviewStepTimeoutMs" },
+      { name: "Code review remediation", knob: "workflowReviewStepTimeoutMs" },
+      { name: "Code Review Remediation", knob: "workflowReviewStepTimeoutMs" },
+    ];
+    for (const { name, knob } of cases) {
+      const input = { name };
+      expect(classifyWorkflowPromptStepLane(input), name).toBe("other-prompt-step");
+      expect(resolveWorkflowStepTimeoutBudget(settings, input).knob, name).toBe(knob);
+    }
+  });
+
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * Drift guard: the classifier's DELIBERATE-LITERAL display name must equal the built-in's authored
+   * node name, read from the authored node builder rather than from a second copy of the string.
+   * A caller holding only the authored name (a History line) must land in the browser-verification
+   * lane; if the module's literal drifts from the authored name, this classification fails. The
+   * built-in is the parity oracle for its produced node bytes, so its name is pinned too.
+   */
+  it("drift guard: the classifier's name literal matches the built-in's authored node name", () => {
+    const group = browserVerificationOptionalGroupNode("in-progress");
+    const config = group.config ?? {};
+    const authoredName = typeof config.name === "string" ? config.name : "";
+    expect(authoredName).toBe("Browser Verification");
+    const template = config.template as { nodes?: Array<{ config?: Record<string, unknown> }> } | undefined;
+    expect(template?.nodes?.[0]?.config?.name).toBe(authoredName);
+    expect(classifyWorkflowPromptStepLane({ name: authoredName })).toBe("browser-verification");
+    expect(group.id).toBe(BROWSER_VERIFICATION_GROUP_ID);
+    expect(WORKFLOW_STEP_TIMEOUT_LANES).toContain(BROWSER_VERIFICATION_GROUP_ID);
+    expect(asWorkflowStepTimeoutLane(group.id)).toBe("browser-verification");
   });
 });
 
@@ -137,5 +223,43 @@ describe("resolveWorkflowStepTimeoutBudget", () => {
       .toBe(WORKFLOW_STEP_TIMEOUT_FLOOR_MS);
     expect(resolveWorkflowStepTimeoutBudget({ workflowStepTimeoutMs: 1 }, { nodeId: "graph:execute", name: "Implement" }).timeoutMs)
       .toBe(WORKFLOW_STEP_TIMEOUT_FLOOR_MS);
+  });
+
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * The module's invariant - one row of the census and one budget decision must name the same
+   * population - is pinned as a table over all six built-in surfaces: the lane the classifier
+   * returns and the knob the budget resolver arms must agree for every one of them.
+   */
+  it("agrees the lane and the armed knob across all six built-in surfaces", () => {
+    const settings = { workflowStepTimeoutMs: 900_000, workflowReviewStepTimeoutMs: 1_800_000 };
+    const cases = [
+      { input: { nodeId: "graph:plan-review-step", name: "Plan Review", optionalGroupId: "plan-review" }, lane: "plan-review", knob: "workflowReviewStepTimeoutMs" },
+      { input: { nodeId: "graph:code-review-step", name: "Code Review", optionalGroupId: "code-review" }, lane: "code-review", knob: "workflowReviewStepTimeoutMs" },
+      { input: { nodeId: "graph:browser-verification-step", name: "Browser Verification", optionalGroupId: "browser-verification" }, lane: "browser-verification", knob: "workflowReviewStepTimeoutMs" },
+      { input: { nodeId: "graph:post-merge-verification-step", name: "Post-merge verification", optionalGroupId: "post-merge-verification", phase: "post-merge" }, lane: "post-merge-verification", knob: "workflowReviewStepTimeoutMs" },
+      { input: { nodeId: "graph:completion-summary", name: "Completion Summary" }, lane: "completion-summary", knob: "workflowStepTimeoutMs" },
+      { input: { nodeId: "graph:custom-decision", name: "Custom Decision" }, lane: "other-prompt-step", knob: "workflowStepTimeoutMs" },
+    ];
+    for (const { input, lane, knob } of cases) {
+      const budget = resolveWorkflowStepTimeoutBudget(settings, input);
+      expect(budget.lane, `lane for ${JSON.stringify(input)}`).toBe(lane);
+      expect(budget.knob, `knob for ${JSON.stringify(input)}`).toBe(knob);
+    }
+  });
+
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * The documented residual is intentional, not a gap: an author-declared review step with no
+   * built-in identity keeps the residual lane AND the review budget its name predicate arms.
+   */
+  it("pins the documented residual: an author-declared review keeps the residual lane and the review knob", () => {
+    const settings = { workflowStepTimeoutMs: 900_000, workflowReviewStepTimeoutMs: 1_800_000 };
+    const input = { stepId: "custom-review", name: "Docs Review" };
+    expect(classifyWorkflowPromptStepLane(input)).toBe("other-prompt-step");
+    expect(resolveWorkflowStepTimeoutBudget(settings, input)).toMatchObject({
+      reviewType: true,
+      knob: "workflowReviewStepTimeoutMs",
+    });
   });
 });

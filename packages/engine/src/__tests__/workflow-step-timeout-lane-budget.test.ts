@@ -135,6 +135,23 @@ const LANE_STEPS: LaneStep[] = [
       gateMode: "advisory",
     },
   },
+  /*
+   * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+   * Pre-merge Browser Verification, spelled the way the built-in authors it. The group declares no
+   * phase, so this fixture leaves it unset too; the audit seam must record its unspecified-phase
+   * value rather than inventing a pre-merge placement.
+   * APPENDED at the end: other cases index LANE_STEPS[0]/[1] positionally.
+   */
+  {
+    lane: "browser-verification",
+    reviewType: true,
+    step: {
+      id: "graph:browser-verification-step",
+      name: "Browser Verification",
+      optionalGroupId: "browser-verification",
+      gateMode: "advisory",
+    },
+  },
 ];
 
 function baseTask() {

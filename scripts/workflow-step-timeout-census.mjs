@@ -401,7 +401,17 @@ async function readTimeoutAuditEvents(core, store) {
 
 /* ── report ─────────────────────────────────────────────────────────────── */
 
-const LANE_ORDER = ["code-review", "plan-review", "post-merge-verification", "completion-summary", "other-prompt-step"];
+const LANE_ORDER = ["code-review", "plan-review", "browser-verification", "post-merge-verification", "completion-summary", "other-prompt-step"];
+/*
+ * FNXC:WorkflowStepTimeoutLane 2026-12-19-02:41 (RUFU-1107):
+ * browser-verification joined the vocabulary (RUFU-1107): the pre-merge Browser Verification step
+ * is armed with the review budget but used to fall through to other-prompt-step, so its ledger
+ * episodes AND its name-only History timeout lines used to bucket as the residual. A before/after
+ * comparison of that column across the change is therefore not apples-to-apples. Symmetrically, an
+ * older build reading a row this build wrote maps the new lane value to `unattributable` through
+ * asWorkflowStepTimeoutLane - honest (the value is outside that build's closed vocabulary), never
+ * corrupt.
+ */
 const laneRank = (lane) => (LANE_ORDER.indexOf(lane) === -1 ? LANE_ORDER.length : LANE_ORDER.indexOf(lane));
 
 function printLaneTable(lanes) {

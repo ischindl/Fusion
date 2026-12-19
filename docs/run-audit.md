@@ -4561,15 +4561,21 @@ distribution by lane, nor whether a timeout is common or pathological, could be 
 Metadata is a closed ids/counts/fixed-enum set: `{ taskId, lane, workflowStepId, attemptKind, budgetMs,
 phase, outcome }`, plus `repoRelPath` on the per-repository workspace review path, which opens one session
 per repository and so legitimately writes several rows in one episode — without that key a two-repository
-timeout would count as one. `lane` is the shared five-value vocabulary of
+timeout would count as one. `lane` is the shared six-value vocabulary of
 `packages/core/src/workflows/workflow-step-timeout-lane.ts` (`plan-review`, `code-review`,
-`post-merge-verification`, `completion-summary`, `other-prompt-step`), and `attemptKind` is `primary`,
+`browser-verification`, `post-merge-verification`, `completion-summary`, `other-prompt-step`),
+and `attemptKind` is `primary`,
 `same-model-retry`, or `configured-fallback` — the same three attempts the retry contract names, so "timed
 out once" and "timed out twice" are distinguishable without reading prose. `outcome` says which side of the
 fail-closed bound the row sits on: `attempt-remaining` for a timed-out primary (one documented attempt is
 still unspent — it is NOT a claim that a second session was created, since a graph cancellation can still
-intervene) and `budget-exhausted` for a timed-out secondary. Prompt text, model output, review notes,
-findings, fingerprints, and the engine's own timeout sentence never enter the row.
+intervene) and `budget-exhausted` for a timed-out secondary. `other-prompt-step` is the residual
+bucket, not a purely non-review one: a prompt step with no built-in identity of its own (an
+author-declared review such as `Docs review`, or a built-in remediation prompt node such as
+`Browser Verification Remediation`) still carries the review budget whenever review-ness comes from
+the name/metadata predicate, so its rows stay in the residual under the review knob. Prompt text,
+model output, review notes, findings, fingerprints, and the engine's own timeout sentence never enter
+the row.
 
 `lane`, `workflowStepId`, `budgetMs` and `attemptKind` are exactly what `scripts/workflow-step-timeout-census.mjs`
 needs to answer the question that motivated the card, and the census reads the same classifier through
