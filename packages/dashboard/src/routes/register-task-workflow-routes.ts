@@ -7226,10 +7226,25 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           }
         }
 
+        /*
+        FNXC:PlanApprovalPinClear 2026-12-19-14:59 (RUFU-1476, adapted from upstream PR #3722):
+        Manual plan approval is a release boundary, so a workflow IR pin written for a pre-approval
+        node entry must not survive the approval. A surviving pin feeds misleading
+        pin-behind-column/pin-ahead-of-column `task:resume-placement-mismatch` diagnostics (RUFU-300
+        lineage) and leaves a stale visible card state. The three explicit nulls use TaskStore's
+        null sentinel (`updateTask` maps null -> undefined, packages/core/src/task-store/task-update.ts),
+        the same clear shape as `workflowDriftRetryPinClear`
+        (packages/core/src/tasks/workflow-drift-park.ts). Both approval writes spread this SAME
+        patch object — the split-column decision-evidence write and the final post-move write — so
+        one edit clears the pin on every approval path.
+        */
         const approvalPatch = {
           status: null,
           awaitingApprovalReason: null,
           approvedPlanFingerprint: approvedPlanFingerprint ?? null,
+          workflowIrPin: null,
+          workflowIrPinNodeId: null,
+          workflowIrPinColumnId: null,
           ...humanDecisionPatch,
           ...(approvedWorkflowStepResults ? { workflowStepResults: approvedWorkflowStepResults } : {}),
         } satisfies Parameters<TaskStore["updateTask"]>[1];
