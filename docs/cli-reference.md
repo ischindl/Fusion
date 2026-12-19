@@ -413,7 +413,7 @@ The terminal UI is localized. `--lang <code>` (one of `en`, `zh-CN`, `zh-TW`,
 | Option | Description |
 |---|---|
 | `--port`, `-p` | Dashboard HTTP port (default `4040`). A port you name is a promise: if it is already in use the command exits with code `87` naming the process that holds it, instead of switching to a random port. The unnamed default (`4040`) still rebinds silently, and `--port 0` still asks the OS for any free port. |
-| `--allow-multiple-engines` | Start engine lanes even when another running process owns this database's single engine claim. Records `engine:database-claim-waived`; the env form is `FUSION_ALLOW_MULTIPLE_ENGINES=1`. |
+| `--allow-multiple-engines` | Start engine lanes even when another running process owns this database's single engine claim. Records `engine:database-claim-waived`; the env form is `FUSION_ALLOW_MULTIPLE_ENGINES=1`. This waives boot contention only and does not make overlapping lane sets safe or provide runtime claim enforcement. |
 | `--host` | Host to bind (default `127.0.0.1`, localhost only). Pass `0.0.0.0` to expose on all interfaces. |
 | `--token <token>` | Bearer token to use. Default: `$FUSION_DASHBOARD_TOKEN` → `$FUSION_DAEMON_TOKEN` → auto-generated. |
 | `--no-auth` | Disable bearer-token auth. Not recommended when binding to `0.0.0.0`. |
@@ -440,8 +440,9 @@ Every launch that starts AI engine lanes - `fn dashboard`, `fn serve`, `fn daemo
 
 - A refused launch exits with code `87` and names the holder as a process (`pid 4242 (a running fn serve)`) plus the remaining lease lifetime. It never prints a connection string, and it records `engine:database-claim-refused`.
 - The claim is a lease with a **90-second** lifetime, renewed every 30 seconds. A graceful stop hands it back first, ahead of the engine-lane teardown, so a `systemctl restart` following a clean `systemctl stop` is never refused by the lease its own predecessor still held. A `kill -9` never reaches that release, and the lease expires on its own inside the TTL.
+- While a process is running, every renewal is checked. If PostgreSQL is unreachable past the lease, a proven foreign owner makes the surface stop its lanes, exit `87`, and record `engine:database-claim-lost`; a lapsed lease that re-acquires keeps running, and an unaskable backend keeps running with a loud row because no competitor was proven. `--allow-multiple-engines` waives only the boot refusal: it deliberately accepts overlapping owners and does not protect against the runtime collision.
 - The replacement process a supervising parent spawns for the dashboard's **System** restart may wait a short bounded window (10 seconds) for the exiting parent's lease, because that handover is expected. No other launch waits: a collision elsewhere is a real overlap, and sitting out a 90-second lease inside a `Restart=always` loop is an outage, not a retry.
-- Accept the overlap deliberately with `--allow-multiple-engines` or `FUSION_ALLOW_MULTIPLE_ENGINES=1`; that path records `engine:database-claim-waived`, so the overlap stays visible after the fact.
+- Accept the overlap deliberately with `--allow-multiple-engines` or `FUSION_ALLOW_MULTIPLE_ENGINES=1`; that path records `engine:database-claim-waived`, so the boot overlap stays visible after the fact. It does not disable the dangers of two live lane sets or substitute for runtime claim enforcement.
 - `fn dashboard --no-engine` starts no lanes, contends for nothing, and therefore claims nothing: an engine-less HTTP companion is never refused on this ground and keeps running beside the engine host.
 - The database is identified by `host:port/database` (or an embedded-cluster marker), so the claim follows the database and never the port. Two launches on different databases may share a host in peace; two pointed at one database collide even when they bind different ports - which is exactly the shape that used to boot silently.
 

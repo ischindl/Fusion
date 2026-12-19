@@ -794,8 +794,16 @@ vi.mock("../claude-skills-runner.js", () => ({
   ensureClaudeSkillsForAllProjectsOnStartup: mockEnsureSkillsOnStartup,
 }));
 
-vi.mock("../project-context.js", () => ({
+vi.mock("../../project-context.js", () => ({
   resolveProject: vi.fn().mockRejectedValue(new Error("project not initialized")),
+  /*
+  FNXC:DatabaseEngineClaim 2026-12-19-09:03 (RUFU-1200):
+  The daemon boots through the host-only default-project helper. Keep that boot resolution hermetic
+  instead of letting the real helper open a global store before the claim ordering runs. The mock path
+  is repo-root-relative from this test file; the old ../ path mocked a different module and left all
+  daemon boot tests running the real project resolver.
+  */
+  resolveHostRuntimeProjectPath: vi.fn().mockImplementation((_globalDir?: string, cwd = process.cwd()) => Promise.resolve(cwd)),
 }));
 
 const { runDaemon } = await import("../daemon.js");

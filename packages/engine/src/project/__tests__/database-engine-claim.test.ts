@@ -44,7 +44,7 @@ function stubHost(verdict: "acquired" | "held" | "throws", holder = heldConflict
       if (verdict === "held") return { acquired: false, conflicts: [holder] };
       return { acquired: true, conflicts: [] };
     },
-    async renew() { return true; },
+    async renew(_store, symbol) { return { renewed: [symbol], lost: [] }; },
     async release() { host.releaseCalls += 1; },
   };
   return host;
@@ -149,7 +149,7 @@ describe("claimDatabaseEngineExecution", () => {
           ? { acquired: false, conflicts: [{ symbolKey: "x", ownerTaskId: holder, expiresAt: new Date(Date.now() + 60_000).toISOString() }] }
           : { acquired: true, conflicts: [] };
       },
-      async renew() { return true; },
+      async renew(_store, symbol) { return { renewed: [symbol], lost: [] }; },
       async release(_store, _symbol, owner) { released.push(owner); holder = null; },
     };
     const logs: string[] = [];
@@ -176,7 +176,7 @@ describe("claimDatabaseEngineExecution", () => {
         acquireCalls += 1;
         return { acquired: false, conflicts: [{ symbolKey: "x", ownerTaskId: "pid:4242:serve", expiresAt: new Date(Date.now() + 60_000).toISOString() }] };
       },
-      async renew() { return true; },
+      async renew(_store, symbol) { return { renewed: [symbol], lost: [] }; },
       async release() { releaseCalls += 1; },
     };
     const outcome = await claimDatabaseEngineExecution({
@@ -240,7 +240,7 @@ describe("claimDatabaseEngineExecution", () => {
         heldBy = owner;
         return { acquired: true, conflicts: [] };
       },
-      async renew() { return true; },
+      async renew(_store, symbol) { return { renewed: [symbol], lost: [] }; },
       async release(_store, _symbol, owner) {
         if (heldBy === owner) heldBy = null;
       },

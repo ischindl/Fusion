@@ -431,6 +431,16 @@ export async function runServe(
   than cosmetic (double polling, double spend, a queue split across owners). The lease releases on shutdown.
   */
   let engineClaimGuard: import("./engine-claim-guard.js").GuardOutcome | null = null;
+  let claimLossShutdown: ((exitCode: number) => void) | undefined;
+  let pendingClaimLossExitCode: number | null = null;
+  const requestClaimLossShutdown = (exitCode: number) => {
+    if (claimLossShutdown) {
+      pendingClaimLossExitCode = null;
+      claimLossShutdown(exitCode);
+    } else {
+      pendingClaimLossExitCode = exitCode;
+    }
+  };
   {
     const { guardEngineDatabaseClaim } = await import("./engine-claim-guard.js");
     engineClaimGuard = await guardEngineDatabaseClaim({
@@ -438,6 +448,11 @@ export async function runServe(
       role: "serve",
       allowMultipleEnginesFlag: opts.allowMultipleEngines === true,
       log: { error: (message) => console.error(message), warn: (message) => console.warn(message) },
+      claimLostTeardown: (report) => {
+        if (report.outcome === "lost-to-foreign-owner") {
+          requestClaimLossShutdown(FUSION_NON_RETRYABLE_EXIT_CODE);
+        }
+      },
     });
   }
 
@@ -1474,6 +1489,7 @@ export async function runServe(
   console.log();
 
   let shutdownPromise: Promise<void> | undefined;
+  let shutdownExitCodeOverride: number | undefined;
 
   /*
   FNXC:DaemonSignalExit 2026-07-10-14:00:
@@ -1506,7 +1522,7 @@ export async function runServe(
 
   const shutdown = async (signal?: NodeJS.Signals) => {
     const reason: ShutdownCeilingReason = signal === "SIGINT" ? "sigint" : signal ? "sigterm" : "programmatic";
-    const exitCodeForSignal = () => (signal ? (SIGNAL_EXIT_CODES[signal] ?? 128) : 0);
+    const exitCodeForSignal = () => shutdownExitCodeOverride ?? (signal ? (SIGNAL_EXIT_CODES[signal] ?? 128) : 0);
     serveCeiling = wireShutdownCeiling({
       launchShape: "serve",
       rootDir: cwd,
@@ -1690,6 +1706,15 @@ export async function runServe(
       console.error(`[serve] Shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   };
+  claimLossShutdown = (exitCode) => {
+    shutdownExitCodeOverride = exitCode;
+    requestShutdown("SIGTERM");
+  };
+  if (pendingClaimLossExitCode !== null) {
+    const exitCode = pendingClaimLossExitCode;
+    pendingClaimLossExitCode = null;
+    claimLossShutdown?.(exitCode);
+  }
 
   process.on("SIGINT", () => {
     requestShutdown("SIGINT");

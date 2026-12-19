@@ -2114,16 +2114,25 @@ RUFU-279's `memory:*` trio carry): a launch refusal is not a delivery-pipeline s
   on a board that already serves ok, so without this row "I meant to do that" and "two owners collided by
   accident" are indistinguishable after the fact. Metadata `{ symbol, role, source, outcome: "waived" }` with
   `source` from `flag` | `env`.
+- `engine:database-claim-lost` — one row per runtime claim-loss episode, emitted by the CLI guard after a
+  renewal verdict. Metadata is the closed set `{ symbol, role, outcome, consecutiveUnrenewedRenewals,
+  holderOwnerTaskId, leaseMs, renewMs, lanesStopped }`, where `outcome` is `lost-to-foreign-owner`,
+  `lapsed-reacquired`, or `lease-unaskable`. It uses the FN-9177 bounded core seam under agent id
+  `database-engine-claim` (not a `<role>-boot` id), and the emit is handed off before any lane-stop
+  teardown so telemetry cannot delay or change the decision. The row is deliberately outside the curated
+  delivery-pipeline catalogue.
 
 **The absence of a row is a fact too.** A port refusal raised by the pre-store probe writes no row by
 construction: refusing before `createTaskStoreForBackend` means no `store:open` provenance and no pool to
 write through, which is the point of that ordering (see `docs/architecture.md` → Port-request promise). So
 `stage` exists: the `probe` shape is exit 87 plus a startup error line and no row, and the `listen` shape is
-exit 87 with a row. Engine-claim refusals always have a store open and therefore always write their row.
+exit 87 with a row. Boot-time engine-claim refusals always have a store open and therefore write their row;
+runtime claim-loss rows are emitted by the already-open guard, while a pre-store port refusal still writes none.
 
-All four emit through the FN-9177 bounded core seam under a `<role>-boot` agent id
+The boot-time rows emit through the FN-9177 bounded core seam under their surface/boot agent ids
 (`dashboard-boot` / `serve-boot` / `daemon-boot`), so telemetry can never alter, delay, or fail the boot it is
-reporting. To count the class:
+reporting. The runtime `engine:database-claim-lost` row instead uses the fixed `database-engine-claim` agent
+id because it is not a boot. To count the class:
 
 ```sql
 SELECT metadata->>'stage', metadata->>'portSource', count(*)

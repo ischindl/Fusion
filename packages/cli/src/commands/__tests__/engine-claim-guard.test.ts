@@ -6,12 +6,17 @@ asserted it: the only claim tests drove the engine-side claim function directly,
 could be broken by a one-line edit with a green suite. These fixtures stub the claim itself, so the guard
 is tested as the decision-maker it is rather than as a wrapper around a real lease.
 */
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { FUSION_NON_RETRYABLE_EXIT_CODE } from "@fusion/core";
 import {
   DATABASE_ENGINE_CLAIM_LEASE_MS,
   formatDatabaseEngineClaimRefusalMessage,
+  type ClaimDatabaseEngineExecutionInput,
   type DatabaseEngineClaimOutcome,
+  type DatabaseEngineClaimRuntimeLoss,
 } from "@fusion/engine";
 import {
   allowMultipleEnginesFromEnv,
@@ -223,6 +228,107 @@ describe("guardEngineDatabaseClaim disposition table", () => {
     // The lease handle is still handed back, so an unavailable verdict never strands a shutdown on a
     // release that has no owner.
     await expect(guard.release()).resolves.toBeUndefined();
+  });
+});
+
+describe("runtime database engine claim loss audit", () => {
+  it("keeps every production guard call site on the runtime teardown hook", () => {
+    const commandsDir = fileURLToPath(new URL("..", import.meta.url));
+    const callSites = readdirSync(commandsDir)
+      .filter((file) => file.endsWith(".ts"))
+      .flatMap((file) => {
+        const source = readFileSync(join(commandsDir, file), "utf8");
+        const count = source.split("guardEngineDatabaseClaim({").length - 1;
+        return Array.from({ length: count }, () => ({
+          file,
+          hasTeardown: source.includes("claimLostTeardown:"),
+        }));
+      });
+
+    expect(callSites).toHaveLength(3);
+    for (const site of callSites) {
+      expect(site.hasTeardown, site.file).toBe(true);
+    }
+  });
+
+  const report: DatabaseEngineClaimRuntimeLoss = {
+    outcome: "lost-to-foreign-owner",
+    consecutiveUnrenewed: 1,
+    holderOwnerTaskId: "pid:4242:dashboard",
+    leaseMs: 90_000,
+    renewMs: 30_000,
+    symbol: "fusion:database-engine:test",
+  };
+
+  function claimInput(): ClaimDatabaseEngineExecutionInput {
+    return claimMock.mock.calls[0]![0] as ClaimDatabaseEngineExecutionInput;
+  }
+
+  it("emits one closed row before the default non-retryable teardown", async () => {
+    claimMock.mockResolvedValue(outcome({ disposition: "claimed" }));
+    const { promise, exit, log } = call();
+    await promise;
+    const input = claimInput();
+
+    input.logError?.("runtime loss");
+    expect(log.error).toHaveBeenCalledWith("runtime loss");
+    expect(() => input.onRuntimeLoss?.(report)).toThrow("exit(87)");
+    expect(exit).toHaveBeenCalledWith(FUSION_NON_RETRYABLE_EXIT_CODE);
+    expect(emitMock).toHaveBeenCalledTimes(1);
+    expect(emitMock.mock.calls[0]![1]).toMatchObject({
+      agentId: "database-engine-claim",
+      domain: "database",
+      mutationType: "engine:database-claim-lost",
+      target: "serve",
+      metadata: {
+        symbol: report.symbol,
+        role: "serve",
+        outcome: "lost-to-foreign-owner",
+        consecutiveUnrenewedRenewals: 1,
+        holderOwnerTaskId: "pid:4242:dashboard",
+        leaseMs: 90_000,
+        renewMs: 30_000,
+        lanesStopped: true,
+      },
+    });
+    expect(emitMock.mock.invocationCallOrder[0]).toBeLessThan(exit.mock.invocationCallOrder[0]);
+  });
+
+  it.each(["lapsed-reacquired", "lease-unaskable"] as const)(
+    "keeps lanes running for %s while still emitting its row",
+    async (outcomeName) => {
+      claimMock.mockResolvedValue(outcome({ disposition: "claimed" }));
+      const { promise, exit } = call();
+      await promise;
+      const input = claimInput();
+
+      await input.onRuntimeLoss?.({ ...report, outcome: outcomeName, holderOwnerTaskId: null });
+      expect(exit).not.toHaveBeenCalled();
+      expect(emitMock).toHaveBeenCalledTimes(1);
+      expect(emitMock.mock.calls[0]![1]).toMatchObject({
+        mutationType: "engine:database-claim-lost",
+        metadata: { outcome: outcomeName, lanesStopped: false, holderOwnerTaskId: null },
+      });
+    },
+  );
+
+  it.each([
+    ["absent", () => undefined],
+    ["throwing", () => { throw new Error("audit unavailable"); }],
+    ["rejecting", () => Promise.reject(new Error("audit unavailable"))],
+    ["hanging", () => new Promise<void>(() => undefined)],
+    ["late-settling", () => new Promise<void>((resolve) => setTimeout(resolve, 0))],
+  ])("keeps the verdict and teardown identical with an %s sink", async (_name, emit) => {
+    claimMock.mockResolvedValue(outcome({ disposition: "claimed" }));
+    const { promise, exit, log } = call({ emit: emit as never });
+    await promise;
+    const input = claimInput();
+
+    input.logError?.("runtime loss");
+    expect(() => input.onRuntimeLoss?.(report)).toThrow("exit(87)");
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(FUSION_NON_RETRYABLE_EXIT_CODE);
+    expect(log.error).toHaveBeenCalledWith("runtime loss");
   });
 });
 

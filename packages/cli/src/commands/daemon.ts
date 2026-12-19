@@ -680,6 +680,10 @@ export async function runDaemon(opts: DaemonOptions = {}) {
       warn: (message) => console.warn(message),
     });
   };
+  const exitWithEngineStop = (code: number): never => {
+    void engineManager.stopAll().catch(() => undefined);
+    process.exit(code);
+  };
   {
     const { guardEngineDatabaseClaim } = await import("./engine-claim-guard.js");
     engineClaimGuard = await guardEngineDatabaseClaim({
@@ -687,9 +691,11 @@ export async function runDaemon(opts: DaemonOptions = {}) {
       role: "daemon",
       allowMultipleEnginesFlag: opts.allowMultipleEngines === true,
       log: { error: (message) => console.error(message), warn: (message) => console.warn(message) },
-      exit: (code): never => {
-        void engineManager.stopAll().catch(() => undefined);
-        process.exit(code);
+      exit: exitWithEngineStop,
+      claimLostTeardown: (report) => {
+        if (report.outcome === "lost-to-foreign-owner") {
+          exitWithEngineStop(FUSION_NON_RETRYABLE_EXIT_CODE);
+        }
       },
     });
   }

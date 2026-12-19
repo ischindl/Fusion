@@ -4,6 +4,8 @@ import {
   describeDatabaseEngineIdentity,
   formatDatabaseEngineClaimRefusalMessage,
   type DatabaseEngineClaimRole,
+  type DatabaseEngineClaimRuntimeLoss,
+  type DatabaseEngineClaimLossOutcome,
 } from "@fusion/engine";
 
 /*
@@ -21,6 +23,12 @@ produces the same refusal, which is why it is not the retryable class.
 */
 
 export const FUSION_ALLOW_MULTIPLE_ENGINES_ENV = "FUSION_ALLOW_MULTIPLE_ENGINES";
+
+const CLAIM_LOST_LANES_STOPPED: Record<DatabaseEngineClaimLossOutcome, boolean> = {
+  "lost-to-foreign-owner": true,
+  "lapsed-reacquired": false,
+  "lease-unaskable": false,
+};
 
 /** True only for the literal opt-in values; an empty or junk env value does not waive anything. */
 export function allowMultipleEnginesFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -120,6 +128,8 @@ export async function guardEngineDatabaseClaim(input: {
   log: { error: (message: string) => void; warn?: (message: string) => void };
   exit?: (code: number) => never;
   emit?: typeof emitBoundedRunAudit;
+  /** Surface-owned teardown for a proven foreign-owner loss; defaults to the non-retryable exit. */
+  claimLostTeardown?: (report: DatabaseEngineClaimRuntimeLoss) => void | Promise<void>;
 }): Promise<GuardOutcome> {
   const env = input.env ?? process.env;
   if (input.claimRequired === false) {
@@ -133,6 +143,18 @@ export async function guardEngineDatabaseClaim(input: {
   });
   const emit = input.emit ?? emitBoundedRunAudit;
   const fail = input.exit ?? ((code: number): never => process.exit(code));
+  /*
+  FNXC:DatabaseEngineClaim 2026-12-19-08:09 (RUFU-1200):
+  The runtime disposition mirrors the boot decision at a later moment. A proven foreign owner means
+  two live lane sets are already writing one database, so the surface stops its lanes and exits 87.
+  A lapsed lease that re-acquires under the same advisory transaction lock is proven held again and
+  keeps running. An unaskable backend is unknown, not a competitor: it keeps running too, deliberately
+  accepting the counter-case that a database blip must not become an outage without proof of a second
+  owner. A release inside that teardown is an owner-scoped no-op when the row is already foreign.
+  */
+  const claimLostTeardown = input.claimLostTeardown ?? ((report: DatabaseEngineClaimRuntimeLoss) => {
+    if (CLAIM_LOST_LANES_STOPPED[report.outcome]) fail(FUSION_NON_RETRYABLE_EXIT_CODE);
+  });
 
   const outcome = await claimDatabaseEngineExecution({
     store: input.store,
@@ -141,6 +163,32 @@ export async function guardEngineDatabaseClaim(input: {
     allowMultipleEngines: waivedByFlag || waivedByEnv,
     retryWindowMs: engineClaimRetryWindowMs(env),
     log: (message) => input.log.warn?.(message),
+    logError: (message) => input.log.error(message),
+    onRuntimeLoss: (report) => {
+      try {
+        const pending = emit(input.store, {
+          agentId: "database-engine-claim",
+          runId: `database-engine-claim:${input.role}:${process.pid}`,
+          domain: "database",
+          mutationType: "engine:database-claim-lost",
+          target: input.role,
+          metadata: {
+            symbol: report.symbol,
+            role: input.role,
+            outcome: report.outcome,
+            consecutiveUnrenewedRenewals: report.consecutiveUnrenewed,
+            holderOwnerTaskId: report.holderOwnerTaskId,
+            leaseMs: report.leaseMs,
+            renewMs: report.renewMs,
+            lanesStopped: CLAIM_LOST_LANES_STOPPED[report.outcome],
+          },
+        }, { log: { warn: (message: string) => input.log.warn?.(message) } });
+        void Promise.resolve(pending).catch(() => undefined);
+      } catch {
+        // A hostile audit sink cannot suppress the measured lane disposition.
+      }
+      return claimLostTeardown(report);
+    },
   });
 
   if (outcome.disposition === "refused") {

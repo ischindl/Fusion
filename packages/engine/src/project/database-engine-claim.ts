@@ -3,6 +3,8 @@ import {
   acquireSymbolLocksAsync,
   releaseSymbolLocksAsync,
   renewSymbolLocksAsync,
+  inspectSymbolLockConflictsAsync,
+  type RenewSymbolLocksResult,
   type SymbolLockConflict,
 } from "@fusion/core";
 import type { TaskStore } from "@fusion/core";
@@ -37,9 +39,92 @@ warning and continuing, and `--allow-multiple-engines` / `FUSION_ALLOW_MULTIPLE_
 route past it — recorded as `engine:database-claim-waived` so the waiver is never silent.
 */
 
+/*
+FNXC:DatabaseEngineClaim 2026-12-19-08:09 (RUFU-1200):
+The during-run half is owned here as well as at boot. Every renewal tick reads the real lease result
+and the pure evaluateDatabaseEngineClaimRenewal ladder: a proven foreign owner stops the surface's
+lanes, a lapsed lease that re-acquires keeps them running, and an unaskable backend keeps them running
+because no competitor was proven. The accepted counter-case is deliberate: a database blip must not
+become an outage without evidence of a second owner. The CLI guard turns that verdict into one
+best-effort audit row and the surface-owned teardown; no connection string or backend error enters it.
+*/
+
 /** Claim lease. Renewal runs at a third of it, so two missed renewals still leave a live owner. */
 export const DATABASE_ENGINE_CLAIM_LEASE_MS = 90_000;
 export const DATABASE_ENGINE_CLAIM_RENEW_MS = 30_000;
+
+/*
+FNXC:DatabaseEngineClaim 2026-12-19-07:48 (RUFU-1200):
+Renewal runs at one third of the lease, so three consecutive unrenewed ticks mean a whole lease has
+elapsed without the row being renewed. Two misses still leave a live owner and are only a waiting state.
+The renewal ladder is pure and exported so the runtime tick and its tests share one decision authority.
+*/
+export const DATABASE_ENGINE_CLAIM_LOSS_THRESHOLD = 3;
+
+/** Closed audit vocabulary for a terminal runtime claim-loss episode. */
+export const DATABASE_ENGINE_CLAIM_LOSS_OUTCOMES = [
+  "lost-to-foreign-owner",
+  "lapsed-reacquired",
+  "lease-unaskable",
+] as const;
+export type DatabaseEngineClaimLossOutcome = (typeof DATABASE_ENGINE_CLAIM_LOSS_OUTCOMES)[number];
+
+export interface DatabaseEngineClaimRenewalInput {
+  readonly symbol: string;
+  readonly owner: string;
+  readonly renewed: readonly string[];
+  readonly lost: readonly string[];
+  readonly probeFailed: boolean;
+  readonly foreignHolderOwnerTaskId: string | null;
+  readonly consecutiveUnrenewed: number;
+}
+
+export type DatabaseEngineClaimRenewalVerdict =
+  | { readonly verdict: "held"; readonly consecutiveUnrenewed: 0 }
+  | { readonly verdict: "waiting"; readonly consecutiveUnrenewed: number }
+  | { readonly verdict: "unaskable"; readonly consecutiveUnrenewed: number }
+  | {
+      readonly verdict: "lost-to-foreign-owner";
+      readonly consecutiveUnrenewed: number;
+      readonly foreignHolderOwnerTaskId: string;
+    }
+  | {
+      readonly verdict: "lapsed";
+      readonly consecutiveUnrenewed: number;
+      readonly foreignHolderOwnerTaskId: null;
+    };
+
+/**
+ * Classify one renewal tick without performing I/O.
+ *
+ * A probe failure is an unknown, not evidence that another owner exists. It becomes a terminal
+ * unaskable verdict only after the same streak threshold as a lapse; a live foreign holder remains
+ * decisive on the first tick when the probe actually answered.
+ */
+export function evaluateDatabaseEngineClaimRenewal(
+  input: DatabaseEngineClaimRenewalInput,
+): DatabaseEngineClaimRenewalVerdict {
+  if (input.renewed.includes(input.symbol)) {
+    return { verdict: "held", consecutiveUnrenewed: 0 };
+  }
+
+  const consecutiveUnrenewed = Math.max(0, input.consecutiveUnrenewed) + 1;
+  const foreignHolder = input.foreignHolderOwnerTaskId !== null
+    && input.foreignHolderOwnerTaskId !== input.owner
+    ? input.foreignHolderOwnerTaskId
+    : null;
+
+  if (input.probeFailed && consecutiveUnrenewed >= DATABASE_ENGINE_CLAIM_LOSS_THRESHOLD) {
+    return { verdict: "unaskable", consecutiveUnrenewed };
+  }
+  if (foreignHolder !== null) {
+    return { verdict: "lost-to-foreign-owner", consecutiveUnrenewed, foreignHolderOwnerTaskId: foreignHolder };
+  }
+  if (consecutiveUnrenewed >= DATABASE_ENGINE_CLAIM_LOSS_THRESHOLD) {
+    return { verdict: "lapsed", consecutiveUnrenewed, foreignHolderOwnerTaskId: null };
+  }
+  return { verdict: "waiting", consecutiveUnrenewed };
+}
 
 /** Symbol prefix kept stable: it is the identity a later operator greps `symbol_locks` for. */
 export const DATABASE_ENGINE_CLAIM_SYMBOL_PREFIX = "fusion:database-engine";
@@ -116,6 +201,16 @@ export interface DatabaseEngineClaimOutcome {
   release(): Promise<void>;
 }
 
+/** One terminal runtime claim-loss episode, with no connection or error text. */
+export interface DatabaseEngineClaimRuntimeLoss {
+  readonly outcome: DatabaseEngineClaimLossOutcome;
+  readonly consecutiveUnrenewed: number;
+  readonly holderOwnerTaskId: string | null;
+  readonly leaseMs: number;
+  readonly renewMs: number;
+  readonly symbol: string;
+}
+
 /**
  * Non-credential identity of the database a launch is pointed at.
  *
@@ -164,9 +259,17 @@ export interface DatabaseEngineClaimHost {
     acquired: boolean;
     conflicts: readonly SymbolLockConflict[];
   }>;
-  renew(store: TaskStore, symbol: string, owner: string, leaseMs: number): Promise<unknown>;
+  renew(store: TaskStore, symbol: string, owner: string, leaseMs: number): Promise<RenewSymbolLocksResult>;
   release(store: TaskStore, symbol: string, owner: string): Promise<unknown>;
 }
+
+const probeStoreRuntimeOwner = async (
+  store: TaskStore,
+  symbol: string,
+): Promise<{ ownerTaskId: string | null }> => {
+  const conflicts = await inspectSymbolLockConflictsAsync(store, [symbol]);
+  return { ownerTaskId: conflicts[0]?.ownerTaskId ?? null };
+};
 
 const storeLeaseHost: DatabaseEngineClaimHost = {
   async acquire(store, symbol, owner, leaseMs) {
@@ -206,7 +309,13 @@ export interface ClaimDatabaseEngineExecutionInput {
   retryWindowMs?: number;
   retryIntervalMs?: number;
   host?: DatabaseEngineClaimHost;
+  /** Optional owner probe used after a tick did not renew; production reads held lease rows. */
+  probeRuntimeOwner?: (store: TaskStore, symbol: string) => Promise<{ ownerTaskId: string | null }>;
   log?: (message: string) => void;
+  /** Error channel for a proven runtime loss; the boot warning channel is deliberately warn-only. */
+  logError?: (message: string) => void;
+  /** One report per active loss episode; a proven foreign owner is terminal for the process. */
+  onRuntimeLoss?: (report: DatabaseEngineClaimRuntimeLoss) => void | Promise<void>;
   /**
    * Liveness probe over a lease holder's pid; production is `probeProcessLiveness`.
    *
@@ -324,10 +433,29 @@ export async function claimDatabaseEngineExecution(
   }
 
   let released = false;
+  let timerStopped = false;
+  let terminalLossReported = false;
+  let lossEpisodeReported = false;
+  let renewalInFlight = false;
+  let consecutiveUnrenewed = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  const stopTimer = () => {
+    timerStopped = true;
+    if (timer) clearInterval(timer);
+  };
+
+  const armRenewalTimer = () => {
+    timer = setInterval(() => {
+      void renewalTick();
+    }, renewMs);
+    timer.unref?.();
+  };
+
   const release = async () => {
     if (released) return;
     released = true;
-    clearInterval(timer);
+    stopTimer();
     try {
       await host.release(input.store, symbol, owner);
     } catch (error) {
@@ -335,12 +463,194 @@ export async function claimDatabaseEngineExecution(
     }
   };
 
-  const timer = setInterval(() => {
-    void host.renew(input.store, symbol, owner, leaseMs).catch((error: unknown) => {
-      log(`database engine claim renewal failed (the lease expires on its own): ${error instanceof Error ? error.message : String(error)}`);
-    });
-  }, renewMs);
-  timer.unref?.();
+  /*
+  FNXC:DatabaseEngineClaim 2026-12-19-10:30 (RUFU-1200, code-review B1/B2):
+  Only a proven foreign owner is terminal. It is latched for the process lifetime and stops the
+  interval. lapsed-reacquired and lease-unaskable are non-terminal: one report per active loss
+  episode, with the interval kept alive so a later foreign owner still reaches the guard and
+  teardown. A healthy renewal closes the episode; repeated unaskable ticks stay quiet without
+  abandoning monitoring.
+  */
+  const reportRuntimeLoss = (report: DatabaseEngineClaimRuntimeLoss) => {
+    if (released || terminalLossReported) return;
+    if (report.outcome === "lost-to-foreign-owner") {
+      terminalLossReported = true;
+      stopTimer();
+    } else {
+      if (lossEpisodeReported) return;
+      lossEpisodeReported = true;
+      if (report.outcome === "lapsed-reacquired") {
+        // Re-acquire proved the claim held again; renew it on a fresh interval while lanes keep running.
+        if (timer) clearInterval(timer);
+        timerStopped = false;
+        armRenewalTimer();
+      }
+      // lease-unaskable deliberately leaves the interval armed: an unknown backend is not a reason
+      // to stop watching for a competitor that may appear after the database recovers.
+    }
+    try {
+      input.logError?.(formatDatabaseEngineClaimLostMessage({
+        outcome: report.outcome,
+        holderOwnerTaskId: report.holderOwnerTaskId,
+        identityLabel: "the configured database",
+      }));
+    } catch {
+      // Logging is telemetry, never a reason to change the claim decision.
+    }
+    if (!input.onRuntimeLoss) return;
+    try {
+      void Promise.resolve(input.onRuntimeLoss(report)).catch(() => undefined);
+    } catch {
+      // A teardown callback cannot turn a measured loss into an unhandled rejection.
+    }
+  };
+
+  const renewalTick = async (): Promise<void> => {
+    if (released || timerStopped || renewalInFlight) return;
+    renewalInFlight = true;
+    try {
+      let renewal: RenewSymbolLocksResult | undefined;
+      let renewalFailed = false;
+      try {
+        renewal = await host.renew(input.store, symbol, owner, leaseMs);
+      } catch {
+        // A transport failure is unknown, never proof of a foreign owner.
+        renewalFailed = true;
+      }
+      if (released || timerStopped) return;
+
+      const renewed = !renewalFailed && Array.isArray(renewal?.renewed) ? renewal.renewed : [];
+      const lost = !renewalFailed && Array.isArray(renewal?.lost) ? renewal.lost : [symbol];
+      if (renewed.includes(symbol)) {
+        consecutiveUnrenewed = 0;
+        lossEpisodeReported = false;
+        return;
+      }
+
+      /*
+      FNXC:DatabaseEngineClaim 2026-12-19-11:30 (RUFU-1200, code-review B3):
+      The owner probe's own result decides probeFailed and foreignHolderOwnerTaskId, independent
+      of whether host.renew threw. A renew rejection is a transport unknown, not proof that the
+      probe cannot answer; when the probe succeeds it is authoritative for who holds the row now,
+      so a proven foreign holder still reaches lost-to-foreign-owner even after a renew rejection.
+      */
+      let probeFailed = false;
+      let foreignHolderOwnerTaskId: string | null = null;
+      try {
+        const probe = await (input.probeRuntimeOwner ?? probeStoreRuntimeOwner)(input.store, symbol);
+        probeFailed = false;
+        foreignHolderOwnerTaskId = probe?.ownerTaskId ?? null;
+      } catch {
+        probeFailed = true;
+      }
+      if (released || timerStopped) return;
+
+      const verdict = evaluateDatabaseEngineClaimRenewal({
+        symbol,
+        owner,
+        renewed,
+        lost,
+        probeFailed,
+        foreignHolderOwnerTaskId,
+        consecutiveUnrenewed,
+      });
+      consecutiveUnrenewed = verdict.consecutiveUnrenewed;
+      if (verdict.verdict === "held" || verdict.verdict === "waiting") return;
+
+      if (verdict.verdict === "unaskable") {
+        reportRuntimeLoss({
+          outcome: "lease-unaskable",
+          consecutiveUnrenewed: verdict.consecutiveUnrenewed,
+          holderOwnerTaskId: null,
+          leaseMs,
+          renewMs,
+          symbol,
+        });
+        return;
+      }
+      if (verdict.verdict === "lost-to-foreign-owner") {
+        reportRuntimeLoss({
+          outcome: "lost-to-foreign-owner",
+          consecutiveUnrenewed: verdict.consecutiveUnrenewed,
+          holderOwnerTaskId: verdict.foreignHolderOwnerTaskId,
+          leaseMs,
+          renewMs,
+          symbol,
+        });
+        return;
+      }
+
+      // The row expired without a live competitor. One owner-scoped re-acquire decides whether
+      // this was a lapse we can prove we recovered or a foreign-owner collision.
+      let reacquire: Awaited<ReturnType<DatabaseEngineClaimHost["acquire"]>>;
+      try {
+        reacquire = await host.acquire(input.store, symbol, owner, leaseMs);
+      } catch {
+        if (!released && !timerStopped) {
+          reportRuntimeLoss({
+            outcome: "lease-unaskable",
+            consecutiveUnrenewed: verdict.consecutiveUnrenewed,
+            holderOwnerTaskId: null,
+            leaseMs,
+            renewMs,
+            symbol,
+          });
+        }
+        return;
+      }
+
+      if (released || timerStopped) {
+        // release() won while the re-acquire was in flight. Do not leave a freshly acquired row
+        // behind after the owner handed the lease back; the release is owner-scoped and safe.
+        if (reacquire.acquired) {
+          try {
+            await host.release(input.store, symbol, owner);
+          } catch {
+            // The lease TTL remains the backstop.
+          }
+        }
+        return;
+      }
+
+      if (reacquire.acquired) {
+        consecutiveUnrenewed = 0;
+        reportRuntimeLoss({
+          outcome: "lapsed-reacquired",
+          consecutiveUnrenewed: verdict.consecutiveUnrenewed,
+          holderOwnerTaskId: null,
+          leaseMs,
+          renewMs,
+          symbol,
+        });
+        return;
+      }
+
+      const foreignConflict = reacquire.conflicts.find((conflict) => conflict.ownerTaskId !== owner);
+      if (foreignConflict) {
+        reportRuntimeLoss({
+          outcome: "lost-to-foreign-owner",
+          consecutiveUnrenewed: verdict.consecutiveUnrenewed,
+          holderOwnerTaskId: foreignConflict.ownerTaskId,
+          leaseMs,
+          renewMs,
+          symbol,
+        });
+      } else {
+        reportRuntimeLoss({
+          outcome: "lease-unaskable",
+          consecutiveUnrenewed: verdict.consecutiveUnrenewed,
+          holderOwnerTaskId: null,
+          leaseMs,
+          renewMs,
+          symbol,
+        });
+      }
+    } finally {
+      renewalInFlight = false;
+    }
+  };
+
+  armRenewalTimer();
 
   return { disposition: "claimed", symbol, release };
 }
@@ -382,6 +692,38 @@ export function formatDatabaseEngineClaimRefusalMessage(input: {
     + "which no port or health check reveals. Stop that process, or pass --allow-multiple-engines "
     + "(or FUSION_ALLOW_MULTIPLE_ENGINES=1) to accept the overlap deliberately."
   );
+}
+
+/*
+FNXC:DatabaseEngineClaim 2026-12-19-07:48 (RUFU-1200):
+The runtime loss line names the measured owner and the disposition, never the lease backend's error
+text. A URL-shaped identity label is rejected here just as it is in the refusal formatter: the symbol
+is the digest that belongs in durable rows, and a connection URL is never a safe log label.
+*/
+export function formatDatabaseEngineClaimLostMessage(input: {
+  outcome: DatabaseEngineClaimLossOutcome;
+  holderOwnerTaskId?: string | null;
+  identityLabel?: string;
+}): string {
+  const owner = input.holderOwnerTaskId ?? null;
+  const ownerMatch = owner ? /^pid:(\d+):([a-z-]+)$/.exec(owner) : null;
+  const holderText = ownerMatch
+    ? `pid ${ownerMatch[1]} (a \`fn ${ownerMatch[2]}\`)`
+    : owner
+      ? `process "${owner}"`
+      : "a foreign owner";
+  const safeIdentity = input.identityLabel
+    && !input.identityLabel.includes("://")
+    && !input.identityLabel.includes("@")
+    ? ` against ${input.identityLabel}`
+    : "";
+  if (input.outcome === "lost-to-foreign-owner") {
+    return `Database engine claim was lost to ${holderText}; engine lanes are being stopped${safeIdentity}.`;
+  }
+  if (input.outcome === "lapsed-reacquired") {
+    return `Database engine claim lapsed and was re-acquired; engine lanes may continue${safeIdentity}.`;
+  }
+  return `Database engine claim became unaskable; engine lanes may continue because no foreign owner was proven${safeIdentity}.`;
 }
 
 /** Lease expiry phrased as a remaining lifetime; an unreadable stamp is omitted rather than printed raw. */

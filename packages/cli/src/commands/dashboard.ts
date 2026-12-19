@@ -1243,6 +1243,16 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
   own predecessor's lease; a kill -9 self-releases through the lease TTL instead.
   */
   let engineClaimGuard: import("./engine-claim-guard.js").GuardOutcome | null = null;
+  let claimLossShutdown: ((exitCode: number) => void) | undefined;
+  let pendingClaimLossExitCode: number | null = null;
+  const requestClaimLossShutdown = (exitCode: number) => {
+    if (claimLossShutdown) {
+      pendingClaimLossExitCode = null;
+      claimLossShutdown(exitCode);
+    } else {
+      pendingClaimLossExitCode = exitCode;
+    }
+  };
   /*
   FNXC:DatabaseEngineClaim 2026-11-24-13:58 (RUFU-1166, code-review P0):
   ONE named release for every way this process can leave with a lease in hand. The claim is a 90-second
@@ -1275,6 +1285,11 @@ export async function runDashboard(port: number, opts: { paused?: boolean; dev?:
       claimRequired: engineClaimRequired({ noEngine: opts.noEngine }),
       allowMultipleEnginesFlag: opts.allowMultipleEngines === true || opts.noEngineClaim === true,
       log: { error: (message) => logSink.error(message, "dashboard"), warn: (message) => logSink.warn(message, "dashboard") },
+      claimLostTeardown: (report) => {
+        if (report.outcome === "lost-to-foreign-owner") {
+          requestClaimLossShutdown(FUSION_NON_RETRYABLE_EXIT_CODE);
+        }
+      },
     });
   }
 
@@ -3201,6 +3216,15 @@ let dashboardListener: import("node:http").Server | null = null;
       */
       await ceiling.orchestrator.finish(ceilingReason);
     };
+    claimLossShutdown = (exitCode) => {
+      shutdownExitCode = exitCode;
+      void shutdown("SIGTERM");
+    };
+    if (pendingClaimLossExitCode !== null) {
+      const exitCode = pendingClaimLossExitCode;
+      pendingClaimLossExitCode = null;
+      claimLossShutdown?.(exitCode);
+    }
     /*
     FNXC:SystemPanel 2026-07-12-11:00:
     Bind the System panel restart request to the real graceful-shutdown path.

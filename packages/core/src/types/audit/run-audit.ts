@@ -724,6 +724,18 @@ export type RunAuditMutationType =
   */
   | "engine:database-claim-waived"
   /*
+  FNXC:DatabaseEngineClaim 2026-12-19-07:48 (RUFU-1200):
+  One row per runtime engine-claim loss episode, emitted by the CLI guard after a renewal verdict
+  proves the process no longer holds the database claim. Metadata is the closed set `symbol`, `role`,
+  `outcome` (`lost-to-foreign-owner` | `lapsed-reacquired` | `lease-unaskable`),
+  `consecutiveUnrenewedRenewals`, `holderOwnerTaskId`, `leaseMs`, `renewMs`, and `lanesStopped`.
+  Never a connection string, parsed URL, host name, error message, or error class: `symbol` is already
+  a sha256 digest and the holder is the pid-qualified owner string or null. The row is best-effort and
+  never delays or changes the lane disposition. Deliberately OUTSIDE the curated catalogue; documented
+  as prose in docs/run-audit.md.
+  */
+  | "engine:database-claim-lost"
+  /*
   FNXC:BuiltinAgentOwnership 2026-12-03-03:31 (RUFU-701):
   One row each time built-in role provisioning CREATES a new row to own a role. The row exists because
   the creation was previously invisible: saneca accumulated ~80 agents named across the five built-in roles
