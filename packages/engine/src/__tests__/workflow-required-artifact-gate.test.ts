@@ -34,7 +34,9 @@ function primitives(): WorkflowRuntimePrimitives {
     prepareWorktree: async () => ({ outcome: "success", data: { worktreePath: "/tmp/fusion-worktree" } }),
     readArtifact: async () => undefined,
     writeArtifact: async (_ctx, _task, key) => ({ outcome: "success", data: { key } }),
-    runPlanningSession: async () => ({ outcome: "success", data: { approved: true, artifactKeys: [] } }),
+    // FNXC:WorkflowPlanningArtifactProof 2026-12-19-08:27 (RUFU-651): a proven non-Fast
+    // planning success carries the proven artifact key, matching the live seam contract.
+    runPlanningSession: async () => ({ outcome: "success", data: { approved: true, artifactKeys: ["PROMPT.md"] } }),
     runCodingSession: async () => ({ outcome: "success", data: { taskDone: true, modifiedFiles: [] } }),
     runTaskStep: async () => ({ outcome: "success" }),
     resetTaskStep: async () => ({ ok: true }),

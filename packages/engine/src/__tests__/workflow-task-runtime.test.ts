@@ -69,7 +69,9 @@ function recordingPrimitives(
     writeArtifact: async (_ctx, _task, key) => ({ outcome: "success", data: { key } }),
     runPlanningSession: async () => {
       calls.push("planning");
-      return { outcome: "success", data: { approved: true, artifactKeys: [] } };
+      // FNXC:WorkflowPlanningArtifactProof 2026-12-19-08:27 (RUFU-651): a proven non-Fast
+      // planning success carries the proven artifact key, matching the live seam contract.
+      return { outcome: "success", data: { approved: true, artifactKeys: ["PROMPT.md"] } };
     },
     runCodingSession: async (_ctx, _task, preparedWorktree) => {
       calls.push("execute");

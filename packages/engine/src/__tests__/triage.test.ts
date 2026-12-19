@@ -3702,6 +3702,129 @@ describe("stuck-kill requeue of a seeded card re-seeds planning instead of resum
   });
 });
 
+/*
+FNXC:WorkflowPlanningArtifactProof 2026-12-19-09:20 (RUFU-651 Step 4) - SYMPTOM VERIFICATION:
+The recovery-evidence gap. When the triage stuck detector parks a card at the sixth kill, the card
+recorded ONLY the budget ("killed 6/6 times without planning completion") — the production cards
+behind this task parked with PROMPT.md byte-identical to the create-time seed and no record naming
+the artifact, so an operator could not tell a specless card from a planner that kept dying on a real
+specification. These legs drive the real handleStuckAbortRequeue exhaustion branch and assert the
+shipped park is unchanged while the artifact evidence the park was missing now lands on the card
+(History line) and in run-audit (task:required-artifact-missing, the event this lane already emits
+for the planning-release path). The shipped seed guard (readNonEmptyPromptDraft) is not touched, and
+the exhaustion error sentence stays byte-identical.
+*/
+describe("stuck-loop exhaustion names the missing artifact (RUFU-651 Step 4)", () => {
+  let rootDir = "";
+  const seeded = {
+    id: "RUFU-651-EXH",
+    title: "Planner graph finishes without writing PROMPT.md",
+    description: "Planner sessions complete without producing a spec.",
+  };
+  const promptPath = () => join(rootDir, ".fusion", "tasks", seeded.id, "PROMPT.md");
+
+  const seededRow = (overrides: Partial<Task> = {}): Task => ({
+    ...createTriageTask({
+      id: seeded.id,
+      title: seeded.title,
+      description: seeded.description,
+      column: "todo",
+      status: "planning",
+      stuckKillCount: 6,
+    }),
+    ...overrides,
+  });
+
+  beforeEach(async () => {
+    rootDir = await createTriageFixtureRoot("fusion-triage-exhaustion-");
+    await mkdir(join(rootDir, ".fusion", "tasks", seeded.id), { recursive: true });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    clearAllStuckRequeueCooldownsForTests();
+    setStuckRequeueClockForTests();
+    await cleanupTriageFixtureRoot(rootDir);
+  });
+
+  async function driveExhaustion(row: Task) {
+    const store = createMockStore({
+      getSettings: vi.fn().mockResolvedValue({
+        maxConcurrent: 2,
+        maxWorktrees: 4,
+        pollIntervalMs: 10_000,
+        groupOverlappingFiles: false,
+        autoMerge: true,
+        maxStuckKills: 6,
+      } as Settings),
+      getTask: vi.fn().mockResolvedValue(row),
+      recordRunAuditEvent: vi.fn(),
+    } as Partial<TaskStore>);
+    const processor = new TriageProcessor(store, rootDir);
+    await (processor as any).handleStuckAbortRequeue(row, "catch");
+    return store;
+  }
+
+  const historyMessages = (store: TaskStore): string[] =>
+    (store.logEntry as ReturnType<typeof vi.fn>).mock.calls.map((call: unknown[]) => String(call[1]));
+
+  const artifactAuditRows = (store: TaskStore): Array<Record<string, unknown>> =>
+    ((store as unknown as { recordRunAuditEvent: ReturnType<typeof vi.fn> }).recordRunAuditEvent.mock.calls
+      .map((call: unknown[]) => call[0])
+      .filter((event: unknown) => (event as { mutationType?: string })?.mutationType === "task:required-artifact-missing") as Array<Record<string, unknown>>);
+
+  it("parks the sixth kill unchanged and records that PROMPT.md is still the unplanned seed", async () => {
+    await writeFile(promptPath(), buildBootstrapPrompt(seeded.id, seeded.title, seeded.description));
+    const store = await driveExhaustion(seededRow());
+
+    // The shipped park is unchanged: status failed + pause, and the error names the budget.
+    expect(store.updateTask).toHaveBeenCalledWith(
+      seeded.id,
+      expect.objectContaining({ status: "failed", paused: true }),
+    );
+    const errorWrite = store.updateTask.mock.calls.find(([, patch]) => (patch as { status?: string })?.status === "failed");
+    expect((errorWrite?.[1] as { error?: string })?.error).toContain("STUCK_LOOP_EXHAUSTED");
+    expect((errorWrite?.[1] as { error?: string })?.error).toContain("6/6");
+
+    // NEW: the card's History names the artifact and its state (the card surface).
+    expect(historyMessages(store).some((m) => m.includes("PROMPT.md") && m.includes("seed"))).toBe(true);
+
+    // NEW: one bounded run-audit row carries the ids/keys, never prose.
+    const rows = artifactAuditRows(store);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].metadata).toMatchObject({
+      taskId: seeded.id,
+      artifactKeys: ["PROMPT.md"],
+      owner: "planning",
+      source: "stuck-detector-exhaustion",
+    });
+  });
+
+  it("records PROMPT.md as missing or empty when the file was never written", async () => {
+    // No PROMPT.md on disk at all.
+    const store = await driveExhaustion(seededRow());
+
+    expect(historyMessages(store).some((m) => m.includes("PROMPT.md") && m.includes("missing"))).toBe(true);
+    const rows = artifactAuditRows(store);
+    expect(rows).toHaveLength(1);
+    expect((rows[0].metadata as { artifactState?: string }).artifactState).toBe("missing-or-empty");
+  });
+
+  it("emits no artifact record when the card really had a specification at exhaustion", async () => {
+    await writeFile(promptPath(), "# Task: RUFU-651-EXH\n\n## Mission\n\nA real specification.\n");
+    const store = await driveExhaustion(seededRow());
+
+    // The park itself still happened...
+    expect(store.updateTask).toHaveBeenCalledWith(
+      seeded.id,
+      expect.objectContaining({ status: "failed", paused: true }),
+    );
+    // ...but the artifact evidence is scoped to the specless shapes only.
+    expect(historyMessages(store).some((m) => m.includes("root cause"))).toBe(false);
+    expect(artifactAuditRows(store)).toHaveLength(0);
+  });
+});
+
 describe("specified triage recovery", () => {
   let rootDir = "";
 
@@ -4850,9 +4973,20 @@ describe("taskCreate tool model inheritance", () => {
         recoveryRetryCount: 1,
         nextRecoveryAt: expect.any(String),
       }));
+      /*
+      FNXC:PlanArtifactEvidence 2026-12-19-09:40 (RUFU-651 Step 6 fixture repair):
+      RUFU-533 (commit 2bba900526) replaced this fixture shape's sentence family with the
+      classifyPlanArtifactChange three-state classifier: an artifact absent at disposition is
+      verdict `unreadable`, and the log line now names that honest state plus the retry cadence
+      instead of the old deterministic-validation sentence. The assertion is updated to the new
+      truth — it still requires a History line naming the PROMPT.md artifact problem on the
+      requeue path; the requeue behavior assertions (recoveryRetryCount 1 + nextRecoveryAt) are
+      untouched. Repaired per the RUFU-651 Step 0 verification plan (pre-existing base red,
+      update-the-fixture-to-state-new-truth, never weakening an assertion).
+      */
       expect(store.logEntry).toHaveBeenCalledWith(
         "FN-202",
-        expect.stringContaining("Generated plan failed deterministic validation (PROMPT.md file not found or empty)"),
+        expect.stringContaining("left the authoritative PROMPT.md unreadable at disposition"),
       );
     });
 

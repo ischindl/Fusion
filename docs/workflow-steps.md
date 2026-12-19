@@ -209,6 +209,25 @@ Use this inventory as the documentation map for current workflow behavior:
 | Create/planning forwarding | Quick-create task creation, Planning Mode, and the New Task dialog forward the active real workflow id when creating tasks; **All workflows** quick-create chooses a real workflow intake/default column instead of saving a synthetic aggregate id. | [Dashboard Guide → Planning Mode](./dashboard-guide.md#planning-mode). |
 | Manual-intake column parking | Dashboard create surfaces never send an explicit `column`; the store resolves the landing column from the selected or project-default workflow's intake column. Coding (Ideas), identified by the stable `builtin:coding-ideas` id, parks new cards in its `ideas` intake (`autoTriage: false`) until an operator promotes or starts them. Migration 0079 rewrites temporary `builtin:coding-ideas-v2` references to that canonical id. When canonical and temporary records conflict, it archives the superseded record instead of discarding auditability; obsolete workflow model-lane values are reset, while task rows, workflow results, logs, and other task history are preserved. Runtime catalog reads do not maintain a successor redirect. | [Dashboard Guide → Create/Planning Forwarding](./dashboard-guide.md#planning-mode). |
 
+#### The planning node proves the specification before it claims one (RUFU-651)
+
+The graph planning node no longer answers "pre-specified" blindly. Before it reports success it reads
+the card's authoritative `PROMPT.md` through the injected artifact reader and applies one explicit
+order: a read failure yields the typed `required-artifact-read-failed:PROMPT.md` value; absent or
+whitespace-only content yields `required-artifact-missing:["PROMPT.md"]`; content that is still the
+unplanned bootstrap or refinement seed — per the shared `isUnplannedSeedPrompt` predicate, with
+trailing-whitespace/CRLF drift normalized — yields the same typed missing value, because non-empty is
+not sufficient (a seed is non-empty by construction); only real specification content yields success
+carrying `artifactKeys: ["PROMPT.md"]`. A run that cannot prove the artifact parks the card visibly
+`failed` — the card's error and History name the artifact and the remedy, and one bounded
+`task:required-artifact-missing` audit row records the ids/keys — with no column move, so the card
+never reaches Done on a specification that was never written. The **Fast lane is exempt as its own
+explicit branch** and keeps its exact existing success value (`pre-specified` with an empty
+`artifactKeys`); the seed check is never routed through the badge projection. The same seed question
+has one answer shared with the release-to-execution gate and the "Queued to plan" badge, and the
+six-stuck-kill cap with its `STUCK_LOOP_EXHAUSTED:` sentence is untouched — what changed is that the
+loop feeding the cap can no longer be manufactured by a seam that certifies an unspecified card.
+
 ### Skill-backed workflow steps
 
 <!--

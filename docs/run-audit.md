@@ -474,6 +474,29 @@ The park row carries `{ taskId, rejectionIdentity, rejectionCount, outcome: "par
 
 The owner sweep's premise is content, not elapsed time: a deterministic checker is a function of the specification, so unchanged bytes guarantee the same verdict and a re-admission would spend a planner session to learn nothing. It re-reads the authoritative `PROMPT.md` and fingerprints it with the same normalization the refusal recorded, re-admits (`status: "needs-replan"`, `error: null`, borrowed retry counters cleared, no column move) exactly ONCE per distinct content by stamping the repaired bytes into the episode, and refuses everything else through a fixed enum: `spec-unchanged`, `already-repaired` (this content already spent its one re-admission), `spec-unreadable` (a premise that cannot be read never parks the card deeper — the sweep's only write is a repair), `live-session`, `operator-held`, `auto-merge-off`, `lane-vocabulary-unreadable`, `left-planning-lane`, and `raced`. No-action rows are deduped per card and outcome, and a successful repair drops the card's withheld memos so a later park can report a fresh refusal. The pair deliberately stays out of the curated delivery-pipeline tables — the same precedent as `task:planning-reseed-cycle` and `task:planning-admission-stalled` — and is found by mutation type. While a park waits it is alertable through its own wedge descriptor, `deterministic-spec-validation-exhausted`, which is a new class rather than the generic `terminal-failed` one precisely because that generic key is what makes automatic recovery claim a card it can only re-refuse, and the withholding rule then suppresses the only message that named the fix. Shape is pinned by `packages/engine/src/__tests__/deterministic-spec-park-ownership.test.ts` and `packages/engine/src/notification/__tests__/task-wedge-deterministic-spec.test.ts`, with the authoring side in `packages/engine/src/__tests__/triage-deterministic-spec-identity.test.ts`.
 
+### The planning seam that certified a seed as a specification (RUFU-651)
+
+`task:required-artifact-missing` is written by two producers when a planning run could not prove the
+specification. The graph failure handler writes it when the failed node is a planning-seam node and
+the run carried the typed `required-artifact-missing` value: the card parks visibly `failed` with a
+diagnostic naming the artifact and the remedy, one bounded row carries the ids/keys, and no column
+move happens — a failed card has no automatic claimant, so the re-dispatch loop stops there instead
+of draining into a log-only sentence. Its metadata is `{ taskId, artifactKeys, nodeId, source:
+"planning-seam", action: "parked-failed" }`. Triage's stuck-detector exhaustion writes the same event
+with `source: "stuck-detector-exhaustion"` when the six-attempt budget dies, carrying `owner:
+"planning"`, `attempt`/`maxAttempts`, and `artifactState` (`seed` / `missing-or-empty`); a
+draft-present or unreadable artifact emits no record, because absence of evidence is never proof of
+absence, and the card's History line names the artifact state in plain sentences. Both producers use
+the FN-9175 bounded seam, so an absent, throwing, rejecting, or hanging sink cannot alter the park.
+Metadata is ids/keys/fixed enums only — spec text, prompt prose, and error strings never enter the
+row. The event is deliberately outside the curated delivery-pipeline catalogue and documents as prose
+here; the read-outage class `required-artifact-read-failed` stays a distinct value owned by a
+different arm. The seam's proof contract — a read failure yields the read-failed value,
+absent/whitespace/seed yields the typed missing value, real content yields success with
+`artifactKeys: ["PROMPT.md"]`, and the Fast lane keeps its exact exemption — is pinned by
+`packages/engine/src/__tests__/workflow-planning-service.test.ts`,
+`workflow-planning-artifact-disposition.test.ts`, and `workflow-planning-seed-parity.test.ts`.
+
 ### The duplicate-section repair that gave a planning refusal an owner (RUFU-752)
 
 `task:planning-spec-shape-repaired` is written once per spec-shape repair attempt, at either of the two seams that share one core helper (`collapseDuplicateSpecSections`): the `finalization` seam (Site A, inside `finalizeApprovedTaskBody`, before the DB mirror and the evidence capture) and the `lock-catch` seam (Site B, the `isUnavailablePlanLockError` catch). The row exists because a planning-lane duplicate-section refusal (`PLANNING_FAILED_SPEC_LOCK_UNAVAILABLE: section-duplicate` / `mission-duplicate`) had **no recovery owner**: RUFU-489 sat five days `failed`, bound to an agent, its durable PROMPT.md carrying 11 duplicated `## ` headings, its History promising "retrying once" while it was being parked, and its revision seam reporting "nothing to change" — a refusal that was only a layout problem and that nothing repaired. This card repairs the layout before it refuses (and demotes a copied heading at the transfer so the duplicate is never produced), and this row makes each repair attempt queryable so a card that keeps needing repair is not an ordinary `failed` row.

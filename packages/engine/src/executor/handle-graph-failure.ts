@@ -39,7 +39,7 @@ import {
 } from "../workflows/workflow-graph-executor.js";
 import { DEPENDENCY_BOOTSTRAP_CONFIGURATION_REQUIRED_VALUE } from "../errors/transient-error-detector.js";
 import type { WorkflowGraphTaskRunResult } from "../workflows/workflow-graph-task-runner.js";
-import { isRequiredArtifactReadFailedValue } from "../execution/required-workflow-artifacts.js";
+import { isRequiredArtifactReadFailedValue, parseRequiredArtifactMissingValue } from "../execution/required-workflow-artifacts.js";
 import { getPromptPath } from "../execution/spec-staleness.js";
 /*
 FNXC:PlanArtifactIntegrity 2026-11-13-05:10 (RUFU-693):
@@ -840,6 +840,68 @@ async function reboundPlanRefusalToPlanningLane(
   executorLog.warn(`${live.id}: ${input.warn}`);
 }
 
+/*
+FNXC:WorkflowPlanningArtifactProof 2026-12-19-08:21 (RUFU-651):
+Module-scope home of the planning-seam missing-artifact park, extracted from the
+handleGraphFailure junction-box body so the body stays a router (the ledger's
+helper-extraction discipline). A CONFIRMED-ABSENT required artifact (as opposed to the
+read-outage class owned by the arm directly above in handleGraphFailure) used to fall
+through every classifier and drain into the "already advanced"/unrun-gate block, which
+logs a sentence and writes NOTHING — a card whose planning node cannot prove PROMPT.md
+stayed in its lane with status null and was re-dispatched into the same refusal until
+the stuck budget exhausted. The planning seam emits this typed value when it cannot
+prove the specification, so this helper owns it: only when the failed node is a
+planning-seam node (review-lane missing-artifact rows keep their failed-pre-merge-step
+owners further down in handleGraphFailure), the card parks visibly `failed` with a
+diagnostic that names the artifact and the remedy, one bounded
+`task:required-artifact-missing` audit row carries the ids/keys, and no column move
+happens. A failed card has no automatic claimant, so the re-dispatch loop stops here;
+an operator or agent writes the specification and retries.
+Returns true when the failure was parked (the caller must return); false when the
+failed node is not a planning-seam node so the caller keeps classifying.
+*/
+async function parkPlanningSeamMissingArtifactFailure(
+  deps: HandleGraphFailureDeps,
+  task: Task,
+  result: WorkflowGraphTaskRunResult,
+  missingArtifactKeys: string[],
+): Promise<boolean> {
+  const failedNodeId = result.visitedNodeIds[result.visitedNodeIds.length - 1] ?? "unknown";
+  const workflowIr = await resolveWorkflowIrForTask(deps.store, task.id).catch(() => undefined);
+  const failedNodeConfig = workflowIr?.nodes.find((node) => node.id === failedNodeId);
+  if (failedNodeConfig?.config?.seam !== "planning") return false;
+  const artifactList = missingArtifactKeys.join(", ");
+  const message = `Planning node '${failedNodeId}' could not prove the task specification: `
+    + `required artifact ${artifactList} is missing, empty, or still the unplanned seed `
+    + `(${graphFailureValue(result)}). Write the specification and retry the task.`;
+  await emitBoundedRunAudit(deps.store, {
+    taskId: task.id,
+    agentId: "graph-failure",
+    runId: generateSyntheticRunId("required-artifact-missing", task.id),
+    domain: "database",
+    mutationType: "task:required-artifact-missing",
+    target: task.id,
+    metadata: {
+      taskId: task.id,
+      artifactKeys: missingArtifactKeys,
+      nodeId: failedNodeId,
+      source: "planning-seam",
+      action: "parked-failed",
+    },
+  });
+  await deps.store.updateTaskAtomic(task.id, (current) => {
+    /* Idempotent fence: a row that already carries a park, an error, a pause, or an
+       operator hold keeps the disposition that row owns. */
+    if (current.status != null || current.error != null || current.paused || current.userPaused === true) {
+      return null;
+    }
+    return { status: "failed", error: message };
+  });
+  await deps.store.logEntry(task.id, message, undefined, deps.getRunContextFor(task.id));
+  await deps.persistTokenUsage(task.id);
+  return true;
+}
+
 export async function handleGraphFailure(
   deps: HandleGraphFailureDeps,
   task: Task,
@@ -1261,6 +1323,11 @@ export async function handleGraphFailure(
           );
         }
         await deps.persistTokenUsage(task.id);
+        return;
+      }
+      const missingArtifactKeys = parseRequiredArtifactMissingValue(graphFailureValue(result));
+      if (missingArtifactKeys
+        && await parkPlanningSeamMissingArtifactFailure(deps, task, result, missingArtifactKeys)) {
         return;
       }
       if (graphFailureValue(result) === DEPENDENCY_BOOTSTRAP_CONFIGURATION_REQUIRED_VALUE) {

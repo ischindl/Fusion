@@ -424,7 +424,25 @@ export function createPrimitivePromptLikeHandler(
       const primitiveCtx = primitiveContextForNode(node, context.task, context.context, undefined, context.signal);
       if (seam === "planning") {
         const result = await primitives.runPlanningSession(primitiveCtx, context.task);
-        return { outcome: result.outcome, value: result.value, contextPatch: result.contextPatch };
+        /*
+        FNXC:WorkflowPlanningArtifactProof 2026-12-19-08:55 (RUFU-651):
+        The planning result's data used to be dropped here, so the graph context carried the
+        verdict value but never the proven artifact keys. Forward them as evidence: a downstream
+        gate or a badge can now read which artifacts the planning run actually proved instead of
+        re-asking the seam. Only a non-empty key list is written — a failure carries its typed
+        value in `node:<id>:value` instead.
+        */
+        const artifactKeys = result.data?.artifactKeys;
+        return {
+          outcome: result.outcome,
+          value: result.value,
+          contextPatch: {
+            ...(result.contextPatch ?? {}),
+            ...(Array.isArray(artifactKeys) && artifactKeys.length > 0
+              ? { "planning:artifact-keys": artifactKeys }
+              : {}),
+          },
+        };
       }
       if (seam === "execute") {
         const prepared = await primitives.prepareWorktree(primitiveCtx, context.task);

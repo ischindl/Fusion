@@ -698,6 +698,7 @@ import {
   logDuplicateClosureRefusal,
 } from "./duplicate-closure.js";
 import { createRunAuditor, generateSyntheticRunId } from "./util/run-audit.js";
+import { emitBoundedRunAudit } from "./util/emit-bounded-run-audit.js";
 import { diagnosticSignature, logDiagnosticOnce } from "./util/durable-diagnostic-log.js";
 import { resolveAndEmitGoalContext } from "./goals/goal-injection-diagnostics.js";
 import { accumulateSessionTokenUsage } from "./execution/session-token-usage.js";
@@ -2858,6 +2859,28 @@ export class TriageProcessor {
   }
 
   /*
+  FNXC:WorkflowPlanningArtifactProof 2026-12-19-09:25 (RUFU-651 Step 4):
+  The on-disk PROMPT.md state for the stuck-exhaustion evidence record. This is a SEPARATE read
+  from the shipped draft reader on purpose: readNonEmptyPromptDraft collapses "seed" and
+  "missing/empty" into undefined (the RUFU-562 guard) and must stay byte-identical, while the
+  exhaustion record needs the distinction — so it classifies the raw content with the same shared
+  predicate (isUnplannedSeedPrompt) the guard uses. A read failure that is not ENOENT resolves to
+  "unreadable": absence of evidence is never recorded as proof of absence.
+  */
+  private async readPromptArtifactStateForStuckExhaustion(
+    task: Task,
+  ): Promise<"seed" | "missing-or-empty" | "draft-present" | "unreadable"> {
+    const promptPath = join(this.rootDir, ".fusion", "tasks", task.id, "PROMPT.md");
+    const content = await readFile(promptPath, "utf-8").catch((err: unknown) => {
+      const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : undefined;
+      return code === "ENOENT" ? "" : null;
+    });
+    if (content === null) return "unreadable";
+    if (!content.trim()) return "missing-or-empty";
+    return isUnplannedSeedPrompt(content, task.id, task.title, task.description) ? "seed" : "draft-present";
+  }
+
+  /*
   FNXC:TriageStuckKill 2026-11-11-01:05 (RUFU-562):
   Deliberately WITHOUT the seed guard that `readNonEmptyPromptDraft` now applies. A seed is only ever written
   to PROMPT.md — `createTask`'s bootstrap stub and `refineTask`'s seed both go through that file and neither
@@ -3031,6 +3054,46 @@ export class TriageProcessor {
         const msg = err instanceof Error ? err.message : String(err);
         planLog.warn(`${task.id}: failed to persist stuck-loop exhaustion during stuck-detector ${context} cleanup: ${msg}`);
       });
+      /*
+      FNXC:WorkflowPlanningArtifactProof 2026-12-19-09:25 (RUFU-651 Step 4):
+      The park recorded ONLY the kill budget. The production cards behind this gap parked with
+      PROMPT.md byte-identical to the create-time seed and no record naming the artifact, so the
+      operator could not tell a specless card from a planner that kept dying on a real spec. The
+      shipped seed guard above stays byte-identical; this arm adds the evidence the park was
+      missing: when the on-disk artifact is provably a seed or missing/empty, one History line
+      names PROMPT.md and the state (the card surface — no board surface reads run-audit), and one
+      bounded task:required-artifact-missing row carries the ids/keys. The error sentence, the
+      pause fields and the shipped guard are unchanged; a draft-present or unreadable artifact
+      emits no record (absence of evidence is never proof of absence).
+      */
+      const artifactState = await this.readPromptArtifactStateForStuckExhaustion(freshTask);
+      if (artifactState === "seed" || artifactState === "missing-or-empty") {
+        const evidence = artifactState === "seed"
+          ? "Stuck-loop exhaustion root cause: PROMPT.md is still the unplanned seed — the planner never wrote a specification."
+          : "Stuck-loop exhaustion root cause: PROMPT.md is missing or empty — the planner never wrote a specification.";
+        await this.store.logEntry(task.id, evidence).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          planLog.warn(`${task.id}: failed to log stuck-loop exhaustion artifact evidence: ${msg}`);
+        });
+        await emitBoundedRunAudit(this.store, {
+          taskId: task.id,
+          agentId: "triage",
+          runId: generateSyntheticRunId("required-artifact-missing", task.id),
+          domain: "database",
+          mutationType: "task:required-artifact-missing",
+          target: task.id,
+          metadata: {
+            taskId: task.id,
+            artifactKeys: ["PROMPT.md"],
+            owner: "planning",
+            source: "stuck-detector-exhaustion",
+            action: "parked-failed",
+            attempt: chargedStuckKillCount,
+            maxAttempts: maxKills,
+            artifactState,
+          },
+        });
+      }
       return;
     }
 

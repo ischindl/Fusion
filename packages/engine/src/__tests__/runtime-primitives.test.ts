@@ -65,7 +65,9 @@ describe("runtime primitives", () => {
       }),
       readArtifact: async () => undefined,
       writeArtifact: async (_ctx, _task, key) => ({ outcome: "success" as const, data: { key } }),
-      runPlanningSession: async () => ({ outcome: "success" as const, data: { approved: true, artifactKeys: [] } }),
+      // FNXC:WorkflowPlanningArtifactProof 2026-12-19-08:27 (RUFU-651): a proven non-Fast
+      // planning success carries the proven artifact key, matching the live seam contract.
+      runPlanningSession: async () => ({ outcome: "success" as const, data: { approved: true, artifactKeys: ["PROMPT.md"] } }),
       runCodingSession: async () => ({ outcome: "success" as const, data: { taskDone: true, modifiedFiles: [] } }),
       runTaskStep: async () => ({ outcome: "success" as const }),
       resetTaskStep: async () => ({ ok: true }),

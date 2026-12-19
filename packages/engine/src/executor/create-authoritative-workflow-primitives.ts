@@ -71,7 +71,17 @@ export function createAuthoritativeWorkflowPrimitivesFromExecutor(
         // Audit is diagnostic-only and must not affect workflow execution.
       }
     };
-    const planningService = new WorkflowPlanningService();
+    /*
+    FNXC:WorkflowPlanningArtifactProof 2026-12-19-07:48 (RUFU-651):
+    ONE authoritative artifact read path. The planning seam proves PROMPT.md through the same
+    readTaskArtifact path the graph-entry gate and the read-artifact primitive use — no second
+    file-path implementation, so the seam's proof cannot drift from the gate's read.
+    */
+    const readTaskArtifact = async (task: TaskDetail, key: string): Promise<string | undefined> => {
+      const parseDeps = deps.buildParseStepsDeps(`${task.id}:artifact-read`);
+      return parseDeps.readArtifact(task, key);
+    };
+    const planningService = new WorkflowPlanningService({ readArtifact: readTaskArtifact });
 
     return {
       prepareWorktree: async (_ctx, task) => {
@@ -105,10 +115,7 @@ export function createAuthoritativeWorkflowPrimitivesFromExecutor(
         };
         return { outcome: "success", value: "worktree-ready", data: prepared };
       },
-      readArtifact: async (_ctx, task, key) => {
-        const parseDeps = deps.buildParseStepsDeps(`${task.id}:artifact-read`);
-        return parseDeps.readArtifact(task, key);
-      },
+      readArtifact: async (_ctx, task, key) => readTaskArtifact(task, key),
       writeArtifact: async (ctx, task, key, content) => {
         const writer = (deps.store as unknown as {
           writeTaskDocument?: (taskId: string, key: string, content: string) => Promise<void>;
