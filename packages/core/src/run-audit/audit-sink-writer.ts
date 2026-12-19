@@ -46,11 +46,17 @@ export const RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS = 2_000;
  * The slice of a shutdown budget reserved for the spill append that follows the write attempt, so a
  * bounded write that runs to its own limit cannot starve the dead-letter write that names its rows.
  *
- * RUFU-1093: shutdown now WRITES the still-queued rows before it spills any, so the drain budget is
- * split two ways — a write slice and this spill reserve. `sink-host.ts` races `stop()` against
- * `RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS + 500`; keeping the write slice strictly inside the drain budget and
- * the spill inside the reserve means `stop()` reaches its own accounting line before that outer race
- * could ever abandon it, so a lossy exit can never skip naming its rows.
+ * RUFU-1093: shutdown WRITES the still-queued rows before it spills any, so the drain budget is split
+ * into a write slice and this spill reserve. RUFU-1188 makes the write slice one deadline for the whole
+ * cycle — the in-flight wait plus every batch — rather than a fresh allowance per batch, and enforces
+ * this reserve as a ceiling on the appends inside it. That pair keeps `stop()` inside `sink-host.ts`'s
+ * `RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS + 500` race for any queue size; rows the ceiling cannot name remain
+ * countable for the terminal line instead of disappearing.
+ *
+ * FNXC:RunAuditSink 2026-12-19-19:06 (RUFU-1188):
+ * The shutdown cycle has one hard deadline and one write deadline. A batch that never gets a write turn
+ * goes to the spill phase, and a row whose dead-letter append was handed but outran the ceiling is
+ * credited once as suppressed; rows never handed are returned so they stay visible as `queued`.
  */
 export const RUN_AUDIT_SINK_SHUTDOWN_SPILL_RESERVE_MS = 500;
 
@@ -315,6 +321,12 @@ export function createRunAuditSinkWriter(deps: {
    */
   let inFlightBatch: RunAuditSinkRow[] | null = null;
   const shutdownClaimed = new WeakSet<RunAuditSinkRow[]>();
+  // A batch can pass its periodic write bound and then be claimed by stop(); count that batch once.
+  const timedOutBatches = new WeakSet<RunAuditSinkRow[]>();
+  // Rows removed from queue by stop() but not yet terminally accounted. The exit line includes them
+  // even when sink-host abandons stop() in the middle of a write or spill.
+  const shutdownPending = new Set<RunAuditSinkRow>();
+  let shutdownSpillExhausted = false;
   // RUFU-1093: the exit line fires at most once per writer lifetime, whichever path reaches it first.
   let exitReported = false;
   /*
@@ -327,6 +339,32 @@ export function createRunAuditSinkWriter(deps: {
 
   function snapshotCounters() {
     return { accepted: stats.accepted, written: stats.written, spilled: stats.spilledToDeadLetter };
+  }
+
+  function markBatchTimedOut(batch: RunAuditSinkRow[]): void {
+    if (timedOutBatches.has(batch)) return;
+    timedOutBatches.add(batch);
+    stats.timedOut += 1;
+  }
+
+  function trackShutdownRows(rows: RunAuditSinkRow[]): void {
+    for (const row of rows) shutdownPending.add(row);
+  }
+
+  function settleShutdownRows(rows: RunAuditSinkRow[], leftover: RunAuditSinkRow[]): void {
+    const remaining = new Set(leftover);
+    for (const row of rows) {
+      if (!remaining.has(row)) shutdownPending.delete(row);
+    }
+  }
+
+  function outstandingQueueLength(): number {
+    const outstanding = new Set(queue);
+    for (const row of shutdownPending) outstanding.add(row);
+    if (inFlightBatch) {
+      for (const row of inFlightBatch) outstanding.add(row);
+    }
+    return outstanding.size;
   }
 
   /** One rate-limited channel: a sustained bad minute produces a handful of lines, not one per row. */
@@ -374,17 +412,20 @@ export function createRunAuditSinkWriter(deps: {
    * Distinct from `maybeSummarize` on purpose: that one is a throttled mid-flight snapshot a healthy
    * long-lived host sees periodically, and it can be the LAST line a short-lived CLI process ever emits —
    * taken the instant its one row was accepted, before shutdown wrote or spilled it. This line is printed
-   * AFTER the shutdown decided each row's fate, names the three terminal counters plus the suppression
-   * counter so `written + spilled + suppressed` explains every accepted row, and bypasses the throttle so
-   * a one-shot process cannot exit silent. It is the exit-time counterpart to the accepted-row snapshot.
+   * AFTER the shutdown decided each row's fate, and bypasses the throttle so a one-shot process cannot
+   * exit silent. At exit `written + spilledToDeadLetter + deadLetterSuppressed <= accepted`; the deficit
+   * is the `queued` number printed here, and a non-zero deficit is a loss signal. `lateRecorded` overlaps
+   * `spilledToDeadLetter` (a shutdown-claimed batch) or `written` (a slow write that landed); it is not a
+   * fourth terminal bucket and is never added to the identity as though it were disjoint.
    */
   function reportExitLine(reason: "close" | "shutdown-deadline"): void {
     if (exitReported) return;
     exitReported = true;
-    const lossy = stats.spilledToDeadLetter > 0 || stats.deadLetterSuppressed > 0 || stats.rowRejected > 0;
+    const queued = outstandingQueueLength();
+    const lossy = queued > 0 || stats.spilledToDeadLetter > 0 || stats.deadLetterSuppressed > 0 || stats.rowRejected > 0;
     deps.log?.warn(
       `[run-audit] sink exit accepted=${stats.accepted} written=${stats.written}`
-        + ` batches=${stats.batches} queued=${queue.length} timedOut=${stats.timedOut}`
+        + ` batches=${stats.batches} queued=${queued} timedOut=${stats.timedOut}`
         + ` late=${stats.lateRecorded} spilled=${stats.spilledToDeadLetter}`
         + ` suppressed=${stats.deadLetterSuppressed}`
         // RUFU-969: a repaired or isolated row is a fact about an emitter, so the exit line names it too.
@@ -393,19 +434,49 @@ export function createRunAuditSinkWriter(deps: {
     );
   }
 
-  async function spill(rows: RunAuditSinkRow[], reason: string): Promise<void> {
-    if (!deps.deadLetter) {
+  async function spill(
+    rows: RunAuditSinkRow[],
+    reason: string,
+    ceilingAt?: number,
+  ): Promise<RunAuditSinkRow[]> {
+    const deadLetter = deps.deadLetter;
+    if (!deadLetter) {
       // No spill target means the only honest accounting left is the counter plus the windowed signal.
       // RUFU-576: the per-event sentence is demoted to debug; rows lost without a dead-letter target are
       // counted as `failed` in the shared window and remain fully accounted by deadLetterSuppressed and
       // the terminal exit line.
       stats.deadLetterSuppressed += rows.length;
       noteDegradation("failed", `[run-audit] sink ${reason}: ${rows.length} row(s) had no dead-letter target`);
-      return;
+      return [];
     }
-    for (const row of rows) {
+    const unhanded: RunAuditSinkRow[] = [];
+    let ceilingExhausted = false;
+    for (let index = 0; index < rows.length; index += 1) {
+      if (ceilingAt !== undefined && ceilingExhausted) {
+        unhanded.push(...rows.slice(index));
+        break;
+      }
+      const row = rows[index]!;
       try {
-        const result = await deps.deadLetter.append(row, reason);
+        const attempt = (async () => deadLetter.append(row, reason))();
+        let result: { written: boolean; suppressed: boolean };
+        if (ceilingAt === undefined) {
+          result = await attempt;
+        } else {
+          const remainingMs = Math.max(0, ceilingAt - now());
+          const window = await withinWindow(remainingMs, attempt);
+          if (!window.settled) {
+            ceilingExhausted = true;
+            shutdownSpillExhausted = true;
+            // The row was handed and is credited once. If the append lands later, naming is chosen
+            // over duplication: replay's (project_id, id) conflict makes a duplicate backup line a
+            // no-op, while a lost row is unrecoverable. Never credit the late result twice.
+            stats.deadLetterSuppressed += 1;
+            void attempt.then(() => undefined, () => undefined);
+            continue;
+          }
+          result = await attempt;
+        }
         if (result.written) stats.spilledToDeadLetter += 1;
         if (result.suppressed) stats.deadLetterSuppressed += 1;
       } catch {
@@ -413,6 +484,7 @@ export function createRunAuditSinkWriter(deps: {
         stats.deadLetterSuppressed += 1;
       }
     }
+    return unhanded;
   }
 
   async function writeBatch(batch: RunAuditSinkRow[]): Promise<void> {
@@ -441,7 +513,7 @@ export function createRunAuditSinkWriter(deps: {
       // awaiting the SAME promise; if it lands, the row was recorded after all.
       // RUFU-576: counted as `stalled` in the shared window (the write outlived its bound but may still
       // land); the per-event sentence is demoted to debug.
-      stats.timedOut += 1;
+      markBatchTimedOut(batch);
       noteDegradation(
         "stalled",
         `[run-audit] sink write exceeded ${writeBoundMs}ms (batch=${batch.length}`
@@ -530,17 +602,22 @@ export function createRunAuditSinkWriter(deps: {
    * is still watched so a late landing is credited `lateRecorded` — ON CONFLICT DO NOTHING makes that
    * landing a no-op, so a row may appear in both spilled and lateRecorded but never as written twice.
    */
-  async function shutdownWrite(batch: RunAuditSinkRow[], sliceMs: number): Promise<void> {
+  async function shutdownWrite(
+    batch: RunAuditSinkRow[],
+    sliceMs: number,
+    ceilingAt: number,
+  ): Promise<RunAuditSinkRow[]> {
+    if (sliceMs <= 0) return spill(batch, "shutdown-drain", ceilingAt);
     const attempt = (async () => deps.write(batch))();
     const settled = (await withinWindow(sliceMs, attempt)).settled;
     if (!settled) {
-      stats.timedOut += 1;
-      await spill(batch, "shutdown-drain");
+      markBatchTimedOut(batch);
+      const leftover = await spill(batch, "shutdown-drain", ceilingAt);
       void attempt.then(
         () => { stats.lateRecorded += batch.length; },
         () => undefined,
       );
-      return;
+      return leftover;
     }
     let landed = false;
     try {
@@ -552,11 +629,11 @@ export function createRunAuditSinkWriter(deps: {
     if (landed) {
       stats.batches += 1;
       stats.written += batch.length;
-      return;
+      return [];
     }
     // Refused inside the bound: name it now. No retry insert at shutdown — the dead letter is the
     // fallback and the reserve must not be spent re-inserting against a database that just said no.
-    await spill(batch, "shutdown-drain");
+    return spill(batch, "shutdown-drain", ceilingAt);
   }
 
   async function drain(): Promise<void> {
@@ -651,6 +728,7 @@ export function createRunAuditSinkWriter(deps: {
     },
 
     async flush(options = {}) {
+      if (stopped) return;
       clearFlush();
       const deadline = now() + (options.timeoutMs ?? writeBoundMs);
       while (true) {
@@ -695,10 +773,12 @@ export function createRunAuditSinkWriter(deps: {
      * accepted inside the coalescing window. That spilled 501 unread rows in a measured sample and lost
      * RUFU-513's comment-delivery evidence entirely.
      *
-     * The budget splits two ways: a write slice that gets the rows their one bounded write, and a spill
-     * reserve so a write that runs to its slice still leaves room to name its rows. A tiny budget still
-     * gets a non-zero write slice and still spills. Whatever this returns, `sink-host.ts` still races it
-     * at `RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS + 500`, so close() can never be held open by a dead database.
+     * The budget splits two ways: one write deadline for the in-flight wait and every queued batch, plus
+     * a spill reserve enforced as a ceiling on the appends inside it. A tiny budget still gets a non-zero
+     * write slice and still enters the spill phase. Rows the ceiling cannot name stay in `queue` (or in the
+     * shutdown pending set while stop() is abandoned), so the exit line reports a non-zero `queued` and
+     * `status=LOSSY` instead of claiming a clean exit over a hidden remainder. `sink-host.ts` still races
+     * stop() at `RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS + 500`, so close() can never be held open by a dead database.
      */
     async stop(options = {}) {
       stopped = true;
@@ -707,25 +787,58 @@ export function createRunAuditSinkWriter(deps: {
       const writeSliceMs = budgetMs > RUN_AUDIT_SINK_SHUTDOWN_SPILL_RESERVE_MS
         ? budgetMs - RUN_AUDIT_SINK_SHUTDOWN_SPILL_RESERVE_MS
         : Math.max(1, Math.ceil(budgetMs / 2));
+      shutdownSpillExhausted = false;
+      const at = now();
+      const hardDeadlineAt = at + budgetMs;
+      const writeDeadlineAt = at + writeSliceMs;
 
-      // (1) A drain already in flight: give it the write slice. If it overran, its current batch is
-      // mid-write — claim it (no second insert) and spill it so a row cannot leave unaccounted.
-      if (draining) await withinWindow(writeSliceMs, draining.catch(() => undefined));
+      // (1) A drain already in flight draws from the same cycle deadline. If it overran, its current
+      // batch is mid-write — claim it (no second insert) and spill it so a row cannot leave unaccounted.
+      const initialInFlight = inFlightBatch;
+      if (initialInFlight) trackShutdownRows(initialInFlight);
+      if (draining) {
+        const remainingWriteMs = Math.max(0, writeDeadlineAt - now());
+        await withinWindow(remainingWriteMs, draining.catch(() => undefined));
+      }
       if (inFlightBatch) {
         const abandoned = inFlightBatch;
         inFlightBatch = null;
         shutdownClaimed.add(abandoned);
-        stats.timedOut += 1;
-        await spill(abandoned, "shutdown-drain");
+        markBatchTimedOut(abandoned);
+        trackShutdownRows(abandoned);
+        const leftover = await spill(abandoned, "shutdown-drain", hardDeadlineAt);
+        settleShutdownRows(abandoned, leftover);
+      } else if (initialInFlight) {
+        // The drain settled without a shutdown claim; writeBatch already accounted for its batch.
+        settleShutdownRows(initialInFlight, []);
       }
 
-      // (2) Rows still queued (the one-shot exit): give them their ordinary bounded write while the
-      // connections are open, then spill only what that attempt did not confirm landed.
-      const remaining = queue.splice(0, queue.length);
-      for (let i = 0; i < remaining.length; i += batchMax) {
-        await shutdownWrite(remaining.slice(i, i + batchMax), writeSliceMs);
+      // (2) Take one batch at a time. Rows that never had a turn remain in queue (or in
+      // shutdownPending while their spill is in flight), so the exit line can name them honestly.
+      while (queue.length > 0 && !shutdownSpillExhausted) {
+        const batch = queue.splice(0, batchMax);
+        trackShutdownRows(batch);
+        const remainingWriteMs = writeDeadlineAt - now();
+        if (remainingWriteMs <= 0) {
+          const leftover = await spill(batch, "shutdown-drain", hardDeadlineAt);
+          settleShutdownRows(batch, leftover);
+          if (leftover.length > 0) break;
+          continue;
+        }
+        const leftover = await shutdownWrite(
+          batch,
+          Math.min(writeSliceMs, remainingWriteMs),
+          hardDeadlineAt,
+        );
+        settleShutdownRows(batch, leftover);
+        if (leftover.length > 0) break;
       }
 
+      // A ceiling can leave rows that no append was handed for. Put them back where the terminal
+      // line and stats can see them instead of letting a local remainder disappear.
+      const leftover = [...shutdownPending];
+      if (leftover.length > 0) queue.unshift(...leftover);
+      shutdownPending.clear();
       stats.queueDepth = queue.length;
       // Name the disposition now that every queued row has been written or spilled, before the spill file
       // closes. This is the line RUFU-513's operator needed and never got.

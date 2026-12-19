@@ -31,11 +31,12 @@ function row(mutationType = "task:updated", target = "FN-1") {
   };
 }
 
-function fakeDeadLetter() {
+function fakeDeadLetter(opts: { hangAppend?: boolean } = {}) {
   const appended: { row: RunAuditSinkRow; reason: string }[] = [];
   const sink: RunAuditSinkDeadLetter = {
     async append(rowArg, reason) {
       appended.push({ row: rowArg, reason });
+      if (opts.hangAppend) await new Promise<never>(() => {});
       return { written: true, suppressed: false };
     },
     stats: () => ({ path: "/tmp/dead-letter.jsonl", bytes: 0, rows: appended.length }),
@@ -200,6 +201,24 @@ describe("createRunAuditSinkWriter", () => {
     expect(appended).toHaveLength(0);
   });
 
+  it("keeps a non-zero write slice and spill for a tiny shutdown budget", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    const { write, calls } = controllableWrite({ hang: true });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: { ...FAST_ENV, FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000" },
+    });
+
+    writer.submit(row("task:rufu1188-tiny-budget"));
+    await writer.stop({ timeoutMs: 1 });
+
+    expect(calls).toHaveLength(1);
+    expect(appended).toHaveLength(1);
+    expect(appended[0]!.reason).toBe("shutdown-drain");
+    expect(writer.stats().spilledToDeadLetter).toBe(1);
+  });
+
   it("spills what a shutdown drain could not write", async () => {
     const { sink, appended } = fakeDeadLetter();
     const { write } = controllableWrite({ hang: true });
@@ -361,6 +380,141 @@ describe("createRunAuditSinkWriter", () => {
     expect(writer.stats().written).toBe(0);
   });
 
+
+  it("bounds a multi-batch shutdown write cycle by one deadline", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    const { write, calls } = controllableWrite({ hang: true });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: {
+        ...FAST_ENV,
+        FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000",
+        FUSION_RUN_AUDIT_SINK_BATCH_MAX: "2",
+      },
+    });
+
+    for (let index = 0; index < 12; index += 1) writer.submit(row(`task:rufu1188-multi-${index}`));
+    const startedAt = Date.now();
+    await writer.stop({ timeoutMs: 60 });
+
+    expect(calls).toHaveLength(1);
+    const stats = writer.stats();
+    expect(stats.written + stats.spilledToDeadLetter + stats.deadLetterSuppressed).toBe(12);
+    expect(stats.queueDepth).toBe(0);
+    expect(appended).toHaveLength(12);
+    expect(appended.every((entry) => entry.reason === "shutdown-drain")).toBe(true);
+    expect(Date.now() - startedAt).toBeLessThan(240);
+  });
+
+  it("does not grant a queued batch a fresh slice after seizing an in-flight drain", async () => {
+    const { sink, appended } = fakeDeadLetter();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const write = vi.fn(async () => {
+      await gate;
+    });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: {
+        ...FAST_ENV,
+        FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000",
+        FUSION_RUN_AUDIT_SINK_BATCH_MAX: "1",
+        FUSION_RUN_AUDIT_SINK_WRITE_BOUND_MS: "1000",
+      },
+    });
+
+    writer.submit(row("task:rufu1188-inflight"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(write).toHaveBeenCalledTimes(1);
+    writer.submit(row("task:rufu1188-queued"));
+    await writer.stop({ timeoutMs: 40 });
+    const callsAtStop = write.mock.calls.length;
+    const reasons = appended.map((entry) => entry.reason);
+
+    release();
+    for (let index = 0; index < 4; index += 1) await new Promise((resolve) => setImmediate(resolve));
+
+    expect(callsAtStop).toBe(1);
+    expect(reasons).toEqual(["shutdown-drain", "shutdown-drain"]);
+    expect(writer.stats().timedOut).toBe(1);
+    expect(writer.stats().lateRecorded).toBe(1);
+    expect(writer.stats().written).toBe(0);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns rows a ceiling-limited spill never handed", async () => {
+    vi.useFakeTimers();
+    const { sink, appended } = fakeDeadLetter({ hangAppend: true });
+    const { write } = controllableWrite({ hang: true });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: {
+        ...FAST_ENV,
+        FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000",
+        FUSION_RUN_AUDIT_SINK_BATCH_MAX: "2",
+        FUSION_RUN_AUDIT_SINK_WRITE_BOUND_MS: "1000",
+      },
+      now: () => Date.now(),
+    });
+
+    for (let index = 0; index < 4; index += 1) writer.submit(row(`task:rufu1188-spill-${index}`));
+    let stopped = false;
+    const stopping = writer.stop({ timeoutMs: 40 });
+    void stopping.then(
+      () => { stopped = true; },
+      () => { stopped = true; },
+    );
+    await vi.advanceTimersByTimeAsync(40);
+    await Promise.resolve();
+
+    expect(stopped).toBe(true);
+    const stats = writer.stats();
+    expect(stats.deadLetterSuppressed).toBe(1);
+    expect(stats.spilledToDeadLetter).toBe(0);
+    expect(stats.queueDepth).toBe(3);
+    expect(appended).toHaveLength(1);
+  });
+
+  it("returns immediately from flush after stop while rows remain", async () => {
+    const { sink } = fakeDeadLetter();
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const write = vi.fn(async () => {
+      await gate;
+    });
+    const writer = createRunAuditSinkWriter({
+      write,
+      deadLetter: sink,
+      env: {
+        ...FAST_ENV,
+        FUSION_RUN_AUDIT_SINK_FLUSH_WINDOW_MS: "10000",
+        FUSION_RUN_AUDIT_SINK_BATCH_MAX: "1",
+        FUSION_RUN_AUDIT_SINK_WRITE_BOUND_MS: "1000",
+      },
+    });
+
+    writer.submit(row("task:rufu1188-flush-inflight"));
+    await new Promise((resolve) => setImmediate(resolve));
+    writer.submit(row("task:rufu1188-flush-queued"));
+    const stopping = writer.stop({ timeoutMs: 50 });
+    expect(writer.stats().queueDepth).toBeGreaterThan(0);
+
+    const outcome = await Promise.race([
+      writer.flush({ timeoutMs: 1000 }).then(() => "flushed" as const),
+      new Promise<"pending">((resolve) => setImmediate(() => resolve("pending"))),
+    ]);
+    release();
+    await stopping;
+
+    expect(outcome).toBe("flushed");
+  });
 
   it("contains a write that throws synchronously without surfacing anything to the submitter", async () => {
     const { sink, appended } = fakeDeadLetter();

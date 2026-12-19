@@ -1806,26 +1806,36 @@ embedded multi-project hosts without removing the queue.
 past the bound, and `lateRecorded` counts the ones that then actually landed — that pair is the incident's shape made
 queryable, because the old warn line asserted a loss that usually had not happened. A row can legitimately be counted
 in BOTH `spilledToDeadLetter` and `lateRecorded`: a write that ran out the clock was spilled so the operator could
-see it, then landed anyway, and the `(project_id, id)` `ON CONFLICT DO NOTHING` makes that late insert a no-op. So
-`written + spilled` may exceed `accepted`, and that over-count is the point — it means the row was named in every
-place it could safely be, never a double insert.
+see it, then landed anyway, and the `(project_id, id)` `ON CONFLICT DO NOTHING` makes that late insert a no-op.
+The accounting identity is `written + spilledToDeadLetter + deadLetterSuppressed <= accepted`. Any deficit is the
+shortfall that the terminal line prints as `queued=`; a non-zero shortfall is a loss signal, never a normal steady
+state. `lateRecorded` is not a fourth terminal bucket: a slow write that landed on its own is credited in both
+`written` and `lateRecorded`, while a shutdown-claimed batch that landed is credited in `lateRecorded` and
+`spilledToDeadLetter` but never `written`. Therefore `lateRecorded` must not be added to either counter as though
+it were disjoint, and `written + lateRecorded` is not a valid landed-row identity on this code.
 
-**Shutdown writes before it spills (RUFU-1093).** A one-shot `fn task comment` / `fn task steer` emits its audit row
-and then closes the store a few hundred microseconds later, still inside the 25 ms coalescing window. The original
-drain treated that as a loss: `stop()` saw a non-empty queue and spilled it under `shutdown-drain` WITHOUT ever
-issuing the insert, so the row the operator was told was recorded never reached `run_audit_events` — 501 such rows
-sat in one host's dead-letter file, a whole process-lifetime of comment delivery proof written zero times. Now
-`stop()` gives every still-queued row ONE bounded write attempt before it spills: it carves the shutdown budget
-(`RUN_AUDIT_SINK_SHUTDOWN_DRAIN_MS`, 2 s) into a write slice plus a spill reserve (`RUN_AUDIT_SINK_SHUTDOWN_SPILL_RESERVE_MS`,
-500 ms) so a hung insert can never eat the budget the spill needs, and it spills only the rows whose bounded attempt
-was refused, failed, or ran out the clock. A batch already mid-write when shutdown fires is claimed rather than
-re-issued — shutdown credits only `lateRecorded` for it and never sends a second insert. After accounting, the writer
-prints a terminal line once — `[run-audit] sink exit accepted=… written=… spilled=… suppressed=… status=clean|LOSSY
-reason=close` — bypassing the mid-flight summary throttle, because that throttled snapshot was otherwise the last
-line a one-shot process ever emitted and it always read `spilled=0`. When the host abandons the drain (the sink-host
-deadline wins the race), the fallback names `reason=shutdown-deadline` instead, so a card never leaves both the row
-and the accounting unattributed. "shutdown never fails because telemetry could not be flushed" still holds: the drain
-is bounded and never throws.
+**Shutdown writes before it spills (RUFU-1093, bounded as one cycle by RUFU-1188).** A one-shot `fn task comment` /
+`fn task steer` emits its audit row and then closes the store a few hundred microseconds later, still inside the 25 ms
+coalescing window. The original drain treated that as a loss: `stop()` saw a non-empty queue and spilled it under
+`shutdown-drain` WITHOUT ever issuing the insert, so the row the operator was told was recorded never reached
+`run_audit_events` — 501 such rows sat in one host's dead-letter file, a whole process-lifetime of comment delivery
+proof written zero times. Now `stop()` gives still-queued rows a bounded write before it spills, but the write slice
+is ONE deadline for the whole cycle: an in-flight drain's remaining wait plus every subsequent batch draws from the
+same remaining budget, and no insert is issued after that deadline expires. The spill reserve
+(`RUN_AUDIT_SINK_SHUTDOWN_SPILL_RESERVE_MS`, 500 ms) is enforced as a ceiling on the appends inside it, including an
+append that never settles. A batch already mid-write when shutdown fires is claimed rather than re-issued — shutdown
+credits only `lateRecorded` for it and never sends a second insert. Rows the ceiling cannot name stay countable, so
+the terminal line prints a non-zero `queued=` with `status=LOSSY` instead of a clean line over a hidden leftover;
+`flush()` on a stopped writer returns at once. Naming the tail costs one `mkdir` plus one `appendFile` per row, so a
+very large tail may not fit the reserve; this guarantee is that such a tail is REPORTED, not silently absorbed.
+Raising that naming capacity would require a batched backup append in `run-audit-dead-letter.ts`, which this card
+deliberately does not own. After accounting, the writer prints a terminal line once with the fields `accepted`,
+`written`, `batches`, `queued`, `timedOut`, `late`, `spilled`, `suppressed`, `identityRepaired`, `rowRejected`,
+`status`, and `reason` — bypassing the mid-flight summary throttle, because that throttled snapshot was otherwise
+the last line a one-shot process ever emitted and it always read `spilled=0`. `reason=close` names the writer's own
+`stop()` line; when the host abandons the drain (the sink-host deadline wins the race), the fallback names
+`reason=shutdown-deadline` instead, so a card never leaves both the row and the accounting unattributed. "shutdown
+never fails because telemetry could not be flushed" still holds: the drain is bounded and never throws.
 
 **The backup lives where PostgreSQL cannot reach it.** A refused batch is retried once and then appended as JSONL to
 `<rootDir>/.fusion/logs/run-audit-dead-letter.jsonl` - one line per row because every `fn` process on the host
