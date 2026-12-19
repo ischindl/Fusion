@@ -22,7 +22,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
 import { isWorkspaceTask, type Task, type TaskStore } from "@fusion/core";
-import { isBranchAheadOfBase } from "../healing/self-healing-branch.js";
+import { isBranchAheadOfBase, resolveLocalBaseRef } from "../healing/self-healing-branch.js";
 import { resolveIntegrationBranch } from "../merge/integration-branch.js";
 import { getNoCommitEligibilityReason } from "./no-commit-eligibility.js";
 import { evaluatePromptDerivedNoCommitEligibility } from "./prompt-derived-eligibility.js";
@@ -83,10 +83,17 @@ async function measureWorkspaceMemberAhead(task: Task, entryBranch: string, entr
   if (!branch) return null;
 
   // The member's base: its recorded baseBranch, else the repository's integration branch.
+  // Derived to a LOCAL ref via resolveLocalBaseRef — a recorded remote-tracking base would
+  // inflate the ahead count (a stale ancestor base reads positive for a branch with zero own
+  // commits) and produce the false `own-commits` allow in the delivery proof. See the
+  // FNXC:LocalBaseIdentity note on isBranchAheadOfBase (RUFU-1297). No local base resolves ->
+  // null -> proof-unavailable, the module's documented degrade-open contract.
   const base = entry.baseBranch || (await resolveIntegrationBranch(legPath, undefined));
   if (!base) return null;
+  const baseRef = await resolveLocalBaseRef(legPath, base);
+  if (!baseRef) return null;
 
-  const aheadOut = await gitOutput(legPath, ["rev-list", "--count", `${base}..${branch}`]);
+  const aheadOut = await gitOutput(legPath, ["rev-list", "--count", `${baseRef}..${branch}`]);
   if (aheadOut === null) return null;
   const ahead = Number.parseInt(aheadOut, 10);
   if (!Number.isFinite(ahead)) return null;

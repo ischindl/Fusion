@@ -5890,13 +5890,13 @@ describe("SelfHealingManager", () => {
       managerWithRecovery.stop();
     });
 
-    it("resolves ahead count via origin fallback", async () => {
+    it("returns null when the recorded base has no local ref (remote fallback removed, RUFU-1297)", async () => {
+      // The old contract fell back to `origin/<name>`; a remote-tracking ref is never a valid
+      // ahead-count base, so an unresolvable local base now answers null (honest absence).
       mockedExecSync.mockImplementation((command) => {
         const cmd = String(command);
         if (cmd.includes("rev-parse --verify fusion/fn-999")) return "ok" as any;
         if (cmd.includes("rev-parse --verify release")) throw new Error("missing local");
-        if (cmd.includes("rev-parse --verify origin/release")) return "ok" as any;
-        if (cmd.includes("rev-list --count origin/release..fusion/fn-999")) return "0\n" as any;
         return "" as any;
       });
 
@@ -5906,7 +5906,26 @@ describe("SelfHealingManager", () => {
         "release",
       );
 
-      expect(result).toEqual({ aheadCount: 0, baseRef: "origin/release" });
+      expect(result).toBeNull();
+    });
+
+    it("derives a remote-spelled base to the local refs/heads/ ref (RUFU-1297)", async () => {
+      mockedExecSync.mockImplementation((command) => {
+        const cmd = String(command);
+        if (cmd.includes("rev-parse --verify fusion/fn-999")) return "ok" as any;
+        if (cmd.includes("rev-parse --verify --quiet refs/heads/origin/main^{commit}")) throw new Error("no such local branch");
+        if (cmd.includes("rev-parse --verify --quiet refs/heads/main^{commit}")) return "aaaa\n" as any;
+        if (cmd.includes("rev-list --count refs/heads/main..fusion/fn-999")) return "2\n" as any;
+        return "" as any;
+      });
+
+      const result = await isBranchAheadOfBase(
+        { id: "FN-999", branch: "fusion/fn-999" } as Task,
+        "/tmp/test-project",
+        "origin/main",
+      );
+
+      expect(result).toEqual({ aheadCount: 2, baseRef: "refs/heads/main" });
     });
 
 

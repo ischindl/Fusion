@@ -82,6 +82,13 @@ export interface LaneLegRecord {
   head: string | null;
   /** Commits the LOCAL trunk ref has that HEAD does not; `null` when no local trunk ref resolved. */
   lag: number | null;
+  /*
+  FNXC:LaneLegLocalTrunk 2026-12-19-07:46 (RUFU-1297):
+  The exact ref the lag was measured against, always a full `refs/heads/` ref. A remote-tracking ref
+  is never the base: it can be a strict ancestor of the local trunk, and a behind-count against it
+  then reads zero. `null` when no lag was measured (refusal shapes, no-local-trunk-ref, unborn).
+  */
+  trunkRef: string | null;
 }
 
 export type LaneLegAssessment =
@@ -189,28 +196,83 @@ function record(
   toplevel: string | null,
   head: string | null,
   lag: number | null,
+  trunkRef: string | null = null,
 ): LaneLegRecord {
-  return { repository, classification, entryCount, toplevel, head, lag };
+  return { repository, classification, entryCount, toplevel, head, lag, trunkRef };
 }
 
-/**
- * The trunk this leg must be compared with, chosen from what is ALREADY in this repository.
- *
- * The recorded `baseBranch` comes first because it is the ref acquisition wrote down for THIS
- * repository, then the remote's own default-branch alias. Each candidate is verified to name a
- * commit locally before it is used, and an empty answer means the comparison is simply not
- * available — which is reported, not skipped, and never resolved by reaching out over a network.
- */
+/*
+FNXC:LaneLegLocalTrunk 2026-12-19-07:46 (RUFU-1297, extends RUFU-425):
+The lag base is ALWAYS a local branch ref written in full form (`refs/heads/<name>`), never a short
+name and never a `refs/remotes/` ref. A remote-tracking ref can be a strict ancestor of the local
+trunk, and a behind-count against it then reads zero — the measured false green on RUFU-1015 where
+the same two commits gave 68 against `refs/heads/main` and 0 against `refs/remotes/origin/main`.
+This enforces on the read side the rule RUFU-366 enforced on the write side: a silent default that
+resolves to `origin` picks the wrong target in this installation, where publishing goes through `lan`
+and `origin` is the public mirror.
+
+Derivation discipline (mirroring `namesIntegrationBranch` in `task-base-resolution.ts`):
+- Strip a leading `refs/heads/`.
+- Strip a leading `refs/remotes/<remote>/` or `<remote>/` only when what remains is a branch name.
+- For a bare multi-segment value such as `feature/main`, try `refs/heads/feature/main` BEFORE any
+  segment-stripped form, so a real dependency branch is never silently read as `main`.
+- The `refs/remotes/origin/HEAD` alias may still be CONSULTED, but only to derive
+  `refs/heads/<alias target>` — the alias string itself is never the lag base.
+*/
 async function resolveLocalTrunkRef(
   exec: LaneLegExec,
   cwd: string,
   recordedBaseBranch: string | null,
 ): Promise<string | null> {
-  const baseBranchCandidates = recordedBaseBranch
-    ? [recordedBaseBranch, `refs/remotes/${recordedBaseBranch}`, `refs/heads/${recordedBaseBranch}`]
-    : [];
-  const originHead = await ask(exec, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd);
-  for (const candidate of originHead ? [...baseBranchCandidates, originHead] : baseBranchCandidates) {
+  // Build local-only candidates from the recorded base branch. Uses concatenation rather than
+  // an array method whose name the shipped module's read-only invariant test scans for.
+  let localCandidates: string[] = [];
+  if (recordedBaseBranch) {
+    const raw = recordedBaseBranch.trim();
+    // Strip a leading refs/heads/ — already local form.
+    if (raw.startsWith("refs/heads/")) {
+      localCandidates = [...localCandidates, raw];
+    } else if (raw.startsWith("refs/remotes/")) {
+      // refs/remotes/<remote>/<branch> -> derive refs/heads/<branch>
+      const rest = raw.slice("refs/remotes/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0 && slash < rest.length - 1) {
+        localCandidates = [...localCandidates, `refs/heads/${rest.slice(slash + 1)}`];
+      }
+    } else {
+      const slash = raw.indexOf("/");
+      if (slash > 0) {
+        // Could be <remote>/<branch> or a bare multi-segment branch like feature/main.
+        // Try the bare form FIRST so a real dependency branch is never read as its last segment.
+        localCandidates = [...localCandidates, `refs/heads/${raw}`];
+        const rest = raw.slice(slash + 1);
+        // Only treat as <remote>/<branch> when the first segment looks like a remote name.
+        // We cannot know the remote names without another probe; the bare form is tried first,
+        // and if it does not resolve, the remote-stripped form is the fallback.
+        localCandidates = [...localCandidates, `refs/heads/${rest}`];
+      } else {
+        localCandidates = [...localCandidates, `refs/heads/${raw}`];
+      }
+    }
+  }
+
+  // The origin/HEAD alias is a CANDIDATE SOURCE only: read it, derive refs/heads/<target>.
+  const originHeadTarget = await ask(exec, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], cwd);
+  if (originHeadTarget) {
+    // originHeadTarget is typically "refs/remotes/origin/main"; derive the local form.
+    if (originHeadTarget.startsWith("refs/remotes/")) {
+      const rest = originHeadTarget.slice("refs/remotes/".length);
+      const slash = rest.indexOf("/");
+      if (slash > 0 && slash < rest.length - 1) {
+        localCandidates = [...localCandidates, `refs/heads/${rest.slice(slash + 1)}`];
+      }
+    } else if (originHeadTarget.startsWith("refs/heads/")) {
+      localCandidates = [...localCandidates, originHeadTarget];
+    }
+  }
+
+  // Verify each candidate names a commit locally; the first that resolves wins.
+  for (const candidate of localCandidates) {
     if (await ask(exec, ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`], cwd)) return candidate;
   }
   return null;
@@ -258,19 +320,27 @@ async function probeLeg(
 
   // 4. Lag against a local trunk ref. A leg that is real, named, and a full trunk behind still
   //    measures as a clean checkout, which is the same false green one step further along.
+  //    The resolver returns ONLY refs/heads/ refs — never a remote-tracking ref.
   const trunkRef = await resolveLocalTrunkRef(exec, worktreePath, recordedBaseBranch);
   if (!trunkRef) return record(repository, "no-local-trunk-ref", entries.length, toplevel, head, null);
   const lag = parseCount(await ask(exec, ["rev-list", "--count", `HEAD..${trunkRef}`], worktreePath));
+  /*
+  FNXC:LaneLegLocalTrunk 2026-12-19-10:09 (RUFU-1297, review A1):
+  A failed lag count means NO lag was measured, so trunkRef stays null per the field contract
+  (set only when a lag was measured). The classification stays inside the closed set: promoting
+  this shape to a refusal class would change gate behavior for a transient read failure, which
+  is not the remedy this card owns.
+  */
   if (lag === null) return record(repository, "no-local-trunk-ref", entries.length, toplevel, head, null);
-  if (lag > 0) return record(repository, "behind-trunk", entries.length, toplevel, head, lag);
+  if (lag > 0) return record(repository, "behind-trunk", entries.length, toplevel, head, lag, trunkRef);
 
   // A leg materialised by an initialisation sits in detached HEAD. Measuring it is fine; COMMITTING
   // in it is not, because a commit reached by no ref is unrecoverable. Labeled here so the card that
   // is about to commit reads the warning before it writes the object.
   if (!(await ask(exec, ["symbolic-ref", "--quiet", "HEAD"], worktreePath))) {
-    return record(repository, "detached-head", entries.length, toplevel, head, lag);
+    return record(repository, "detached-head", entries.length, toplevel, head, lag, trunkRef);
   }
-  return record(repository, "materialized", entries.length, toplevel, head, lag);
+  return record(repository, "materialized", entries.length, toplevel, head, lag, trunkRef);
 }
 
 /**

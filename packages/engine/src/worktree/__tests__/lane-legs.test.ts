@@ -125,6 +125,74 @@ function taskWithLegs(legs: Record<string, { worktreePath: string; baseBranch?: 
   return { id: "RUFU-425", workspaceWorktrees: legs } as never;
 }
 
+/*
+FNXC:LaneLegLocalTrunk 2026-12-19-07:46 (RUFU-1297):
+Fixture for the stale-ancestor false-green shape. An upstream is cloned, then commits are added to
+the LOCAL trunk so `refs/heads/main` moves strictly ahead of `refs/remotes/origin/main`. The leg HEAD
+is put on the ancestor commit the remote-tracking ref still names. From that HEAD:
+  - `git rev-list --count HEAD..refs/heads/main` = N (the local-trunk distance, the LARGER number)
+  - `git rev-list --count HEAD..refs/remotes/origin/main` = 0 (the remote-tracking distance)
+
+The recorded baseBranch is what makes the case discriminate: with NO recorded base, the alias rung
+already derives `refs/heads/main` and the pre-fix code answers correctly. With recorded
+`baseBranch: "origin/main"`, the pre-fix code uses the remote-tracking ref verbatim and answers 0.
+*/
+async function buildStaleRemoteTrunkFixture(
+  tag: string,
+  options: { recordedBaseBranch?: string; dropLocalMain?: boolean; detachHEAD?: boolean } = {},
+): Promise<{ legPath: string; localTrunkDistance: number; remoteTrunkDistance: number }> {
+  const base = await scratch(tag);
+  const upstream = path.join(base, "upstream");
+  await initRepo(upstream, "u.txt");
+
+  const legPath = path.join(base, "member");
+  await git(["clone", "-q", upstream, legPath], base);
+  await configure(legPath);
+  await git(["-C", legPath, "remote", "set-head", "origin", "-a"], base);
+
+  // Add 2 commits to the LOCAL trunk so refs/heads/main is strictly ahead of refs/remotes/origin/main.
+  await git(["-C", legPath, "checkout", "-q", "main"], base);
+  await writeFile(path.join(legPath, "local1.txt"), "local advance 1\n", "utf-8");
+  await git(["add", "-A"], legPath);
+  await git(["commit", "-q", "-m", "feat: local advance 1"], legPath);
+  await writeFile(path.join(legPath, "local2.txt"), "local advance 2\n", "utf-8");
+  await git(["add", "-A"], legPath);
+  await git(["commit", "-q", "-m", "feat: local advance 2"], legPath);
+
+  const localTrunkSha = await git(["rev-parse", "refs/heads/main"], legPath);
+  const remoteTrunkSha = await git(["rev-parse", "refs/remotes/origin/main"], legPath);
+
+  // Assert the fixture's own premise before asserting any verdict.
+  if (localTrunkSha === remoteTrunkSha) {
+    throw new Error("fixture premise broken: local trunk and remote-tracking trunk name the same commit");
+  }
+  await git(["merge-base", "--is-ancestor", "refs/remotes/origin/main", "refs/heads/main"], legPath);
+
+  if (options.dropLocalMain) {
+    // Move onto a lane branch, then delete the local main ref entirely.
+    await git(["-C", legPath, "checkout", "-q", "-b", "lane"], base);
+    await git(["-C", legPath, "branch", "-D", "main"], base);
+    // No local trunk ref exists — skip the distance computation against refs/heads/main.
+    return { legPath, localTrunkDistance: -1, remoteTrunkDistance: 0 };
+  } else if (options.detachHEAD ?? true) {
+    // Put HEAD on the ancestor commit the remote-tracking ref still names.
+    await git(["-C", legPath, "checkout", "-q", "--detach", remoteTrunkSha], base);
+  }
+
+  const localDist = parseInt(await git(["rev-list", "--count", "HEAD..refs/heads/main"], legPath), 10);
+  const remoteDist = parseInt(await git(["rev-list", "--count", "HEAD..refs/remotes/origin/main"], legPath), 10);
+
+  // Assert the premise: the local-trunk distance is greater, and the remote-tracking distance is 0.
+  if (localDist <= remoteDist) {
+    throw new Error(`fixture premise broken: local distance ${localDist} must exceed remote distance ${remoteDist}`);
+  }
+  if (remoteDist !== 0) {
+    throw new Error(`fixture premise broken: remote-tracking distance must be 0, got ${remoteDist}`);
+  }
+
+  return { legPath, localTrunkDistance: localDist, remoteTrunkDistance: remoteDist };
+}
+
 /** Records every git invocation the classifier performs, while delegating to the real git. */
 function recordingProbe(recorded: string[]): LaneLegProbeOptions {
   return {
@@ -257,13 +325,121 @@ describe("lane-leg classifier - labels an operator acts on are not blockers", ()
     expect(remoteMoving).toEqual([]);
   }, 60_000);
 
-  it("a recorded baseBranch is used as the trunk when the remote HEAD alias is absent", async () => {
+  it("a recorded remote-tracking baseBranch is derived to the local ref when the HEAD alias is absent", async () => {
     const { legPath } = await buildOwnRepositoryLeg("f7b", { behind: true, dropRemoteHeadAlias: true });
 
     const assessment = await assessLaneLegs(taskWithLegs({ member: { worktreePath: legPath, baseBranch: "origin/main" } }));
     expect(assessment.refused).toBe(false);
     expect(assessment.legs[0]?.classification).toBe("behind-trunk");
     expect(assessment.legs[0]?.lag).toBe(1);
+    expect(assessment.legs[0]?.trunkRef).toBe("refs/heads/main");
+  }, 90_000);
+});
+
+describe("lane-leg classifier - local-only trunk lag base (RUFU-1297)", () => {
+  /*
+  Test A is the discriminating case: the recorded baseBranch names a remote-tracking ref, so the
+  pre-fix resolver uses it verbatim and answers lag=0 (false green). The post-fix resolver derives
+  refs/heads/main and answers the local-trunk distance. This test FAILS against the unfixed resolver.
+  */
+  it("Test A: recorded remote-tracking base must measure the local-trunk distance, not 0", async () => {
+    const { legPath, localTrunkDistance } = await buildStaleRemoteTrunkFixture("test-a");
+    const assessment = await assessLaneLegs(
+      taskWithLegs({ member: { worktreePath: legPath, baseBranch: "origin/main" } }),
+    );
+    expect(assessment.refused).toBe(false);
+    const leg = assessment.legs[0]!;
+    expect(leg.classification).toBe("behind-trunk");
+    expect(leg.lag).toBe(localTrunkDistance);
+    expect(leg.lag).not.toBe(0);
+    expect(leg.trunkRef).toMatch(/^refs\/heads\//);
+    expect(leg.trunkRef).toBe("refs/heads/main");
+  }, 90_000);
+
+  it("Test B: full-prefix remote-tracking spelling must also derive to the local ref", async () => {
+    const { legPath, localTrunkDistance } = await buildStaleRemoteTrunkFixture("test-b");
+    const assessment = await assessLaneLegs(
+      taskWithLegs({ member: { worktreePath: legPath, baseBranch: "refs/remotes/origin/main" } }),
+    );
+    expect(assessment.refused).toBe(false);
+    const leg = assessment.legs[0]!;
+    expect(leg.classification).toBe("behind-trunk");
+    expect(leg.lag).toBe(localTrunkDistance);
+    expect(leg.lag).not.toBe(0);
+    expect(leg.trunkRef).toBe("refs/heads/main");
+  }, 90_000);
+
+  it("Test C: no local trunk ref reports no-local-trunk-ref with null lag, never a number", async () => {
+    const { legPath } = await buildStaleRemoteTrunkFixture("test-c", { dropLocalMain: true });
+    const assessment = await assessLaneLegs(
+      taskWithLegs({ member: { worktreePath: legPath, baseBranch: "origin/main" } }),
+    );
+    expect(assessment.refused).toBe(false);
+    const leg = assessment.legs[0]!;
+    expect(leg.classification).toBe("no-local-trunk-ref");
+    expect(leg.lag).toBeNull();
+    expect(leg.trunkRef).toBeNull();
+  }, 90_000);
+
+  it("Test D: alias rung derives a local ref when no recorded baseBranch is given", async () => {
+    const { legPath, localTrunkDistance } = await buildStaleRemoteTrunkFixture("test-d");
+    const assessment = await assessLaneLegs(taskWithLegs({ member: { worktreePath: legPath } }));
+    expect(assessment.refused).toBe(false);
+    const leg = assessment.legs[0]!;
+    expect(leg.classification).toBe("behind-trunk");
+    expect(leg.lag).toBe(localTrunkDistance);
+    expect(leg.trunkRef).toBe("refs/heads/main");
+  }, 90_000);
+
+  it("Test E: classifier runs no remote-moving command", async () => {
+    const { legPath } = await buildStaleRemoteTrunkFixture("test-e");
+    const recorded: string[] = [];
+    const assessment = await assessLaneLegs(
+      taskWithLegs({ member: { worktreePath: legPath, baseBranch: "origin/main" } }),
+      recordingProbe(recorded),
+    );
+    expect(assessment.refused).toBe(false);
+    const remoteMoving = recorded.filter((command) => /(^|\s)(fetch|pull|push|clone|ls-remote)(\s|$)/.test(command));
+    expect(remoteMoving).toEqual([]);
+  }, 90_000);
+
+  it("Test F: a leg on a genuinely current local trunk still reports materialized with lag 0", async () => {
+    const base = await scratch("test-f");
+    const upstream = path.join(base, "upstream");
+    await initRepo(upstream, "u.txt");
+    const legPath = path.join(base, "member");
+    await git(["clone", "-q", upstream, legPath], base);
+    await configure(legPath);
+    await git(["-C", legPath, "remote", "set-head", "origin", "-a"], base);
+    // HEAD is on main, which equals refs/heads/main and refs/remotes/origin/main — genuinely current.
+    const assessment = await assessLaneLegs(
+      taskWithLegs({ member: { worktreePath: legPath, baseBranch: "origin/main" } }),
+    );
+    expect(assessment.refused).toBe(false);
+    const leg = assessment.legs[0]!;
+    expect(leg.classification).toBe("materialized");
+    expect(leg.lag).toBe(0);
+    expect(leg.trunkRef).toBe("refs/heads/main");
+  }, 90_000);
+
+  it("A1: a failed lag count records no-local-trunk-ref with a null trunkRef (no lag was measured)", async () => {
+    const { legPath } = await buildOwnRepositoryLeg("a1");
+    // The trunk ref resolves, but the lag count itself cannot be parsed: no lag was measured,
+    // so the record must not claim a trunkRef (field contract: set only when a lag was measured).
+    const execImpl = async (args: readonly string[], cwd: string): Promise<string> => {
+      if (args[0] === "rev-list") return "not-a-number";
+      const { stdout } = await execFileAsync("git", [...args], { cwd, encoding: "utf8", timeout: 20_000 });
+      return stdout.trim();
+    };
+    const assessment = await assessLaneLegs(
+      taskWithLegs({ member: { worktreePath: legPath } }),
+      { execImpl },
+    );
+    const leg = assessment.legs[0]!;
+    expect(leg.classification).toBe("no-local-trunk-ref");
+    expect(leg.lag).toBeNull();
+    // Pre-fix this record carried trunkRef "refs/heads/main" although no lag was measured.
+    expect(leg.trunkRef).toBeNull();
   }, 90_000);
 });
 

@@ -121,7 +121,7 @@ describe("verification gate node - a refusal routes with the infrastructure fail
     code: "lane-leg-empty",
     repository: "member",
     path: "/lanes/rufu-425/member",
-    legs: [{ repository: "member", classification: "empty-directory", entryCount: 0, toplevel: null, head: null, lag: null }],
+    legs: [{ repository: "member", classification: "empty-directory", entryCount: 0, toplevel: null, head: null, lag: null, trunkRef: null }],
   };
 
   it("never labels the refusal a failed command", async () => {
@@ -188,7 +188,7 @@ describe("lane-leg refusal recorder - hostile sinks", () => {
     code: "lane-leg-borrowed-toplevel",
     repository: "member",
     path: "/lanes/rufu-425/member",
-    legs: [{ repository: "member", classification: "borrowed-toplevel", entryCount: 4, toplevel: "/lanes/rufu-425", head: null, lag: null }],
+    legs: [{ repository: "member", classification: "borrowed-toplevel", entryCount: 4, toplevel: "/lanes/rufu-425", head: null, lag: null, trunkRef: null }],
   };
 
   for (const mode of ["absent", "throw", "reject", "pending", "late-resolve", "late-reject"] as const) {
@@ -253,7 +253,7 @@ describe("lane-leg refusal recorder - sentence content", () => {
       code: "lane-leg-unmeasurable",
       repository: "third-member",
       path: "/lanes/rufu-425/third-member",
-      legs: [{ repository: "third-member", classification: "unmeasurable", entryCount: null, toplevel: null, head: null, lag: null }],
+      legs: [{ repository: "third-member", classification: "unmeasurable", entryCount: null, toplevel: null, head: null, lag: null, trunkRef: null }],
     }, "deterministic-verification");
 
     expect(history[0]).toContain("could not be read as a checkout");

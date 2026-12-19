@@ -799,6 +799,7 @@ export class CheckoutEmptinessProver {
         toplevel: null,
         head: null,
         lag: null,
+        trunkRef: null,
       }],
     };
     void recordLaneLegRefusal(store, taskId, notice, "checkout-emptiness").catch(() => undefined);

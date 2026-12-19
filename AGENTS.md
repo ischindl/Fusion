@@ -86,7 +86,11 @@ identical.
 So measure the leg, not the folder. Before any number taken at a leg's path is trusted, classify the leg
 with `assessLaneLegs` (`packages/engine/src/worktree/lane-legs.ts`): directory entries including hidden
 ones, then ownership via `rev-parse --show-toplevel` compared with the recorded path, then HEAD, then lag
-against a local trunk ref — no fetch, no mutation, closed classification and refusal-code sets. "Leg
+against a local trunk ref — no fetch, no mutation, closed classification and refusal-code sets. The lag
+base is enforced on the read side at `resolveLocalTrunkRef()`: every candidate is derived to a
+`refs/heads/` ref, a remote-tracking ref is never the behind-base because it can be a strict ancestor of
+the local trunk (measured 68 versus 0 on RUFU-1015), and a repository with no local trunk reports
+`no-local-trunk-ref` rather than a number. The same local-only base rule is enforced on the read side at the ahead-of-base probes (`isBranchAheadOfBase` in `packages/engine/src/healing/self-healing-branch.ts`, `measureWorkspaceMemberAhead` in `packages/engine/src/executor/review-entry-delivery-proof.ts`): a recorded remote-tracking base is derived to a `refs/heads/` ref or the measurement answers `null`, because a stale ancestor base inflates an ahead-count into a false `own-commits` allow in the review-entry delivery proof. "Leg
 exists", "leg has a HEAD", and "leg is own toplevel" are three facts and never share a label. A leg that is
 real, named, and a full trunk behind measures as a clean checkout, which is the same false green one step
 further along; report it. `rev-parse HEAD` is never the ownership test — at the reported shape it is the

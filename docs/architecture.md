@@ -4521,12 +4521,39 @@ is trusted, and a leg that cannot be so measured refuses the measurement rather 
 verdict.** The classifier is `assessLaneLegs` (`packages/engine/src/worktree/lane-legs.ts`): read-only, one
 leg at a time, probing in a fixed order — directory entries including hidden ones, then repository
 identity via `rev-parse --show-toplevel` compared with the recorded path, then HEAD, then lag against a
-local trunk ref with no fetch. `rev-parse HEAD` is never the ownership test, because at the reported shape
-it is precisely the read that lies. Classification and refusal codes are closed sets; the worst class
+local trunk ref with no fetch. The lag base is local-only by enforcement, not just by convention:
+`resolveLocalTrunkRef()` derives every candidate to a full `refs/heads/` ref — it strips `refs/heads/`,
+derives `refs/remotes/<remote>/<branch>` and `<remote>/<branch>` to `refs/heads/<branch>`, tries a bare
+multi-segment value such as `feature/main` before any segment-stripped form, and consults the
+`refs/remotes/origin/HEAD` alias only to derive `refs/heads/<alias target>`, never using the alias string
+itself as the base. A remote-tracking ref is never a behind-base because it can be a strict ancestor of
+the local trunk: measured on RUFU-1015, the same two commits gave 68 against `refs/heads/main` and 0
+against `refs/remotes/origin/main`. A repository with no local trunk ref reports `no-local-trunk-ref`
+with a null lag rather than a number. The record names the exact ref it measured against via the additive
+`trunkRef` field. `localTrunkContainedInCheckout` in `executor/overlap-resume-gate.ts` already obeyed
+this rule — every candidate is built as `refs/heads/${ref}` and it answers `null` on absence — and serves
+as the in-repo model for the enforcement. `rev-parse HEAD` is never the ownership test, because at the
+reported shape it is precisely the read that lies. Classification and refusal codes are closed sets; the worst class
 across a card's legs decides the report, ties break on repository name, and a singular card with no legs
 performs no extra work and gains no new field. "Leg exists", "leg has a HEAD", and "leg is own toplevel"
 are three different facts and never share a label — a leg that is real, named, and a full trunk behind
 measures as a clean checkout, which is the same false green one step further along.
+
+The same local-only base rule is enforced on the read side beyond the lane-leg lag: the ahead-of-base
+probes `isBranchAheadOfBase` (`packages/engine/src/healing/self-healing-branch.ts`) and
+`measureWorkspaceMemberAhead` (`packages/engine/src/executor/review-entry-delivery-proof.ts`) derive
+every recorded base spelling to a local ref before counting `base..branch`. A bare short name is probed
+verbatim — a bare name cannot spell a remote-tracking ref, because every remote-tracking ref carries a
+slash, and git dwim-resolves `refs/heads/` first — while a remote-spelled or multi-segment name is
+derived to `refs/heads/` candidates and never probed verbatim, and a base with no local ref answers
+`null` instead of falling back to a remote-tracking ref. The direction matters: a stale remote-tracking
+base is a strict ancestor of the local trunk, so an ahead-count against it INFLATES — a branch with
+zero own commits reads positive, and the review-entry delivery proof (RUFU-516) then allows the
+wip->review crossing with reason `own-commits`, the exact false allow that gate exists to refuse
+(measured shape on RUFU-1297: one own commit reads 3 against the stale base). The zero direction needs
+no guard: `base..branch` = 0 means the branch is contained in the base ref, so a zero can never strand
+un-preserved work. A recorded commit SHA stays an acceptable anchor. Enforcement point:
+`resolveLocalBaseRef()` in `self-healing-branch.ts`, shared by both probes.
 
 Four seams consume it, and each answers the question that seam actually asks. The deterministic
 verification primitive refuses before a command is assembled, so an empty leg cannot execute the
