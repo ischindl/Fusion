@@ -1550,3 +1550,23 @@ Discrimination the rings answer:
 Neither measurement gates the client deliverable: the classification, consumers, resume path, and
 visible state are deterministic in the jsdom test lane. If the cross-check later proves branch 3
 (socket open, events not delivered past the proxy), the delivery owner is separate work.
+
+## Tool and store error text: bound parameters stay out of agent-visible output (RUFU-1271)
+
+When a board tool fails on a database error, the text the agent reads, the `details.error` stored
+beside it, and a served 500 body never quote the values that were being written to the database
+(bound parameters such as a card's description or a stored credential). The readable cause
+("permission denied for table tasks") still leads the sentence; only the bound values disappear.
+
+The single enforcement point is `summarizeErrorForOperator` in
+`packages/core/src/process/error-message.ts`: it strips the `params:` segment from a
+machine-generated Drizzle frame (`Failed query: …`) before the error chain is rendered and before
+any truncation runs. Engine board tools, CLI extension tools, and the dashboard's server error
+responses all inherit it; no call site has to remember to redact, and truncation can no longer
+slice a parameter tail into the output.
+
+One surface intentionally keeps the full frame: the boot-failure log line (`describeErrorChain` via
+`packages/core/src/postgres/startup-factory.ts`), because the encoding-recovery classifier reads
+text that follows `params:`. `getErrorMessage` (dashboard toasts) also still renders a frame's
+`params:` by design. Widening redaction to either surface needs its own classifier-safety argument
+and its own card.

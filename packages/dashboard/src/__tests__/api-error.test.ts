@@ -405,6 +405,26 @@ describe("rethrowAsApiError diagnostics", () => {
     expect(context.stack).not.toContain("rethrowAsApiError");
   });
 
+  it("serves a cause-first 500 without bound values while retaining the original frame for diagnostics", async () => {
+    const canary = "RUFU-1271-API-CANARY";
+    const failure = new Error(`Failed query: select 1 params: ${canary}`, {
+      cause: new Error("permission denied for table tasks"),
+    });
+
+    const { statusMock, jsonMock } = await runThroughBoundary(() => {
+      throw failure;
+    });
+
+    expect(statusMock).toHaveBeenCalledWith(500);
+    const body = jsonMock.mock.calls[0]?.[0] as { error: string };
+    expect(body.error).toContain("permission denied for table tasks");
+    expect(body.error).not.toContain(canary);
+
+    const context = findApiErrorLog();
+    expect(typeof context.stack).toBe("string");
+    expect(String(context.cause)).toContain(canary);
+  });
+
   it("preserves a multi-level cause chain and still reports the deepest origin stack", async () => {
     const { jsonMock } = await runThroughBoundary(() => {
       try {

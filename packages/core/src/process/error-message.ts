@@ -70,9 +70,80 @@ more useful.
 */
 const MACHINE_GENERATED_FRAME = /^Failed query:/i;
 
+/*
+FNXC:StoreQueryFailureAttribution 2026-12-20-09:02 (RUFU-1271):
+Bound parameter values are user content, including task descriptions and credentials a task stored.
+Three leak shapes reach summarizeErrorForOperator today: a machine frame with no cause returns whole,
+a frame shorter than contextLength is returned whole by truncateMiddle, and a longer frame keeps a
+40-character tail from the end where the parameter list sits. Truncation cannot carry the redaction
+rule, and a strip after truncation may find no params marker left. The redactor therefore runs before
+collectErrorChain renders the chain and before truncateMiddle can slice it.
+
+This is the single implementation shared by the engine's reason() consumers, the CLI extension renders,
+and the dashboard API boundary. Two mechanical rules travel with it: the redacted view is a real Error
+because collectErrorChain follows cause only from instanceof Error, and the predicate stays the existing
+/^Failed query:/i so human-authored messages keep their text byte for byte.
+*/
+const BOUND_PARAMETER_SEGMENT = /\s*params:[\s\S]*$/i;
+
+/** The frame's own text, for the two input classes whose text the helper prints verbatim. */
+function frameText(error: unknown): string | undefined {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return undefined;
+}
+
+/** Does THIS frame carry the wrapper's machine noise, i.e. may it be rewritten at all? */
+function isMachineQueryFrame(error: unknown): boolean {
+  const text = frameText(error);
+  return text !== undefined && MACHINE_GENERATED_FRAME.test(text);
+}
+
+/**
+ * Rebuild the error chain with every machine frame's bound parameters removed, before anything renders it.
+ * Frames that need no redaction are returned BY REFERENCE so nothing about them changes.
+ */
+function redactBoundParameters(error: unknown, depth = 0): unknown {
+  // Past the helper's own depth bound nothing is rendered, so nothing needs redacting either.
+  if (depth >= MAX_CHAIN_DEPTH) return error;
+
+  if (error instanceof Error) {
+    const redactedCause = redactBoundParameters(error.cause, depth + 1);
+    const message = isMachineQueryFrame(error) ? error.message.replace(BOUND_PARAMETER_SEGMENT, "") : error.message;
+    if (message === error.message && redactedCause === error.cause) return error;
+    const view = new Error(message);
+    view.name = error.name;
+    // Only mirror a cause the frame actually carried: `cause: undefined` and no cause are different chains.
+    if (error.cause !== undefined) view.cause = redactedCause;
+    return view;
+  }
+
+  if (typeof error === "string") {
+    return isMachineQueryFrame(error) ? error.replace(BOUND_PARAMETER_SEGMENT, "") : error;
+  }
+
+  /*
+   * A thrown non-Error object is printed by getErrorMessage as its JSON, so a params field or a
+   * machine-shaped message on one would reach the tool result verbatim. Redact the FIELDS, not the
+   * rendering: the other fields the object carried survive.
+   */
+  if (error !== null && typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    const messageIsMachineFrame = typeof record.message === "string" && MACHINE_GENERATED_FRAME.test(record.message);
+    if (!("params" in record) && !messageIsMachineFrame) return error;
+    const { params: _omittedParams, ...rest } = record;
+    const view: Record<string, unknown> = { ...rest };
+    if (typeof view.message === "string") view.message = view.message.replace(BOUND_PARAMETER_SEGMENT, "");
+    return view;
+  }
+
+  return error;
+}
+
 export function summarizeErrorForOperator(err: unknown, options: { contextLength?: number } = {}): string {
-  const chain = collectErrorChain(err).filter((message) => message.trim().length > 0);
-  if (chain.length === 0) return getErrorMessage(err);
+  const redacted = redactBoundParameters(err);
+  const chain = collectErrorChain(redacted).filter((message) => message.trim().length > 0);
+  if (chain.length === 0) return getErrorMessage(redacted);
 
   const frame = chain[0]!;
   if (chain.length === 1 || !MACHINE_GENERATED_FRAME.test(frame)) return frame;

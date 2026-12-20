@@ -71,84 +71,17 @@ parameter tests:
   only ever touch a frame the helper already treats as machine noise. Every non-Drizzle message keeps the text it
   rendered before this change byte for byte, which is what keeps `DOMAIN_PHRASE`'s end-anchored refusal
   classification and the pinned refusal sentences untouched.
+
+FNXC:StoreQueryFailureAttribution 2026-12-20-09:04 (RUFU-1271):
+The parameter strip now runs inside core's summarizeErrorForOperator before chain collection and
+truncation, so this file no longer owns a second implementation. reason() calls the helper directly;
+OPERATOR_CONTEXT_MARKER and both normalization branches stay unchanged, and describeStoreQueryFailure
+still reads query/cause.code from the ORIGINAL error. Boot and classification surfaces that intentionally
+keep text after params: are outside this file's render path.
 */
-
-/** The machine-generated frame core inverts on. A frame this does not match is never rewritten. */
-const MACHINE_QUERY_FRAME = /^Failed query:/i;
-
-/**
- * Drizzle's bound-parameter segment: from its `params:` marker to the END of the frame, in either placement.
- * `\s*` swallows the newline both installed builds put before the marker, and `[\s\S]*$` runs to the end of the
- * frame so a same-line placement loses its parameters too.
- */
-const BOUND_PARAMETER_SEGMENT = /\s*params:[\s\S]*$/i;
 
 /** What `summarizeErrorForOperator` writes between the cause and the statement context it appends. */
 const OPERATOR_CONTEXT_MARKER = "(while running: ";
-
-/**
- * The same bound `packages/core/src/process/error-message.ts` puts on its own chain walk, so every frame the
- * helper can render is one this walker already redacted, and an over-deep or self-referential `cause` chain
- * terminates here instead of throwing — a renderer that throws turns a store outage into an escaped exception.
- */
-const MAX_REDACTION_DEPTH = 5;
-
-/** The frame's own text, for the two input classes whose text the helper prints verbatim. */
-function frameText(error: unknown): string | undefined {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  return undefined;
-}
-
-/** Does THIS frame carry the wrapper's machine noise, i.e. may it be rewritten at all? */
-function isMachineQueryFrame(error: unknown): boolean {
-  const text = frameText(error);
-  return text !== undefined && MACHINE_QUERY_FRAME.test(text);
-}
-
-/**
- * Rebuild the error chain with every machine frame's bound parameters removed, before anything renders it.
- *
- * Frames that need no redaction are returned BY REFERENCE so nothing about them changes. A frame that does is
- * rebuilt as a real `Error` carrying the redacted message, the original `name`, and a `cause` pointing at the
- * recursively redacted next frame — see the FNXC block above for why a plain object is not acceptable here.
- */
-function redactBoundParameters(error: unknown, depth = 0): unknown {
-  // Past the helper's own depth bound nothing is rendered, so nothing needs redacting either.
-  if (depth >= MAX_REDACTION_DEPTH) return error;
-
-  if (error instanceof Error) {
-    const redactedCause = redactBoundParameters(error.cause, depth + 1);
-    const message = isMachineQueryFrame(error) ? error.message.replace(BOUND_PARAMETER_SEGMENT, "") : error.message;
-    if (message === error.message && redactedCause === error.cause) return error;
-    const view = new Error(message);
-    view.name = error.name;
-    // Only mirror a cause the frame actually carried: `cause: undefined` and no cause are different chains.
-    if (error.cause !== undefined) view.cause = redactedCause;
-    return view;
-  }
-
-  if (typeof error === "string") {
-    return isMachineQueryFrame(error) ? error.replace(BOUND_PARAMETER_SEGMENT, "") : error;
-  }
-
-  /*
-   * A thrown non-`Error` object is printed by `getErrorMessage` as its JSON, so a `params` field or a
-   * machine-shaped `message` on one would reach the tool result verbatim — text `[object Object]` hid it
-   * before this change. Redact the FIELDS, not the rendering: the other fields the object carried survive.
-   */
-  if (error !== null && typeof error === "object") {
-    const record = error as Record<string, unknown>;
-    const messageIsMachineFrame = typeof record.message === "string" && MACHINE_QUERY_FRAME.test(record.message);
-    if (!("params" in record) && !messageIsMachineFrame) return error;
-    const { params: _omittedParams, ...rest } = record;
-    const view: Record<string, unknown> = { ...rest };
-    if (typeof view.message === "string") view.message = view.message.replace(BOUND_PARAMETER_SEGMENT, "");
-    return view;
-  }
-
-  return error;
-}
 
 /**
  * One line of failure text — a stack trace is noise to a model, not detail — with the CAUSE leading.
@@ -160,7 +93,7 @@ function redactBoundParameters(error: unknown, depth = 0): unknown {
  * leftover first-line slice.
  */
 function reason(error: unknown): string {
-  const summary = summarizeErrorForOperator(redactBoundParameters(error));
+  const summary = summarizeErrorForOperator(error);
   return summary.includes(OPERATOR_CONTEXT_MARKER)
     ? summary.replace(/\s+/g, " ").trim()
     : summary.split("\n")[0];
