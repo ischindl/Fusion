@@ -129,6 +129,8 @@ const HUMAN_COMMENT = {
   text: "put this card in done, I shipped it by hand",
   author: "user",
   source: "user" as const,
+  /* RUFU-1269: the gate accepts only a store-stamped operator-class origin, not the author string. */
+  origin: "operator-terminal" as const,
   createdAt: "2026-12-20T00:00:00.000Z",
 };
 

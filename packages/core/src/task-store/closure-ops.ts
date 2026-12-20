@@ -45,6 +45,11 @@ so no new layer cycle appears. Authoring a second status list here, or a matcher
 prose, would be the drift this card exists to avoid.
 */
 import { BLOCKING_TASK_STATUSES } from "../merge/task-merge.js";
+import {
+  isOperatorAuthenticatedCommentOrigin,
+  resolveTaskCommentOrigin,
+  type TaskCommentOrigin,
+} from "../types/task/task-log.js";
 
 const closureLog = createLogger("closure-ops");
 
@@ -439,14 +444,25 @@ The authorization reference is resolved from DURABLE ROWS, which is what makes i
 claim, and it is bound to this card by construction: the comment is read out of this card's own
 `comments`, and an approval request must name this task and carry a human decision.
 
-Comment authorship accepts either spelling of a human origin because both exist in shipped rows:
-`author === "user"` (the CLI and older dashboard writes) and `source === "user"` (the comment-delivery
-seam's own discriminator). An agent-authored comment never satisfies it — an agent asking for its own
-closure is not an operator request, which is the exact laundering this reference exists to refuse.
+FNXC:CommentOrigin 2026-12-20-17:37 (RUFU-1269):
+The comment arm accepts only a durable `origin` written by the writing surface's own identity evidence
+(`operator-terminal` or `board-http`). `author` and `source` are display/transport metadata that any
+shell can write — `fn task comment --author user` stores exactly the literal the old check accepted — so
+neither is consulted here. A row with no origin (every row written before this change) is unproven, not
+false, and refuses; one fresh operator comment re-authorizes the card.
 */
+type ClosureAuthorizationOrigin = TaskCommentOrigin | "approval-request" | "operator-chat-message";
+
 type AuthorizationReferenceResolution =
-  | { resolved: true; via: "comment" | "approval-request" | "operator-chat-message" }
-  | { resolved: false };
+  | { resolved: true; via: "comment"; authorizationOrigin: TaskCommentOrigin }
+  | { resolved: true; via: "approval-request"; authorizationOrigin: "approval-request" }
+  | { resolved: true; via: "operator-chat-message"; authorizationOrigin: "operator-chat-message" }
+  | {
+      resolved: false;
+      code: "authorization-reference-missing" | "authorization-origin-unauthenticated";
+      authorizationVia?: "comment";
+      authorizationOrigin?: TaskCommentOrigin;
+    };
 
 /**
  * Resolves which carried reference actually PROVES the operator's decision on this card.
@@ -462,7 +478,19 @@ type AuthorizationReferenceResolution =
  * Strength, strongest first:
  * 1. `approval-request` — the human's decision on THIS card, read from the approvals table by id.
  * 2. `operator-chat-message` — the human's own sentence naming this card with a closure verb (five arms).
- * 3. `comment` — human authorship on this card, which proves someone typed, not that anyone ordered.
+ * 3. `comment` — a durable operator-class origin on this card's comment row, written by the surface
+ *    that authenticated the writer. The display `author` never proves anything here.
+ *
+ * FNXC:CommentOrigin 2026-12-20-17:40 (RUFU-1269):
+ * The comment arm admits only provenance the WRITING surface authenticated: `operator-terminal`
+ * (an unmarked CLI terminal) and `board-http` (the dashboard's shared-bearer routes). A legacy
+ * comment row has no origin at all, and an agent-shell or agent-session note is an agent's own
+ * words — both refuse with `authorization-origin-unauthenticated` instead of authorizing a
+ * closure. The origin is a transport fact stamped at the store seam, never a request value, so a
+ * caller-minted `--author`, `--via`, or body property cannot launder an agent note into an
+ * operator one. Residual risk: `board-http` proves a holder of the shared bearer token, not a
+ * human (the dashboard has no login) — the origin rides the record, the audit row, and the
+ * History line visibly rather than being trusted.
  *
  * Weakest-last is not cosmetic: a call carrying a comment and nothing stronger still resolves as `comment`
  * and still needs the explicit policy `allow`, so the ordering can only ever ADD a carry, never launder one.
@@ -480,7 +508,7 @@ async function resolveAuthorizationReference(
         // `approved` is the human's decision; `completed` is that same decision already redeemed by the
         // action. A pending or denied request is not an operator carry.
         const redeemedByHuman = request !== null && request.taskId === task.id && (request.status === "approved" || request.status === "completed");
-        if (redeemedByHuman) return { resolved: true, via: "approval-request" };
+        if (redeemedByHuman) return { resolved: true, via: "approval-request", authorizationOrigin: "approval-request" };
       } catch (error) {
         closureLog.warn(`closeTaskOutsideWorkflow: approval-request reference unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -512,7 +540,7 @@ async function resolveAuthorizationReference(
       if (actor.actorKind !== "agent" || carryAgentId) {
         try {
           const carry = await readOperatorChatCarry(store.asyncLayer, { messageId, taskId: task.id, closingAgentId: carryAgentId });
-          if (carry.resolved) return { resolved: true, via: "operator-chat-message" };
+          if (carry.resolved) return { resolved: true, via: "operator-chat-message", authorizationOrigin: "operator-chat-message" };
           closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry refused for ${task.id} (${carry.code})`);
         } catch (error) {
           closureLog.warn(`closeTaskOutsideWorkflow: chat-message carry unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -524,18 +552,19 @@ async function resolveAuthorizationReference(
     const comment = (task.comments ?? []).find((entry) => entry.id === authorization.operatorCommentId);
     if (comment) {
       /*
-      FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105):
-      DELIBERATE DIVERGENCE from the shared strict predicate `isOperatorCommentAuthor`
-      (`tasks/comment-author.ts`). Closure authorization is security-sensitive and intentionally LOOSER:
-      it accepts the case-insensitive operator spelling AND the `source === "user"` discriminator that
-      shipped rows carry. Unifying it through the strict predicate would silently narrow an authorization
-      check, so this comparison keeps its own literal by decision, not by oversight. Do not "fix" it.
+      FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+      The author and source fields are display/transport metadata, not proof of a human request. Only
+      the durable origin written by a trusted surface authorizes this arm. Missing origins stay
+      unauthenticated rather than falling back to the old author-based acceptance.
       */
-      const humanAuthored = comment.author.trim().toLowerCase() === "user" || comment.source === "user";
-      if (humanAuthored) return { resolved: true, via: "comment" };
+      const origin = resolveTaskCommentOrigin(comment.origin);
+      if (!isOperatorAuthenticatedCommentOrigin(origin)) {
+        return { resolved: false, code: "authorization-origin-unauthenticated", authorizationVia: "comment", authorizationOrigin: origin };
+      }
+      return { resolved: true, via: "comment", authorizationOrigin: origin };
     }
   }
-  return { resolved: false };
+  return { resolved: false, code: "authorization-reference-missing" };
 }
 
 /*
@@ -791,7 +820,7 @@ export async function closeTaskOutsideWorkflowImpl(
   const task = await store.getTask(input.taskId);
   if (!task) throw new Error(`Task not found: ${input.taskId}`);
 
-  const emitClosureAudit = (args: { mutationType: "task:closed-outside-workflow" | "task:closed-outside-workflow-refused"; refusalCode?: OutsideWorkflowClosureRefusalCode; fromColumn?: string; toColumn?: string; proof?: readonly OutsideWorkflowClosureLegProof[]; proofTier?: OutsideWorkflowClosureDeliveryTier | "none"; proofSharedTip?: boolean }) => {
+  const emitClosureAudit = (args: { mutationType: "task:closed-outside-workflow" | "task:closed-outside-workflow-refused"; refusalCode?: OutsideWorkflowClosureRefusalCode; fromColumn?: string; toColumn?: string; proof?: readonly OutsideWorkflowClosureLegProof[]; proofTier?: OutsideWorkflowClosureDeliveryTier | "none"; proofSharedTip?: boolean; authorizationVia?: "comment" | "approval-request" | "operator-chat-message"; authorizationOrigin?: ClosureAuthorizationOrigin }) => {
     const verdictCounts: Record<string, number> = {};
     for (const leg of args.proof ?? []) {
       verdictCounts[leg.verdict] = (verdictCounts[leg.verdict] ?? 0) + 1;
@@ -814,6 +843,8 @@ export async function closeTaskOutsideWorkflowImpl(
         // Ids/fixed enums only — never the sha, path, or literal themselves (they live on the record).
         ...(args.proofTier ? { proofTier: args.proofTier } : {}),
         ...(args.proofSharedTip !== undefined ? { proofSharedTip: args.proofSharedTip } : {}),
+        ...(args.authorizationVia ? { authorizationVia: args.authorizationVia } : {}),
+        ...(args.authorizationOrigin ? { authorizationOrigin: args.authorizationOrigin } : {}),
       },
     });
   };
@@ -976,10 +1007,21 @@ export async function closeTaskOutsideWorkflowImpl(
   // A fence-lift carrier already resolved above is reused, never asked twice: two reads could disagree.
   const reference = operatorClosureCarry ?? await resolveAuthorizationReference(store, task, input.authorization, input.actor);
   if (!reference.resolved) {
-    const refusal = refuse("authorization-reference-missing", input.taskId);
-    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    const refusal = refuse(reference.code, input.taskId);
+    emitClosureAudit({
+      mutationType: "task:closed-outside-workflow-refused",
+      refusalCode: refusal.code,
+      fromColumn: task.column,
+      ...(reference.authorizationVia ? { authorizationVia: reference.authorizationVia } : {}),
+      ...(reference.authorizationOrigin ? { authorizationOrigin: reference.authorizationOrigin } : {}),
+    });
     return refusal;
   }
+
+  const resolvedAuthorizationAudit = {
+    authorizationVia: reference.via,
+    authorizationOrigin: reference.authorizationOrigin,
+  };
 
   if (input.actor.actorKind === "agent") {
     const disposition = await resolveAgentDisposition(store, input.actor);
@@ -1009,7 +1051,7 @@ export async function closeTaskOutsideWorkflowImpl(
     const allowedByHumanDecision = disposition === "require-approval" && decidedByHumanOnThisCard;
     if (!allowedByPolicy && !allowedByHumanDecision) {
       const refusal = refuse("principal-not-authorized", input.taskId);
-      emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+      emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column, ...resolvedAuthorizationAudit });
       return refusal;
     }
   }
@@ -1018,7 +1060,7 @@ export async function closeTaskOutsideWorkflowImpl(
   const { legs, unresolvedMembers } = await measureCardCheckouts(store, task);
   const proofResult = evaluateOutsideWorkflowClosureProof({ legs, unresolvedMembers });
   if (proofResult.refuse) {
-    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: proofResult.code, fromColumn: task.column, proof: proofResult.proof });
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: proofResult.code, fromColumn: task.column, proof: proofResult.proof, ...resolvedAuthorizationAudit });
     return { closed: false, code: proofResult.code, sentence: describeOutsideWorkflowClosureRefusal(proofResult.code, { taskId: input.taskId }) };
   }
 
@@ -1046,6 +1088,7 @@ export async function closeTaskOutsideWorkflowImpl(
       proof: proofResult.proof,
       proofTier: "none",
       proofSharedTip: deliveryVerdict.missing.includes("proof-commit-shared-tip"),
+      ...resolvedAuthorizationAudit,
     });
     return refuse("delivery-proof-branch-tautology", input.taskId);
   }
@@ -1055,7 +1098,7 @@ export async function closeTaskOutsideWorkflowImpl(
   const completeColumn = resolveLifecycleColumns(ir)?.complete;
   if (!completeColumn) {
     const refusal = refuse("complete-lane-unresolvable", input.taskId);
-    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column });
+    emitClosureAudit({ mutationType: "task:closed-outside-workflow-refused", refusalCode: refusal.code, fromColumn: task.column, ...resolvedAuthorizationAudit });
     return refusal;
   }
 
@@ -1086,6 +1129,7 @@ export async function closeTaskOutsideWorkflowImpl(
     reason,
     authorizedBy: input.actor,
     authorization: input.authorization,
+    ...(reference.via === "comment" ? { authorizationOrigin: reference.authorizationOrigin } : {}),
     proof: proofResult.proof,
     delivery: deliveryRecordProof(deliveryVerdict, input.deliveryProbe),
   };
@@ -1201,7 +1245,7 @@ export async function closeTaskOutsideWorkflowImpl(
   record that describes the weakest thing in the arguments.
   */
   const authorizationRef = reference.via === "comment"
-    ? `comment ${input.authorization.operatorCommentId}`
+    ? `comment ${input.authorization.operatorCommentId}, origin ${reference.authorizationOrigin}`
     : reference.via === "operator-chat-message"
       ? `operator chat message ${input.authorization.operatorChatMessageId}`
       : `approval request ${input.authorization.approvalRequestId}`;
@@ -1259,6 +1303,7 @@ export async function closeTaskOutsideWorkflowImpl(
     proof: proofResult.proof,
     proofTier: deliveryVerdict.tier,
     proofSharedTip: false,
+    ...resolvedAuthorizationAudit,
   });
 
   return { closed: true, task: closed ?? task, record, fromColumn: task.column, toColumn: completeColumn, recordOnly };

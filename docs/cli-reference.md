@@ -1398,7 +1398,28 @@ the card, exit 1, and no comment row. An operator terminal (no marker) authors a
 identity by default (RUFU-1105 — the former `$USER`/`LOGNAME` fallback is gone, because a shell username can
 never satisfy the planner's operator predicate); an explicit `--author` is still honored verbatim as
 attribution. The same refusal fires when an agent passes an operator-shaped `--author` (`"user"`, a human
-login): a recognized agent id is the only author an agent shell may claim.
+login): a recognized agent id is the only author an agent shell may claim. The origin stored on the row
+follows the same shell predicate, but FAILS CLOSED since the RUFU-1269 code-review remediation:
+`agent-shell` in an agent-class shell, `operator-terminal` only with a positive interactive-terminal
+proof (a real TTY on both standard streams, no agent marker), and `unknown` for anything else —
+including a shell that stripped the session-marker env vars without a terminal, because stripped
+markers alone prove nothing about who holds the keyboard. A residual limit is stated in the code: a
+shell that strips the markers AND allocates a pseudo-terminal reads as `operator-terminal`; the origin
+stays visible on the record, the audit row, and the card, and the board (`board-http`) remains the
+authenticated surface. The legacy `--via` flag is accepted but inert: the origin is a transport fact,
+never a request value.
+
+**Outside-workflow closure needs a proven operator note (RUFU-1269).** `fn task close-outside` and the
+store's `closeTaskOutsideWorkflow` accept an operator's comment, approval request, or operator chat message
+as authorization. Since RUFU-1269 a comment authorizes only when its stored `origin` is `operator-terminal`
+or `board-http`: a comment minted by an agent shell/session, or a legacy row with no origin at all, refuses
+with `authorization-origin-unauthenticated` and the card stays parked. The accepted provenance is printed
+on success and recorded on the closure record, the run-audit row, and the card's History line. The CLI's
+own transport refusal fails closed the same way: a live `close-outside` runs only from a positive
+interactive terminal — an agent-class shell is refused with `principal-not-authorized`, and a shell whose
+principal cannot be proven (no agent marker and no terminal) is refused with a sentence naming the
+door a human can actually open (an operator terminal or the board). `--dry-run` writes nothing and stays
+open to every transport.
 
 ### Completion, maintenance, and history
 

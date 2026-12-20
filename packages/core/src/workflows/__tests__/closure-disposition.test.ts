@@ -103,12 +103,29 @@ describe("readOutsideWorkflowClosure — fail-closed validation", () => {
     expect(readOutsideWorkflowClosure(carrying(VALID))).toEqual(VALID);
     expect(isOutsideWorkflowClosure(carrying(VALID))).toBe(true);
   });
+
+  it("reads a comment origin when present and keeps legacy records without one", () => {
+    const withOrigin = { ...VALID, authorizationOrigin: "board-http" as const };
+    expect(readOutsideWorkflowClosure(carrying(withOrigin))).toEqual(withOrigin);
+    expect(readOutsideWorkflowClosure(carrying(VALID))).toEqual(VALID);
+  });
+
+  it("normalizes a malformed persisted origin to unknown instead of stranding the card", () => {
+    const record = { ...VALID, authorizationOrigin: 42 };
+    expect(readOutsideWorkflowClosure(carrying(record))).toEqual({ ...VALID, authorizationOrigin: "unknown" });
+    expect(isOutsideWorkflowClosure(carrying(record))).toBe(true);
+  });
+
+  it("rejects an unrecognized origin string instead of inventing a vocabulary member", () => {
+    expect(readOutsideWorkflowClosure(carrying({ ...VALID, authorizationOrigin: "not-an-origin" }))).toBeNull();
+  });
 });
 
 describe("refusal vocabulary is closed and every member is expressible", () => {
   const CODES: OutsideWorkflowClosureRefusalCode[] = [
     "principal-not-authorized",
     "authorization-reference-missing",
+    "authorization-origin-unauthenticated",
     "reason-missing",
     "checkout-dirty",
     "commits-ahead",
@@ -127,6 +144,11 @@ describe("refusal vocabulary is closed and every member is expressible", () => {
     expect(sentence.trim().length).toBeGreaterThan(20);
     // A sentence that is just the code re-labelled is not a remedy.
     expect(sentence.toLowerCase()).not.toBe(code);
+  });
+
+  it("gives every refusal code its own distinct sentence", () => {
+    const sentences = CODES.map((code) => describeOutsideWorkflowClosureRefusal(code, { taskId: "RUFU-1144" }));
+    expect(new Set(sentences).size).toBe(CODES.length);
   });
 
   it("maps every refusing verdict to a refusal code and every passing verdict to none", () => {

@@ -58,7 +58,7 @@ function buildTask(script: Script = {}): Task {
     currentStep: 0,
     ...(script.status === undefined ? {} : { status: script.status, error: FINALIZE_PARK_ERROR }),
     ...(script.userPaused ? { userPaused: true } : {}),
-    comments: [{ id: "cmt-1373", text: "close it, delivered by hand", author: "user", createdAt: "2026-12-15T04:00:00.000Z" }],
+    comments: [{ id: "cmt-1373", text: "close it, delivered by hand", author: "user", origin: "operator-terminal", createdAt: "2026-12-15T04:00:00.000Z" }],
     mergeRetries: 3,
     mergeDetails: { mergeConfirmed: true, mergedAt: "2026-12-05T19:07:17.000Z" },
   } as unknown as Task;

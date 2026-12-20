@@ -72,7 +72,7 @@ import {
 } from "../project-routing.js";
 import { findNodeByNameOrId } from "./node.js";
 import { retryOnLock, LockRetryExhaustedError } from "../lock-retry.js";
-import { cliMoveCallerOptions } from "../move-caller.js";
+import { cliMoveCallerOptions, resolveCliCommentOrigin } from "../move-caller.js";
 
 const STEP_STATUSES: StepStatus[] = ["pending", "in-progress", "done", "skipped"];
 
@@ -3596,7 +3596,18 @@ export async function runTaskCloseOutside(
      whose `finally` is what drains the audit sink. */
   let chatCarryFailure: string | null = null;
   await withBoardWrite(options.projectName, { id, action: "close outside the workflow" }, async (context) => {
-    const caller = cliMoveCallerOptions();
+    /*
+    FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation, code-review P0):
+    The transport refusal FAILS CLOSED. cliMoveCallerOptions() used to answer "operator-cli" whenever
+    the session markers were absent, and those markers are env vars the calling shell strips - so
+    `env -u PI_SESSION_ID -u PI_SESSION_FILE -u FUSION_AGENT_SESSION fn task close-outside` walked past
+    the agent-transport refusal. The refusal now keys on the comment ORIGIN classifier: only a positive
+    interactive-terminal proof (TTY on both standard streams, no agent marker) is operator-terminal and
+    may close. agent-shell keeps the original principal-not-authorized sentence byte-identical; anything
+    else (unknown) is refused with a sentence that names the door a human can actually open. A
+    --dry-run still writes nothing and stays open to every transport (RUFU-1278).
+    */
+    const origin = resolveCliCommentOrigin();
     /*
     FNXC:OutsideWorkflowClosure 2026-11-30-19:39 (RUFU-1278):
     The agent-transport refusal protects a WRITE, so it is scoped to the write. A `--dry-run` call writes
@@ -3605,9 +3616,13 @@ export async function runTaskCloseOutside(
     refused batch diagnosable, while protecting nothing. The announcement below keeps the asymmetry
     visible: the dry run exercised the ladder, not the transport.
     */
-    if (caller.moveCallerSurface === "agent-cli" && options.dryRun !== true) {
+    if (origin !== "operator-terminal" && options.dryRun !== true) {
       console.error(`  ✗ ${describeOutsideWorkflowClosureRefusal("principal-not-authorized", { taskId: id })}`);
-      console.error("    This shell is an agent transport and carries no durable agent id; use the fn_task_close_external tool, which can prove the principal.");
+      if (origin === "agent-shell") {
+        console.error("    This shell is an agent transport and carries no durable agent id; use the fn_task_close_external tool, which can prove the principal.");
+      } else {
+        console.error("    This shell cannot prove a human principal: no agent marker and no interactive terminal. Run this command from an operator terminal, or post the request on the board.");
+      }
       /*
       FNXC:OutsideWorkflowClosure 2026-12-01-16:35 (RUFU-1270):
       The refusal is recorded by the store before this exit, and the store's audit sink is drained by
@@ -3671,7 +3686,7 @@ export async function runTaskCloseOutside(
       } else {
         console.log(`    delivery proof: NOT PROVED (${result.delivery.code}): ${result.delivery.missing.join(", ")}`);
       }
-      if (caller.moveCallerSurface === "agent-cli") {
+      if (origin !== "operator-terminal") {
         console.log("    Nothing was written. A dry run proves the ladder's verdict, never the transport's authority to close.");
       }
       console.log();
@@ -3701,6 +3716,21 @@ export async function runTaskCloseOutside(
     */
     if (result.record.delivery) {
       console.log(`    delivery proof: ${result.record.delivery.tier} ${describeDeliveryEvidence(result.record.delivery.evidence)}`);
+    }
+    /*
+    FNXC:CommentOrigin 2026-12-20-18:25 (RUFU-1269):
+    The success line names the provenance the gate actually consumed — the same fact the card's History
+    line and the audit row carry — so the terminal answers "who authorized this?" without a board read.
+    The comment arm records its origin; the approval-request and chat arms are named by their own
+    reference, since they carry no origin field by design.
+    */
+    const closureAuthorization = result.record.authorization;
+    if (result.record.authorizationOrigin) {
+      console.log(`    authorization: comment ${closureAuthorization.operatorCommentId}, origin ${result.record.authorizationOrigin}`);
+    } else if (closureAuthorization.operatorChatMessageId) {
+      console.log(`    authorization: operator chat message ${closureAuthorization.operatorChatMessageId}`);
+    } else if (closureAuthorization.approvalRequestId) {
+      console.log(`    authorization: approval request ${closureAuthorization.approvalRequestId}`);
     }
     console.log();
   });
@@ -5141,7 +5171,7 @@ export async function runTaskComment(id: string, message?: string, author?: stri
     const resolvedAuthor = resolution.author;
     let task;
     try {
-      task = await context.store.addTaskComment(id, trimmed, resolvedAuthor);
+      task = await context.store.addTaskComment(id, trimmed, resolvedAuthor, undefined, resolveCliCommentOrigin());
     } catch (err) {
       /*
       FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
@@ -5310,7 +5340,7 @@ export async function runTaskSteer(id: string, message?: string, projectName?: s
     const resolvedAuthor = resolution.author;
     let task;
     try {
-      task = await context.store.addSteeringComment(id, trimmed, resolvedAuthor);
+      task = await context.store.addSteeringComment(id, trimmed, resolvedAuthor, undefined, undefined, resolveCliCommentOrigin());
     } catch (err) {
       if (typeof err === "object" && err !== null && (err as Record<string, unknown>).code === "ENOENT") {
         console.error(`Error: Task not found: ${id}`);

@@ -1302,6 +1302,13 @@ export {
   type CompleteColumnGateLane,
   type CompleteColumnGateTask,
 } from "./workflows/complete-column-gate-evidence.js";
+export {
+  TASK_COMMENT_ORIGINS,
+  OPERATOR_COMMENT_ORIGINS,
+  isOperatorAuthenticatedCommentOrigin,
+  resolveTaskCommentOrigin,
+} from "./types/task/task-log.js";
+export type { TaskCommentOrigin } from "./types/task/task-log.js";
 /*
 FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
 The outside-workflow closure vocabulary is exported for the move seam that authors it, the surfaces that

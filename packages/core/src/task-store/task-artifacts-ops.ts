@@ -46,6 +46,7 @@ import { projectDependencyBindingsFromPromptText } from "./dependency-projection
 import { resolveArchivedLanes, resolveProjectColumnsForRoles, LEGACY_COLUMN_IDS_BY_ROLE } from "../project-lane-vocabulary.js";
 import { TaskHasLineageChildrenError, TaskHasDependentsError } from "./errors.js";
 import { isColumn } from "../types.js";
+import type { TaskCommentOrigin } from "../types/task/task-log.js";
 
 /** The legacy archive lane ids, i.e. this line's role-table entry for the `archived` role. */
 const LEGACY_ARCHIVE_IDS: readonly string[] = LEGACY_COLUMN_IDS_BY_ROLE.archived;
@@ -918,7 +919,7 @@ listener consumes recent entries, which a newest-N bound cannot starve.
 */
 export const MAX_STEERING_COMMENTS = 200;
 
-export async function addSteeringCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
+export async function addSteeringCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; origin?: TaskCommentOrigin }, origin?: TaskCommentOrigin): Promise<Task> {
     /*
     Read OUTSIDE the lock on purpose: `store.addComment` below takes the per-task lock, so holding it
     across that call would deadlock against it. A racing pair of identical writes costs one duplicate
@@ -938,18 +939,21 @@ export async function addSteeringCommentImpl(store: TaskStore, id: string, text:
     ahead: an identical newest entry is not a new write and must not re-announce a finding.
     */
     // Write to unified comments (skip refinement — steering is for agent injection, not follow-up tasks)
-    const task = await store.addComment(id, text, author, { skipRefinement: true, charsetSurface: "task-steering-text", charsetOrigin: options?.charsetOrigin }, runContext);
+    const commentOrigin = origin ?? options?.origin;
+    const task = await store.addComment(id, text, author, { skipRefinement: true, charsetSurface: "task-steering-text", charsetOrigin: options?.charsetOrigin, ...(commentOrigin !== undefined ? { origin: commentOrigin } : {}) }, runContext);
 
     // Also write to steeringComments so the executor's real-time injection listener can detect new entries
     const updated = await store.withTaskLock(id, async () => {
       const dir = store.taskDir(id);
       const currentTask = await store.readTaskJson(dir);
 
+      const addedComment = task.comments![task.comments!.length - 1];
       const steeringComment: import("../types.js").SteeringComment = {
-        id: task.comments![task.comments!.length - 1].id,
+        id: addedComment.id,
         text,
         createdAt: new Date().toISOString(),
         author,
+        ...(addedComment.origin ? { origin: addedComment.origin } : {}),
       };
 
       if (!currentTask.steeringComments) {

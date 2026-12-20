@@ -588,6 +588,12 @@ export interface TaskMergeProgress {
 // FNXC:WorkflowLifecycleColumns 2026-07-30-10:55: a VALUE re-export (not a type) — the
 // planner AGENT ROLE name, so role comparisons stop reading as column guards.
 export { PLANNER_AGENT_ROLE } from "./types/task/task-log.js";
+export {
+  TASK_COMMENT_ORIGINS,
+  OPERATOR_COMMENT_ORIGINS,
+  isOperatorAuthenticatedCommentOrigin,
+  resolveTaskCommentOrigin,
+} from "./types/task/task-log.js";
 
 /*
 FNXC:AgentLogLaneAttribution 2026-12-05-17:22 (RUFU-215):
@@ -618,6 +624,7 @@ import type {
   SteeringComment,
   TaskComment,
   TaskCommentInput,
+  TaskCommentOrigin,
 } from "./types/task/task-log.js";
 export type {
   StepStatus,
@@ -640,6 +647,7 @@ export type {
   SteeringComment,
   TaskComment,
   TaskCommentInput,
+  TaskCommentOrigin,
 };
 
 // ── task-review ──────────────────────────────────────────────────────────

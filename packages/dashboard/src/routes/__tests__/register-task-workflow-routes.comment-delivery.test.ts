@@ -168,6 +168,13 @@ describe("every comment write surface hands over the comment row it just wrote",
     const res = await post(ctx.store, "/comments", { text: COMMENT_TEXT });
 
     expect(res.status).toBe(200);
+    expect(ctx.store.addTaskComment).toHaveBeenCalledWith(
+      "FN-001",
+      COMMENT_TEXT,
+      expect.any(String),
+      undefined,
+      "board-http",
+    );
     const metadata = deliveryMetadata(ctx);
     expect(metadata, "the route must attempt the hand-off, not just count the comment").toMatchObject({
       source: "dashboard-comment",
@@ -196,11 +203,42 @@ describe("every comment write surface hands over the comment row it just wrote",
     const res = await post(ctx.store, "/steer", { text: COMMENT_TEXT });
 
     expect(res.status).toBe(200);
+    expect(ctx.store.addSteeringComment).toHaveBeenCalledWith(
+      "FN-001",
+      COMMENT_TEXT,
+      expect.any(String),
+      undefined,
+      undefined,
+      "board-http",
+    );
     expect(deliveryMetadata(ctx)).toMatchObject({
       source: "dashboard-steer",
       kind: "steering",
       commentId: NEW_COMMENT_ID,
     });
+  });
+
+  it("ignores a caller-supplied origin on both operator write routes", async () => {
+    const comments = buildStore();
+    await post(comments.store, "/comments", { text: COMMENT_TEXT, origin: "operator-terminal" });
+    expect(comments.store.addTaskComment).toHaveBeenCalledWith(
+      "FN-001",
+      COMMENT_TEXT,
+      expect.any(String),
+      undefined,
+      "board-http",
+    );
+
+    const steering = buildStore();
+    await post(steering.store, "/steer", { text: COMMENT_TEXT, origin: "operator-terminal" });
+    expect(steering.store.addSteeringComment).toHaveBeenCalledWith(
+      "FN-001",
+      COMMENT_TEXT,
+      expect.any(String),
+      undefined,
+      undefined,
+      "board-http",
+    );
   });
 
   it("review-address delivers the steering row's OWN id, not the task id", async () => {

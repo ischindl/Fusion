@@ -25,6 +25,7 @@ import {resolveLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js
 import { resolveArchivedLanes } from "../project-lane-vocabulary.js";
 import { assertStoredTextAllowed } from "../text-integrity/stored-text-charset.js";
 import { isOperatorCommentAuthor } from "../tasks/comment-author.js";
+import { resolveTaskCommentOrigin, type TaskCommentOrigin } from "../types/task/task-log.js";
 
 /*
 FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
@@ -76,7 +77,7 @@ export function resolvePostCommentRetriageDecision(input: {
   return { invalidateApproval, retriagePlanned };
 }
 
-export async function addCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; }, runContext?: RunMutationContext,): Promise<Task> {
+export async function addCommentImpl(store: TaskStore, id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; origin?: TaskCommentOrigin; }, runContext?: RunMutationContext,): Promise<Task> {
     {
       const layer = store.asyncLayer!;
       const state = await getLiveTaskColumn(layer.db, id, layer.projectId, await resolveArchivedLanes(store));
@@ -128,6 +129,12 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
 
       const externalSource = options?.source;
       const externalId = options?.externalId;
+      /*
+      FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+      Only a caller that supplied an origin gets a new key. An omitted origin keeps the legacy row shape;
+      a supplied value is coerced at the store seam, never trusted as an enum from user input.
+      */
+      const commentOrigin = options?.origin === undefined ? null : resolveTaskCommentOrigin(options.origin);
       if (externalSource && externalId) {
         const existing = task.comments.find((entry) => entry.source === externalSource && entry.externalId === externalId);
         if (existing) {
@@ -146,6 +153,7 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
         createdAt: now,
         updatedAt: now,
         source: options?.source,
+        ...(commentOrigin ? { origin: commentOrigin } : {}),
         externalId: options?.externalId,
         reviewState: options?.reviewState,
       };
@@ -170,7 +178,7 @@ export async function addCommentImpl(store: TaskStore, id: string, text: string,
           domain: "database",
           mutationType: "task:comment",
           target: task.id,
-          metadata: { author, commentId, source: options?.source ?? null, externalId: options?.externalId ?? null },
+          metadata: { author, commentId, source: options?.source ?? null, externalId: options?.externalId ?? null, origin: commentOrigin },
         });
       } else {
         await store.atomicWriteTaskJson(dir, task);

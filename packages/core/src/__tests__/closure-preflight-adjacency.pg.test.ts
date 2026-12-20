@@ -114,7 +114,8 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
     const created = await store.createTask({ description: `Delivered outside the workflow, found in ${column}` });
     // RUFU-1279: the card's named deliverable, read back by the content-probe tier at close time.
     await store.upsertTaskDocument(created.id, { key: DELIVERY_DOC_KEY, content: `Delivered by hand; found in ${column}.` });
-    const commented = await store.addTaskComment(created.id, `put ${created.id} in done, I shipped it by hand`, "user");
+    // RUFU-1269: the seeded authorization must be a PROVEN operator note — a no-origin row refuses the gate.
+    const commented = await store.addTaskComment(created.id, `put ${created.id} in done, I shipped it by hand`, "user", undefined, "operator-terminal");
     const comment = (commented.comments ?? []).at(-1);
     expect(comment?.id).toBeTruthy();
     // Fixture placement, not a transition: the lane a card is FOUND in is what the closure is asked

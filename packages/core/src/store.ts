@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import type { TaskCommentOrigin } from "./types/task/task-log.js";
 import type { TaskMoveLanes } from "./workflows/workflow-lifecycle-traits.js";
 import { TaskLaneCache } from "./task-lane-cache.js";
 import { BoundedTaskCache } from "./task-store/bounded-task-cache.js";
@@ -5135,11 +5136,11 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   single guard at addCommentImpl refuses authored prose and reports the rest. Optional on every
   signature so every existing call still compiles and keeps the authored default.
   */
-  async addTaskComment(id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string }): Promise<Task> {
-    return addTaskCommentImpl(this, id, text, author, options);
+  async addTaskComment(id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; origin?: TaskCommentOrigin }, origin?: TaskCommentOrigin): Promise<Task> {
+    return addTaskCommentImpl(this, id, text, author, options, origin);
   }
-  async addSteeringComment(id: string, text: string, author: string = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import" }): Promise<Task> {
-    return addSteeringCommentImpl(this, id, text, author, runContext, options);
+  async addSteeringComment(id: string, text: string, author: string = "user", runContext?: RunMutationContext, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; origin?: TaskCommentOrigin }, origin?: TaskCommentOrigin): Promise<Task> {
+    return addSteeringCommentImpl(this, id, text, author, runContext, options, origin);
   }
   async updateTaskComment(id: string, commentId: string, text: string): Promise<Task> {
     return updateTaskCommentImpl(this, id, commentId, text);
@@ -5147,8 +5148,9 @@ updates: { title?: string; description?: string; prompt?: string; promptShrinkAu
   async deleteTaskComment(id: string, commentId: string): Promise<Task> {
     return deleteTaskCommentImpl(this, id, commentId);
   }
-  async addComment( id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; }, runContext?: RunMutationContext, ): Promise<Task> {
-    return addCommentImpl(this, id, text, author, options, runContext);
+  async addComment( id: string, text: string, author: string = "user", options?: { skipRefinement?: boolean; source?: "user" | "agent" | "github-review" | "github-review-comment"; externalId?: string; reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED"; charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; origin?: TaskCommentOrigin; }, runContext?: RunMutationContext, origin?: TaskCommentOrigin, ): Promise<Task> {
+    const commentOptions = origin === undefined ? options : { ...options, origin };
+    return addCommentImpl(this, id, text, author, commentOptions, runContext);
   }
   public hasActiveTask(taskId: string): boolean {
     return hasActiveTaskImpl(this, taskId);

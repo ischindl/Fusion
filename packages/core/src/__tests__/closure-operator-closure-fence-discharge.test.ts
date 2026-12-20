@@ -61,6 +61,8 @@ const humanComment = {
   id: COMMENT_ID,
   author: "user",
   source: "user",
+  /* RUFU-1269: states a proven human note so "authorship is not an order" keeps its meaning. */
+  origin: "operator-terminal",
   body: "zavri kartu, je dodana",
 } as unknown as NonNullable<Task["comments"]>[number];
 

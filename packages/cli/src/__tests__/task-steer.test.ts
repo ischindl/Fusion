@@ -31,6 +31,14 @@ import { createInterface } from "node:readline/promises";
 import { MAX_TASK_MESSAGE_LENGTH } from "@fusion/core";
 import { runTaskSteer } from "../commands/task.js";
 
+/*
+FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+Every case in this file means an OPERATOR write, and the CLI origin now fails closed without a positive
+interactive-terminal proof - cleared markers alone stamp "unknown". Stub both standard streams as a TTY
+for the whole describe and restore the runner's real values after each case.
+*/
+const savedStdioTTY = { in: process.stdin.isTTY, out: process.stdout.isTTY };
+
 describe("runTaskSteer", () => {
   let mockConsoleLog: ReturnType<typeof vi.spyOn>;
   let mockConsoleError: ReturnType<typeof vi.spyOn>;
@@ -45,10 +53,14 @@ describe("runTaskSteer", () => {
     Pin the shell class for every case: the runner itself may be an agent shell, and the author resolver
     reads the ambient markers. The default here is the OPERATOR terminal, which is the class every
     pre-existing "user" assertion below means to exercise; the agent-class cases stub a marker explicitly.
+    Since RUFU-1269 the origin also needs a positive interactive-terminal proof (fail-closed), so both
+    standard streams are stubbed as a TTY for every case and restored in afterEach.
     */
     vi.stubEnv("PI_SESSION_ID", "");
     vi.stubEnv("PI_SESSION_FILE", "");
     vi.stubEnv("FUSION_AGENT_SESSION", "");
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
     mockConsoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
     mockConsoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     mockQuestion.mockReset();
@@ -61,6 +73,8 @@ describe("runTaskSteer", () => {
   afterEach(() => {
     mockConsoleLog.mockRestore();
     mockConsoleError.mockRestore();
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: savedStdioTTY.in });
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: savedStdioTTY.out });
     vi.unstubAllEnvs();
   });
 
@@ -85,7 +99,7 @@ describe("runTaskSteer", () => {
 
     await runTaskSteer("FN-001", "Focus on error handling");
 
-    expect(mockAddComment).toHaveBeenCalledWith("FN-001", "Focus on error handling", "user");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-001", "Focus on error handling", "user", undefined, undefined, "operator-terminal");
     expect(mockConsoleLog).toHaveBeenCalledWith(
       expect.stringContaining("Steering comment added to FN-001")
     );
@@ -139,7 +153,7 @@ describe("runTaskSteer", () => {
     await runTaskSteer("FN-002", undefined);
 
     expect(mockQuestion).toHaveBeenCalledWith("Message: ");
-    expect(mockAddComment).toHaveBeenCalledWith("FN-002", "This is a steering comment from stdin", "user");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-002", "This is a steering comment from stdin", "user", undefined, undefined, "operator-terminal");
     expect(mockClose).toHaveBeenCalled();
   });
 
@@ -275,7 +289,7 @@ describe("runTaskSteer", () => {
 
     await runTaskSteer("FN-008", "  Some message with whitespace  ");
 
-    expect(mockAddComment).toHaveBeenCalledWith("FN-008", "Some message with whitespace", "user");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-008", "Some message with whitespace", "user", undefined, undefined, "operator-terminal");
   });
 
   it("accepts messages above the former limit and at the shared boundary", async () => {
@@ -287,7 +301,7 @@ describe("runTaskSteer", () => {
 
     // Test 1 character
     await runTaskSteer("FN-009", "x");
-    expect(mockAddComment).toHaveBeenCalledWith("FN-009", "x", "user");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-009", "x", "user", undefined, undefined, "operator-terminal");
 
     // Reset mock for next test
     vi.clearAllMocks();
@@ -300,7 +314,7 @@ describe("runTaskSteer", () => {
     // Test above the former boundary before the shared upper boundary.
     const overFormerLimit = "b".repeat(2001);
     await runTaskSteer("FN-010", overFormerLimit);
-    expect(mockAddComment).toHaveBeenCalledWith("FN-010", overFormerLimit, "user");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-010", overFormerLimit, "user", undefined, undefined, "operator-terminal");
 
     vi.clearAllMocks();
     setupTaskStoreMock();
@@ -311,7 +325,7 @@ describe("runTaskSteer", () => {
 
     const atSharedLimit = "c".repeat(MAX_TASK_MESSAGE_LENGTH);
     await runTaskSteer("FN-011", atSharedLimit);
-    expect(mockAddComment).toHaveBeenCalledWith("FN-011", atSharedLimit, "user");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-011", atSharedLimit, "user", undefined, undefined, "operator-terminal");
   });
 
   it("rethrows non-ENOENT errors", async () => {
@@ -356,7 +370,7 @@ describe("runTaskSteer", () => {
 
     await runTaskSteer("FN-013", "focus here", undefined, undefined, "agent-bfca6568");
 
-    expect(mockAddComment).toHaveBeenCalledWith("FN-013", "focus here", "agent-bfca6568");
+    expect(mockAddComment).toHaveBeenCalledWith("FN-013", "focus here", "agent-bfca6568", undefined, undefined, "agent-shell");
   });
 
   it("refuses an agent shell that names no author: no row, exit 1, loud code", async () => {

@@ -47,6 +47,8 @@ const humanComment = {
   id: COMMENT_ID,
   author: "user",
   source: "user",
+  /* RUFU-1269: a proven human note — the gate no longer reads author/source strings. */
+  origin: "operator-terminal",
   body: "uzavri kartu - je hotova",
 } as unknown as NonNullable<Task["comments"]>[number];
 

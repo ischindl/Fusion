@@ -55,7 +55,15 @@ const EXIT_SENTINEL = "process-exit";
 
 let logLines: string[];
 let errorLines: string[];
-let previousSessionFile: string | undefined;
+/*
+FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+Every classification marker is pinned for EVERY case (the runner itself lives inside an agent shell),
+and the stdio TTY is stubbed per case: the transport refusal now fails closed, so "no markers" no
+longer means operator-cli by itself.
+*/
+const MARKER_KEYS = ["PI_SESSION_ID", "PI_SESSION_FILE", "FUSION_AGENT_SESSION"] as const;
+const savedStdioTTY = { in: process.stdin.isTTY, out: process.stdout.isTTY };
+let savedMarkers: Record<string, string | undefined>;
 
 beforeEach(() => {
   logLines = [];
@@ -71,14 +79,20 @@ beforeEach(() => {
     throw Object.assign(new Error(EXIT_SENTINEL), { code });
   }) as never);
   exitSequence.length = 0;
-  previousSessionFile = process.env.PI_SESSION_FILE;
+  savedMarkers = Object.fromEntries(MARKER_KEYS.map((key) => [key, process.env[key]]));
+  for (const key of MARKER_KEYS) delete process.env[key];
   closeTaskOutsideWorkflow.mockReset();
 });
 
 afterEach(() => {
+  for (const key of MARKER_KEYS) {
+    const prior = savedMarkers[key];
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
+  }
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: savedStdioTTY.in });
+  Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: savedStdioTTY.out });
   vi.restoreAllMocks();
-  if (previousSessionFile === undefined) delete process.env.PI_SESSION_FILE;
-  else process.env.PI_SESSION_FILE = previousSessionFile;
 });
 
 const WOULD_CLOSE = {
@@ -189,5 +203,42 @@ describe("fn task close-outside --dry-run", () => {
     expect(errorLines.join("\n")).toContain("agent transport");
     // The live attempt never reached the seam: the transport refusal is the CLI's own door.
     expect(closeTaskOutsideWorkflow).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a live close from a shell that stripped every marker and has no terminal", async () => {
+    /*
+    FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+    Regression for the code-review P0: `env -u PI_SESSION_ID -u PI_SESSION_FILE -u FUSION_AGENT_SESSION
+    fn task close-outside` used to read as operator-cli and reach the seam, so an agent shell could pair
+    a minted comment with the verb. The refusal now fails closed: no agent marker AND no interactive
+    terminal means the principal is unproven, the live close is refused before the seam, and the stored
+    comment origin is "unknown" - which the store's gate refuses on its own (authorization-origin-unauthenticated).
+    */
+    for (const key of MARKER_KEYS) delete process.env[key];
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: false });
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: false });
+
+    await expect(runTaskCloseOutside("RUFU-1278", { reason: "closing for real", comment: "cmt-1" })).rejects.toThrow(EXIT_SENTINEL);
+
+    expect(errorLines.join("\n")).toContain("cannot prove a human principal");
+    // The live attempt never reached the seam: the fail-closed transport refusal is the CLI's own door.
+    expect(closeTaskOutsideWorkflow).not.toHaveBeenCalled();
+  });
+
+  it("lets a live close through from an interactive unmarked terminal", async () => {
+    for (const key of MARKER_KEYS) delete process.env[key];
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+    closeTaskOutsideWorkflow.mockResolvedValue({
+      closed: false as const,
+      code: "checkout-dirty" as const,
+      sentence: describeOutsideWorkflowClosureRefusal("checkout-dirty", { taskId: "RUFU-1278" }),
+    });
+
+    await expect(runTaskCloseOutside("RUFU-1278", { reason: "closing for real", comment: "cmt-1" })).rejects.toThrow(EXIT_SENTINEL);
+
+    // The positively-human transport let the verb through: the seam answered with its own refusal.
+    expect(closeTaskOutsideWorkflow).toHaveBeenCalledTimes(1);
+    expect(errorLines.join("\n")).toContain(describeOutsideWorkflowClosureRefusal("checkout-dirty", { taskId: "RUFU-1278" }));
   });
 });

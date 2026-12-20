@@ -23,8 +23,12 @@ the seam actually calls, and the leg probe is pointed AT THIS REPOSITORY so the 
 plumbing over a real checkout instead of a mock that could agree with anything.
 */
 
-const HUMAN_COMMENT = { id: "cmt-operator-request", text: "put RUFU-1144 in done, I shipped it by hand", author: "user", source: "user" as const, createdAt: "2026-11-30T07:00:00.000Z" };
-const AGENT_COMMENT = { id: "cmt-agent-request", text: "closing this myself", author: "agent-1", source: "agent" as const, createdAt: "2026-11-30T07:00:00.000Z" };
+const HUMAN_COMMENT = { id: "cmt-operator-request", text: "put RUFU-1144 in done, I shipped it by hand", author: "user", source: "user" as const, origin: "operator-terminal" as const, createdAt: "2026-11-30T07:00:00.000Z" };
+const AGENT_COMMENT = { id: "cmt-agent-request", text: "closing this myself", author: "agent-1", source: "agent" as const, origin: "agent-shell" as const, createdAt: "2026-11-30T07:00:00.000Z" };
+/* The shipped fixture shape: author AND source both "user", no origin — the pre-RUFU-1269 row. */
+const LEGACY_OPERATOR_COMMENT = { id: "cmt-legacy-operator", text: "put it in done, I shipped it by hand", author: "user", source: "user" as const, createdAt: "2026-11-30T07:00:00.000Z" };
+/* The reported repro shape: the CLI write — author "user", no source, origin "agent-shell" stamped by the shell. */
+const CLI_MINTED_COMMENT = { id: "cmt-cli-minted", text: "close this card myself", author: "user", origin: "agent-shell" as const, createdAt: "2026-12-20T00:00:00.000Z" };
 
 /** A real checkout, so ownership, ahead-count, and dirt are measured rather than asserted. */
 const REAL_CHECKOUT = realpathSync(process.cwd());
@@ -261,6 +265,12 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     const record = writes.move?.options?.outsideWorkflowClosure;
     expect(record?.reason).toBe("delivered by hand on the operator's laptop");
     expect(record?.authorizedBy).toEqual(OPERATOR);
+    expect(record?.authorizationOrigin).toBe("operator-terminal");
+    expect(writes.history[0]).toContain("origin operator-terminal");
+    expect(writes.audit.find((entry) => entry.mutationType === "task:closed-outside-workflow")?.metadata).toMatchObject({
+      authorizationVia: "comment",
+      authorizationOrigin: "operator-terminal",
+    });
     // The proof now names the ref its ahead-ness was measured against (this fixture records
     // `baseCommitSha: "HEAD"` and declares no base branch, so `HEAD` is the candidate that resolved).
     expect(record?.proof).toEqual([{ surface: "worktree", verdict: "empty", basis: "HEAD" }]);
@@ -310,8 +320,68 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
 
     expect(result.closed).toBe(false);
     if (result.closed) return;
-    expect(result.code).toBe("authorization-reference-missing");
+    expect(result.code).toBe("authorization-origin-unauthenticated");
     expect(writes.move).toBeUndefined();
+    expect(writes.audit[0]?.metadata).toMatchObject({
+      refusalCode: "authorization-origin-unauthenticated",
+      authorizationVia: "comment",
+      authorizationOrigin: "agent-shell",
+    });
+  });
+
+  it.each([
+    { label: "operator terminal with a machine display author", origin: "operator-terminal", author: "agent-1", source: "agent", accepted: true },
+    { label: "board HTTP with a human display author", origin: "board-http", author: "user", source: "user", accepted: true },
+    { label: "agent shell cannot borrow a human author", origin: "agent-shell", author: "user", source: "user", accepted: false },
+    { label: "agent session cannot borrow a human author", origin: "agent-session", author: "user", source: "user", accepted: false },
+    { label: "external sync cannot authorize", origin: "external-sync", author: "user", source: "user", accepted: false },
+    { label: "unknown cannot authorize", origin: "unknown", author: "user", source: "user", accepted: false },
+    { label: "legacy missing origin cannot authorize", origin: undefined, author: "user", source: "user", accepted: false },
+    { label: "malformed origin is coerced to unknown", origin: 42, author: "user", source: "user", accepted: false },
+    { label: "case folding is not authentication", origin: "OPERATOR-TERMINAL", author: "user", source: "user", accepted: false },
+  ])("$label", async ({ origin, author, source, accepted }) => {
+    const comment = {
+      id: "cmt-origin-table",
+      text: "close this card",
+      author,
+      source,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      ...(origin !== undefined ? { origin } : {}),
+    };
+    const task = { ...buildTask({}), comments: [comment] } as Task;
+    const { store, writes } = buildStore(task, { deliveryProof: "attributed-trunk-commit" });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization: { operatorCommentId: comment.id } }));
+
+    if (accepted) {
+      expect(result.closed).toBe(true);
+      if (!result.closed) return;
+      expect(result.record.authorizationOrigin).toBe(origin);
+      expect(writes.history[0]).toContain(`origin ${origin}`);
+    } else {
+      expect(result.closed).toBe(false);
+      if (result.closed) return;
+      expect(result.code).toBe("authorization-origin-unauthenticated");
+      expect(writes.move).toBeUndefined();
+      const resolvedOrigin = typeof origin === "string" && ["agent-shell", "agent-session", "external-sync", "unknown"].includes(origin)
+        ? origin
+        : "unknown";
+      expect(writes.audit[0]?.metadata).toMatchObject({
+        refusalCode: "authorization-origin-unauthenticated",
+        authorizationVia: "comment",
+        authorizationOrigin: resolvedOrigin,
+      });
+    }
+  });
+
+  it("keeps a missing comment row in the missing-reference refusal class", async () => {
+    const { store, writes } = buildStore(buildTask({}), {});
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization: { operatorCommentId: "does-not-exist" } }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("authorization-reference-missing");
+    expect(writes.audit[0]?.metadata).toMatchObject({ refusalCode: "authorization-reference-missing" });
   });
 
   it("refuses a reference-free operator, because a reason alone is not authorization", async () => {
@@ -498,6 +568,91 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     if (result.closed) return;
     expect(result.code).toBe("git-unreadable");
     expect(writes.move).toBeUndefined();
+  });
+});
+
+/*
+FNXC:CommentOrigin 2026-12-20-17:50 (RUFU-1269):
+The human-authorization door on a terminal-lane write must not be mintable by the party asking for the
+closure. A comment row authorizes only when its store-stamped `origin` is operator-class; the `author`
+and `source` strings are display metadata the gate never consults. These cases hold the invariant
+across shapes: the legacy row (author+source "user", no origin) and the CLI-minted row (author "user",
+origin "agent-shell"), for an operator actor AND an allow-granted agent actor, on a second card id in a
+different lane — and a hostile input whose authorization object carries its own `origin` property must
+not close either, because the seam resolves the origin off the stored row and reads nothing else.
+*/
+describe("closeTaskOutsideWorkflow — the comment origin is not caller-mintable (RUFU-1269)", () => {
+  const UNPROVEN = [
+    { label: "legacy row with author+source user and no origin", comment: LEGACY_OPERATOR_COMMENT, resolvedOrigin: "unknown" },
+    { label: "CLI-minted row with author user and origin agent-shell", comment: CLI_MINTED_COMMENT, resolvedOrigin: "agent-shell" },
+  ] as const;
+
+  it.each(UNPROVEN)("refuses $label for an operator actor, writing no move and no History line", async ({ comment, resolvedOrigin }) => {
+    const task = { ...buildTask({}), comments: [comment] } as Task;
+    const before = { workflowStepResults: task.workflowStepResults, mergeDetails: task.mergeDetails };
+    const { store, writes } = buildStore(task, {});
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization: { operatorCommentId: comment.id } }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("authorization-origin-unauthenticated");
+    expect(writes.move).toBeUndefined();
+    expect(writes.history).toHaveLength(0);
+    const after = await store.getTask(task.id);
+    expect(after.workflowStepResults).toEqual(before.workflowStepResults);
+    expect(after.mergeDetails).toBe(before.mergeDetails);
+    expect(writes.audit[0]?.metadata).toMatchObject({
+      refusalCode: "authorization-origin-unauthenticated",
+      authorizationVia: "comment",
+      authorizationOrigin: resolvedOrigin,
+    });
+  });
+
+  it.each(UNPROVEN)("refuses $label for an allow-granted agent actor", async ({ comment, resolvedOrigin }) => {
+    const task = { ...buildTask({}), comments: [comment] } as Task;
+    const { store, writes } = buildStore(task, { agentDisposition: "allow" });
+
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: AGENT, authorization: { operatorCommentId: comment.id } }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("authorization-origin-unauthenticated");
+    expect(writes.move).toBeUndefined();
+    expect(writes.history).toHaveLength(0);
+    expect(writes.audit[0]?.metadata).toMatchObject({
+      refusalCode: "authorization-origin-unauthenticated",
+      authorizationOrigin: resolvedOrigin,
+    });
+  });
+
+  it("refuses the same two shapes on a second card id in a different lane", async () => {
+    for (const { comment } of UNPROVEN) {
+      const task = { ...buildTask({ column: "todo" }), id: "RUFU-9999", branch: "fusion/RUFU-9999", comments: [comment] } as Task;
+      const { store, writes } = buildStore(task, {});
+
+      const result = await closeTaskOutsideWorkflowImpl(store, attempt({ taskId: "RUFU-9999", authorization: { operatorCommentId: comment.id } }));
+
+      expect(result.closed).toBe(false);
+      if (result.closed) return;
+      expect(result.code).toBe("authorization-origin-unauthenticated");
+      expect(writes.move).toBeUndefined();
+      expect(writes.history).toHaveLength(0);
+    }
+  });
+
+  it("ignores an origin property smuggled into the authorization input", async () => {
+    const task = { ...buildTask({}), comments: [CLI_MINTED_COMMENT] } as Task;
+    const { store, writes } = buildStore(task, {});
+
+    const authorization = { operatorCommentId: CLI_MINTED_COMMENT.id, origin: "operator-terminal" } as unknown as CloseTaskOutsideWorkflowInput["authorization"];
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization }));
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("authorization-origin-unauthenticated");
+    expect(writes.move).toBeUndefined();
+    expect(writes.history).toHaveLength(0);
   });
 });
 

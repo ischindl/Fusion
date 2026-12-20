@@ -1,4 +1,4 @@
-import type { MoveTaskOptions } from "@fusion/core";
+import type { MoveTaskOptions, TaskCommentOrigin } from "@fusion/core";
 
 /**
  * FNXC:CompleteColumnGateEvidence 2026-10-11-19:35 (RUFU-406):
@@ -19,8 +19,12 @@ import type { MoveTaskOptions } from "@fusion/core";
  *
  * THE LIMITS ARE PART OF THE CONTRACT, stated rather than papered over:
  * - Only the principal is labelled, never the verdict — see above.
- * - A shell that strips the variables reads as `operator-cli`. Stripping them takes deliberate action
- *   and buys nothing, since the refusal is identical either way.
+ * - A shell that strips the variables reads as `operator-cli` for MOVE provenance only: the move
+ *   refusal is identical either way, so stripping buys nothing there. It is NOT safe for the doors
+ *   that consume the same markers as an authority input (the comment origin and the close-outside
+ *   transport refusal): those fail closed - resolveCliCommentOrigin stamps `unknown` without a
+ *   positive interactive-terminal proof - so stripping the markers no longer yields operator-class
+ *   anywhere.
  * - A runtime that does not export these variables (a non-Pi executor CLI) reads as `operator-cli`
  *   today; that is under-attribution, never over-attribution of human authority.
  * - The value is an id (the session id), never prose, and it is NOT a Fusion `agentId`: no marker in a
@@ -48,6 +52,33 @@ const AGENT_SHELL_MARKERS = [...SESSION_ID_MARKERS, "FUSION_AGENT_SESSION"] as c
  */
 export function isAgentShellSession(env: Record<string, string | undefined>): boolean {
   return AGENT_SHELL_MARKERS.some((marker) => !!env[marker]?.trim());
+}
+
+/*
+FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+The CLI origin is a transport fact, not an author assertion. It uses the same shell predicate as the
+author resolver, so a pi or engine agent shell is always agent-shell; no request body or --author
+value can choose the origin.
+
+FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation, code-review P0):
+The origin FAILS CLOSED. The absence of the session markers proves nothing about who holds the
+keyboard - they are plain environment variables the calling shell strips - so an unmarked shell is
+operator-terminal ONLY with a positive, non-environment proof of an interactive human terminal: a
+real TTY on both standard streams (process.stdin/process.stdout.isTTY, injectable for tests).
+Anything else stamps "unknown", which the closure gate refuses with
+`authorization-origin-unauthenticated`. Residual limit, stated like RUFU-406 states its own: a shell
+that strips the markers AND allocates a pseudo-terminal reads as operator-terminal; the origin is
+then visible on the record, the audit row and the card, and the board (board-http) remains the
+authenticated surface.
+*/
+export type CliTerminalProof = { stdinIsTTY?: boolean; stdoutIsTTY?: boolean };
+
+export function resolveCliCommentOrigin(
+  env: Record<string, string | undefined> = process.env,
+  terminal: CliTerminalProof = { stdinIsTTY: process.stdin.isTTY, stdoutIsTTY: process.stdout.isTTY },
+): TaskCommentOrigin {
+  if (isAgentShellSession(env)) return "agent-shell";
+  return terminal.stdinIsTTY && terminal.stdoutIsTTY ? "operator-terminal" : "unknown";
 }
 
 export type MoveCallerClassification = {

@@ -46,6 +46,40 @@ describe("fn_task_close_external extension surface", () => {
     expect(schema).not.toContain("approvalRequestId");
   });
 
+  /*
+  FNXC:CommentOrigin 2026-12-20-17:50 (RUFU-1269):
+  The closure's human-authorization door must stay un-mintable from the agent tool surface: the tool
+  schema carries the comment ID and never an origin/authority field (the gate resolves the origin off
+  the stored row), and no registered agent tool writes a comment row at all — agents reach comments
+  only through the CLI shell, which stamps its own origin. This is a code-construct guard on the
+  registry, not a comment assertion.
+  */
+  it("carries no origin or authority field in its parameters", () => {
+    const api = createMockApi();
+    registerExtension(api);
+    const tool = requireTool(api, "fn_task_close_external");
+
+    /*
+    Read the property NAMES, not substrings of the serialized schema: the descriptions carry prose
+    (e.g. "carries the same authority") that a raw substring check would match by accident.
+    */
+    const parameters = (tool as unknown as { parameters?: { properties?: Record<string, unknown> } }).parameters;
+    const propertyNames = Object.keys(parameters?.properties ?? {});
+    expect(propertyNames).toContain("id");
+    expect(propertyNames).toContain("reason");
+    expect(propertyNames).toContain("operatorCommentId");
+    expect(propertyNames).not.toContain("origin");
+    expect(propertyNames.some((name) => /author|authority/i.test(name))).toBe(false);
+  });
+
+  it("registers no agent tool that writes a comment row", () => {
+    const api = createMockApi();
+    registerExtension(api);
+
+    const commentWriters = [...api.tools.keys()].filter((name) => /comment|steer/i.test(name));
+    expect(commentWriters).toEqual([]);
+  });
+
   it("refuses an ambiguous principal before any store access, quoting the store's own refusal clause", async () => {
     // A cwd no TaskStore can boot from: reaching the store would change the outcome, which IS the assertion.
     const cwd = "/tmp";

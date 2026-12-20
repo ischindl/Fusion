@@ -331,6 +331,28 @@ function makeTask(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/*
+FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+The CLI origin FAILS CLOSED: without a positive interactive-terminal proof the stamp is "unknown", so
+any case that means an OPERATOR write must stub both standard streams as a TTY. The runner itself is
+piped (and usually inside an agent shell), so the stub is explicit per case, never ambient. The restore
+is anchored on the global afterEach below so a failing case cannot leak the stub into its siblings.
+*/
+let ttyStubRestore: (() => void) | undefined;
+function stubInteractiveTerminal(active: boolean): void {
+  if (!ttyStubRestore) {
+    const originalIn = process.stdin.isTTY;
+    const originalOut = process.stdout.isTTY;
+    ttyStubRestore = () => {
+      Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: originalIn });
+      Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: originalOut });
+      ttyStubRestore = undefined;
+    };
+  }
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: active });
+  Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: active });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   /*
@@ -338,8 +360,9 @@ beforeEach(() => {
   Pin the agent-shell class markers for EVERY case in this file. The test runner itself runs inside an
   agent shell (PI_SESSION_ID is set in the executor's own environment, and after RUFU-920 Step 4
   FUSION_AGENT_SESSION=1 rides every task-scoped env), so an unpinned comment/steer case would pass on CI
-  and fail for Fusion's own agents. Each case that means the agent class stubs a marker to a real value;
-  the default here is the operator terminal.
+  and fail for Fusion's own agents. Each case that means the agent class stubs a marker to a real value.
+  Cleared markers no longer mean the operator terminal by themselves (RUFU-1269 remediation): a case
+  that means an operator write ALSO stubs an interactive terminal via stubInteractiveTerminal(true).
   */
   vi.stubEnv("PI_SESSION_ID", "");
   vi.stubEnv("PI_SESSION_FILE", "");
@@ -366,6 +389,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  ttyStubRestore?.();
   vi.unstubAllEnvs();
 });
 
@@ -1893,6 +1917,7 @@ describe("project-aware task command behavior", () => {
   byte for byte; the only thing that may change is the surrounding whitespace the pre-existing trim removed.
   */
   it("stores a CLI body verbatim: no shell interpretation between the operator and the row", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     const payload = [
       "Oprava je hotova - spusti `pnpm test` a over si to.",
       "Druhy riadok: nesmie sa to rozlozit na dva komentare.",
@@ -1913,7 +1938,7 @@ describe("project-aware task command behavior", () => {
     await runTaskComment("FN-259", payload, "oper", "demo-project", "--body-file notes/fix.md");
     await runTaskSteer("FN-259", payload, "demo-project", "--body-stdin");
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-259", payload, "oper");
+    expect(addTaskComment).toHaveBeenCalledWith("FN-259", payload, "oper", undefined, "operator-terminal");
     expect(addSteeringComment.mock.calls[0][1]).toBe(payload);
     expect(addSteeringComment.mock.calls[0][1]).toContain("`pnpm test`");
     expect(addSteeringComment.mock.calls[0][1]).toContain("\nDruhy riadok");
@@ -1927,6 +1952,7 @@ describe("project-aware task command behavior", () => {
   byte-identical when no body source was involved.
   */
   it("stores a body exactly at the limit and refuses one character more, naming the source", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     const atLimit = "x".repeat(MAX_TASK_MESSAGE_LENGTH);
     const overLimit = "x".repeat(MAX_TASK_MESSAGE_LENGTH + 1);
     const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-780" }));
@@ -1953,7 +1979,7 @@ describe("project-aware task command behavior", () => {
       exitSpy.mockRestore();
     }
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-780", atLimit, "oper");
+    expect(addTaskComment).toHaveBeenCalledWith("FN-780", atLimit, "oper", undefined, "operator-terminal");
     expect(addTaskComment).toHaveBeenCalledTimes(1);
     expect(printed).toContain(
       `Error: Comment must be between 1 and ${MAX_TASK_MESSAGE_LENGTH} characters (source: --body-file notes/long.md) Nothing was written.`,
@@ -1978,7 +2004,7 @@ describe("project-aware task command behavior", () => {
 
     await runTaskComment("FN-920", "hello from the agent", "agent-bfca6568", "demo-project");
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-920", "hello from the agent", "agent-bfca6568");
+    expect(addTaskComment).toHaveBeenCalledWith("FN-920", "hello from the agent", "agent-bfca6568", undefined, "agent-shell");
   });
 
   it("runTaskComment refuses an agent shell that names no author: no row, exit 1, loud code", async () => {
@@ -2024,6 +2050,7 @@ describe("project-aware task command behavior", () => {
   predicate change the way the old literal-"user" fixtures were blind to the $USER default.
   */
   it("runTaskComment persists the canonical operator author from a plain terminal and says the note reached planner context", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" }));
     vi.mocked(resolveProject).mockResolvedValue({
       projectId: "proj_test",
@@ -2045,7 +2072,7 @@ describe("project-aware task command behavior", () => {
       logSpy.mockRestore();
     }
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-1105", "operator correction", OPERATOR_COMMENT_AUTHOR);
+    expect(addTaskComment).toHaveBeenCalledWith("FN-1105", "operator correction", OPERATOR_COMMENT_AUTHOR, undefined, "operator-terminal");
     expect(printed.join("\n")).toContain("Planner context: yes");
   });
 
@@ -2056,6 +2083,7 @@ describe("project-aware task command behavior", () => {
   delivery result; here delivery and inclusion are asserted as two separate stdout facts.
   */
   it("runTaskComment records an explicit --author as attribution and says it did not reach planner context", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     const addTaskComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" }));
     vi.mocked(resolveProject).mockResolvedValue({
       projectId: "proj_test",
@@ -2077,7 +2105,7 @@ describe("project-aware task command behavior", () => {
       logSpy.mockRestore();
     }
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-1105", "QA pass note", "alex");
+    expect(addTaskComment).toHaveBeenCalledWith("FN-1105", "QA pass note", "alex", undefined, "operator-terminal");
     const out = printed.join("\n");
     expect(out).toContain("Planner context: no");
     expect(out).toContain("attribution");
@@ -2131,6 +2159,7 @@ describe("project-aware task command behavior", () => {
   them), and the command states planner inclusion as its own fact.
   */
   it("runTaskSteer persists the canonical operator author and says steering reached planner context", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     const addSteeringComment = vi.fn().mockResolvedValue(makeTask({ id: "FN-1105" }));
     vi.mocked(resolveProject).mockResolvedValue({
       projectId: "proj_test",
@@ -2152,7 +2181,7 @@ describe("project-aware task command behavior", () => {
       logSpy.mockRestore();
     }
 
-    expect(addSteeringComment).toHaveBeenCalledWith("FN-1105", "steer to the plan", OPERATOR_COMMENT_AUTHOR);
+    expect(addSteeringComment).toHaveBeenCalledWith("FN-1105", "steer to the plan", OPERATOR_COMMENT_AUTHOR, undefined, undefined, "operator-terminal");
     expect(printed.join("\n")).toContain("Planner context: yes");
   });
 
@@ -4229,6 +4258,7 @@ describe("runTaskComment", () => {
   });
 
   it("adds a task comment with explicit author", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     (TaskStore as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({
       init: vi.fn(),
       addTaskComment: vi.fn().mockResolvedValue(makeTask({ comments: [{ id: "c1", text: "Hello", author: "alice", createdAt: new Date().toISOString() }] })),
@@ -4237,11 +4267,12 @@ describe("runTaskComment", () => {
     await runTaskComment("FN-001", "Hello", "alice");
 
     const store = (TaskStore as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
-    expect(store.addTaskComment).toHaveBeenCalledWith("FN-001", "Hello", "alice");
+    expect(store.addTaskComment).toHaveBeenCalledWith("FN-001", "Hello", "alice", undefined, "operator-terminal");
     expect(logSpy).toHaveBeenCalledWith("  ✓ Comment added to FN-001");
   });
 
   it("forwards comments above the former limit without truncation", async () => {
+    stubInteractiveTerminal(true); // operator write: positive interactive-terminal proof (RUFU-1269 remediation)
     const longComment = "A".repeat(5_000);
     const addTaskComment = vi.fn().mockResolvedValue(makeTask({
       comments: [{ id: "c1", text: longComment, author: "alice", createdAt: new Date().toISOString() }],
@@ -4253,7 +4284,66 @@ describe("runTaskComment", () => {
 
     await runTaskComment("FN-001", longComment, "alice");
 
-    expect(addTaskComment).toHaveBeenCalledWith("FN-001", longComment, "alice");
+    expect(addTaskComment).toHaveBeenCalledWith("FN-001", longComment, "alice", undefined, "operator-terminal");
+  });
+
+  /*
+  FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+  The CLI stamps its own origin from the shell class AND a positive terminal proof, never from a flag
+  or the author string. A pi/engine marker makes the write agent-shell. Cleared markers alone prove
+  NOTHING - they are env vars the calling shell strips - so without an interactive terminal the stamp
+  is "unknown", which the closure gate refuses: a stripped-marker agent shell can no longer mint an
+  operator-class note that authorizes its own closure. Every case pins ALL THREE markers (the global
+  beforeEach clears them; these cases stub one back), because the runner itself lives inside an agent
+  shell.
+  */
+  it("stamps origin agent-shell when a pi session marker is present", async () => {
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ comments: [{ id: "c1", text: "hi", author: "agent-1", createdAt: new Date().toISOString() }] }));
+    (TaskStore as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      init: vi.fn(),
+      addTaskComment,
+    }));
+    vi.stubEnv("PI_SESSION_FILE", "/tmp/2026-01-01T00-00-00-000Z_abc.jsonl");
+
+    await runTaskComment("FN-001", "hi", "agent-1");
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-001", "hi", "agent-1", undefined, "agent-shell");
+  });
+
+  it("stamps origin unknown when every shell marker is cleared and stdio is not a terminal", async () => {
+    // Regression for the code-review P0: an agent shell that strips PI_SESSION_ID, PI_SESSION_FILE and
+    // FUSION_AGENT_SESSION must not be turnable into operator-class. With piped stdio the stamp is
+    // "unknown", and core's gate refuses an "unknown"-origin comment (closure-no-fabricated-evidence
+    // origin matrix: "unknown cannot authorize").
+    stubInteractiveTerminal(false);
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ comments: [{ id: "c1", text: "hi", author: "user", createdAt: new Date().toISOString() }] }));
+    (TaskStore as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      init: vi.fn(),
+      addTaskComment,
+    }));
+    vi.stubEnv("PI_SESSION_ID", "");
+    vi.stubEnv("PI_SESSION_FILE", "");
+    vi.stubEnv("FUSION_AGENT_SESSION", "");
+
+    await runTaskComment("FN-001", "hi", "user");
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-001", "hi", "user", undefined, "unknown");
+  });
+
+  it("stamps origin operator-terminal when markers are cleared and stdio is an interactive terminal", async () => {
+    stubInteractiveTerminal(true);
+    const addTaskComment = vi.fn().mockResolvedValue(makeTask({ comments: [{ id: "c1", text: "hi", author: "user", createdAt: new Date().toISOString() }] }));
+    (TaskStore as unknown as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      init: vi.fn(),
+      addTaskComment,
+    }));
+    vi.stubEnv("PI_SESSION_ID", "");
+    vi.stubEnv("PI_SESSION_FILE", "");
+    vi.stubEnv("FUSION_AGENT_SESSION", "");
+
+    await runTaskComment("FN-001", "hi", "user");
+
+    expect(addTaskComment).toHaveBeenCalledWith("FN-001", "hi", "user", undefined, "operator-terminal");
   });
 
   /*

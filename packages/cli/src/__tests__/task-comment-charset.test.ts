@@ -39,6 +39,13 @@ vi.mock("@fusion/core", async (importActual) => {
 const { StoredTextCharsetError } = await import("@fusion/core");
 const { runTaskComment, runTaskSteer } = await import("../commands/task.js");
 
+/*
+FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+This file pins the OPERATOR terminal class for every case, and the CLI origin now fails closed without a
+positive interactive-terminal proof - stub both standard streams as a TTY per case and restore after.
+*/
+const savedStdioTTY = { in: process.stdin.isTTY, out: process.stdout.isTTY };
+
 const OFFENDER_TEXT = "cursor repaired reading cit + \u4F9D + or";
 
 class ExitSignal extends Error {
@@ -65,11 +72,14 @@ beforeEach(() => {
   fires once the write is admitted, and these cases pass an explicit "user" author - the operator arm's
   contract. The runner itself may be an agent shell (pi markers, and FUSION_AGENT_SESSION=1 from RUFU-920
   Step 4 onward), so an unpinned read of process.env would refuse these writes with COMMENT_AUTHOR_UNPROVEN
-  before the charset seam is ever reached.
+  before the charset seam is ever reached. Since RUFU-1269 the origin also fails closed without a
+  positive interactive-terminal proof, so both standard streams are stubbed as a TTY for every case.
   */
   vi.stubEnv("PI_SESSION_ID", "");
   vi.stubEnv("PI_SESSION_FILE", "");
   vi.stubEnv("FUSION_AGENT_SESSION", "");
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+  Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
   fakeStore = {
     getSettings: vi.fn(async () => ({})),
     addTaskComment: vi.fn(async () => {
@@ -96,6 +106,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: savedStdioTTY.in });
+  Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: savedStdioTTY.out });
   vi.restoreAllMocks();
   vi.clearAllMocks();
   vi.unstubAllEnvs();
@@ -151,5 +163,30 @@ describe("fn task comment / fn task steer stored-text refusal (RUFU-1098)", () =
     expect(exitSpy).not.toHaveBeenCalled();
     expect(stdoutText()).toContain("Comment added to RUFU-1098");
     expect(stderrText()).not.toContain("Stored text rejected");
+    expect(fakeStore.addTaskComment).toHaveBeenCalledWith(
+      "RUFU-1098",
+      expect.stringContaining("Slovak diacritics"),
+      "user",
+      undefined,
+      "operator-terminal",
+    );
+  });
+
+  it("stamps an agent-shell comment as agent-shell without changing its author", async () => {
+    vi.stubEnv("FUSION_AGENT_SESSION", "1");
+    fakeStore.addTaskComment = vi.fn(async (id: string, text: string) => ({
+      id,
+      comments: [{ id: "c-agent", text, author: "agent", createdAt: new Date().toISOString() }],
+    }));
+
+    await runTaskComment("RUFU-1098", "agent note", "agent", "test-project");
+
+    expect(fakeStore.addTaskComment).toHaveBeenCalledWith(
+      "RUFU-1098",
+      "agent note",
+      "agent",
+      undefined,
+      "agent-shell",
+    );
   });
 });

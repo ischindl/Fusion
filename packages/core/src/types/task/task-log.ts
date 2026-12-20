@@ -402,6 +402,29 @@ export interface TaskAttachment {
   createdAt: string;
 }
 
+/*
+FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+A comment's author is display metadata; its origin is the authenticated surface class that wrote the row.
+The store writes origin from surface identity evidence, never from a request body, CLI flag, or tool parameter.
+Legacy rows have no origin and therefore remain unproven for closure authorization; they are not rewritten.
+*/
+export const TASK_COMMENT_ORIGINS = ["operator-terminal", "board-http", "agent-shell", "agent-session", "external-sync", "unknown"] as const;
+export type TaskCommentOrigin = (typeof TASK_COMMENT_ORIGINS)[number];
+
+/** The only comment origins that can carry an operator's closure request. */
+export const OPERATOR_COMMENT_ORIGINS = ["operator-terminal", "board-http"] as const;
+
+export function isOperatorAuthenticatedCommentOrigin(origin: TaskCommentOrigin | undefined): boolean {
+  return origin === "operator-terminal" || origin === "board-http";
+}
+
+/** Coerce an untrusted persisted or caller value without throwing; matching is deliberately case-sensitive. */
+export function resolveTaskCommentOrigin(value: unknown): TaskCommentOrigin {
+  return typeof value === "string" && (TASK_COMMENT_ORIGINS as readonly string[]).includes(value)
+    ? (value as TaskCommentOrigin)
+    : "unknown";
+}
+
 export interface SteeringComment {
   id: string;
   text: string;
@@ -419,6 +442,7 @@ export interface SteeringComment {
   default and this type's `string` vocabulary are unchanged.
   */
   author: string;
+  origin?: TaskCommentOrigin;
 }
 
 export interface TaskComment {
@@ -428,6 +452,7 @@ export interface TaskComment {
   createdAt: string;
   updatedAt?: string;
   source?: "user" | "agent" | "github-review" | "github-review-comment";
+  origin?: TaskCommentOrigin;
   externalId?: string;
   reviewState?: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
 }

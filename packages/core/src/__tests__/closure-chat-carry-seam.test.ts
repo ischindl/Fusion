@@ -223,7 +223,8 @@ describe("closeTaskOutsideWorkflow — the operator's chat message as a carrier"
     only that a human typed something on the card, so it stays behind the explicit policy grant RUFU-1144 asked
     for. This is the half of the pre-2026-12-02 assertion that survives.
     */
-    const humanComment = { id: "cmt-1", author: "user", source: "user", body: "looks good" } as unknown as NonNullable<Task["comments"]>[number];
+    /* RUFU-1269: the fixture states a PROVEN human note — a no-origin row no longer resolves as human. */
+    const humanComment = { id: "cmt-1", author: "user", source: "user", origin: "operator-terminal", body: "looks good" } as unknown as NonNullable<Task["comments"]>[number];
     const { store, writes } = buildStore("require-approval", [humanComment]);
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ authorization: { operatorCommentId: "cmt-1" } }));

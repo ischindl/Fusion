@@ -38,6 +38,7 @@ import { WorkflowFieldDefinition, WorkflowIr, WorkflowIrColumn } from "../workfl
 import { applyPromptOverridesToIr } from "../workflows/workflow-prompt-overrides.js";
 import { MoveTaskOptions } from "../store.js";
 import { activityProjectPartition } from "./async/async-audit.js";
+import type { TaskCommentOrigin } from "../types/task/task-log.js";
 
 export function readTaskRowFromDbImpl(store: TaskStore, id: string, options?: { includeDeleted?: boolean }): TaskRow | undefined {
     const whereClause = options?.includeDeleted ? "id = ?" : `id = ? AND ${TaskStore.ACTIVE_TASKS_WHERE}`;
@@ -328,15 +329,17 @@ export function suppressWatcherImpl(store: TaskStore, filePath: string): void {
     }, store.debounceMs + 100);
 }
 
-export async function addTaskCommentImpl(store: TaskStore, id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string }): Promise<Task> {
+export async function addTaskCommentImpl(store: TaskStore, id: string, text: string, author: string, options?: { charsetOrigin?: "authored" | "engine-automation" | "external-import"; charsetSurface?: string; origin?: TaskCommentOrigin }, origin?: TaskCommentOrigin): Promise<Task> {
     /*
     FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098):
     The public comment writer. The dashboard POST route and the CLI call THIS method and it forwards
     no origin by default, so every engine caller that must not be wedged (lifecycle notices, remote
     feedback) states its class here; omitting it keeps the authored-refusal default.
     */
-    // Delegate to unified addComment method
-    return store.addComment(id, text, author, options);
+    // Delegate to unified addComment method. The trailing origin is surface identity evidence;
+    // an omitted origin preserves the existing options object and legacy row shape.
+    const commentOptions = origin === undefined ? options : { ...options, origin };
+    return store.addComment(id, text, author, commentOptions);
 }
 
 export function hasActiveTaskImpl(store: TaskStore, taskId: string): boolean {

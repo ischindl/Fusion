@@ -7710,7 +7710,12 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       defect. The throw precedes triggerCommentWakeForAssignedAgent, so a refused write produces no
       task:comment-delivery row with outcome "delivered" and wakes nobody.
       */
-      const task = await scopedStore.addTaskComment(req.params.id, text, normalizedAuthor).catch((err: unknown) => {
+      /*
+      FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+      This route is the board-HTTP origin. The request body never supplies origin: only text, author,
+      and the explicit replan flag are read, so a caller cannot mint operator-class provenance.
+      */
+      const task = await scopedStore.addTaskComment(req.params.id, text, normalizedAuthor, undefined, "board-http").catch((err: unknown) => {
         if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
         throw err;
       });
@@ -8380,7 +8385,12 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
       }
       // FNXC:StoredTextCharset 2026-12-15-14:05 (RUFU-1098): authored steering refusal — clean 400, no wake.
       // FNXC:CommentPlannerContext 2026-12-17-18:36 (RUFU-1105): operator surface writes the canonical operator identity constant.
-      const task = await scopedStore.addSteeringComment(req.params.id, text, OPERATOR_COMMENT_AUTHOR).catch((err: unknown) => {
+      /*
+      FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+      Steering uses the same fixed board-HTTP origin as the comment route. It is not a body-controlled
+      field and is deliberately independent of the author string.
+      */
+      const task = await scopedStore.addSteeringComment(req.params.id, text, OPERATOR_COMMENT_AUTHOR, undefined, undefined, "board-http").catch((err: unknown) => {
         if (err instanceof StoredTextCharsetError) throw badRequest(err.rejection);
         throw err;
       });

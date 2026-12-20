@@ -76,7 +76,8 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
     const created = await store.createTask({ description: "Delivered by hand, stamped failed by the finalize park" });
     // RUFU-1279: the card's named deliverable, read back by the content-probe tier at close time.
     await store.upsertTaskDocument(created.id, { key: DELIVERY_DOC_KEY, content: "Delivered by hand; the finalize park is stale." });
-    const commented = await store.addTaskComment(created.id, `close ${created.id}, I shipped it by hand`, "user");
+    // RUFU-1269: the seeded authorization must be a PROVEN operator note — a no-origin row refuses the gate.
+    const commented = await store.addTaskComment(created.id, `close ${created.id}, I shipped it by hand`, "user", undefined, "operator-terminal");
     const comment = (commented.comments ?? []).at(-1);
     expect(comment?.id).toBeTruthy();
     await store.moveTask(created.id, column as Task["column"], { recoveryRehome: true, moveSource: "engine" });
@@ -228,7 +229,8 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
     const created = await store.createTask({ description: "Delivered by hand, no blocking stamp" });
     // RUFU-1279: the named deliverable for the content-probe tier (see DELIVERY_DOC_KEY).
     await store.upsertTaskDocument(created.id, { key: DELIVERY_DOC_KEY, content: "Delivered by hand; no blocking stamp." });
-    const commented = await store.addTaskComment(created.id, `close ${created.id}, I shipped it by hand`, "user");
+    // RUFU-1269: the seeded authorization must be a PROVEN operator note — a no-origin row refuses the gate.
+    const commented = await store.addTaskComment(created.id, `close ${created.id}, I shipped it by hand`, "user", undefined, "operator-terminal");
     const comment = (commented.comments ?? []).at(-1);
     await store.moveTask(created.id, "in-review", { recoveryRehome: true, moveSource: "engine" });
     await store.updateTask(created.id, {

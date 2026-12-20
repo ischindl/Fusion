@@ -1,4 +1,5 @@
 import type { Task } from "../types.js";
+import { TASK_COMMENT_ORIGINS, type TaskCommentOrigin } from "../types/task/task-log.js";
 
 /*
 FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
@@ -190,6 +191,12 @@ export interface OutsideWorkflowClosureRecord {
   readonly reason: string;
   readonly authorizedBy: OutsideWorkflowClosureActor;
   readonly authorization: OutsideWorkflowClosureAuthorization;
+  /*
+  FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+  A comment-carried closure records the authenticated surface origin, not the display author. Records
+  written before this field existed remain readable; a malformed persisted value reads as unknown.
+  */
+  readonly authorizationOrigin?: TaskCommentOrigin;
   /** Measured checkout state at the moment of closure. Empty array means nothing was measurable to check. */
   readonly proof: readonly OutsideWorkflowClosureLegProof[];
   /*
@@ -206,6 +213,8 @@ export type OutsideWorkflowClosureRefusalCode =
   | "principal-not-authorized"
   /** No durable anchor for the operator request (neither a comment id nor a redeemed approval id). */
   | "authorization-reference-missing"
+  /** The named comment exists, but its durable origin is absent, malformed, or not operator-class. */
+  | "authorization-origin-unauthenticated"
   /** An empty or whitespace reason — a closure with no stated cause is not auditable. */
   | "reason-missing"
   | "checkout-dirty"
@@ -259,6 +268,8 @@ export function describeOutsideWorkflowClosureRefusal(
       `Only an operator session, or an agent carrying an operator authorization bound to ${ctx.taskId}, may close a card as delivered outside the workflow. An ungranted agent is refused; ask the operator, or run the workflow's own gates.`,
     "authorization-reference-missing":
       `A closure must reference the operator request it acts on — pass the operator comment id or the redeemed approval-request id. A free-text reason alone is not authorization.`,
+    "authorization-origin-unauthenticated":
+      `The referenced comment does not carry an operator-class origin (operator-terminal or board-http). Legacy, agent, external, malformed, and absent origins cannot authorize an outside-workflow closure; ask the operator to write the request through an authenticated surface.`,
     "reason-missing":
       `A closure must state why the card is delivered outside the workflow (the reason is stored on the record and written to the card's History line).`,
     "checkout-dirty":
@@ -290,6 +301,18 @@ export function describeOutsideWorkflowClosureRefusal(
       `The card's branch was cut from the trunk and containment alone cannot prove delivery — for a branch that never received a commit, the tip IS a trunk commit by construction. Delivery must be proven by one of three tiers: (1) an own commit of this card's branch that is contained in the trunk, (2) a trunk commit structurally attributed to this card id (a configured attribution trailer on its own body line, or a task-id subject prefix), or (3) a content probe of the named deliverable (pass deliveryProbe with trunkPath, trunkLiteral, or cardDocumentKey). To produce one of these proofs, commit and land the branch, name the deliverable in a deliveryProbe, or — operator only — close the card directly through the operator's own session.`,
   };
   return clauses[code];
+}
+
+/*
+FNXC:CommentOrigin 2026-12-20-17:11 (RUFU-1269):
+Origin read compatibility is deliberately asymmetric: an absent key is a legacy record, and a
+non-string/null value is malformed data that reads as `unknown`; an unrecognized string is not a
+representable origin and invalidates the record instead of becoming a new vocabulary member.
+*/
+function normalizePersistedClosureOrigin(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "string") return "unknown";
+  return value;
 }
 
 /** Structural validation of one persisted record. A malformed record is NOT a closure (fail closed). */
@@ -327,6 +350,8 @@ function isValidClosureRecord(value: unknown): value is OutsideWorkflowClosureRe
     */
     (typeof authorization.operatorChatMessageId === "string" && authorization.operatorChatMessageId.length > 0);
   if (!hasReference) return false;
+  const authorizationOrigin = normalizePersistedClosureOrigin(record.authorizationOrigin);
+  if (authorizationOrigin !== undefined && !(typeof authorizationOrigin === "string" && (TASK_COMMENT_ORIGINS as readonly string[]).includes(authorizationOrigin))) return false;
   if (record.proof !== undefined && !Array.isArray(record.proof)) return false;
   /*
   FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
@@ -360,7 +385,14 @@ export function readOutsideWorkflowClosure(
   task: Pick<Task, "sourceMetadata"> | undefined,
 ): OutsideWorkflowClosureRecord | null {
   const raw = task?.sourceMetadata?.[OUTSIDE_WORKFLOW_CLOSURE_KEY];
-  return isValidClosureRecord(raw) ? raw : null;
+  if (!raw || typeof raw !== "object") return null;
+  const normalized = {
+    ...raw,
+    ...(Object.prototype.hasOwnProperty.call(raw, "authorizationOrigin")
+      ? { authorizationOrigin: normalizePersistedClosureOrigin((raw as Record<string, unknown>).authorizationOrigin) }
+      : {}),
+  };
+  return isValidClosureRecord(normalized) ? normalized as OutsideWorkflowClosureRecord : null;
 }
 
 /**

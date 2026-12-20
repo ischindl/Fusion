@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyCliMoveCaller, cliMoveCallerOptions } from "../move-caller.js";
+import { classifyCliMoveCaller, cliMoveCallerOptions, resolveCliCommentOrigin } from "../move-caller.js";
 
 /*
 FNXC:CompleteColumnGateEvidence 2026-10-11-19:35 (RUFU-406):
@@ -105,6 +105,59 @@ describe("classifyCliMoveCaller", () => {
     expect(
       classifyCliMoveCaller({ FUSION_AGENT_SESSION: "1", PI_SESSION_ID: "real-session" }),
     ).toEqual({ moveCallerSurface: "agent-cli", moveCallerPrincipal: { sessionId: "real-session" } });
+  });
+});
+
+describe("resolveCliCommentOrigin", () => {
+  const INTERACTIVE = { stdinIsTTY: true, stdoutIsTTY: true };
+  const PIPED = { stdinIsTTY: false, stdoutIsTTY: false };
+
+  /*
+  FNXC:CommentOrigin 2026-12-20-19:50 (RUFU-1269 remediation):
+  The origin FAILS CLOSED. The ABSENCE of the session markers proves nothing about who holds the
+  keyboard — they are plain environment variables the calling shell strips — so operator-terminal
+  requires a positive, non-environment proof of an interactive human terminal (a real TTY on BOTH
+  standard streams). Everything else stamps "unknown", which the closure gate refuses. A shell that
+  strips the markers AND allocates a pseudo-terminal still reads as operator-terminal; that residual
+  limit is stated in move-caller.ts and the origin stays visible on the record, the audit row and the
+  card.
+  */
+  it("stamps an interactive unmarked terminal as operator-terminal", () => {
+    expect(resolveCliCommentOrigin({}, INTERACTIVE)).toBe("operator-terminal");
+  });
+
+  it.each([{ PI_SESSION_ID: "session" }, { PI_SESSION_FILE: "/tmp/session.jsonl" }, { FUSION_AGENT_SESSION: "1" }])(
+    "stamps every agent-shell marker family as agent-shell: %o",
+    (env) => {
+      expect(resolveCliCommentOrigin(env, INTERACTIVE)).toBe("agent-shell");
+      expect(resolveCliCommentOrigin(env, PIPED)).toBe("agent-shell");
+    },
+  );
+
+  it("fails closed when every marker is stripped and stdio is not a terminal", () => {
+    expect(resolveCliCommentOrigin({}, PIPED)).toBe("unknown");
+    expect(resolveCliCommentOrigin({ FUSION_AGENT_SESSION: " ", CI: "true" }, PIPED)).toBe("unknown");
+  });
+
+  it("fails closed when only one standard stream is a terminal", () => {
+    expect(resolveCliCommentOrigin({}, { stdinIsTTY: true, stdoutIsTTY: false })).toBe("unknown");
+    expect(resolveCliCommentOrigin({}, { stdinIsTTY: false, stdoutIsTTY: true })).toBe("unknown");
+  });
+
+  it("reads the real process stdio when no terminal proof is passed", () => {
+    const originalIn = process.stdin.isTTY;
+    const originalOut = process.stdout.isTTY;
+    try {
+      Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
+      Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+      expect(resolveCliCommentOrigin({})).toBe("operator-terminal");
+      Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: false });
+      Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: false });
+      expect(resolveCliCommentOrigin({})).toBe("unknown");
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: originalIn });
+      Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: originalOut });
+    }
   });
 });
 

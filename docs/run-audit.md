@@ -4973,8 +4973,19 @@ Metadata is ids/counts/fixed enums only: `actorKind` (`operator` | `agent`), `ki
 (`delivered-outside-workflow`), `refusalCode` (the closed refusal vocabulary) on a refusal,
 `fromColumn`, `toColumn`, `legVerdictCounts` (a count per leg-verdict enum), and — on the
 delivery-gate refusal and on an accepted closure — `proofTier` (`own-commit-contained` |
-`attributed-trunk-commit` | `content-probe` | `none`) and `proofSharedTip` (boolean). There is no
-`ClosureAuditMetadata` or `refusedRunAuditMetadata` type and no `outcome`/`closureKind`/
+`attributed-trunk-commit` | `content-probe` | `none`) and `proofSharedTip` (boolean). Since RUFU-1269
+the row also names the authorization provenance it accepted: `authorizationVia`
+(`comment` | `approval-request` | `operator-chat-message`) and `authorizationOrigin` — the closed
+comment-origin enum (`operator-terminal` | `board-http` | `agent-shell` | `agent-session` |
+`external-sync` | `unknown`) on the comment arm, `approval-request` or `operator-chat-message` on the
+other two arms, and the offending origin on an `authorization-origin-unauthenticated` refusal.
+Residual risk, stated not papered over: `board-http` proves a holder of the board's shared bearer
+token, not a human (there is no dashboard login, RUFU-1108) — which is exactly why the origin is
+recorded visibly on the record, the row, and the card's History line instead of the claim being
+trusted. The CLI stamp fails closed as well (code-review remediation on RUFU-1269): `operator-terminal`
+requires a positive interactive-terminal proof (a real TTY on both standard streams, no agent marker),
+and a shell that stripped the session-marker env vars without a terminal stamps `unknown`, which the
+gate refuses — stripped markers alone are caller-controlled and prove nothing. There is no `ClosureAuditMetadata` or `refusedRunAuditMetadata` type and no `outcome`/`closureKind`/
 `dischargedGateCount`/`checkoutProof` key: those names were documented here before they ever shipped
 and the code never wrote them. Nothing else is representable by construction — the metadata block is
 closed and prose-free.
