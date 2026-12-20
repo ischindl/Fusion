@@ -67,9 +67,9 @@ fn task import owner/repo                  # Import all open issues
 fn task import owner/repo --interactive    # Select issues interactively
 fn task import owner/repo --limit 10       # Limit import count
 fn task import owner/repo --labels bug     # Filter by labels
-fn task pr-create FN-001                   # Create GitHub PR
-fn task pr-create FN-001 --title "Fix"     # PR with custom title
-fn task pr-create FN-001 --base main       # PR targeting specific base
+fn pr create FN-001                   # Create GitHub PR
+fn pr create FN-001 --title "Fix"     # PR with custom title
+fn pr create FN-001 --base main       # PR targeting specific base
 ```
 
 ## Git Operations

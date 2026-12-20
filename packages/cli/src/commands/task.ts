@@ -2814,6 +2814,18 @@ export function formatMergeLaneDeclineLine(task: Task): string | null {
   return `  Merge decline: ${code} on ${gateClause} since ${formatAgentTimestamp(at)} - ${mergeLaneDeclineRemedy(code)}`;
 }
 
+/*
+FNXC:SharedBypassRemedy 2026-12-20-02:19 (RUFU-1171, D4/D3/D5):
+One shared remedy clause for both reconcile refusal arms, so the sentences cannot drift.
+Names the three reachable surfaces that discharge a required pre-merge gate: the task-detail
+Actions menu, the HTTP route `POST /tasks/<id>/bypass-review`, and the operator-only
+`fn_task_bypass_review` pi-extension tool. Never names a CLI verb (D5) — the waiver is
+deliberately off the shell surface an agent can reach (D1/D2). No host, no port (D3).
+*/
+export function formatAuditedBypassClause(id: string): string {
+  return `record the audited bypass with its reason (task-detail Actions menu, POST /tasks/${id}/bypass-review, or the operator-only fn_task_bypass_review tool)`;
+}
+
 export function formatApprovalBlockerRefusal(id: string, detail: PreMergeGateApprovalDetail): string {
   const carrier = [
     detail.gateStatus && `status ${detail.gateStatus}`,
@@ -2825,20 +2837,20 @@ export function formatApprovalBlockerRefusal(id: string, detail: PreMergeGateApp
       // The contradiction the operator has to see to act: the gate reported, this lane did not accept it.
       ? `its latest row reads ${carrier} — the gate reported, but this lane does not accept that answer as approval`
       : `its latest row reads ${carrier}`;
-  /*
-  FNXC:DeadDoorRemedy 2026-12-08-13:19:
-  This sentence used to name `fn task bypass-review ${id}` as the audited-bypass remedy, but no such CLI
-  subcommand exists — the operator-only doors are the `fn_task_bypass_review` pi-extension tool and the
-  card's Review menu (`POST /tasks/:id/bypass-review`). Core already fixed the same shape in
-  `describeCompleteColumnGateFindings` (RUFU-1327's rule: a named remedy must be reachable from the surface
-  that prints it, and its test pins that the dead CLI spelling never appears); this lane quoted the dead
-  door while its own test pinned the dead sentence, so the drift survived both. The remedy now mirrors the
-  core wording verbatim so an operator reading this in the terminal can actually press it.
-  */
   return `Cannot reconcile ${id}: required pre-merge gate '${detail.gateId}' is ${detail.gateState}; ${rowClause}. `
     + `Reconcile never fabricates a verdict and never re-runs a gate — run '${detail.gateId}' or have an operator `
-    + `record the audited bypass with its reason (fn_task_bypass_review, or POST /tasks/${id}/bypass-review); `
+    + formatAuditedBypassClause(id) + `; `
     + `this refusal is also on this task's History.`;
+}
+
+/*
+FNXC:CompleteLaneGateEvidenceRefusal 2026-12-20-02:19 (RUFU-1171):
+Pure renderer for the `complete-lane-gate-evidence` reconcile refusal, extracted so the sentence
+can be asserted without booting a store. Names the same three reachable surfaces as the
+workflow-approval-blocked arm through the shared `formatAuditedBypassClause` helper (D4).
+*/
+export function formatCompleteLaneGateEvidenceRefusal(id: string): string {
+  return `Cannot reconcile ${id}: the card already sits in its complete column while a gate its workflow requires has no approving evidence there. Reconcile never moves a card backward out of a terminal lane and never fabricates a verdict — run the gate or have an operator ${formatAuditedBypassClause(id)}, and see this task's History for the finding.`;
 }
 
 /** Reconcile an in-review card after its already-landed branch was deliberately cleaned up. */
@@ -2998,7 +3010,7 @@ export async function runTaskReconcile(id: string, projectName?: string, options
       Name the column so the operator goes to the card instead of retrying the command.
       */
       if (result.reason === "complete-lane-gate-evidence") {
-        console.error(`Cannot reconcile ${id}: the card already sits in its complete column while a gate its workflow requires has no approving evidence there. Reconcile never moves a card backward out of a terminal lane and never fabricates a verdict — run the gate (or record an audited bypass), and see this task's History for the finding.`);
+        console.error(formatCompleteLaneGateEvidenceRefusal(id));
         await closeBoardContextAndExit(context, 1);
         return;
       }

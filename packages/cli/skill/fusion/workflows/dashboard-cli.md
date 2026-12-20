@@ -60,7 +60,7 @@ Key settings (configure via dashboard Settings or `fn settings set`):
 
 When `prCompletionMode` is set to "pr-first":
 - Completed tasks create a GitHub PR instead of direct-merging
-- Use `fn task pr-create FN-001` to manually create a PR for any in-review task
+- Use `fn pr create FN-001` to manually create a PR for any in-review task
 - PRs can be reviewed and merged through the normal GitHub workflow
 
 **Backup operations:**

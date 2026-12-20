@@ -133,7 +133,7 @@ All skill/extension tool invocations in this catalog use the public `fn_*` names
 
 ### GitHub, Skills, and Settings
 - `fn task import owner/repo` — Batch import issues
-- `fn task pr-create FN-001` — Create PR for task
+- `fn pr create FN-001` — Create PR for task
 - `fn skills search "react"` — Search skill registry
 - `fn skills install owner/repo --skill <name>` — Install a skill
 - `fn settings` / `fn settings set key value` — View/update settings

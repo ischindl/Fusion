@@ -1342,6 +1342,19 @@ describe("bin command routing and fallbacks", () => {
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Unknown subcommand: task pr-create"));
   });
 
+  /*
+  FNXC:BypassReviewNotOnCLI 2026-12-20-02:19 (RUFU-1171, D1/D2):
+  The audited bypass waiver is deliberately NOT a CLI subcommand. It is the one escape hatch that must
+  stay off the shell surface an agent can reach: the in-process principal gate cannot cross a process
+  boundary (a separate `fn` process resolves as operator), so registering it would let an agent shell
+  stamp an arbitrary `bypassedBy`. The waiver stays reachable only through the operator-only
+  `fn_task_bypass_review` pi-extension tool and the HTTP route.
+  */
+  it("never registers the audited bypass waiver as a task subcommand", async () => {
+    await expect(runBin(["task", "bypass-review", "FN-001"])).rejects.toThrow("process.exit:1");
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("Unknown subcommand: task bypass-review"));
+  });
+
   it("errors on missing pr subcommand", async () => {
     await expect(runBin(["pr"]))
       .rejects.toThrow("process.exit:1");

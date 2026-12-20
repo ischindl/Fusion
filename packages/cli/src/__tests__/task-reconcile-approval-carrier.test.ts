@@ -12,7 +12,7 @@ asserts only the gate id would pass for every gate-named refusal and prove nothi
 the `passed` case asserts the contradiction clause explicitly.
 */
 import { describe, expect, it } from "vitest";
-import { formatApprovalBlockerRefusal } from "../commands/task.js";
+import { formatApprovalBlockerRefusal, formatCompleteLaneGateEvidenceRefusal, formatAuditedBypassClause } from "../commands/task.js";
 import type { PreMergeGateApprovalDetail } from "@fusion/engine";
 
 describe("formatApprovalBlockerRefusal", () => {
@@ -88,5 +88,28 @@ describe("formatApprovalBlockerRefusal", () => {
     for (const forbidden of ["NO-OP:", "notes", "bypassReason"]) {
       expect(sentence).not.toContain(forbidden);
     }
+  });
+
+  it("shared bypass clause names all three reachable surfaces and no CLI verb", () => {
+    const clause = formatAuditedBypassClause("RUFU-718");
+
+    expect(clause).toContain("task-detail Actions menu");
+    expect(clause).toContain("POST /tasks/RUFU-718/bypass-review");
+    expect(clause).toContain("fn_task_bypass_review");
+    expect(clause).toContain("reason");
+    expect(clause).not.toContain("fn task");
+  });
+
+  it("complete-lane-gate-evidence arm names reachable surfaces and no CLI verb", () => {
+    const sentence = formatCompleteLaneGateEvidenceRefusal("RUFU-718");
+
+    expect(sentence).toContain("POST /tasks/RUFU-718/bypass-review");
+    expect(sentence).toContain("fn_task_bypass_review");
+    expect(sentence).toContain("task-detail Actions menu");
+    expect(sentence).toContain("reason");
+    expect(sentence).toContain("never moves a card backward out of a terminal lane");
+    expect(sentence).toContain("never fabricates a verdict");
+    expect(sentence).toContain("this task's History");
+    expect(sentence).not.toContain("fn task");
   });
 });
