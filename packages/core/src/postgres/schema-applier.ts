@@ -1028,6 +1028,37 @@ export async function getAppliedMigrations(
  * EXISTS throughout, so a partial prior apply is safe to resume.
  */
 /*
+FNXC:SchemaLockHoldWatch 2026-12-20-18:50 (RUFU-1324):
+A locked schema pass that holds the cluster-wide pair beyond a code-owned bound logs ONE warn
+naming the advisory keys, the phase the pass was in, and how long it has held — so a future
+incident identifies the slow phase from the engine log instead of a pg_locks join during the
+outage. This is the schema pass describing its own work: not in-flight phase enumeration
+(RUFU-988) and not the runtime-start silence before the 600 s deadline (RUFU-1309). The keys
+are module constants and the phases fixed labels; no connection string, credential, project
+root, or row content is logged. The bound (10 s) sits above a normal single-marker repair pass
+but below the 15.5 s hold that made the RUFU-1324 incident visible; a slow first boot that
+applies the whole baseline may log one warn, which is the intended diagnostic, not an alarm.
+*/
+const SCHEMA_LOCK_HOLD_WARN_BOUND_MS = 10_000;
+
+interface SchemaPassPhase {
+  current: string;
+}
+
+function startSchemaLockHoldWatch(): { phase: SchemaPassPhase; stop: () => void } {
+  const phase: SchemaPassPhase = { current: "bookkeeping" };
+  const startedAt = Date.now();
+  const timer = setTimeout(() => {
+    schemaApplierLog.warn(
+      `[schema-lock-hold] locked schema pass still holding fusion:sqlite-migration-state + `
+      + `fusion:schema-applier after ${Date.now() - startedAt}ms (phase: ${phase.current})`,
+    );
+  }, SCHEMA_LOCK_HOLD_WARN_BOUND_MS);
+  timer.unref?.();
+  return { phase, stop: () => clearTimeout(timer) };
+}
+
+/*
 FNXC:SchemaBaselineTwoPass 2026-12-18-22:30 (RUFU-1272):
 Candidate (c) of the CEO decision: the cluster-wide advisory pair
 `fusion:sqlite-migration-state` + `fusion:schema-applier` is requested only AFTER a lock-free
@@ -1075,21 +1106,26 @@ export async function applySchemaBaseline(
   try {
     return await db.transaction(async (tx) => {
       await acquireSchemaMutationLocks(tx, options.schemaMutationLockTimeoutMs);
-      await ensureBookkeepingTable(tx);
-      /*
-      FNXC:PostgresSchema 2026-07-16-00:55:
-      FN-8051 requires project, central, and archive to exist before plugin schema-init hooks run.
-      Hooks run even when migration markers are already recorded and target project tables, so
-      ensure the namespaces unconditionally inside the advisory-locked transaction rather than
-      relying on the baseline batch that a marker-present database skips.
-      */
-      await tx.execute(sql.raw(`
-        CREATE SCHEMA IF NOT EXISTS project;
-        CREATE SCHEMA IF NOT EXISTS central;
-        CREATE SCHEMA IF NOT EXISTS archive;
-      `));
-      const result = await runBaselineBody(tx, "locked", { pluginHooks });
-      return { applied: result.applied, pluginHooksRun: result.pluginHooksRun };
+      const holdWatch = startSchemaLockHoldWatch();
+      try {
+        await ensureBookkeepingTable(tx);
+        /*
+        FNXC:PostgresSchema 2026-07-16-00:55:
+        FN-8051 requires project, central, and archive to exist before plugin schema-init hooks run.
+        Hooks run even when migration markers are already recorded and target project tables, so
+        ensure the namespaces unconditionally inside the advisory-locked transaction rather than
+        relying on the baseline batch that a marker-present database skips.
+        */
+        await tx.execute(sql.raw(`
+          CREATE SCHEMA IF NOT EXISTS project;
+          CREATE SCHEMA IF NOT EXISTS central;
+          CREATE SCHEMA IF NOT EXISTS archive;
+        `));
+        const result = await runBaselineBody(tx, "locked", { pluginHooks, phase: holdWatch.phase });
+        return { applied: result.applied, pluginHooksRun: result.pluginHooksRun };
+      } finally {
+        holdWatch.stop();
+      }
     });
   } catch (error) {
     /*
@@ -1123,9 +1159,15 @@ interface BaselineExecutor {
 async function runBaselineBody(
   tx: BaselineExecutor,
   mode: "locked" | "probe",
-  options: { pluginHooks: readonly PluginSchemaInitHook[] },
+  options: { pluginHooks: readonly PluginSchemaInitHook[]; phase?: SchemaPassPhase },
 ): Promise<{ applied: boolean; pluginHooksRun: number; markerSet: readonly string[] }> {
   const { pluginHooks } = options;
+  // RUFU-1324: the long-hold watch reads this label when its bound fires; only locked
+  // passes pass a phase object, so the lock-free probe pays nothing for the attribution.
+  const markPhase = (label: string): void => {
+    if (options.phase) options.phase.current = label;
+  };
+  markPhase("markers");
   const applied = mode === "probe"
     ? (await readAppliedMarkersLockFree(tx as SchemaBaselineHandle, MIGRATION_BOOKKEEPING_TABLE)).applied
     : await getAppliedMigrations(tx as unknown as PostgresJsDatabase<Record<string, never>>);
@@ -1238,6 +1280,7 @@ async function runBaselineBody(
     const engineStartFailureAlreadyApplied = applied.includes(ENGINE_START_FAILURE_VERSION);
     assertBinaryNotOlderThanDatabase(applied);
     let schemaChanged = false;
+    markPhase("baseline");
 
     if (!baselineAlreadyApplied) {
       const baselineSql = await readBaselineMigrationSql();
@@ -1251,6 +1294,7 @@ async function runBaselineBody(
       schemaChanged = true;
     }
 
+    markPhase("migrations");
   /*
    * FNXC:AutomationIsolation 2026-07-13-22:37:
    * A database that already recorded the initial PostgreSQL baseline must still receive project-scoped automation storage. Apply this version independently of 0000; ambiguous legacy ownership fails closed before any bound cron runner can silently omit those schedules.
@@ -1316,6 +1360,7 @@ async function runBaselineBody(
       schemaChanged = true;
     }
 
+    markPhase("plugin-hooks");
   // Run plugin schema-init hooks regardless of whether the baseline was just
   // applied or already present — plugin tables must exist on every connection
   // the applier touches. The hooks are themselves idempotent (CREATE TABLE IF
@@ -1344,6 +1389,7 @@ async function runBaselineBody(
       await runPluginSchemaInitHooks(tx as unknown as PostgresJsDatabase<Record<string, never>>, pluginHooks);
     }
 
+    markPhase("ownership-audit");
     /*
     FNXC:ProjectDataIsolation 2026-07-14-12:10:
     Run universal ownership once, after plugin hooks, so first application covers core and plugin tables without duplicate DDL. Later boots validate that every newly introduced plugin table declared the same ownership contract instead of rebuilding primary keys, foreign keys, and policies on every startup.
@@ -1360,18 +1406,32 @@ async function runBaselineBody(
       );
       schemaChanged = true;
     } else {
+      /*
+      FNXC:ProjectDataIsolation 2026-12-20-18:45 (RUFU-1324):
+      The ownership gap scan reads pg_attribute directly instead of joining the
+      information_schema.columns view. The view permission-checks every column of every
+      relation it touches, which made this the slowest read in the file — it runs on every
+      boot, in the lock-free probe pass and again under the pair in the locked pass. The
+      pg_attribute predicate makes the view's visibility rule explicit: attnum > 0 and
+      NOT attisdropped mirror information_schema.columns, so a dropped project_id column
+      is still reported as a gap exactly as the view reported it. The two agree on every
+      table the applier owns (all project and archive relations are created by the
+      migration role); equivalence is proved by schema-pass-lock-scope.pg.test.ts on a
+      fixture with a gap, one without, and one with a dropped column.
+      */
       const ownershipGaps = (await tx.execute(sql`
         SELECT n.nspname || '.' || c.relname AS table_name
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        LEFT JOIN information_schema.columns col
-          ON col.table_schema = n.nspname
-         AND col.table_name = c.relname
-         AND col.column_name = 'project_id'
+        LEFT JOIN pg_attribute col
+          ON col.attrelid = c.oid
+         AND col.attname = 'project_id'
+         AND col.attnum > 0
+         AND NOT col.attisdropped
         WHERE (n.nspname = 'project' OR (n.nspname = 'archive' AND c.relname = 'archived_tasks'))
           AND c.relkind = 'r'
           AND (
-            col.column_name IS NULL
+            col.attnum IS NULL
             OR NOT c.relrowsecurity
             OR NOT c.relforcerowsecurity
             OR NOT EXISTS (
@@ -1438,6 +1498,7 @@ async function runBaselineBody(
       }
     }
 
+    markPhase("parity");
     /*
     FNXC:PostgresMigrationColumnCoverage 2026-07-14-13:17:
     Apply SQLite schema parity independently of the original baseline and ownership migration. Existing partial cutover targets must gain all late source columns before the idempotent migration retry rebuilds its table plan.
@@ -3020,5 +3081,6 @@ async function runBaselineBody(
       await tx.execute(sql`INSERT INTO public.${sql.identifier(MIGRATION_BOOKKEEPING_TABLE)} (version) VALUES (${ENGINE_START_FAILURE_VERSION}) ON CONFLICT (version) DO NOTHING`);
       schemaChanged = true;
     }
+  markPhase("complete");
   return { applied: schemaChanged, pluginHooksRun: pluginHooks.length, markerSet: applied };
 }

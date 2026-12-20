@@ -51,10 +51,24 @@ function scriptedDb(script: OwnershipScript) {
     if (text.includes("to_regclass('public.fusion_sqlite_migrations')")) {
       return [{ exists: script.stateTableExists === true }];
     }
-    const table = Object.keys(script.relations).find((name) => text.includes(`"project"."${name}"`));
-    if (table) return [script.relations[table]];
-    if (text.includes("public.fusion_sqlite_migrations WHERE project_id")) {
-      return [{ fallback: false, registered: script.stateTableExists === true }];
+    /*
+    FNXC:ProjectPartitionRekey 2026-12-20-18:40 (RUFU-1324):
+    The ownership sweep is ONE batched UNION ALL statement (readPartitionOwnership): each arm
+    carries `AS relation,` plus the per-relation fallback/registered EXISTS pair. The fake
+    answers it with one row per scripted relation (plus the state-table row when the script
+    says the table exists), mirroring the old per-relation branch's answers without issuing
+    N statements.
+    */
+    if (text.includes(" AS relation,")) {
+      const rows = Object.entries(script.relations).map(([table, value]) => ({
+        relation: `project.${table}`,
+        fallback: value.fallback,
+        registered: value.registered,
+      }));
+      if (script.stateTableExists) {
+        rows.push({ relation: "public.fusion_sqlite_migrations", fallback: false, registered: true });
+      }
+      return rows;
     }
     return [];
   });

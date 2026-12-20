@@ -64,6 +64,7 @@ import {
 import {
   deriveBootSchemaEndpointKeyForBackend,
   ensureBootSchemaVerification,
+  getBootSchemaVerificationStats,
 } from "./boot-schema-verification.js";
 import type { RunAuditSinkHost } from "../run-audit/emit-bounded-run-audit.js";
 /*
@@ -111,6 +112,34 @@ type EmbeddedLifecycleLike = {
 };
 
 const log = createLogger("startup-factory");
+
+/*
+FNXC:SchemaPhaseDisposition 2026-12-20-19:05 (RUFU-1324):
+The backend.applySchema phase line names how the boot obtained its schema state, so the
+RUFU-1324 incident class (a healthy boot silently taking the cluster-wide pair) is visible
+in the ordinary startup log without reading run-audit:
+- "acquired": THIS boot ran the locked pass and requested at least one advisory key;
+- "joined": a concurrent boot won the verification and this boot only observed its result;
+- "nothing-to-do": no lock was requested and no join happened — the lock-free probe found
+  the schema healthy and the pass did nothing at all.
+The disposition is derived from the two existing observation seams (the per-boot advisory
+lock request counters and the boot verification burst coordinates); it adds no phase token,
+no onBootStage payload field, and no change to SchemaMutationLockTimeoutError's wording or
+value. Boundary, stated in the code comment: this is the schema pass describing its own
+work, not in-flight phase enumeration (RUFU-988) and not the runtime-start silence before
+the 600 s deadline (RUFU-1309).
+*/
+export type SchemaPhaseDisposition = "acquired" | "joined" | "nothing-to-do";
+
+export function describeSchemaPhaseDisposition(input: {
+  readonly lockRequests: SchemaMutationLockRequestCounts;
+  readonly joinedObserved: boolean;
+}): SchemaPhaseDisposition {
+  if (input.lockRequests.sqliteMigrationState + input.lockRequests.schemaApplier > 0) {
+    return "acquired";
+  }
+  return input.joinedObserved ? "joined" : "nothing-to-do";
+}
 
 /*
 FNXC:PostgresSchema 2026-07-17-23:55:
@@ -877,6 +906,7 @@ async function bootSchemaBackendOnce(
     endpoint identity, no paths, no timings beyond the phase's own durationMs.
     */
     const lockRequestsBefore = getSchemaMutationLockRequestCounts();
+    const verificationHitsBefore = getBootSchemaVerificationStats().hits;
     await ensureBootSchemaVerification({
       endpointKey: deriveBootSchemaEndpointKeyForBackend(resolvedBackend),
       verify: () => applySchemaBaseline(migrationPool),
@@ -887,9 +917,13 @@ async function bootSchemaBackendOnce(
         lockRequestsAfter.sqliteMigrationState - lockRequestsBefore.sqliteMigrationState,
       schemaApplier: lockRequestsAfter.schemaApplier - lockRequestsBefore.schemaApplier,
     };
+    const phaseDisposition = describeSchemaPhaseDisposition({
+      lockRequests: advisoryLockRequests,
+      joinedObserved: getBootSchemaVerificationStats().hits - verificationHitsBefore > 0,
+    });
     log.log(
-      `startup phase backend.applySchema: ${Date.now() - applyT0}ms `
-        + `(advisory lock requests: sqlite-migration-state=${advisoryLockRequests.sqliteMigrationState}, `
+      `startup phase backend.applySchema: ${Date.now() - applyT0}ms (disposition: ${phaseDisposition}; `
+        + `advisory lock requests: sqlite-migration-state=${advisoryLockRequests.sqliteMigrationState}, `
         + `schema-applier=${advisoryLockRequests.schemaApplier})`,
     );
     options.onBootStage?.({

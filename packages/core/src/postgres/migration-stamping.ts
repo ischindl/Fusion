@@ -95,6 +95,27 @@ owned, it only moves the same measurement to a moment where it can still be acte
 */
 type PartitionReadQueryable = { execute: (query: string | SQLWrapper) => PromiseLike<unknown> };
 
+/*
+FNXC:ProjectPartitionRekey 2026-12-20-18:35 (RUFU-1324):
+The ownership sweep is ONE batched statement, not one round trip per enumerated relation. The
+per-relation loop used to issue N `SELECT EXISTS` round trips — the exact shape the RUFU-1324
+incident caught in pg_stat_activity while the holder held `fusion:sqlite-migration-state`
+(`SELECT EXISTS (SELECT 1 FROM "project"."memory_recall_records" ...)`), because every boot of a
+`local-*` fallback project re-ran the locked path. The enumeration stays a single catalog
+statement and the state-table existence probe stays a single catalog statement; the per-relation
+EXISTS pair for every target (plus the state table when it exists) is folded into one UNION ALL
+statement built here, so the whole sweep is 2-3 round trips instead of N+3. Identifiers and ids
+keep the same quoteIdentifier/quoteLiteral inlining the per-relation statements used — catalog-
+driven SQL cannot bind identifiers.
+
+The locked path still re-runs this FULL batched sweep under the lock rather than re-proving only
+the relations the outside measurement named: a cutover or the stamping pass writes fallback-id
+rows under the SAME advisory key, so a relation the outside sweep saw as empty can hold rows by
+the time the lock is granted, and the map-driven unsafe-FK analysis (ON UPDATE SET NULL/DEFAULT
+would silently mutate retained children) must see those rows. Narrowing the re-prove to the
+outside-named relations could therefore remove a safety in exactly that interleaving; the
+batched full re-prove keeps today's under-the-lock re-derivation semantics at one round trip.
+*/
 async function readPartitionOwnership(
   q: PartitionReadQueryable,
   fallbackProjectId: string,
@@ -108,27 +129,45 @@ async function readPartitionOwnership(
     WHERE to_regclass('archive.archived_tasks') IS NOT NULL
     ORDER BY 1, 2
   `)) as unknown as RekeyTarget[];
+  const stateExists = (await q.execute(sql`SELECT to_regclass('public.fusion_sqlite_migrations') IS NOT NULL AS exists`)) as unknown as Array<{ exists: boolean }>;
+  const stateTableExists = stateExists[0]?.exists === true;
+  const arms: string[] = [];
+  for (const target of targets) {
+    arms.push(
+      `SELECT ${quoteLiteral(relationKey(target))} AS relation, `
+      + `EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, `
+      + `EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`,
+    );
+  }
+  if (stateTableExists) {
+    arms.push(
+      `SELECT 'public.fusion_sqlite_migrations' AS relation, `
+      + `EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, `
+      + `EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`,
+    );
+  }
+  // Every enumerated relation defaults to empty; each UNION ALL arm answers exactly one row,
+  // so a missing row can never masquerade as a held partition.
   const ownershipByRelation: Record<string, { fallback: boolean; registered: boolean }> = {};
   for (const target of targets) {
-    const rows = (await q.execute(sql.raw(`SELECT EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, EXISTS (SELECT 1 FROM ${relationName(target)} WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`))) as unknown as Array<{ fallback: boolean; registered: boolean }>;
-    ownershipByRelation[relationKey(target)] = rows[0] ?? { fallback: false, registered: false };
+    ownershipByRelation[relationKey(target)] = { fallback: false, registered: false };
   }
-  const stateExists = (await q.execute(sql`SELECT to_regclass('public.fusion_sqlite_migrations') IS NOT NULL AS exists`)) as unknown as Array<{ exists: boolean }>;
-  let fallbackMigration = false;
-  let registeredMigration = false;
-  if (stateExists[0]?.exists) {
-    const rows = (await q.execute(sql`SELECT EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${quoteLiteral(fallbackProjectId)}) AS fallback, EXISTS (SELECT 1 FROM public.fusion_sqlite_migrations WHERE project_id = ${quoteLiteral(registeredProjectId)}) AS registered`)) as unknown as Array<{ fallback: boolean; registered: boolean }>;
-    fallbackMigration = rows[0]?.fallback === true;
-    registeredMigration = rows[0]?.registered === true;
-    ownershipByRelation["public.fusion_sqlite_migrations"] = { fallback: fallbackMigration, registered: registeredMigration };
+  if (stateTableExists) {
+    ownershipByRelation["public.fusion_sqlite_migrations"] = { fallback: false, registered: false };
+  }
+  if (arms.length > 0) {
+    const rows = (await q.execute(sql.raw(`${arms.join("\nUNION ALL\n")}\nORDER BY 1`))) as unknown as Array<{ relation: string; fallback: boolean; registered: boolean }>;
+    for (const row of rows) {
+      ownershipByRelation[row.relation] = { fallback: row.fallback === true, registered: row.registered === true };
+    }
   }
   return {
     targets,
-    stateTableExists: stateExists[0]?.exists === true,
+    stateTableExists,
     ownership: {
       fallbackProjectId, registeredProjectId,
-      fallbackOwnedRows: fallbackMigration || Object.values(ownershipByRelation).some((row) => row.fallback),
-      registeredOwnedRows: registeredMigration || Object.values(ownershipByRelation).some((row) => row.registered),
+      fallbackOwnedRows: Object.values(ownershipByRelation).some((row) => row.fallback),
+      registeredOwnedRows: Object.values(ownershipByRelation).some((row) => row.registered),
       ownershipByRelation,
     },
   };
@@ -303,7 +342,10 @@ export async function rekeyFallbackProjectPartition(
   the rekey is one transaction, so a concurrent promotion is either uncommitted (this read still sees its
   rows, so we queue as before) or committed (the rows are already registered). The read is only a
   permission to skip; every other path is unchanged, and a read that cannot answer falls through to the
-  locked path rather than skipping.
+  locked path rather than skipping. The locked path's own re-prove (RUFU-1324) is the same sweep as
+  ONE batched statement — full under the lock, because a cutover or the stamping pass can fill a
+  relation the outside sweep saw as empty between the measurement and the grant (see
+  readPartitionOwnership's FNXC block).
   */
   if (await classifyPartitionRekeyRequirement(db, fallbackProjectId, registeredProjectId) === "empty-fallback") {
     return false;
