@@ -53,6 +53,16 @@ interface StoreScript {
   externalBlock?: { origin: string; code?: string; source?: string };
   /** Terminal-lane fixture for the record-only closure shape. */
   column?: string;
+  /**
+   * RUFU-1279: which delivery tier this card's SUCCESS case states. The new delivery-gate reads
+   * default to "truthful about an unproven card" — the reflog answers with only the creation entry,
+   * the bounded trunk window holds no attribution, no branch shares a proof tip. A fixture that
+   * defaulted to proof would teach the next author that the tautology is the contract, so every
+   * success case opts into its tier here and its record assertion names that tier.
+   */
+  deliveryProof?: "own-commit-contained" | "attributed-trunk-commit" | "content-probe";
+  /** Hex creation base; the default "HEAD" is deliberately NOT hex so tier (i) reads unmeasurable. */
+  baseCommitSha?: string;
 }
 
 function buildTask(script: StoreScript): Task {
@@ -71,7 +81,7 @@ function buildTask(script: StoreScript): Task {
     mergeDetails: undefined,
     worktree: REAL_CHECKOUT,
     branch: "fusion/RUFU-1144",
-    baseCommitSha: "HEAD",
+    baseCommitSha: script.baseCommitSha ?? "HEAD",
     comments: [HUMAN_COMMENT, AGENT_COMMENT],
     ...(record ? { sourceMetadata: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } } : {}),
     ...(script.paused ? { paused: true } : {}),
@@ -118,6 +128,12 @@ function buildStore(task: Task, script: StoreScript) {
       writes.history.push(action);
       return current;
     },
+    // RUFU-1279: capture the bounded audit seam so a refusal case can assert the row it wrote
+    // (proofTier "none" on the tautology refusal) instead of trusting the emit call site.
+    async recordRunAuditEvent(input: { mutationType: string; metadata?: Record<string, unknown> }) {
+      writes.audit.push({ mutationType: input.mutationType, metadata: input.metadata ?? {} });
+      return { id: `audit-${writes.audit.length}` };
+    },
     async getSettings() {
       return { defaultAgentPermissionPolicy: undefined };
     },
@@ -156,6 +172,50 @@ function buildStore(task: Task, script: StoreScript) {
           ? { exitCode: 0, stdout: " M src/undelivered.ts", timedOut: false, bufferExceeded: false }
           : { exitCode: 0, stdout: "", timedOut: false, bufferExceeded: false };
       }
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+      The delivery-gate reads. Every default answers TRUTHFULLY ABOUT AN UNPROVEN card — the reflog
+      shows only the creation entry, the trunk window holds no attribution, no branch shares a proof
+      tip, a named probe path is absent. A fixture that defaulted these to proof would teach the next
+      author that branch containment is the contract; a success case instead states its tier through
+      script.deliveryProof, and its record assertion names that tier.
+      */
+      if (command.includes("reflog show")) {
+        const stdout = script.deliveryProof === "own-commit-contained"
+          ? "commit: own work\\nbranch: Created from main"
+          : "branch: Created from main";
+        return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("merge-base --is-ancestor")) {
+        // A real answer, never a default pass: only a case stating its own commits are contained
+        // gets exit 0. This also feeds the LEG gate's probeTipOnLocalTrunk (commitsAhead > 0).
+        return { exitCode: script.deliveryProof === "own-commit-contained" ? 0 : 1, stdout: "", timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("rev-parse --git-common-dir")) {
+        return { exitCode: 0, stdout: join(REAL_CHECKOUT, ".git"), timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("symbolic-ref HEAD")) {
+        return { exitCode: 0, stdout: "refs/heads/main", timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("for-each-ref")) {
+        // One read over refs/heads: sha → branch names. Only this card's own branch points at the
+        // fixture tip — no shared tip in any default.
+        return { exitCode: 0, stdout: "1111111111111111111111111111111111111111 fusion/RUFU-1144", timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("log -n 500")) {
+        // The bounded trunk window. Default: no attribution at all. A class-B case states its commit.
+        const stdout = script.deliveryProof === "attributed-trunk-commit"
+          ? "2222222222222222222222222222222222222222\x1ffeat(RUFU-1144): delivered by hand\x1fFusion-Task-Id: RUFU-1144\x1e"
+          : "";
+        return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("cat-file -e")) {
+        // Tier (iii) trunkPath probe: present only for a case that states content-probe.
+        return { exitCode: script.deliveryProof === "content-probe" ? 0 : 1, stdout: "", timedOut: false, bufferExceeded: false };
+      }
+      if (command.includes("grep -l -F")) {
+        return { exitCode: script.deliveryProof === "content-probe" ? 0 : 1, stdout: "", timedOut: false, bufferExceeded: false };
+      }
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };
@@ -179,7 +239,7 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   it("lands the card and leaves its gate evidence byte-identical", async () => {
     const task = buildTask({});
     const before = { workflowStepResults: task.workflowStepResults, mergeDetails: task.mergeDetails };
-    const { store, writes } = buildStore(task, {});
+    const { store, writes } = buildStore(task, { deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -204,6 +264,10 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
     // The proof now names the ref its ahead-ness was measured against (this fixture records
     // `baseCommitSha: "HEAD"` and declares no base branch, so `HEAD` is the candidate that resolved).
     expect(record?.proof).toEqual([{ surface: "worktree", verdict: "empty", basis: "HEAD" }]);
+    // RUFU-1279: the record states WHICH tier proved delivery, and the History line says it too.
+    expect(record?.delivery?.tier).toBe("attributed-trunk-commit");
+    expect(record?.delivery?.evidence.sha).toBe("2222222222222222222222222222222222222222");
+    expect(writes.history[0]).toContain("delivery proof: attributed-trunk-commit");
     // The decision is visible where the operator reads, and the prose lives on the card only.
     expect(writes.history).toHaveLength(1);
     expect(writes.history[0]).toContain("delivered by hand on the operator's laptop");
@@ -232,7 +296,7 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   });
 
   it("accepts an explicitly granted agent that carries the operator's own comment", async () => {
-    const { store, writes } = buildStore(buildTask({}), { agentDisposition: "allow" });
+    const { store, writes } = buildStore(buildTask({}), { agentDisposition: "allow", deliveryProof: "attributed-trunk-commit" });
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: AGENT }));
 
     expect(result.closed).toBe(true);
@@ -305,7 +369,7 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   */
   it("closes a delivered card whose pause is an engine-authored FN-209 freeze, and discharges that freeze", async () => {
     const fence = { origin: "host-environment", code: "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE", source: "session-failure" };
-    const { store, writes } = buildStore(buildTask({ paused: true, pausedReason: "external-block", externalBlock: fence }), {});
+    const { store, writes } = buildStore(buildTask({ paused: true, pausedReason: "external-block", externalBlock: fence }), { deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -336,7 +400,7 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   `paused` badge forever.
   */
   it("closes a delivered card whose pause is an engine stuck-loop park, and lifts that park", async () => {
-    const { store, writes } = buildStore(buildTask({ paused: true, pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON }), {});
+    const { store, writes } = buildStore(buildTask({ paused: true, pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON }), { deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -355,7 +419,7 @@ describe("closeTaskOutsideWorkflow — discharges, never fabricates", () => {
   it("lifts the engine park in the same write that records a record-only closure", async () => {
     const { store, writes } = buildStore(
       buildTask({ column: "done", paused: true, pausedReason: STUCK_LOOP_EXHAUSTED_PAUSE_REASON }),
-      {},
+      { deliveryProof: "attributed-trunk-commit" },
     );
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
@@ -446,7 +510,7 @@ History seam all stay untouched, and the card keeps both its column and its empt
 */
 describe("closeTaskOutsideWorkflow — a dry run answers without writing", () => {
   it("returns the would-close verdict and leaves the row untouched", async () => {
-    const { store, writes } = buildStore(buildTask({}), {});
+    const { store, writes } = buildStore(buildTask({}), { deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ dryRun: true }));
 
@@ -458,6 +522,9 @@ describe("closeTaskOutsideWorkflow — a dry run answers without writing", () =>
     expect(result.toColumn).toBe("done");
     expect(result.recordOnly).toBe(false);
     expect(result.proof).toEqual([{ surface: "worktree", verdict: "empty", basis: "HEAD" }]);
+    // RUFU-1278 contract: the dry run answers with the SAME tiered verdict a live run enforces.
+    expect(result.delivery.proved).toBe(true);
+    if (result.delivery.proved) expect(result.delivery.tier).toBe("attributed-trunk-commit");
     expect(writes.move).toBeUndefined();
     expect(writes.updated).toHaveLength(0);
     expect(writes.history).toHaveLength(0);
@@ -494,7 +561,7 @@ describe("closeTaskOutsideWorkflow — argv data boundary (RUFU-1077)", () => {
     capturedArgvCalls.length = 0;
     const task = buildTask({});
     (task as unknown as { baseBranch?: string }).baseBranch = "$(touch PWNED)";
-    const { store } = buildStore(task, {});
+    const { store } = buildStore(task, { deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -507,5 +574,85 @@ describe("closeTaskOutsideWorkflow — argv data boundary (RUFU-1077)", () => {
     expect(verify!.filter((element) => element.includes("PWNED"))).toHaveLength(1);
     // And no side effect exists anywhere the probes could have written.
     expect(existsSync(join(process.cwd(), "PWNED"))).toBe(false);
+  });
+});
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+Seam-level cases for the delivery ladder itself. The pure-ladder table tests decide from supplied
+observations; these drive the REAL seam over the hand-rolled store so the wiring — the git reads, the
+step-5b placement, the refusal shape, the record and History stamping — is what is asserted. The
+husk case is the symptom this card removes: a branch cut from the trunk and never committed passes
+`merge-base --is-ancestor` by construction, and the seam must now refuse it by name.
+*/
+describe("closeTaskOutsideWorkflow — the delivery ladder at the seam (RUFU-1279)", () => {
+  it("refuses a husk card with delivery-proof-branch-tautology and writes nothing but the refused audit row", async () => {
+    // Default script: no deliveryProof stated, so every new read answers truthfully about an
+    // unproven card — the branch never carried a commit and the trunk window holds no attribution.
+    const { store, writes } = buildStore(buildTask({}), {});
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(false);
+    if (result.closed) return;
+    expect(result.code).toBe("delivery-proof-branch-tautology");
+    expect(result.sentence).toBe(describeOutsideWorkflowClosureRefusal("delivery-proof-branch-tautology", { taskId: "RUFU-1144" }));
+    // Zero writes: no move, no updateTask, no History line — the card stays parked in its column.
+    expect(writes.move).toBeUndefined();
+    expect(writes.updated).toHaveLength(0);
+    expect(writes.history).toHaveLength(0);
+    // Exactly one refused audit row, carrying the closed keys and no prose.
+    expect(writes.audit).toHaveLength(1);
+    expect(writes.audit[0]!.mutationType).toBe("task:closed-outside-workflow-refused");
+    expect(writes.audit[0]!.metadata.refusalCode).toBe("delivery-proof-branch-tautology");
+    expect(writes.audit[0]!.metadata.proofTier).toBe("none");
+    expect(writes.audit[0]!.metadata.proofSharedTip).toBe(false);
+  });
+
+  it("admits a class-A card on own-commit-contained and names the tier in record and History", async () => {
+    const script = {
+      commitsAhead: 1,
+      baseCommitSha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+      deliveryProof: "own-commit-contained",
+    } as const;
+    const { store, writes } = buildStore(buildTask(script), script);
+    const result = await closeTaskOutsideWorkflowImpl(store, attempt());
+
+    expect(result.closed).toBe(true);
+    if (!result.closed) return;
+    expect(result.record.delivery?.tier).toBe("own-commit-contained");
+    expect(result.record.delivery?.evidence.branch).toBe("fusion/RUFU-1144");
+    expect(writes.history[0]).toContain("delivery proof: own-commit-contained");
+  });
+
+  it("admits a noCommitsExpected card on a named content-probe and quotes the probe", async () => {
+    const task = buildTask({});
+    (task as unknown as { noCommitsExpected?: boolean }).noCommitsExpected = true;
+    const { store, writes } = buildStore(task, { deliveryProof: "content-probe" });
+    const result = await closeTaskOutsideWorkflowImpl(
+      store,
+      attempt({ deliveryProbe: { trunkPath: "packages/core/src/memory/memory-backup.ts" } }),
+    );
+
+    expect(result.closed).toBe(true);
+    if (!result.closed) return;
+    expect(result.record.delivery?.tier).toBe("content-probe");
+    expect(result.record.delivery?.evidence.path).toBe("packages/core/src/memory/memory-backup.ts");
+    expect(writes.history[0]).toContain("delivery proof: content-probe");
+    expect(writes.history[0]).toContain("packages/core/src/memory/memory-backup.ts");
+  });
+
+  it("answers a husk dry run with the identical refusal member a live run returns", async () => {
+    const dryStore = buildStore(buildTask({}), {});
+    const liveStore = buildStore(buildTask({}), {});
+
+    const dry = await closeTaskOutsideWorkflowImpl(dryStore.store, attempt({ dryRun: true }));
+    const live = await closeTaskOutsideWorkflowImpl(liveStore.store, attempt());
+
+    expect(dry).toEqual(live);
+    expect(dry.closed).toBe(false);
+    if (dry.closed) return;
+    expect(dry.code).toBe("delivery-proof-branch-tautology");
+    expect(dryStore.writes.move).toBeUndefined();
+    expect(dryStore.writes.history).toHaveLength(0);
   });
 });

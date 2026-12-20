@@ -2049,11 +2049,49 @@ export async function main() {
               return index >= 0 ? rest[index + 1] : undefined;
             };
             if (!id) {
-              console.error("Usage: fn task close-outside <id> --reason <text> (--comment <operatorCommentId> | --approval <approvalRequestId> | --chat-carry) [--dry-run]");
+              console.error("Usage: fn task close-outside <id> --reason <text> (--comment <operatorCommentId> | --approval <approvalRequestId> | --chat-carry) [--dry-run] [--delivery-probe <spec> ...]");
               console.error("       Closes a card whose work was delivered outside the Fusion workflow into its own Done lane.");
               console.error("       --dry-run answers the ladder's verdict (refusal sentence, or the lane it would land in) and writes nothing.");
               console.error("       --chat-carry carries the closure on the operator's own chat message naming this card (no id to type; the row is proved, not claimed).");
+              console.error("       --delivery-probe <spec> names the deliverable for the content-probe tier of the delivery ladder (repeatable; specs: path:<p>, literal:<text>, doc:<key>).");
               process.exit(1);
+            }
+            /*
+            FNXC:OutsideWorkflowClosure 2026-12-20-01:30 (RUFU-1279):
+            `--delivery-probe <spec>` (repeatable) names the deliverable for the content-probe
+            tier of the delivery ladder; the spec is `path:<p>`, `literal:<text>` or `doc:<key>`.
+            The prefix names which measurement the seam runs (trunk tree existence, `git grep -l -F`,
+            card document read) — a bare value could not be measured honestly, and a probe nobody
+            named proves nothing.
+            */
+            const deliveryProbe: { trunkPath?: string; trunkLiteral?: string; cardDocumentKey?: string } = {};
+            const probeArgs: string[] = [];
+            for (let i = 0; i < rest.length; i++) {
+              if (rest[i] === "--delivery-probe") {
+                const value = rest[i + 1];
+                if (value === undefined) {
+                  console.error("  ✗ --delivery-probe needs a <spec> argument (path:<p>, literal:<text>, doc:<key>)");
+                  process.exit(1);
+                }
+                probeArgs.push(value);
+                i++;
+              }
+            }
+            for (const raw of probeArgs) {
+              const colon = raw.indexOf(":");
+              const kind = colon >= 0 ? raw.slice(0, colon) : raw;
+              const value = colon >= 0 ? raw.slice(colon + 1) : "";
+              if (!value) {
+                console.error(`  ✗ --delivery-probe ${kind || "(missing kind)"} needs a non-empty value after ":"`);
+                process.exit(1);
+              }
+              if (kind === "path") deliveryProbe.trunkPath = value;
+              else if (kind === "literal") deliveryProbe.trunkLiteral = value;
+              else if (kind === "doc") deliveryProbe.cardDocumentKey = value;
+              else {
+                console.error(`  ✗ Unknown --delivery-probe spec "${raw}" — expected path:<p>, literal:<text>, or doc:<key>`);
+                process.exit(1);
+              }
             }
             await runTaskCloseOutside(id, {
               reason: flagValue("--reason"),
@@ -2061,6 +2099,7 @@ export async function main() {
               approval: flagValue("--approval"),
               chatCarry: rest.includes("--chat-carry"),
               dryRun: rest.includes("--dry-run"),
+              ...(probeArgs.length > 0 ? { deliveryProbe } : {}),
               projectName,
             });
             break;

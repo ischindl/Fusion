@@ -570,6 +570,19 @@ export const taskCloseExternalParams = Type.Object({
   surface resolves it out of the live conversation, so the operator never has to quote himself.
   */
   operatorChatMessageId: Type.Optional(Type.String({ description: "Id of the operator's chat message (msg-…) that asked for THIS card to be closed. The store proves the row is a human send in a session bound to you, names this card, carries a closure verb, and is within seven days." })),
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+  The content-probe tier of the delivery ladder. Branch-tip containment alone no longer proves
+  delivery (a husk branch's tip IS a trunk commit by construction), so when the card has no own
+  contained commit and no attributed trunk commit, name the deliverable here — a probe nobody named
+  proves nothing. Forwarded verbatim to the seam, which measures each named probe with the
+  exit-code discipline (0 = present, 1 = absent, anything else = unmeasurable).
+  */
+  deliveryProbe: Type.Optional(Type.Object({
+    trunkPath: Type.Optional(Type.String({ description: "Path that must exist in the trunk tree (proved via git cat-file -e <trunk>:<path>)." })),
+    trunkLiteral: Type.Optional(Type.String({ description: "Literal that must be found in the trunk via git grep -l -F." })),
+    cardDocumentKey: Type.Optional(Type.String({ description: "Key of a card document that must return content through the card's documents." })),
+  })),
 });
 
 export const taskDuplicateParams = Type.Object({
@@ -7255,6 +7268,7 @@ export function createTaskCloseExternalTool(
       "(e.g. the card never ran, so no code-review row will ever exist), so the workflow cannot close it and soft delete would erase it from `done`. " +
       "Authorization is a durable human row, never your reason: the operator's comment id on THIS card, the approval request they approved for it, or the id of the operator chat message that ordered THIS card closed (omitted on a chat surface, where the conversation resolves it). " +
       "The store measures the card's own checkout first and refuses while it holds uncommitted work or commits ahead of its integration branch. " +
+      "Branch-tip containment alone no longer proves delivery — a branch cut from the trunk and never committed has its tip equal to a trunk commit by construction — so delivery must be proven by one of three tiers: an own commit of the card's branch contained in the trunk, a trunk commit structurally attributed to this card id, or a content probe naming the deliverable via `deliveryProbe` (trunkPath, trunkLiteral, or cardDocumentKey). " +
       "Writes no verdict, no gate evidence, no merge record. Do NOT park the card first: an `operator-closure` park is read as an operator hold and this verb refuses it. " +
       "Not a freeze — `fn_task_park_for_operator` is the Blocked-until-human park.",
     parameters: taskCloseExternalParams,
@@ -7319,6 +7333,7 @@ export function createTaskCloseExternalTool(
         const result = await store.closeTaskOutsideWorkflow({
           taskId: params.id,
           reason,
+          ...(params.deliveryProbe ? { deliveryProbe: params.deliveryProbe } : {}),
           actor: { principal: agentId, actorKind: "agent", agentId },
           authorization: {
             ...authorization,

@@ -52,6 +52,15 @@ import type { Task, TaskStore, WorkflowStepResult } from "../types.js";
 
 const DEFAULT_IR = resolveDefaultWorkflowIr();
 const COMPLETE = resolveLifecycleColumns(DEFAULT_IR)?.complete ?? "done";
+/*
+FNXC:OutsideWorkflowClosure 2026-12-20-01:25 (RUFU-1279):
+These cases drive a REAL TaskStore, so no git read can be stubbed: the delivery gate's tier (i)/(ii)
+reads run against whatever the worktree repository happens to hold, and a fixture card records no
+branch and no attribution. The lawful door for a fixture is tier (iii) — the actor NAMES the
+deliverable and the probe reads it through the store itself (`cardDocumentKey`), which is the
+intended primary population for the content-probe tier. The fixture writes that document itself.
+*/
+const DELIVERY_DOC_KEY = "delivery-report";
 
 /** A record-shaped value; the predicate reads presence only, and the ladder validates the real thing. */
 const RECORD = {
@@ -103,6 +112,8 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
   /** Seed the durable human authorization the ladder requires, and place the card in the lane under test. */
   async function cardInLane(store: TaskStore, column: string): Promise<{ task: Task; commentId: string }> {
     const created = await store.createTask({ description: `Delivered outside the workflow, found in ${column}` });
+    // RUFU-1279: the card's named deliverable, read back by the content-probe tier at close time.
+    await store.upsertTaskDocument(created.id, { key: DELIVERY_DOC_KEY, content: `Delivered by hand; found in ${column}.` });
     const commented = await store.addTaskComment(created.id, `put ${created.id} in done, I shipped it by hand`, "user");
     const comment = (commented.comments ?? []).at(-1);
     expect(comment?.id).toBeTruthy();
@@ -127,6 +138,7 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
         reason: "delivered by hand outside the workflow",
         actor: { principal: "operator-test", actorKind: "operator" },
         authorization: { operatorCommentId: commentId },
+        deliveryProbe: { cardDocumentKey: DELIVERY_DOC_KEY },
       });
 
       /*
@@ -138,6 +150,9 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
       const closed = await store.getTask(task.id);
       expect(closed?.column).toBe(COMPLETE);
       expect(closed?.sourceMetadata?.[OUTSIDE_WORKFLOW_CLOSURE_KEY]).toBeDefined();
+      // RUFU-1279: the record states WHICH tier proved delivery — here the named content probe.
+      const record = closed?.sourceMetadata?.[OUTSIDE_WORKFLOW_CLOSURE_KEY] as OutsideWorkflowClosureRecord | undefined;
+      expect(record?.delivery?.tier).toBe("content-probe");
 
       /*
       Discharge, never fabrication (RUFU-1144 acceptance criterion 3): the closure writes a decision, so
@@ -185,6 +200,7 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
       reason: "delivered on main by hand while the card sat in the intake lane",
       actor: { principal: "operator-test", actorKind: "operator" },
       authorization: { operatorCommentId: commentId },
+      deliveryProbe: { cardDocumentKey: DELIVERY_DOC_KEY },
     });
 
     // On refusal the object carries the sentence, so a failure here names WHY rather than `closed: false`.
@@ -214,6 +230,7 @@ pgDescribe("closeTaskOutsideWorkflow reaches the complete lane from every lane (
       reason: "delivered by hand outside the workflow",
       actor: { principal: "operator-test", actorKind: "operator" },
       authorization: { operatorCommentId: commentId },
+      deliveryProbe: { cardDocumentKey: DELIVERY_DOC_KEY },
     } as const;
     expect((await store.closeTaskOutsideWorkflow(input)).closed).toBe(true);
     const again = await store.closeTaskOutsideWorkflow(input);

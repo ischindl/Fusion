@@ -35,6 +35,56 @@ This module is the VOCABULARY for the missing lawful disposition. Three rules it
    and overlap release paths, which is the queue wedge the release path exists to clear.
 */
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+The three-tier delivery proof ladder. Tier order is the contract — a lower tier may never be
+consulted to rescue a higher tier that was merely unmeasurable without saying which fact was missing.
+`unknown` is never `proven` (AGENTS.md → RUFU-476).
+
+1. `own-commit-contained` — the card's recorded branch resolves to a commit; `rev-list --count
+   <creationBase>..<branch>` is at least 1 (creation base = the RECORDED revision, NOT the current
+   trunk tip); `merge-base --is-ancestor <branch> <trunk>` answers 0; the branch's own reflog, WHEN IT
+   ANSWERS, contains at least one `commit` selector; and the branch tip is not the tip of a different
+   card's branch.
+
+2. `attributed-trunk-commit` — a commit reachable from the resolved trunk ref is structurally
+   attributed to this card id per the RUFU-594 shapes (configured trailer on its own body line, or
+   conventional-commit subject anchor with ID boundary), AND that commit is not simultaneously the
+   tip of any branch other than this card's own. One commit cannot discharge two cards.
+
+3. `content-probe` — available only when the actor NAMES the deliverable: `trunkPath` (must exist in
+   the trunk tree), `trunkLiteral` (must be found via `git grep -l -F`), and/or `cardDocumentKey`
+   (must return content through `store.getTaskDocument`). Exit-code discipline: 0 = present,
+   1 = genuinely absent, anything else = unmeasurable.
+*/
+export type OutsideWorkflowClosureDeliveryTier =
+  | "own-commit-contained"
+  | "attributed-trunk-commit"
+  | "content-probe";
+
+export interface OutsideWorkflowClosureDeliveryEvidence {
+  /** The proving commit sha (tiers i and ii). */
+  readonly sha?: string;
+  /** The branch ref that proved tier (i). */
+  readonly branch?: string;
+  /** The ref the proof was measured against (RUFU-396 precedent: a ref NAME, never its tip). */
+  readonly basis?: string;
+  /** The trunk path probed (tier iii). */
+  readonly path?: string;
+  /** The literal probed (tier iii). */
+  readonly literal?: string;
+  /** The card document key probed (tier iii). */
+  readonly documentKey?: string;
+}
+
+/** Proof that the card's work was delivered, with the tier that proved it. */
+export interface OutsideWorkflowClosureDeliveryProof {
+  readonly tier: OutsideWorkflowClosureDeliveryTier;
+  readonly evidence: OutsideWorkflowClosureDeliveryEvidence;
+  /** Branch names whose tip is the same sha as the proof commit — one commit cannot discharge two cards. */
+  readonly tipSharedBy?: string[];
+}
+
 /** `sourceMetadata` key the record lives under — a key-level patch target, never a lifecycle field. */
 export const OUTSIDE_WORKFLOW_CLOSURE_KEY = "outsideWorkflowClosure" as const;
 
@@ -142,6 +192,12 @@ export interface OutsideWorkflowClosureRecord {
   readonly authorization: OutsideWorkflowClosureAuthorization;
   /** Measured checkout state at the moment of closure. Empty array means nothing was measurable to check. */
   readonly proof: readonly OutsideWorkflowClosureLegProof[];
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+  Optional by design — records written by RUFU-1144 before this change carry no `delivery` field and
+  MUST keep discharging. `isValidClosureRecord` validates it WHEN PRESENT, never requires it.
+  */
+  readonly delivery?: OutsideWorkflowClosureDeliveryProof;
 }
 
 /** Why a closure attempt was refused. Closed enum: each code has exactly one deterministic sentence. */
@@ -164,7 +220,17 @@ export type OutsideWorkflowClosureRefusalCode =
   /** The card's own workflow IR declares no `complete`-trait column, so there is nowhere lawful to land. */
   | "complete-lane-unresolvable"
   /** The card is held by an operator pause or a human-merge-approval lock the closure may not lift. */
-  | "operator-held";
+  | "operator-held"
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+  The branch-tip containment tautology. The engine cuts `fusion/<id>` from `main` at acquisition, so a
+  branch that never received a commit has its tip equal to a `main` commit — containment is true by
+  construction and proves nothing. This project lands by squash (`directMergeCommitStrategy="always-squash"`),
+  so a card that DID deliver has own commits that are NOT ancestors of `main`. The old single rule
+  ("branch tip inside main, zero commits ahead") was wrong in both directions: it passed 61 never-executed
+  cards and refused genuinely delivered ones.
+  */
+  | "delivery-proof-branch-tautology";
 
 /** Refusing leg verdict → the refusal code that names it, so the proof and the refusal cannot drift. */
 export const CLOSURE_REFUSAL_CODE_BY_VERDICT: Readonly<Record<ClosureLegVerdict, OutsideWorkflowClosureRefusalCode | null>> = {
@@ -213,6 +279,15 @@ export function describeOutsideWorkflowClosureRefusal(
       `The workflow selected for ${ctx.taskId} declares no column with the \`complete\` trait, so there is no terminal lane to close it into. Select a workflow that completes, or have the operator close it directly.`,
     "operator-held":
       `${ctx.taskId} is held by an operator pause or a human-merge-approval lock. A closure may not lift an operator's hold; release it first.`,
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+    The sentence names all three proof tiers, states why containment proves nothing, and names the
+    remedy the reader can actually perform. The operator-only door is named as operator-only per the
+    RUFU-540 lesson: an agent-facing sentence that points at an action nobody in the loop can perform
+    is how a card loops forever.
+    */
+    "delivery-proof-branch-tautology":
+      `The card's branch was cut from the trunk and containment alone cannot prove delivery — for a branch that never received a commit, the tip IS a trunk commit by construction. Delivery must be proven by one of three tiers: (1) an own commit of this card's branch that is contained in the trunk, (2) a trunk commit structurally attributed to this card id (a configured attribution trailer on its own body line, or a task-id subject prefix), or (3) a content probe of the named deliverable (pass deliveryProbe with trunkPath, trunkLiteral, or cardDocumentKey). To produce one of these proofs, commit and land the branch, name the deliverable in a deliveryProbe, or — operator only — close the card directly through the operator's own session.`,
   };
   return clauses[code];
 }
@@ -253,6 +328,30 @@ function isValidClosureRecord(value: unknown): value is OutsideWorkflowClosureRe
     (typeof authorization.operatorChatMessageId === "string" && authorization.operatorChatMessageId.length > 0);
   if (!hasReference) return false;
   if (record.proof !== undefined && !Array.isArray(record.proof)) return false;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+  The `delivery` field is validated WHEN PRESENT, never required. Records written by RUFU-1144 before
+  this change carry no `delivery` and MUST keep discharging — requiring it would retroactively strand
+  every already-shipped closure.
+  */
+  if (record.delivery !== undefined) {
+    const delivery = record.delivery as Record<string, unknown> | undefined;
+    if (!delivery || typeof delivery !== "object") return false;
+    const tier = delivery.tier;
+    if (tier !== "own-commit-contained" && tier !== "attributed-trunk-commit" && tier !== "content-probe") return false;
+    const evidence = delivery.evidence as Record<string, unknown> | undefined;
+    if (!evidence || typeof evidence !== "object") return false;
+    // At least one evidence key must be present — an empty evidence object is not a proof.
+    const hasEvidence =
+      (typeof evidence.sha === "string" && evidence.sha.length > 0) ||
+      (typeof evidence.branch === "string" && evidence.branch.length > 0) ||
+      (typeof evidence.basis === "string" && evidence.basis.length > 0) ||
+      (typeof evidence.path === "string" && evidence.path.length > 0) ||
+      (typeof evidence.literal === "string" && evidence.literal.length > 0) ||
+      (typeof evidence.documentKey === "string" && evidence.documentKey.length > 0);
+    if (!hasEvidence) return false;
+    if (delivery.tipSharedBy !== undefined && !Array.isArray(delivery.tipSharedBy)) return false;
+  }
   return true;
 }
 

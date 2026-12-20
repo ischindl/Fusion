@@ -2765,8 +2765,12 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   workflow. It is a sibling of `moveTask`, never a flag on it: the closure owns a validation ladder
   (authorization reference, principal authority, measured checkout) that a move has no business running,
   and folding the two would let every existing mover inherit the discharge by passing a record nobody
-  measured. Refusions come back as `{ closed: false, code, sentence }`, never as a thrown string, so all
-  three surfaces (CLI verb, HTTP route, `fn_task_close_external`) report one wording and write one row.
+  measured. Refusions come back as `{ closed: false, code, sentence }`, never as a thrown string, so the
+  real surfaces — the CLI verb `fn task close-outside` and `fn_task_close_external`, registered on the
+  pi extension AND the engine chat lane (there is no HTTP route) — report one wording and write one row.
+  Since RUFU-1279 the ladder also requires a three-tier delivery proof (own commit contained, attributed
+  trunk commit, or a named content probe) and refuses containment-only claims with
+  `delivery-proof-branch-tautology`.
   */
   async closeTaskOutsideWorkflow( input: CloseTaskOutsideWorkflowInput, ): Promise<CloseTaskOutsideWorkflowResult> {
     return closeTaskOutsideWorkflowImpl(this, input);

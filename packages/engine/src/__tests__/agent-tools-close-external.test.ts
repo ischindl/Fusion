@@ -158,6 +158,26 @@ describe("fn_task_close_external", () => {
     expect(input.authorization).toEqual({ operatorCommentId: "1796130014704-qggtq3" });
   });
 
+  it("forwards a named deliveryProbe to the seam verbatim — a probe nobody named proves nothing", async () => {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+    The content-probe tier is reachable from this surface only when the caller NAMES the deliverable;
+    the tool forwards the object verbatim and the seam owns the measurement (exit-code discipline).
+    */
+    const { closeTaskOutsideWorkflow, tool } = harness(todoCard());
+
+    const { isError } = await call(tool, {
+      ...baseParams,
+      operatorCommentId: "c-1",
+      deliveryProbe: { trunkLiteral: "expected deliverable text" },
+    });
+
+    expect(isError).toBe(false);
+    expect(closeTaskOutsideWorkflow).toHaveBeenCalledTimes(1);
+    const input = closeTaskOutsideWorkflow.mock.calls[0][0] as { deliveryProbe?: Record<string, unknown> };
+    expect(input.deliveryProbe).toEqual({ trunkLiteral: "expected deliverable text" });
+  });
+
   it("sends an empty authorization when it was given no human reference — and lets the seam refuse", async () => {
     const refusalSentence = "Task RUFU-1300 may not be closed outside the workflow: no operator request reference.";
     const { closeTaskOutsideWorkflow, tool } = harness(

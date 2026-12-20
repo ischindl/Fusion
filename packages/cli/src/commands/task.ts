@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, deriveTaskOwnership, formatTaskOwnershipLine, describeOperatorCommentAuthor, isOperatorCommentAuthor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, deriveTaskOwnership, formatTaskOwnershipLine, describeOperatorCommentAuthor, isOperatorCommentAuthor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, describeDeliveryEvidence, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import { resolveCommentAuthor } from "../comment-author.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
@@ -3562,7 +3562,23 @@ is provable. Either way the store seam re-runs the whole ladder; this verb is no
 */
 export async function runTaskCloseOutside(
   id: string,
-  options: { reason?: string; comment?: string; approval?: string; chatCarry?: boolean; dryRun?: boolean; projectName?: string },
+  options: {
+    reason?: string;
+    comment?: string;
+    approval?: string;
+    chatCarry?: boolean;
+    dryRun?: boolean;
+    projectName?: string;
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+    The content-probe tier of the delivery ladder, named by the operator. A probe nobody named proves
+    nothing: `trunkPath` must exist in the trunk tree, `trunkLiteral` must be found via `git grep -l -F`,
+    `cardDocumentKey` must return content through the card's documents. Forwarded verbatim to the seam,
+    which measures each named probe with the exit-code discipline (0 = present, 1 = absent, else
+    unmeasurable).
+    */
+    deliveryProbe?: { trunkPath?: string; trunkLiteral?: string; cardDocumentKey?: string };
+  },
 ) {
   /* Set inside the callback, reported after it: a failed discovery must not exit inside `withBoardWrite`,
      whose `finally` is what drains the audit sink. */
@@ -3614,6 +3630,7 @@ export async function runTaskCloseOutside(
       taskId: id,
       reason: options.reason ?? "",
       ...(options.dryRun ? { dryRun: true } : {}),
+      ...(options.deliveryProbe ? { deliveryProbe: options.deliveryProbe } : {}),
       actor: { principal: `cli-operator:${process.env.USER ?? process.env.USERNAME ?? "unknown"}`, actorKind: "operator" },
       authorization: {
         ...(options.comment ? { operatorCommentId: options.comment } : {}),
@@ -3629,6 +3646,18 @@ export async function runTaskCloseOutside(
       }
       for (const leg of result.proof) {
         console.log(`    leg ${leg.surface}${leg.repo ? ` (${leg.repo})` : ""}: ${leg.verdict}`);
+      }
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+      The dry run prints the delivery verdict beside the leg proof — the tier that would stamp the
+      record, in the same wording the History line uses. A dry run that reached the write site has
+      already passed the delivery gate, so the verdict is proved; the union is still narrowed because
+      the type carries both shapes.
+      */
+      if (result.delivery.proved) {
+        console.log(`    delivery proof: ${result.delivery.tier} ${describeDeliveryEvidence(result.delivery.evidence)}`);
+      } else {
+        console.log(`    delivery proof: NOT PROVED (${result.delivery.code}): ${result.delivery.missing.join(", ")}`);
       }
       if (caller.moveCallerSurface === "agent-cli") {
         console.log("    Nothing was written. A dry run proves the ladder's verdict, never the transport's authority to close.");
@@ -3651,6 +3680,15 @@ export async function runTaskCloseOutside(
     console.log(`  ✓ Closed ${id} → ${columnLabel(result.toColumn)} as delivered outside the workflow`);
     if (result.recordOnly) {
       console.log("    The card already stood in its complete lane; the closure record was written without a move.");
+    }
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+    The live close prints the tier the record actually carries, so the terminal answers the same
+    question the card's History line answers. Records written before the ladder carry no `delivery` —
+    the line is omitted for them rather than invented.
+    */
+    if (result.record.delivery) {
+      console.log(`    delivery proof: ${result.record.delivery.tier} ${describeDeliveryEvidence(result.record.delivery.evidence)}`);
     }
     console.log();
   });

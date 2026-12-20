@@ -35,6 +35,9 @@ const { closeTaskOutsideWorkflowImpl } = await import("../task-store/closure-ops
 const { OUTSIDE_WORKFLOW_CLOSURE_KEY } = await import("../workflows/closure-disposition.js");
 
 const CARD = "STAS-526";
+/** The resolved trunk ref and the attributed trunk commit the delivery-gate fixtures answer with. */
+const TRUNK_SHA = "3333333333333333333333333333333333333333";
+const PROOF_SHA = "4444444444444444444444444444444444444444";
 const CHAT_MESSAGE_ID = "msg-a9c46d5f";
 const COMMENT_ID = "1796170567949-6ziqml";
 const APPROVAL_ID = "apr-ce3ccee1";
@@ -62,7 +65,7 @@ function buildTask(): Task {
   } as unknown as Task;
 }
 
-function buildStore(disposition: AgentPermissionPolicyDisposition | null = "require-approval") {
+function buildStore(disposition: AgentPermissionPolicyDisposition | null = "require-approval", deliveryProof?: "attributed-trunk-commit") {
   const writes: { move?: { toColumn: string; options?: Record<string, unknown> }; history: string[] } = { history: [] };
   let current = buildTask();
   const store = {
@@ -110,8 +113,21 @@ function buildStore(disposition: AgentPermissionPolicyDisposition | null = "requ
       };
     },
     // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the closure probes now ride the argv
-    // seam; this fake answers every probe with the same unreadable-repo refusal it always did.
-    async runGitArgvCommand() {
+    // seam. Every read defaults to the unreadable-repo refusal; a success case states its
+    // delivery tier and only then do the delivery-gate reads answer (RUFU-1279).
+    async runGitArgvCommand(args: readonly string[]) {
+      const command = args.join(" ");
+      if (deliveryProof === "attributed-trunk-commit") {
+        // No recorded base candidates: the one existing base authority can only resolve
+        // origin/HEAD, and the bounded trunk window carries the attributed commit.
+        if (command.includes("rev-parse --verify") && command.includes("origin/HEAD")) {
+          return { exitCode: 0, stdout: TRUNK_SHA, timedOut: false, bufferExceeded: false };
+        }
+        if (command.includes("log -n 500")) {
+          const stdout = `${PROOF_SHA}\x1ffeat(${CARD}): delivered by hand\x1fFusion-Task-Id: ${CARD}\x1e`;
+          return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+        }
+      }
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };
@@ -135,7 +151,7 @@ describe("closeTaskOutsideWorkflow — which carried reference decides", () => {
   it("reads the approved request the caller carried, even when a comment id arrived in the same call", async () => {
     approvalGetter.mockReset().mockResolvedValue(approvedRequest());
     carryReader.mockReset();
-    const { store, writes } = buildStore();
+    const { store, writes } = buildStore("require-approval", "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorCommentId: COMMENT_ID, approvalRequestId: APPROVAL_ID }));
 
@@ -179,7 +195,7 @@ describe("closeTaskOutsideWorkflow — which carried reference decides", () => {
       messageId: CHAT_MESSAGE_ID,
       namedBy: "canonical-id",
     });
-    const { store, writes } = buildStore();
+    const { store, writes } = buildStore("require-approval", "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID, operatorChatMessageId: CHAT_MESSAGE_ID }));
 
@@ -196,7 +212,7 @@ describe("closeTaskOutsideWorkflow — which carried reference decides", () => {
       messageId: CHAT_MESSAGE_ID,
       namedBy: "canonical-id",
     });
-    const { store, writes } = buildStore();
+    const { store, writes } = buildStore("require-approval", "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID, operatorChatMessageId: CHAT_MESSAGE_ID }));
 
@@ -224,7 +240,7 @@ describe("closeTaskOutsideWorkflow — which carried reference decides", () => {
 
   it("closes on the same carried pair under an explicit allow, and still names the approval", async () => {
     approvalGetter.mockReset().mockResolvedValue(approvedRequest());
-    const { store, writes } = buildStore("allow");
+    const { store, writes } = buildStore("allow", "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorCommentId: COMMENT_ID, approvalRequestId: APPROVAL_ID }));
 

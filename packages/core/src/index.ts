@@ -1276,11 +1276,27 @@ export {
   type OutsideWorkflowClosureActor,
   type OutsideWorkflowClosureActorKind,
   type OutsideWorkflowClosureAuthorization,
+  type OutsideWorkflowClosureDeliveryEvidence,
+  type OutsideWorkflowClosureDeliveryProof,
+  type OutsideWorkflowClosureDeliveryTier,
   type OutsideWorkflowClosureKind,
   type OutsideWorkflowClosureLegProof,
   type OutsideWorkflowClosureRecord,
   type OutsideWorkflowClosureRefusalCode,
 } from "./workflows/closure-disposition.js";
+/*
+FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+The pure three-tier delivery-proof ladder. Exported for the store seam that wires it into the closure
+ladder and for the tests that pin the fail-closed table. Not mirrored into `index.gate.ts` — it carries
+no outside-workflow closure family today and the engine lane needs none.
+*/
+export {
+  closureMessageAttributesTask,
+  evaluateOutsideWorkflowDeliveryProof,
+  type ClosureDeliveryMissingFact,
+  type ClosureDeliveryObservation,
+  type ClosureDeliveryVerdict,
+} from "./merge/closure-delivery-proof.js";
 /*
 FNXC:OutsideWorkflowClosure 2026-11-28-15:11 (RUFU-1144):
 The checkout proof is exported for the store seam that runs its bounded git probe and for the tests
@@ -1307,6 +1323,7 @@ a thrown string precisely so every surface prints ONE deterministic sentence and
 */
 export {
   closeTaskOutsideWorkflowImpl,
+  describeDeliveryEvidence,
   type CloseTaskOutsideWorkflowInput,
   type CloseTaskOutsideWorkflowResult,
 } from "./task-store/closure-ops.js";

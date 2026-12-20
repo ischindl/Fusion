@@ -4963,17 +4963,43 @@ records the pass that declined to write that record. Both are emitted through `e
 both are deliberately OUTSIDE the curated delivery-pipeline catalogue: a closure is the assertion that the
 delivery pipeline did NOT run, so filing it there would let a closure read as a delivery record.
 
-Metadata is ids/counts/fixed enums only: `taskId`, `outcome`, `closureKind` (`landed` | `delivered-elsewhere`
-| `withdrawn`), `actorKind` (`operator` | `agent`), `dischargedGateCount`, `checkoutProof` (`clean` |
-`absent`), plus `code` on a refusal. Nothing else is representable by construction — `ClosureAuditMetadata`
-is a closed type with no free-text slot, and `refusedRunAuditMetadata` refuses to build a row that carries
-one.
+Metadata is ids/counts/fixed enums only: `actorKind` (`operator` | `agent`), `kind`
+(`delivered-outside-workflow`), `refusalCode` (the closed refusal vocabulary) on a refusal,
+`fromColumn`, `toColumn`, `legVerdictCounts` (a count per leg-verdict enum), and — on the
+delivery-gate refusal and on an accepted closure — `proofTier` (`own-commit-contained` |
+`attributed-trunk-commit` | `content-probe` | `none`) and `proofSharedTip` (boolean). There is no
+`ClosureAuditMetadata` or `refusedRunAuditMetadata` type and no `outcome`/`closureKind`/
+`dischargedGateCount`/`checkoutProof` key: those names were documented here before they ever shipped
+and the code never wrote them. Nothing else is representable by construction — the metadata block is
+closed and prose-free.
+
+Since RUFU-1279 the closure additionally requires a three-tier DELIVERY PROOF, and the row says which
+tier proved it. The leg gate alone ("nothing undelivered is here") is not a delivery proof: the engine
+cuts `fusion/<id>` from the trunk at acquisition, so a branch that never received a commit has its tip
+equal to a trunk commit — containment is true by construction — while this project lands by squash, so
+a card that DID deliver has own commits that are NOT ancestors of the trunk. The tiers, in order:
+
+1. `own-commit-contained` — the card's recorded branch carries its own commit(s) above the RECORDED
+   creation base, is contained in the resolved trunk, its reflog answers with at least one `commit`
+   selector, and its tip is not the tip of another card's branch.
+2. `attributed-trunk-commit` — a commit in the bounded 500-commit trunk window is structurally
+   attributed to the card id (a configured attribution trailer on its own body line, or a task-id
+   subject prefix with an ID boundary), and is not simultaneously the tip of another card's branch —
+   one commit cannot discharge two cards.
+3. `content-probe` — the actor NAMED the deliverable (`trunkPath` in the trunk tree, `trunkLiteral`
+   found by `git grep -F`, or a `cardDocumentKey` returning content); a probe nobody named proves
+   nothing.
+
+When only branch containment or "0 commits ahead" was true, the attempt refuses with
+`delivery-proof-branch-tautology` (`proofTier: "none"`) and the card stays parked: containment alone
+is the tautology this disposition was built to stop certifying. `proofSharedTip: true` marks the
+shape where the would-be proof commit is also another card's branch tip.
 
 The split is the whole point. The **reason** prose — the operator's `reason`, the checkout path, the gate
 findings, the refusal sentence — lives on the card's History line and the HTTP/tool response, never in
 run-audit, because a card's delivery story is written for the operator who reads cards, while the audit row
 exists so "how many cards closed this way, and by whom?" stays a query. A refusal row therefore names a
-`code` from the existing closed refusal vocabulary, not the sentence; the sentence is deterministic from
+`refusalCode` from the existing closed refusal vocabulary, not the sentence; the sentence is deterministic from
 `(code, taskId)` via `describeOutsideWorkflowClosureRefusal`, so the two surfaces cannot disagree about why
 a closure was refused.
 

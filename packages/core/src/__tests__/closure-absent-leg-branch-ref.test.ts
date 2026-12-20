@@ -40,6 +40,8 @@ afterAll(() => rmSync(legRoot, { recursive: true, force: true }));
 const MAIN_CHECKOUT = "/srv/fusion-main-checkout";
 const TRUNK_SHA = "3dff5596ee111111111111111111111111111111";
 const BRANCH_TIP_SHA = "d76378167b111111111111111111111111111111";
+/** The attributed trunk commit a success case states as its delivery proof (tier ii). */
+const PROOF_SHA = "4444444444444444444444444444444444444444";
 const BRANCH = "fusion/rufu-1405shape";
 const BRANCH_REF = `refs/heads/${BRANCH}`;
 const PARK_ERROR = "REVIEW_GATE_REMEDIATION_UNSCHEDULED: Workflow graph run ended in 'in-review'";
@@ -55,6 +57,12 @@ interface GitScript {
   cherryOutput?: string;
   /** Fails every read, modelling git refusing. */
   gitFails?: boolean;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-01:20 (RUFU-1279): which delivery tier this SUCCESS case
+  states. The trunk already resolves here (refs/heads/main); only the bounded trunk window needs
+  an answer, and only for a case that states `attributed-trunk-commit`.
+  */
+  deliveryProof?: "attributed-trunk-commit";
 }
 
 interface GitCall {
@@ -128,6 +136,14 @@ function buildStore(task: Task, script: GitScript, calls: GitCall) {
       }
       if (command.includes("rev-list --count")) return ok(script.aheadCount ?? "1");
       if (command.includes("cherry")) return ok(script.cherryOutput ?? `- ${BRANCH_TIP_SHA}`);
+      if (command.includes("log -n 500")) {
+        // The bounded trunk window. Default: no attribution at all (truthful about an unproven
+        // card). A success case states its tier and the window carries its attributed commit.
+        const stdout = script.deliveryProof === "attributed-trunk-commit"
+          ? `${PROOF_SHA}\x1ffeat(RUFU-1405shape): delivered by hand\x1fFusion-Task-Id: RUFU-1405shape\x1e`
+          : "";
+        return ok(stdout);
+      }
       return fail(128);
     },
   };
@@ -175,17 +191,19 @@ describe("closeTaskOutsideWorkflow - an absent leg proven from the branch ref (R
   it("closes a card whose branch is contained in the integration ref", async () => {
     carryResolved();
     const calls: GitCall = { commands: [] };
-    const { store, writes } = buildStore(buildTask(), { ancestorExit: 0 }, calls);
+    const { store, writes } = buildStore(buildTask(), { ancestorExit: 0, deliveryProof: "attributed-trunk-commit" }, calls);
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
     expect(result.closed).toBe(true);
     expect(writes.move?.toColumn).toBe("done");
-    const record = (writes.move?.options as { outsideWorkflowClosure?: { proof?: Array<{ verdict: string; basis?: string }> } })
+    const record = (writes.move?.options as { outsideWorkflowClosure?: { proof?: Array<{ verdict: string; basis?: string }>; delivery?: { tier: string } } })
       ?.outsideWorkflowClosure;
     expect(record?.proof?.[0]?.verdict).toBe("already-landed");
     // The record names the ref that decided, so "which ref proved it" survives the closure (RUFU-396).
     expect(record?.proof?.[0]?.basis).toBe("refs/heads/main");
+    // RUFU-1279: the record states WHICH tier proved delivery.
+    expect(record?.delivery?.tier).toBe("attributed-trunk-commit");
     // Containment short-circuits: the patch-equivalence probes never run.
     expect(calls.commands.some((command) => command.includes("cherry"))).toBe(false);
     expect(calls.commands.some((command) => command.includes("merge-base --is-ancestor") && command.includes(BRANCH_REF) && command.includes(TRUNK_SHA))).toBe(true);
@@ -194,7 +212,7 @@ describe("closeTaskOutsideWorkflow - an absent leg proven from the branch ref (R
   it("closes a squash-landed card by bounded patch-equivalence when containment fails", async () => {
     carryResolved();
     const calls: GitCall = { commands: [] };
-    const { store, writes } = buildStore(buildTask(), { ancestorExit: 1, aheadCount: "1", cherryOutput: `- ${BRANCH_TIP_SHA}` }, calls);
+    const { store, writes } = buildStore(buildTask(), { ancestorExit: 1, aheadCount: "1", cherryOutput: `- ${BRANCH_TIP_SHA}`, deliveryProof: "attributed-trunk-commit" }, calls);
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 

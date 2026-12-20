@@ -89,6 +89,17 @@ const WOULD_CLOSE = {
   toColumn: "done",
   recordOnly: false,
   proof: [{ surface: "worktree" as const, verdict: "empty" as const }],
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+  The dry-run member carries the delivery verdict the seam enforced — a would-close that reached the
+  write site has already passed the delivery gate. The fixture states the tier it proved so the CLI's
+  printed-verdict assertion reads a real shape, not an undefined hole.
+  */
+  delivery: {
+    proved: true as const,
+    tier: "attributed-trunk-commit" as const,
+    evidence: { sha: "abc1234", basis: "refs/heads/main" },
+  },
 };
 
 describe("fn task close-outside --dry-run", () => {
@@ -105,9 +116,33 @@ describe("fn task close-outside --dry-run", () => {
     expect(closeTaskOutsideWorkflow.mock.calls[0][0]).toMatchObject({ dryRun: true, taskId: "RUFU-1278" });
     expect(logLines.join("\n")).toContain("would close");
     expect(logLines.join("\n")).toContain("leg worktree: empty");
+    expect(logLines.join("\n")).toContain("delivery proof: attributed-trunk-commit abc1234 on refs/heads/main");
     // The CLI may still print its own routing notice on stderr; what a would-close verdict may not do is
     // print a refusal. Assert the refusal marker, not emptiness.
     expect(errorLines.join("\n")).not.toContain("\u2717");
+  });
+
+  it("forwards a named deliveryProbe to the seam verbatim", async () => {
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+    The content-probe tier is reachable from the CLI only through an explicit `--delivery-probe`;
+    `runTaskCloseOutside` forwards the named object verbatim and the seam owns the measurement.
+    */
+    delete process.env.PI_SESSION_FILE;
+    closeTaskOutsideWorkflow.mockResolvedValue(WOULD_CLOSE);
+
+    await runTaskCloseOutside("RUFU-1278", {
+      reason: "shipped by hand",
+      comment: "cmt-1",
+      dryRun: true,
+      deliveryProbe: { trunkLiteral: "expected deliverable text" },
+    });
+
+    expect(closeTaskOutsideWorkflow.mock.calls[0][0]).toMatchObject({
+      dryRun: true,
+      taskId: "RUFU-1278",
+      deliveryProbe: { trunkLiteral: "expected deliverable text" },
+    });
   });
 
   it("prints the deterministic refusal and exits nonzero for a card the ladder refuses", async () => {

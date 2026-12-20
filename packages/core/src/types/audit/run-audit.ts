@@ -67,11 +67,15 @@ export type RunAuditMutationType =
   per accepted closure, `task:closed-outside-workflow-refused` once per refused attempt, both through the
   FN-9175 bounded seam so telemetry can never alter or delay the crossing it reports.
 
-  METADATA IS CLOSED AND PROSE-FREE: `actorKind`, `kind`, `refusalCode`, `fromColumn`, `toColumn`, and
-  `legVerdictCounts` (a count per leg-verdict enum). The operator's reason lives on the card's History
-  line and on the durable record, NEVER in a row: the reason is the one free-text field this disposition
-  accepts, and the audit store is readable by anything with query access. The authorization reference is
-  likewise absent here — it is an id on the record, resolvable from the card.
+  METADATA IS CLOSED AND PROSE-FREE: `actorKind`, `kind`, `refusalCode`, `fromColumn`, `toColumn`,
+  `legVerdictCounts` (a count per leg-verdict enum), and — on the delivery-gate refusal and on an
+  accepted closure — `proofTier` (`own-commit-contained` | `attributed-trunk-commit` | `content-probe`
+  | `none`) and `proofSharedTip` (boolean: the proof commit was also the tip of another card's
+  branch). The operator's reason lives on the card's History line and on the durable record, NEVER in
+  a row: the reason is the one free-text field this disposition accepts, and the audit store is
+  readable by anything with query access. The authorization reference is likewise absent here — it is
+  an id on the record, resolvable from the card. The proof sha, probed path, and probed literal are
+  likewise record/History-line facts, never row keys.
 
   Both events are deliberately OUTSIDE the curated delivery-pipeline catalogue (`DELIVERY_PIPELINE_RUN_AUDIT_EVENTS`),
   like RUFU-279's `memory:*` trio and RUFU-462's `runtime:heap-ceiling`, and are documented as prose in

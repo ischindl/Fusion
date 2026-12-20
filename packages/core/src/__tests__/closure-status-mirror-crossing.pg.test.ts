@@ -39,6 +39,15 @@ const COMPLETE = resolveLifecycleColumns(DEFAULT_IR)?.complete ?? "done";
 const FINALIZE_PARK_TAIL = "completion-claim-evidence-unproven: cited commit is not an ancestor of the integration ref";
 const FINALIZE_PARK_ERROR = `AI merge finalization blocked for <id>: ${FINALIZE_PARK_TAIL}`;
 const REQUIRED_GATE = { requiredPreMergeStepIds: new Set(["code-review"]) };
+/*
+FNXC:OutsideWorkflowClosure 2026-12-20-01:25 (RUFU-1279):
+Real-store fixtures cannot stub git, so the delivery gate's tier (i)/(ii) reads answer whatever the
+worktree repository holds — and a fixture card records no branch and no attribution. The lawful door
+is tier (iii): the actor NAMES the deliverable and the probe reads it through the store itself
+(`cardDocumentKey`), the intended primary population for the content-probe tier. The fixture writes
+that document itself.
+*/
+const DELIVERY_DOC_KEY = "delivery-report";
 
 /** A row snapshot comparable across calls: everything except the clock the closure itself may bump
  *  and the derived stall badge, whose `observedAt` is recomputed on every read of a blocked row. */
@@ -65,6 +74,8 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
    */
   async function failedCardInLane(store: TaskStore, column: string): Promise<{ task: Task; commentId: string }> {
     const created = await store.createTask({ description: "Delivered by hand, stamped failed by the finalize park" });
+    // RUFU-1279: the card's named deliverable, read back by the content-probe tier at close time.
+    await store.upsertTaskDocument(created.id, { key: DELIVERY_DOC_KEY, content: "Delivered by hand; the finalize park is stale." });
     const commented = await store.addTaskComment(created.id, `close ${created.id}, I shipped it by hand`, "user");
     const comment = (commented.comments ?? []).at(-1);
     expect(comment?.id).toBeTruthy();
@@ -87,6 +98,7 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
       reason: "delivered by hand outside the workflow; the finalize park on this card is stale",
       actor: { principal: "operator-test", actorKind: "operator" as const },
       authorization: { operatorCommentId: commentId },
+      deliveryProbe: { cardDocumentKey: DELIVERY_DOC_KEY },
     } as const;
   }
 
@@ -115,6 +127,8 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
     const record = readOutsideWorkflowClosure(closed!);
     expect(record?.reason).toBe(closeInput(task.id, commentId).reason);
     expect(record?.proof).toEqual(result.record.proof);
+    // RUFU-1279: the record states WHICH tier proved delivery — here the named content probe.
+    expect(record?.delivery?.tier).toBe("content-probe");
     expect(closed?.sourceMetadata?.[OUTSIDE_WORKFLOW_CLOSURE_KEY]).toBeDefined();
   });
 
@@ -212,6 +226,8 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
     // "blocked" is in neither BLOCKING_TASK_STATUSES nor HARD_BLOCKING_TASK_STATUSES, so the fix
     // must not gain a clear for it; the closure still lands the card.
     const created = await store.createTask({ description: "Delivered by hand, no blocking stamp" });
+    // RUFU-1279: the named deliverable for the content-probe tier (see DELIVERY_DOC_KEY).
+    await store.upsertTaskDocument(created.id, { key: DELIVERY_DOC_KEY, content: "Delivered by hand; no blocking stamp." });
     const commented = await store.addTaskComment(created.id, `close ${created.id}, I shipped it by hand`, "user");
     const comment = (commented.comments ?? []).at(-1);
     await store.moveTask(created.id, "in-review", { recoveryRehome: true, moveSource: "engine" });
@@ -228,6 +244,7 @@ pgDescribe("closeTaskOutsideWorkflow discharges the engine status mirror in ever
       reason: "delivered by hand outside the workflow",
       actor: { principal: "operator-test", actorKind: "operator" },
       authorization: { operatorCommentId: comment!.id },
+      deliveryProbe: { cardDocumentKey: DELIVERY_DOC_KEY },
     });
 
     expect(result).toMatchObject({ closed: true });

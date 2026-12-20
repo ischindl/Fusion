@@ -36,6 +36,12 @@ describe("fn_task_close_external extension surface", () => {
     const schema = JSON.stringify((tool as unknown as { parameters?: unknown }).parameters ?? "");
     expect(schema).toContain("operatorCommentId");
     expect(schema).toContain("reason");
+    /*
+    FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+    The content-probe tier of the delivery ladder is a named parameter on this surface — a probe nobody
+    named proves nothing, so the schema must make the naming possible and visible.
+    */
+    expect(schema).toContain("deliveryProbe");
     // The redeemed approval id is provable only by the gate that consumed it, so it stays unrepresentable in params.
     expect(schema).not.toContain("approvalRequestId");
   });

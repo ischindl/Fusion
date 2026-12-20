@@ -44,6 +44,8 @@ afterAll(() => rmSync(legRoot, { recursive: true, force: true }));
 const LOCAL_TRUNK = "3dff5596ee111111111111111111111111111111";
 const STALE_ORIGIN_TRUNK = "eb7eef49d522222222222222222222222222222";
 const RECORDED_CREATION_BASE = "6fe4d7dc8e33333333333333333333333333333";
+/** The attributed trunk commit a success case states as its delivery proof (tier ii). */
+const PROOF_SHA = "4444444444444444444444444444444444444444";
 
 interface GitScript {
   /** What `refs/heads/<branch>` resolves to in the leg's own repository. `null` = the ref is absent. */
@@ -58,6 +60,12 @@ interface GitScript {
   gitFails?: boolean;
   /** What every `rev-parse --verify` answers, to model a base that resolves to something that is not a commit. */
   verifyAnswer?: string;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-01:20 (RUFU-1279): which delivery tier this SUCCESS case
+  states. The trunk already resolves here (refs/heads/main -> localTrunk); only the bounded trunk
+  window needs an answer, and only for a case that states `attributed-trunk-commit`.
+  */
+  deliveryProof?: "attributed-trunk-commit";
 }
 
 interface GitCall {
@@ -132,6 +140,14 @@ function buildStore(task: Task, script: GitScript, calls: GitCall) {
         return decided ? ok(String(decided[1])) : fail(128);
       }
       if (command.includes("status --porcelain")) return ok("");
+      if (command.includes("log -n 500")) {
+        // The bounded trunk window. Default: no attribution at all (truthful about an unproven
+        // card). A success case states its tier and the window carries its attributed commit.
+        const stdout = script.deliveryProof === "attributed-trunk-commit"
+          ? `${PROOF_SHA}\x1ffeat(RUFU-1301): delivered by hand\x1fFusion-Task-Id: RUFU-1301\x1e`
+          : "";
+        return ok(stdout);
+      }
       return fail(128);
     },
   };
@@ -182,18 +198,21 @@ describe("closeTaskOutsideWorkflow - the integration base is the local integrati
       localTrunk: LOCAL_TRUNK,
       originTrunk: STALE_ORIGIN_TRUNK,
       countBySha: { [LOCAL_TRUNK]: 0, [STALE_ORIGIN_TRUNK]: 1514 },
+      deliveryProof: "attributed-trunk-commit",
     }, calls);
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
     expect(result.closed).toBe(true);
     expect(writes.move?.toColumn).toBe("done");
-    const record = (writes.move?.options as { outsideWorkflowClosure?: { proof?: Array<{ verdict: string; basis?: string }> } })
+    const record = (writes.move?.options as { outsideWorkflowClosure?: { proof?: Array<{ verdict: string; basis?: string }>; delivery?: { tier: string } } })
       ?.outsideWorkflowClosure;
     expect(record?.proof?.[0]?.verdict).toBe("empty");
     // The record names the ref that decided, so a future reader can tell "not landed" from "asked a remote
     // nobody publishes to" without re-running git.
     expect(record?.proof?.[0]?.basis).toBe("refs/heads/main");
+    // RUFU-1279: the record states WHICH tier proved delivery.
+    expect(record?.delivery?.tier).toBe("attributed-trunk-commit");
     // The frozen remote was never consulted for ahead-ness once the local ref answered.
     expect(calls.commands.filter((command) => command.includes("rev-list --count"))).toEqual([
       expect.stringContaining(LOCAL_TRUNK),
@@ -236,12 +255,19 @@ describe("closeTaskOutsideWorkflow - the integration base is the local integrati
       localTrunk: LOCAL_TRUNK,
       originTrunk: STALE_ORIGIN_TRUNK,
       countBySha: { [LOCAL_TRUNK]: 0, [RECORDED_CREATION_BASE]: 40, [STALE_ORIGIN_TRUNK]: 1514 },
+      deliveryProof: "attributed-trunk-commit",
     }, calls);
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
     expect(result.closed).toBe(true);
-    expect(calls.commands.some((command) => command.includes(`rev-list --count`) && command.includes(RECORDED_CREATION_BASE))).toBe(false);
+    // The LEG gate's ahead measurement (the `..HEAD` shape) must prefer the integration branch over
+    // the recorded creation base. The delivery gate's tier-(i) count against the RECORDED creation
+    // base (`<base>..refs/heads/<branch>`) is a different, spec-mandated read and is not this
+    // assertion's subject.
+    const legAheadReads = calls.commands.filter((command) => command.includes("rev-list --count") && command.includes("..HEAD"));
+    expect(legAheadReads).toEqual([expect.stringContaining(LOCAL_TRUNK)]);
+    expect(legAheadReads.some((command) => command.includes(RECORDED_CREATION_BASE))).toBe(false);
   });
 
   it("refuses when no candidate resolves, because an invented base could call undelivered work delivered", async () => {

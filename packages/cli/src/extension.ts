@@ -4399,7 +4399,11 @@ export default function kbExtension(pi: ExtensionAPI) {
       "Authorization is a durable human row, never your reason: pass the operator's comment id on THIS card, or let the " +
       "permission gate ask the operator to approve this card and retry once that request is granted. " +
       "The store measures the card's own checkout first and refuses while it holds uncommitted work or commits ahead of its " +
-      "integration branch. Writes no verdict, no gate evidence, no merge record. Not a freeze: " +
+      "integration branch. Branch-tip containment alone no longer proves delivery — a branch cut from the trunk and never committed " +
+      "has its tip equal to a trunk commit by construction — so delivery must be proven by one of three tiers: an own commit of the " +
+      "card's branch contained in the trunk, a trunk commit structurally attributed to this card id, or a content probe that names " +
+      "the deliverable via `deliveryProbe` (trunkPath, trunkLiteral, or cardDocumentKey). " +
+      "Writes no verdict, no gate evidence, no merge record. Not a freeze: " +
       "`fn_task_park_for_operator` is the Blocked-until-human park.",
     promptSnippet: "Close a Fusion card as delivered outside the workflow, on an operator's durable authorization",
     promptGuidelines: [
@@ -4412,6 +4416,20 @@ export default function kbExtension(pi: ExtensionAPI) {
       id: Type.String({ description: "Task ID to close (e.g. FN-001)" }),
       reason: Type.String({ description: "Why the card is delivered outside the workflow (commit/PR/task evidence where known). Stored verbatim on the closure record and the card's History line." }),
       operatorCommentId: Type.Optional(Type.String({ description: "Id of an operator-authored comment ON THIS CARD that asked for this closure. Optional only because the redeemed approval-request path carries the same authority." })),
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+      The content-probe tier of the delivery ladder. When the card has no own contained commit and no
+      attributed trunk commit, name the deliverable here — a probe nobody named proves nothing.
+      `trunkPath` must exist in the trunk tree, `trunkLiteral` must be found via `git grep -l -F`,
+      `cardDocumentKey` must return content through the card's documents. Forwarded verbatim to the
+      seam, which measures each named probe with the exit-code discipline (0 = present, 1 = absent,
+      anything else = unmeasurable).
+      */
+      deliveryProbe: Type.Optional(Type.Object({
+        trunkPath: Type.Optional(Type.String({ description: "Path that must exist in the trunk tree (proved via git cat-file -e <trunk>:<path>)." })),
+        trunkLiteral: Type.Optional(Type.String({ description: "Literal that must be found in the trunk via git grep -l -F." })),
+        cardDocumentKey: Type.Optional(Type.String({ description: "Key of a card document that must return content through the card's documents." })),
+      })),
     }),
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -4459,6 +4477,7 @@ export default function kbExtension(pi: ExtensionAPI) {
       const result = await store.closeTaskOutsideWorkflow({
         taskId,
         reason: String(params.reason ?? ""),
+        ...(params.deliveryProbe ? { deliveryProbe: params.deliveryProbe } : {}),
         actor,
         authorization,
       });

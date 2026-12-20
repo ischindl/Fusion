@@ -25,6 +25,9 @@ const { closeTaskOutsideWorkflowImpl } = await import("../task-store/closure-ops
 const { OUTSIDE_WORKFLOW_CLOSURE_KEY } = await import("../workflows/closure-disposition.js");
 
 const CARD = "RUFU-1373";
+/** The resolved trunk ref and the attributed trunk commit the delivery-gate fixtures answer with. */
+const TRUNK_SHA = "3333333333333333333333333333333333333333";
+const PROOF_SHA = "4444444444444444444444444444444444444444";
 const FINALIZE_PARK_ERROR = `AI merge finalization blocked for ${CARD}: completion-claim-evidence-unproven: cited commit ${CARD} is not an ancestor of the integration ref`;
 const OPERATOR = { principal: "operator-test", actorKind: "operator" as const };
 
@@ -35,6 +38,14 @@ interface Script {
   status?: string;
   /** The operator's own hold: an absolute refusal. */
   userPaused?: boolean;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-01:20 (RUFU-1279):
+  Which delivery tier this SUCCESS case states. Every git read defaults to "truthful about an
+  unproven card" (unreadable); a success case opts into `attributed-trunk-commit` and only then do
+  the delivery-gate reads answer — a fixture that defaulted to proof would teach the next author
+  that branch containment is the contract.
+  */
+  deliveryProof?: "attributed-trunk-commit";
 }
 
 function buildTask(script: Script = {}): Task {
@@ -94,8 +105,22 @@ function buildStore(script: Script = {}) {
       return { async getAgent() { return null; } };
     },
     // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the closure probes now ride the argv
-    // seam; this fake answers every probe with the same unreadable-repo refusal it always did.
-    async runGitArgvCommand() {
+    // seam. Every read defaults to the unreadable-repo refusal; a success case states its
+    // delivery tier through script.deliveryProof and only then do the delivery-gate reads answer.
+    async runGitArgvCommand(args: readonly string[]) {
+      const command = args.join(" ");
+      if (script.deliveryProof === "attributed-trunk-commit") {
+        // The card records no base candidates, so the ONE existing base authority
+        // (resolveIntegrationBase) can only resolve origin/HEAD. The bounded trunk window then
+        // carries the commit structurally attributed to this card id (RUFU-594 shapes).
+        if (command.includes("rev-parse --verify") && command.includes("origin/HEAD")) {
+          return { exitCode: 0, stdout: TRUNK_SHA, timedOut: false, bufferExceeded: false };
+        }
+        if (command.includes("log -n 500")) {
+          const stdout = `${PROOF_SHA}\x1ffeat(${CARD}): delivered by hand\x1fFusion-Task-Id: ${CARD}\x1e`;
+          return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+        }
+      }
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };
@@ -127,7 +152,7 @@ describe("BLOCKING_TASK_STATUSES vocabulary — the closure clear keys on it, it
 
 describe("closeTaskOutsideWorkflow - the recordOnly write discharges the blocking status mirror in the SAME updateTask", () => {
   it("carries the record AND the cleared status/error in one write for a failed card already in its complete lane", async () => {
-    const { store, sequence } = buildStore({ alreadyDone: true, status: "failed" });
+    const { store, sequence } = buildStore({ alreadyDone: true, status: "failed", deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -143,8 +168,10 @@ describe("closeTaskOutsideWorkflow - the recordOnly write discharges the blockin
       sourceMetadataPatch: expect.objectContaining({ [OUTSIDE_WORKFLOW_CLOSURE_KEY]: expect.anything() }),
     });
     // The record is the closure's own: same reason, no invented proof.
-    const patch = writes[0].sourceMetadataPatch as Record<string, { reason: string; proof: readonly unknown[] }>;
+    const patch = writes[0].sourceMetadataPatch as Record<string, { reason: string; proof: readonly unknown[]; delivery?: { tier: string } }>;
     expect(patch[OUTSIDE_WORKFLOW_CLOSURE_KEY].reason).toBe(attempt().reason);
+    // RUFU-1279: the record states WHICH tier proved delivery.
+    expect(patch[OUTSIDE_WORKFLOW_CLOSURE_KEY].delivery?.tier).toBe("attributed-trunk-commit");
     // Clear NOTHING else: no pause fields, no checkout, no merge budget, no approval hold.
     for (const forbidden of ["paused", "pausedReason", "userPaused", "externalBlock", "worktree", "mergeRetries", "awaitingApprovalReason"]) {
       expect(writes[0]).not.toHaveProperty(forbidden);
@@ -154,7 +181,7 @@ describe("closeTaskOutsideWorkflow - the recordOnly write discharges the blockin
   });
 
   it("writes no status/error keys at all for a card whose status is not blocking", async () => {
-    const { store, sequence } = buildStore({ alreadyDone: true });
+    const { store, sequence } = buildStore({ alreadyDone: true, deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 

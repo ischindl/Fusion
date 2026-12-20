@@ -30,6 +30,14 @@ const VALID: OutsideWorkflowClosureRecord = {
   proof: [{ surface: "worktree", verdict: "empty" }],
 };
 
+const VALID_WITH_DELIVERY: OutsideWorkflowClosureRecord = {
+  ...VALID,
+  delivery: {
+    tier: "attributed-trunk-commit",
+    evidence: { sha: "abc1234567890", basis: "refs/heads/main" },
+  },
+};
+
 const carrying = (record: unknown) => ({ sourceMetadata: { [OUTSIDE_WORKFLOW_CLOSURE_KEY]: record } });
 
 describe("readOutsideWorkflowClosure — fail-closed validation", () => {
@@ -68,6 +76,33 @@ describe("readOutsideWorkflowClosure — fail-closed validation", () => {
     };
     expect(readOutsideWorkflowClosure(carrying(record))).not.toBeNull();
   });
+
+  it("reads a record with a valid delivery proof", () => {
+    expect(readOutsideWorkflowClosure(carrying(VALID_WITH_DELIVERY))).toEqual(VALID_WITH_DELIVERY);
+    expect(isOutsideWorkflowClosure(carrying(VALID_WITH_DELIVERY))).toBe(true);
+  });
+
+  it("reads no closure from a record with an unknown delivery tier", () => {
+    const record = {
+      ...VALID,
+      delivery: { tier: "branch-containment", evidence: { sha: "abc123" } },
+    };
+    expect(readOutsideWorkflowClosure(carrying(record))).toBeNull();
+  });
+
+  it("reads no closure from a record with an empty delivery evidence object", () => {
+    const record = {
+      ...VALID,
+      delivery: { tier: "own-commit-contained", evidence: {} },
+    };
+    expect(readOutsideWorkflowClosure(carrying(record))).toBeNull();
+  });
+
+  it("reads a legacy record with NO delivery field as a closure", () => {
+    // Records written before RUFU-1279 carry no `delivery` — they MUST keep discharging.
+    expect(readOutsideWorkflowClosure(carrying(VALID))).toEqual(VALID);
+    expect(isOutsideWorkflowClosure(carrying(VALID))).toBe(true);
+  });
 });
 
 describe("refusal vocabulary is closed and every member is expressible", () => {
@@ -84,6 +119,7 @@ describe("refusal vocabulary is closed and every member is expressible", () => {
     "already-closed-outside-workflow",
     "complete-lane-unresolvable",
     "operator-held",
+    "delivery-proof-branch-tautology",
   ];
 
   it.each(CODES)("names a deterministic remedy sentence for %s", (code) => {

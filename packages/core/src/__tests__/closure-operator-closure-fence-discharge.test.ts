@@ -41,6 +41,9 @@ const { closeTaskOutsideWorkflowImpl } = await import("../task-store/closure-ops
 const { OUTSIDE_WORKFLOW_CLOSURE_KEY } = await import("../workflows/closure-disposition.js");
 
 const CARD = "RUFU-413";
+/** The resolved trunk ref and the attributed trunk commit the delivery-gate fixtures answer with. */
+const TRUNK_SHA = "3333333333333333333333333333333333333333";
+const PROOF_SHA = "4444444444444444444444444444444444444444";
 const COMMENT_ID = "cmt-operator-request";
 const APPROVAL_ID = "apr-operator-approved";
 const CHAT_MESSAGE_ID = "msg-operator-typed-order";
@@ -68,6 +71,12 @@ interface Script {
   fence?: false | "other-code";
   /** Column override: the RUFU-1405 shape parks the card in a review lane, where the crossing runs the merge blocker. */
   column?: string;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-01:20 (RUFU-1279): which delivery tier this SUCCESS case
+  states; every git read defaults to unreadable (truthful about an unproven card) until a success
+  case opts into `attributed-trunk-commit`.
+  */
+  deliveryProof?: "attributed-trunk-commit";
 }
 
 function buildTask(script: Script = {}): Task {
@@ -183,8 +192,21 @@ function buildStore(script: Script = {}, disposition: AgentPermissionPolicyDispo
       };
     },
     // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the closure probes now ride the argv
-    // seam; this fake answers every probe with the same unreadable-repo refusal it always did.
-    async runGitArgvCommand() {
+    // seam. Every read defaults to the unreadable-repo refusal; a success case states its
+    // delivery tier through script.deliveryProof and only then do the delivery-gate reads answer.
+    async runGitArgvCommand(args: readonly string[]) {
+      const command = args.join(" ");
+      if (script.deliveryProof === "attributed-trunk-commit") {
+        // No recorded base candidates: the one existing base authority can only resolve
+        // origin/HEAD, and the bounded trunk window carries the attributed commit.
+        if (command.includes("rev-parse --verify") && command.includes("origin/HEAD")) {
+          return { exitCode: 0, stdout: TRUNK_SHA, timedOut: false, bufferExceeded: false };
+        }
+        if (command.includes("log -n 500")) {
+          const stdout = `${PROOF_SHA}\x1ffeat(${CARD}): delivered by hand\x1fFusion-Task-Id: ${CARD}\x1e`;
+          return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+        }
+      }
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };
@@ -218,7 +240,7 @@ describe("closeTaskOutsideWorkflow - an operator-closure park answers a human de
   it("closes on an approved request naming this card and clears the fence wholly", async () => {
     approvalGetter.mockReset().mockResolvedValue(approvedRequest());
     carryReader.mockReset();
-    const { store, writes } = buildStore();
+    const { store, writes } = buildStore({ deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
 
@@ -236,12 +258,15 @@ describe("closeTaskOutsideWorkflow - an operator-closure park answers a human de
       error: null,
     });
     expect(writes.history.join("\n")).toContain("OPERATOR_CLOSE_REQUIRED");
+    // RUFU-1279: the record states WHICH tier proved delivery (the record rides the crossing).
+    const record = (writes.move?.options as { outsideWorkflowClosure?: { delivery?: { tier: string } } } | undefined)?.outsideWorkflowClosure;
+    expect(record?.delivery?.tier).toBe("attributed-trunk-commit");
   });
 
   it("closes on the operator's typed chat order naming the card by its numeric tail", async () => {
     approvalGetter.mockReset().mockResolvedValue(null);
     carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
-    const { store, writes } = buildStore();
+    const { store, writes } = buildStore({ deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorChatMessageId: CHAT_MESSAGE_ID }));
 
@@ -262,7 +287,7 @@ describe("closeTaskOutsideWorkflow - an operator-closure park answers a human de
   it("pre-clears the operator-closure fence before crossing from a review lane (RUFU-1405 shape)", async () => {
     approvalGetter.mockReset().mockResolvedValue(null);
     carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
-    const { store, writes } = buildStore({ column: "in-review" });
+    const { store, writes } = buildStore({ column: "in-review", deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ operatorChatMessageId: CHAT_MESSAGE_ID }));
 
@@ -371,7 +396,7 @@ describe("closeTaskOutsideWorkflow - an operator-closure park answers a human de
   it("leaves a fence-free card on the ordinary ladder", async () => {
     approvalGetter.mockReset().mockResolvedValue(approvedRequest());
     carryReader.mockReset();
-    const { store, writes } = buildStore({ fence: false });
+    const { store, writes } = buildStore({ fence: false, deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ approvalRequestId: APPROVAL_ID }));
 

@@ -13,6 +13,11 @@ import {
   type ClosureLegObservation,
   type ClosureUnresolvedMember,
 } from "../merge/closure-worktree-proof.js";
+import {
+  evaluateOutsideWorkflowDeliveryProof,
+  type ClosureDeliveryObservation,
+  type ClosureDeliveryVerdict,
+} from "../merge/closure-delivery-proof.js";
 import { emitBoundedRunAudit } from "../run-audit/emit-bounded-run-audit.js";
 import { resolveWorkflowIrForTask } from "../workflows/workflow-ir-resolver.js";
 import { resolveLifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
@@ -22,6 +27,8 @@ import {
   readOutsideWorkflowClosure,
   type OutsideWorkflowClosureActor,
   type OutsideWorkflowClosureAuthorization,
+  type OutsideWorkflowClosureDeliveryProof,
+  type OutsideWorkflowClosureDeliveryTier,
   type OutsideWorkflowClosureKind,
   type OutsideWorkflowClosureLegProof,
   type OutsideWorkflowClosureRecord,
@@ -80,6 +87,19 @@ export interface CloseTaskOutsideWorkflowInput {
   actor: OutsideWorkflowClosureActor;
   /** The durable anchor for the operator request. At least one reference is mandatory. */
   authorization: OutsideWorkflowClosureAuthorization;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+  Optional content probe for tier (iii) of the delivery ladder. Available only when the actor NAMES
+  the deliverable — a probe nobody named proves nothing. `trunkPath` must exist in the trunk tree,
+  `trunkLiteral` must be found via `git grep -l -F`, `cardDocumentKey` must return content through
+  `store.getTaskDocument`. Exit-code discipline: 0 = present, 1 = genuinely absent, anything else =
+  unmeasurable.
+  */
+  deliveryProbe?: {
+    trunkPath?: string;
+    trunkLiteral?: string;
+    cardDocumentKey?: string;
+  };
   /**
    * Run the whole ladder and report the verdict without writing a row, a move, or a History line.
    *
@@ -117,6 +137,12 @@ export type CloseTaskOutsideWorkflowResult =
       toColumn: string;
       recordOnly: boolean;
       proof: readonly OutsideWorkflowClosureLegProof[];
+      /*
+      FNXC:OutsideWorkflowClosure 2026-12-19-22:48 (RUFU-1279):
+      The dry run answers with the SAME tiered verdict a live run enforces (RUFU-1278's contract: a dry
+      run that softened the verdict would be a second opinion about the ladder).
+      */
+      delivery: ClosureDeliveryVerdict;
     };
 
 function refuse(code: OutsideWorkflowClosureRefusalCode, taskId: string): { closed: false; code: OutsideWorkflowClosureRefusalCode; sentence: string } {
@@ -537,6 +563,221 @@ async function resolveAgentDisposition(store: TaskStore, actor: OutsideWorkflowC
   }
 }
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-19-23:10 (RUFU-1279):
+Observe everything the pure delivery ladder needs, through the seam's ONE git transport —
+`store.runGitArgvCommand` with argv arrays, each argument one inert element (FNXC:GitArgvBoundary,
+RUFU-1077). A card-supplied branch name, probe path, or probe literal never reaches a shell.
+
+All reads run at `store.rootDir`: branch refs and the trunk ref live in the SHARED repository database,
+visible from the main checkout exactly like the RUFU-1405 absent-leg proof. No leg path is needed — a
+recorded leg path that is gone would refuse the read instead of answering it, and the refs do not live
+in the leg's working tree at all.
+
+The trunk resolves through the EXISTING `resolveIntegrationBase` authority — one ordering, never a
+second copy of the merge-queue ladder. It returning null means `trunk-unreadable`: the ladder refuses
+rather than guessing a ref.
+
+Exit-code discipline is load-bearing everywhere: 0/1 are real git answers (present/absent, contained/
+not), anything else (timeout, bad rev, spawn failure) is UNMEASURABLE and is passed as `null` — the
+pure classifier refuses on unmeasurable rather than reading it as a negative answer (RUFU-476).
+*/
+async function observeDeliveryProof(
+  store: TaskStore,
+  task: Task,
+  input: CloseTaskOutsideWorkflowInput,
+): Promise<ClosureDeliveryObservation> {
+  const root = store.rootDir;
+  const git = (args: readonly string[]) => store.runGitArgvCommand(["-C", root, ...args], 5_000);
+  const answered = (result: { exitCode: number | null; timedOut: boolean; bufferExceeded: boolean }, codes: readonly number[]) =>
+    !result.timedOut && !result.bufferExceeded && result.exitCode !== null && codes.includes(result.exitCode);
+
+  // The trunk, through the one existing base authority.
+  const trunk = await resolveIntegrationBase(
+    store,
+    root,
+    { baseCommitSha: task.baseCommitSha ?? null, baseBranch: task.baseBranch ?? null },
+    task,
+  );
+
+  // The card's recorded branch, present in the observation ONLY when the ref resolves to a commit —
+  // an unresolvable ref reads as `branch-ref-unresolvable`, same as no branch recorded.
+  const branchName = typeof task.branch === "string" && task.branch.length > 0 ? task.branch : null;
+  let branchTipSha: string | null = null;
+  if (branchName) {
+    const resolved = await git(["rev-parse", "--verify", `refs/heads/${branchName}^{commit}`]);
+    const sha = resolved.stdout.trim();
+    if (answered(resolved, [0]) && RESOLVED_COMMIT_SHA.test(sha)) branchTipSha = sha;
+  }
+
+  // The branch's own reflog `commit` selector count — null when the reflog cannot answer.
+  let reflogCommitCount: number | null = null;
+  if (branchName) {
+    const reflog = await git(["reflog", "show", "--format=%gs", `refs/heads/${branchName}`]);
+    if (answered(reflog, [0])) {
+      reflogCommitCount = reflog.stdout.split("\n").filter((line) => line.startsWith("commit")).length;
+    }
+  }
+
+  /*
+  The ahead count is measured against the RECORDED creation base — the revision the branch was cut
+  from — never against the current trunk tip, against which a contained branch reads 0. A base that
+  is not a hex commit is unresolvable, so the count stays unmeasurable (the leg gate never passes a
+  raw base to git either: it measures against the hex-validated `resolveIntegrationBase` answer).
+  */
+  const creationBaseSha =
+    typeof task.baseCommitSha === "string" && RESOLVED_COMMIT_SHA.test(task.baseCommitSha) ? task.baseCommitSha : null;
+  let aheadCount: number | null = null;
+  if (branchTipSha && creationBaseSha && branchName) {
+    const ahead = await git(["rev-list", "--count", `${creationBaseSha}..refs/heads/${branchName}`]);
+    const text = ahead.stdout.trim();
+    if (answered(ahead, [0]) && /^\d+$/.test(text)) aheadCount = Number.parseInt(text, 10);
+  }
+
+  // Containment of the branch tip in the resolved trunk: 0 = contained, 1 = not, else unmeasurable.
+  let containedInTrunk: boolean | null = null;
+  if (branchTipSha && trunk && branchName) {
+    const contained = await git(["merge-base", "--is-ancestor", `refs/heads/${branchName}`, trunk.sha]);
+    if (answered(contained, [0, 1])) containedInTrunk = contained.exitCode === 0;
+  }
+
+  /*
+  One `for-each-ref` read feeds the shared-tip guard for BOTH proof commits (the branch tip in tier
+  (i), the attributed trunk commit in tier (ii)) — a single list cannot serve both shas, so the
+  observation carries the sha → branch-names map. A failed read leaves the map absent: sharing is
+  then unmeasurable and the guard passes as "no sharing observed", like a reflog that cannot answer.
+  */
+  let branchTipsBySha: Record<string, readonly string[]> | undefined;
+  const refs = await git(["for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads"]);
+  if (answered(refs, [0])) {
+    const map: Record<string, string[]> = {};
+    for (const line of refs.stdout.split("\n")) {
+      const match = /^([0-9a-f]{40}) (\S+)$/.exec(line.trim());
+      if (match) (map[match[1]] ??= []).push(match[2]);
+    }
+    branchTipsBySha = map;
+  }
+
+  /*
+  The bounded trunk scan window — 500 commits. It is an honest coverage ceiling, not a completeness
+  claim: an attribution older than the window reports `unproven`, never `absent`, and the re-adjudication
+  report states the window next to its numbers.
+  */
+  let trunkCommits: { sha: string; subject: string; body: string }[] | undefined;
+  if (trunk) {
+    const log = await git(["log", "-n", "500", "--format=%H%x1f%s%x1f%b%x1e", trunk.sha]);
+    if (answered(log, [0])) {
+      trunkCommits = log.stdout
+        .split("\x1e")
+        .map((record) => record.trim())
+        .filter((record) => record.length > 0)
+        .map((record) => {
+          const [sha, subject, ...bodyParts] = record.split("\x1f");
+          return { sha: (sha ?? "").trim(), subject: (subject ?? "").trim(), body: bodyParts.join("\x1f").trim() };
+        })
+        .filter((commit) => commit.sha.length > 0);
+    }
+  }
+
+  let trailerNames: readonly string[] | undefined;
+  try {
+    trailerNames = (await store.getSettings()).taskAttributionTrailerNames;
+  } catch (error) {
+    closureLog.warn(`closeTaskOutsideWorkflow: settings unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  /*
+  Tier (iii) probe — available only when the actor NAMES the deliverable. Each named probe keeps the
+  exit-code discipline: 0 = present, 1 = genuinely absent, anything else = unmeasurable (null). A
+  `deliveryProbe` that names nothing is treated as not requested at all.
+  */
+  const probeInput = input.deliveryProbe;
+  const namedPath = probeInput?.trunkPath?.trim() || undefined;
+  const namedLiteral = probeInput?.trunkLiteral && probeInput.trunkLiteral.length > 0 ? probeInput.trunkLiteral : undefined;
+  const namedKey = probeInput?.cardDocumentKey?.trim() || undefined;
+  let probe: ClosureDeliveryObservation["probe"] = null;
+  if (namedPath || namedLiteral || namedKey) {
+    probe = {
+      trunkPath: namedPath,
+      trunkPathExists: null,
+      trunkLiteral: namedLiteral,
+      trunkLiteralFound: null,
+      cardDocumentKey: namedKey,
+      cardDocumentContent: null,
+    };
+    if (namedPath && trunk) {
+      const cat = await git(["cat-file", "-e", `${trunk.sha}:${namedPath}`]);
+      if (answered(cat, [0, 1])) probe.trunkPathExists = cat.exitCode === 0;
+    }
+    if (namedLiteral && trunk) {
+      // `-e` keeps a literal that starts with `-` from being parsed as a git option.
+      const grep = await git(["grep", "-l", "-F", "-e", namedLiteral, trunk.sha]);
+      if (answered(grep, [0, 1])) probe.trunkLiteralFound = grep.exitCode === 0;
+    }
+    if (namedKey) {
+      try {
+        const doc = await store.getTaskDocument(task.id, namedKey);
+        probe.cardDocumentContent = doc && doc.content.length > 0 ? doc.content : "";
+      } catch (error) {
+        closureLog.warn(`closeTaskOutsideWorkflow: card document probe unreadable for ${task.id}: ${error instanceof Error ? error.message : String(error)}`);
+        probe.cardDocumentContent = null;
+      }
+    }
+  }
+
+  return {
+    branch: branchTipSha ? branchName : null,
+    branchTipSha,
+    creationBaseSha,
+    aheadCount,
+    containedInTrunk,
+    reflogCommitCount,
+    branchTipsBySha,
+    trunkSha: trunk?.sha ?? null,
+    trunkBasis: trunk?.basis ?? null,
+    trunkCommits,
+    trailerNames,
+    probe,
+  };
+}
+
+/*
+FNXC:OutsideWorkflowClosure 2026-12-20-00:40 (RUFU-1279):
+Exported so the CLI verb prints the delivery proof in the SAME wording the card's History line carries
+(`(delivery proof: <tier> <evidence>)`) — one wording per surface, never a second rendering that could
+drift from the durable record.
+*/
+export function describeDeliveryEvidence(evidence: OutsideWorkflowClosureDeliveryProof["evidence"]): string {
+  const parts: string[] = [];
+  if (evidence.sha) parts.push(evidence.sha);
+  if (evidence.branch) parts.push(`branch ${evidence.branch}`);
+  if (evidence.basis) parts.push(`on ${evidence.basis}`);
+  if (evidence.path) parts.push(`path ${evidence.path}`);
+  if (evidence.literal) parts.push(`literal ${JSON.stringify(evidence.literal)}`);
+  if (evidence.documentKey) parts.push(`doc ${evidence.documentKey}`);
+  return parts.join(" ");
+}
+
+/**
+ * The durable `delivery` member of the closure record. The pure verdict already echoes the named
+ * probe values; the fallback re-reads the input so a proved content-probe can never stamp an empty
+ * evidence object (which the record validator would reject and silently fail to discharge).
+ */
+function deliveryRecordProof(
+  verdict: Extract<ClosureDeliveryVerdict, { proved: true }>,
+  probeInput: CloseTaskOutsideWorkflowInput["deliveryProbe"],
+): OutsideWorkflowClosureDeliveryProof {
+  let evidence = verdict.evidence;
+  if (verdict.tier === "content-probe" && !describeDeliveryEvidence(evidence)) {
+    evidence = {
+      ...(probeInput?.trunkPath ? { path: probeInput.trunkPath } : {}),
+      ...(probeInput?.trunkLiteral ? { literal: probeInput.trunkLiteral } : {}),
+      ...(probeInput?.cardDocumentKey ? { documentKey: probeInput.cardDocumentKey } : {}),
+    };
+  }
+  return { tier: verdict.tier, evidence };
+}
+
 /**
  * Close a card as delivered outside the Fusion workflow, into the complete lane its OWN workflow declares.
  *
@@ -550,7 +791,7 @@ export async function closeTaskOutsideWorkflowImpl(
   const task = await store.getTask(input.taskId);
   if (!task) throw new Error(`Task not found: ${input.taskId}`);
 
-  const emitClosureAudit = (args: { mutationType: "task:closed-outside-workflow" | "task:closed-outside-workflow-refused"; refusalCode?: OutsideWorkflowClosureRefusalCode; fromColumn?: string; toColumn?: string; proof?: readonly OutsideWorkflowClosureLegProof[] }) => {
+  const emitClosureAudit = (args: { mutationType: "task:closed-outside-workflow" | "task:closed-outside-workflow-refused"; refusalCode?: OutsideWorkflowClosureRefusalCode; fromColumn?: string; toColumn?: string; proof?: readonly OutsideWorkflowClosureLegProof[]; proofTier?: OutsideWorkflowClosureDeliveryTier | "none"; proofSharedTip?: boolean }) => {
     const verdictCounts: Record<string, number> = {};
     for (const leg of args.proof ?? []) {
       verdictCounts[leg.verdict] = (verdictCounts[leg.verdict] ?? 0) + 1;
@@ -569,6 +810,10 @@ export async function closeTaskOutsideWorkflowImpl(
         ...(args.fromColumn ? { fromColumn: args.fromColumn } : {}),
         ...(args.toColumn ? { toColumn: args.toColumn } : {}),
         legVerdictCounts: verdictCounts,
+        // RUFU-1279: which delivery tier proved the closure ("none" on the tautology refusal).
+        // Ids/fixed enums only — never the sha, path, or literal themselves (they live on the record).
+        ...(args.proofTier ? { proofTier: args.proofTier } : {}),
+        ...(args.proofSharedTip !== undefined ? { proofSharedTip: args.proofSharedTip } : {}),
       },
     });
   };
@@ -777,6 +1022,34 @@ export async function closeTaskOutsideWorkflowImpl(
     return { closed: false, code: proofResult.code, sentence: describeOutsideWorkflowClosureRefusal(proofResult.code, { taskId: input.taskId }) };
   }
 
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-19-23:10 (RUFU-1279):
+  Step 5b — the DELIVERY gate, a separate step from the leg gate on purpose. The leg gate proves
+  "nothing undelivered is HERE" (a clean tree, commits already contained); it proves NOTHING about
+  delivery, because the engine cuts `fusion/<id>` from the trunk at acquisition: a branch that never
+  received a commit has its tip equal to a trunk commit, so tip containment is true BY CONSTRUCTION
+  for a never-executed card — and this project lands by squash, so a card that DID deliver has own
+  commits that are NOT ancestors of the trunk. The old single rule was wrong in both directions.
+
+  Placement: after the leg gate (a dirty tree or commits-ahead is the more actionable refusal and
+  REFUSAL_PRECEDENCE still applies), before the complete-lane resolution. A refusal here writes
+  nothing but the bounded audit row — no move, no record, no History line — and the card stays
+  parked in its column.
+  */
+  const deliveryObservation = await observeDeliveryProof(store, task, input);
+  const deliveryVerdict = evaluateOutsideWorkflowDeliveryProof(input.taskId, deliveryObservation);
+  if (!deliveryVerdict.proved) {
+    emitClosureAudit({
+      mutationType: "task:closed-outside-workflow-refused",
+      refusalCode: "delivery-proof-branch-tautology",
+      fromColumn: task.column,
+      proof: proofResult.proof,
+      proofTier: "none",
+      proofSharedTip: deliveryVerdict.missing.includes("proof-commit-shared-tip"),
+    });
+    return refuse("delivery-proof-branch-tautology", input.taskId);
+  }
+
   // 6. Nowhere lawful to land, nowhere to write.
   const ir = await resolveWorkflowIrForTask(store, input.taskId);
   const completeColumn = resolveLifecycleColumns(ir)?.complete;
@@ -802,6 +1075,7 @@ export async function closeTaskOutsideWorkflowImpl(
       toColumn: completeColumn,
       recordOnly: task.column === completeColumn,
       proof: proofResult.proof,
+      delivery: deliveryVerdict,
     };
   }
 
@@ -813,6 +1087,7 @@ export async function closeTaskOutsideWorkflowImpl(
     authorizedBy: input.actor,
     authorization: input.authorization,
     proof: proofResult.proof,
+    delivery: deliveryRecordProof(deliveryVerdict, input.deliveryProbe),
   };
 
   /*
@@ -949,7 +1224,13 @@ export async function closeTaskOutsideWorkflowImpl(
   const statusMirrorClause = statusMirrorDischarged
     ? `; discharged this card's stale engine status mirror '${task.status}'`
     : "";
-  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})${fenceClause}${statusMirrorClause}`;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-19-23:10 (RUFU-1279):
+  The History line states WHICH tier proved delivery and its evidence, so the card's own face says
+  what the marker rests on — a later reader can audit the closure without re-running the ladder.
+  */
+  const deliveryClause = ` (delivery proof: ${deliveryVerdict.tier} ${describeDeliveryEvidence(deliveryVerdict.evidence)})`;
+  const historyLine = `Closed as delivered outside the workflow by ${actorLabel}: ${reason} (authorization: ${authorizationRef})${fenceClause}${statusMirrorClause}${deliveryClause}`;
   try {
     await store.logEntryOnce(input.taskId, {
       action: historyLine,
@@ -971,7 +1252,14 @@ export async function closeTaskOutsideWorkflowImpl(
       closureLog.warn(`closeTaskOutsideWorkflow: history line refused for ${input.taskId}: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`);
     }
   }
-  emitClosureAudit({ mutationType: "task:closed-outside-workflow", fromColumn: task.column, toColumn: completeColumn, proof: proofResult.proof });
+  emitClosureAudit({
+    mutationType: "task:closed-outside-workflow",
+    fromColumn: task.column,
+    toColumn: completeColumn,
+    proof: proofResult.proof,
+    proofTier: deliveryVerdict.tier,
+    proofSharedTip: false,
+  });
 
   return { closed: true, task: closed ?? task, record, fromColumn: task.column, toColumn: completeColumn, recordOnly };
 }

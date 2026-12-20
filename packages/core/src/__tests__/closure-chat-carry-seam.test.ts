@@ -27,6 +27,16 @@ const CHAT_MESSAGE_ID = "msg-a9c46d5f";
 const AGENT = { principal: "agent-ce645ede", actorKind: "agent" as const, agentId: "agent-ce645ede" };
 const OPERATOR = { principal: "operator-session", actorKind: "operator" as const };
 
+/*
+FNXC:OutsideWorkflowClosure 2026-12-20-00:45 (RUFU-1279):
+The delivery-gate reads default to TRUTHFUL ABOUT AN UNPROVEN card (every git read refuses, so the
+trunk is unreadable and the ladder refuses by name). A success case opts into its tier through the
+`deliveryProof` argument of buildStore — a fixture that defaulted to proof would teach the next
+author that branch containment is the contract.
+*/
+const TRUNK_SHA = "3333333333333333333333333333333333333333";
+const ATTRIBUTED_SHA = "4444444444444444444444444444444444444444";
+
 function buildTask(comments: NonNullable<Task["comments"]> = []): Task {
   return {
     id: "RUFU-1300",
@@ -43,10 +53,11 @@ function buildTask(comments: NonNullable<Task["comments"]> = []): Task {
   } as unknown as Task;
 }
 
-function buildStore(disposition: AgentPermissionPolicyDisposition | null = "allow", comments: NonNullable<Task["comments"]> = []) {
+function buildStore(disposition: AgentPermissionPolicyDisposition | null = "allow", comments: NonNullable<Task["comments"]> = [], deliveryProof?: "attributed-trunk-commit") {
   const writes: { move?: { toColumn: string; options?: Record<string, unknown> }; history: string[] } = { history: [] };
   let current = buildTask(comments);
   const store = {
+    rootDir: process.cwd(),
     asyncLayer: { db: {}, projectId: "proj_9326d74a133b421a" },
     async getTask() {
       return current;
@@ -91,8 +102,18 @@ function buildStore(disposition: AgentPermissionPolicyDisposition | null = "allo
       };
     },
     // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the closure probes now ride the argv
-    // seam; this fake answers every probe with the same unreadable-repo refusal it always did.
-    async runGitArgvCommand() {
+    // seam. Default: every probe refuses (truthful about an unproven card). A success case states
+    // its tier through `deliveryProof`, and the stub then answers the delivery reads for real.
+    async runGitArgvCommand(args: readonly string[]) {
+      const command = args.join(" ");
+      if (deliveryProof === "attributed-trunk-commit") {
+        if (command.includes("rev-parse --verify")) return { exitCode: 0, stdout: TRUNK_SHA, timedOut: false, bufferExceeded: false };
+        if (command.includes("for-each-ref")) return { exitCode: 0, stdout: "", timedOut: false, bufferExceeded: false };
+        if (command.includes("log -n 500")) {
+          const stdout = `${ATTRIBUTED_SHA}\x1ffeat(RUFU-1300): delivered by hand\x1fFusion-Task-Id: RUFU-1300\x1e`;
+          return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+        }
+      }
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };
@@ -118,7 +139,7 @@ describe("closeTaskOutsideWorkflow — the operator's chat message as a carrier"
       messageId: CHAT_MESSAGE_ID,
       namedBy: "unique-numeric-tail",
     });
-    const { store, writes } = buildStore();
+    const { store, writes } = buildStore("allow", [], "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -167,7 +188,7 @@ describe("closeTaskOutsideWorkflow — the operator's chat message as a carrier"
       messageId: CHAT_MESSAGE_ID,
       namedBy: "canonical-id",
     });
-    const { store, writes } = buildStore("require-approval");
+    const { store, writes } = buildStore("require-approval", [], "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -236,7 +257,7 @@ describe("closeTaskOutsideWorkflow — the operator's chat message as a carrier"
       messageId: CHAT_MESSAGE_ID,
       namedBy: "canonical-id",
     });
-    const { store } = buildStore();
+    const { store } = buildStore("allow", [], "attributed-trunk-commit");
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt({ actor: OPERATOR }));
 

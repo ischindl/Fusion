@@ -39,6 +39,9 @@ const { closeTaskOutsideWorkflowImpl } = await import("../task-store/closure-ops
 const { OUTSIDE_WORKFLOW_CLOSURE_KEY } = await import("../workflows/closure-disposition.js");
 
 const CARD = "RUFU-1139";
+/** The resolved trunk ref and the attributed trunk commit the delivery-gate fixtures answer with. */
+const TRUNK_SHA = "3333333333333333333333333333333333333333";
+const PROOF_SHA = "4444444444444444444444444444444444444444";
 const CHAT_MESSAGE_ID = "msg-24527550";
 const CLAIM_CODE = "WORK_ITEM_CLAIM_PROOF_UNAVAILABLE";
 const AGENT = { principal: "agent-ce645ede", actorKind: "agent" as const, agentId: "agent-ce645ede" };
@@ -59,6 +62,12 @@ interface Script {
   alreadyDone?: boolean;
   /** The operator's own hold on top of the engine freeze: an absolute refusal. */
   userPaused?: boolean;
+  /*
+  FNXC:OutsideWorkflowClosure 2026-12-20-01:20 (RUFU-1279): which delivery tier this SUCCESS case
+  states; every git read defaults to unreadable (truthful about an unproven card) until a success
+  case opts into `attributed-trunk-commit`.
+  */
+  deliveryProof?: "attributed-trunk-commit";
 }
 
 function buildTask(script: Script = {}): Task {
@@ -129,8 +138,21 @@ function buildStore(script: Script = {}, disposition: AgentPermissionPolicyDispo
       };
     },
     // FNXC:GitArgvBoundary 2026-12-17-18:19 (RUFU-1077): the closure probes now ride the argv
-    // seam; this fake answers every probe with the same unreadable-repo refusal it always did.
-    async runGitArgvCommand() {
+    // seam. Every read defaults to the unreadable-repo refusal; a success case states its
+    // delivery tier through script.deliveryProof and only then do the delivery-gate reads answer.
+    async runGitArgvCommand(args: readonly string[]) {
+      const command = args.join(" ");
+      if (script.deliveryProof === "attributed-trunk-commit") {
+        // No recorded base candidates: the one existing base authority can only resolve
+        // origin/HEAD, and the bounded trunk window carries the attributed commit.
+        if (command.includes("rev-parse --verify") && command.includes("origin/HEAD")) {
+          return { exitCode: 0, stdout: TRUNK_SHA, timedOut: false, bufferExceeded: false };
+        }
+        if (command.includes("log -n 500")) {
+          const stdout = `${PROOF_SHA}\x1ffeat(${CARD}): delivered by hand\x1fFusion-Task-Id: ${CARD}\x1e`;
+          return { exitCode: 0, stdout, timedOut: false, bufferExceeded: false };
+        }
+      }
       return { exitCode: 128, stdout: "", timedOut: false, bufferExceeded: false };
     },
   };
@@ -169,7 +191,7 @@ describe("closeTaskOutsideWorkflow - an admitted engine freeze is discharged by 
   it("clears the fence wholly and BEFORE the crossing, so the move never reads a frozen row", async () => {
     approvalGetter.mockReset();
     carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
-    const { store, sequence } = buildStore();
+    const { store, sequence } = buildStore({ deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -187,7 +209,7 @@ describe("closeTaskOutsideWorkflow - an admitted engine freeze is discharged by 
   it("names the discharged freeze on the card so the row explains its own badge coming off", async () => {
     approvalGetter.mockReset();
     carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
-    const { store, sequence } = buildStore();
+    const { store, sequence } = buildStore({ deliveryProof: "attributed-trunk-commit" });
 
     await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -199,7 +221,7 @@ describe("closeTaskOutsideWorkflow - an admitted engine freeze is discharged by 
   it("folds the discharge into the single record write for a card already in its complete lane", async () => {
     approvalGetter.mockReset();
     carryReader.mockReset().mockResolvedValue(resolvedChatCarry());
-    const { store, sequence } = buildStore({ alreadyDone: true });
+    const { store, sequence } = buildStore({ alreadyDone: true, deliveryProof: "attributed-trunk-commit" });
 
     const result = await closeTaskOutsideWorkflowImpl(store, attempt());
 
@@ -207,6 +229,9 @@ describe("closeTaskOutsideWorkflow - an admitted engine freeze is discharged by 
     const writes = sequence.filter((entry) => entry.op === "update");
     expect(writes).toHaveLength(1);
     expect(writes[0]).toMatchObject({ ...WHOLE_DISCHARGE, sourceMetadataPatch: expect.objectContaining({ [OUTSIDE_WORKFLOW_CLOSURE_KEY]: expect.anything() }) });
+    // RUFU-1279: the record states WHICH tier proved delivery.
+    const patch = writes[0].sourceMetadataPatch as Record<string, { delivery?: { tier: string } }>;
+    expect(patch[OUTSIDE_WORKFLOW_CLOSURE_KEY].delivery?.tier).toBe("attributed-trunk-commit");
   });
 
   it("never lifts the operator's own flag over the operator's own order", async () => {
