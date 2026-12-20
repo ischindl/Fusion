@@ -205,6 +205,49 @@ describe("run-audit read surfaces project run_id bounded — no second unproject
     expect(body).toContain("RUN_AUDIT_RUN_ID_PROBE_WINDOW_MS");
   });
 
+  it("keeps the neutraliser's production caller set closed to the windowed probe and the operator door", () => {
+    /*
+    FNXC:RunAuditRunIdOperatorDoor (RUFU-1239):
+    The open-window backfill arm has exactly two production owners — the windowed self-healing probe and the
+    `fn db neutralize-run-ids` operator door. A third caller appearing here means someone reached for the seam
+    without an explicit, invoked surface; the set is closed by name so growth requires editing this case.
+    */
+    const callers = files
+      .filter((file) => stripComments(readFileSync(file, "utf8")).includes(".neutralizeOverlongRunAuditRunIds("))
+      .map(repoPath)
+      .sort();
+    expect(callers).toEqual(["packages/cli/src/commands/db.ts", "packages/engine/src/self-healing.ts"]);
+  });
+
+  it("keeps the open-window (backfill) arm reachable only from the explicit operator door", () => {
+    /*
+    Scoped to the call shape on purpose: a whole-tree `windowMs: null` scan false-positives on
+    packages/core/src/process/event-loop-lag.ts (an unrelated return object). A file qualifies only when it
+    holds BOTH the dotted seam call and the open-window literal, so registering the backfill on a cadence
+    (self-healing.ts would then hold both tokens) fails this case by name.
+    */
+    const openWindowCallers = files
+      .filter((file) => {
+        const source = stripComments(readFileSync(file, "utf8"));
+        return source.includes(".neutralizeOverlongRunAuditRunIds(") && source.includes("windowMs: null");
+      })
+      .map(repoPath)
+      .sort();
+    expect(openWindowCallers).toEqual(["packages/cli/src/commands/db.ts"]);
+  });
+
+  it("names the operator door in both operator-facing documents", () => {
+    /*
+    FNXC:RunAuditRunIdOperatorDoor (RUFU-1239): the doc-must-match-the-code half of the owner rule —
+    a doc edit that drops the command name fails here. Asserts the command NAME only; that is a
+    user-facing contract, not prose.
+    */
+    for (const rel of ["docs/run-audit.md", "docs/cli-reference.md"]) {
+      const doc = readFileSync(join(REPO_ROOT, rel), "utf8");
+      expect(doc.includes("fn db neutralize-run-ids"), `${rel} must name the operator door`).toBe(true);
+    }
+  });
+
   it("keeps the shared projection bounding at the exported cap", () => {
     // Positive guard: if the bound is deleted rather than moved, the tests above could pass on an empty set.
     const asyncAudit = readFileSync(

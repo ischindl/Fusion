@@ -526,6 +526,14 @@ canonical emitters remain explicit exclusions until their separately scoped hard
 - FN-9180: The `task-deleted-outbox:*` catch-up, reconciliation-fallback, lease-fenced, and retention-pruned emitters use `packages/core/src/run-audit/emit-bounded-run-audit.ts`, remain awaited at their post-cursor/post-DELETE positions, and require hostile-sink production-path coverage.
 - FN-9181: Detached recall-capture `memory:capture-recorded` and `memory:capture-failed` emissions use the core bounded seam, preserving the injectable test adapter and preventing stalled telemetry from retaining detached capture work; see `docs/run-audit.md`.
 <!--
+FNXC:RunAuditRunIdOperatorDoor 2026-12-20-05:59 (RUFU-1239):
+The open-window backfill arm of `store.neutralizeOverlongRunAuditRunIds` has exactly two production
+callers: the windowed self-healing probe (maintenance batch 1) and `fn db neutralize-run-ids` (the
+operator door, behind `--yes`). Any new caller must be explicit and invoked, never registered on a
+cadence or in startup recovery — the closed caller sets are ratcheted in
+`packages/core/src/__tests__/run-audit-read-surface-ratchet.test.ts`.
+-->
+<!--
 FNXC:ChatInterruptedRecovery 2026-09-22-00:55:
 The RUFU-144 bullet below described the original clear-flag-only metadata shape. RUFU-256 (a docs-only
 retro) brings it in line with what actually shipped on 2026-09-17: evidence-gated materialization plus a

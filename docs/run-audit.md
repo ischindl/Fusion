@@ -2019,9 +2019,12 @@ one indexed column (`idxRunAuditEventsTimestamp`). Measured on the real 2,946,60
 candidate statement is an `Index Scan` whose Index Cond is the floor (cost 16,812); the same statement with the
 window removed keeps the node name but loses the Index Cond, so every index row is filter-checked (cost 607,010,
 36x). Batch width changes neither plan; it exists to bound rows per transaction. The historical tail is reached
-only by the open-window arm, which is invoked, finite (it terminates on a zero pass), and registered nowhere on
-a cadence, because write normalisation makes a new over-long row impossible and a recurring whole-table search
-therefore buys no discovery while costing a TOAST-fetching scan.
+only by the open-window arm, which `fn db neutralize-run-ids --yes` invokes explicitly — one bounded pass per
+invocation, finite (it terminates on a zero pass), with the 5,000-row per-pass budget owned by core. It is
+registered nowhere on a cadence, and no scheduler or startup path will register it: write normalisation makes
+a new over-long row impossible and a recurring whole-table search therefore buys no discovery while costing a
+TOAST-fetching scan. Running the command repeatedly converges; when nothing is left it reports the project
+drained.
 
 **What the measurement corrected, because the lesson is the durable part.** The cap was first set to 512 by
 enumerating every run-id *template* in `packages/{engine,core}/src` and instantiating each with its widest
@@ -2033,10 +2036,11 @@ shows a shape; only the column holds the truth about a producer whose length is 
 
 **Two consequences an operator needs to know.** `runId` remains an exact-match filter on the stored column, so
 once a row is neutralised a query for its original long id stops matching it; filter by `taskId`, timestamp
-range, or `metadata.runIdFingerprint` instead. And the rewrite leaves dead tuples - 380,760 of them after the
-pass that cleared the developer database's 17,833 over-cap rows, with `pg_relation_size` going 1,366 MB to
-1,394 MB - so the column loses 83.6 % of its text while the table gains no free space until you run `VACUUM`.
-This card never runs one.
+range, or `metadata.runIdFingerprint` instead. And the rewrite that `fn db neutralize-run-ids --yes` performs
+leaves dead tuples - 380,760 of them after the pass that cleared the developer database's 17,833 over-cap
+rows, with `pg_relation_size` going 1,366 MB to 1,394 MB - so the column loses 83.6 % of its text while the
+table gains no free space until you run `VACUUM`. Physical shrink (`VACUUM`) remains the operator's separate
+decision; this command never runs one.
 
 This event family is deliberately outside the curated delivery-pipeline catalogue above (it adds no event
 name); the parity test stays table-for-table. Pinned by

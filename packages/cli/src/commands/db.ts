@@ -32,7 +32,8 @@ import {
   type SchemaDriftState,
   type SchemaRepairInstallMethod,
 } from "@fusion/core";
-import { resolveProject } from "../project-context.js";
+import { resolveProject, closeProjectStore } from "../project-context.js";
+import { retryOnLock, LockRetryExhaustedError } from "../lock-retry.js";
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -622,4 +623,109 @@ function printMigrationReport(report: MigrationReport): void {
     );
   }
   console.log("");
+}
+
+/*
+FNXC:RunAuditRunIdOperatorDoor 2026-12-20-05:51 (RUFU-1239):
+The open-window arm of neutralizeOverlongRunAuditRunIds has exactly one production owner: this command.
+No cadence and no startup recovery path may register it; the windowed self-healing probe remains the only scheduled caller.
+Output is counts-only: no run_id value, row payload, or connection string is printed.
+The seam signature is untouched. retryOnLock may re-run the idempotent, count-only pass on PostgreSQL contention
+within FUSION_CLI_LOCK_RETRY_MS (default 15 s), because each attempt is safe and reports only counts.
+*/
+export async function runDbNeutralizeRunIds(
+  projectName: string | undefined,
+  opts: { yes?: boolean; json?: boolean; maxRows?: string | true },
+): Promise<void> {
+  const prefix = "fn db neutralize-run-ids:";
+  const deadTupleNote = `${prefix} the rewrite leaves dead tuples; the table does not shrink until VACUUM, which this command never runs.`;
+
+  // The confirmation gate deliberately precedes project resolution: a refusal must not boot a store.
+  if (!opts.yes) {
+    console.log(
+      `${prefix} this rewrites run_audit_events.run_id values longer than 1024 chars, project-scoped, one bounded pass per invocation (at most 5000 rows unless --max-rows says otherwise). Re-run with --yes to confirm.`,
+    );
+    console.log(deadTupleNote);
+    process.exit(2);
+    return;
+  }
+
+  let maxRows: number | undefined;
+  if (opts.maxRows !== undefined) {
+    const raw = opts.maxRows;
+    const parsed = typeof raw === "string" && /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      console.log(`${prefix} --max-rows expects a positive integer, e.g. --max-rows=500`);
+      process.exit(2);
+      return;
+    }
+    maxRows = parsed;
+  }
+
+  let context: Awaited<ReturnType<typeof resolveProject>>;
+  try {
+    context = await resolveProject(projectName, process.cwd(), undefined, "light");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.log(`${prefix} failed: ${message}`);
+    process.exit(1);
+    return;
+  }
+
+  const store = context.store;
+  if (store.asyncLayer === null) {
+    console.log(
+      `${prefix} this project has no PostgreSQL layer bound; the run-id cap applies to PostgreSQL-backed projects only.`,
+    );
+    await closeProjectStore(context);
+    process.exit(1);
+    return;
+  }
+
+  let pass: {
+    neutralizedCount: number;
+    windowMs: number | null;
+    hitRowBudget: boolean;
+  };
+  try {
+    pass = await retryOnLock(
+      () =>
+        store.neutralizeOverlongRunAuditRunIds({
+          windowMs: null,
+          ...(maxRows !== undefined ? { maxRows } : {}),
+        }),
+      { id: context.projectId, action: "db neutralize-run-ids" },
+    );
+  } catch (error) {
+    if (error instanceof LockRetryExhaustedError) {
+      console.log(
+        `${prefix} could not run db neutralize-run-ids because another Fusion process held the write lock; retry the command.`,
+      );
+    } else {
+      const message = error instanceof Error ? error.message : String(error);
+      console.log(`${prefix} failed: ${message}`);
+    }
+    await closeProjectStore(context);
+    process.exit(1);
+    return;
+  }
+
+  // Close explicitly before every exit: a pending finally does not run after process.exit().
+  await closeProjectStore(context);
+  const { neutralizedCount, hitRowBudget } = pass;
+  if (opts.json) {
+    result(JSON.stringify({ neutralizedCount, windowMs: null, hitRowBudget }));
+  } else if (hitRowBudget) {
+    console.log(
+      `${prefix} rewrote ${neutralizedCount} over-cap run_id values; the pass row budget was reached, so another pass is owed: run \`fn db neutralize-run-ids --yes\` again`,
+    );
+    console.log(deadTupleNote);
+  } else if (neutralizedCount > 0) {
+    console.log(
+      `${prefix} rewrote ${neutralizedCount} over-cap run_id values; no further pass is owed for this project`,
+    );
+  } else {
+    console.log(`${prefix} the over-cap run_id population is drained for this project`);
+  }
+  process.exit(0);
 }

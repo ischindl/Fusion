@@ -1181,7 +1181,7 @@ is always closed on exit so the CLI process exits promptly.
 FN-7739 extends the same pattern to `fn backup *` (`create`/`list`/
 `restore`/`cleanup`), `fn memory-backup *` (`create`/`list`/`restore`),
 `fn mcp *` (`list`/`add`/`edit`/`remove`/`enable`/`disable`/`import`/
-`export`/`validate`), and `fn db vacuum`. `fn backup`/`fn memory-backup`
+`export`/`validate`), `fn db vacuum`, and `fn db neutralize-run-ids`. `fn backup`/`fn memory-backup`
 retry their `getSettings()` board read; `fn mcp` retries project-scope
 `updateSettings` writes (mutations) and reads, and closes BOTH the cached
 project `TaskStore` and the ad-hoc uncached secrets `TaskStore` opened by
@@ -1189,7 +1189,10 @@ project `TaskStore` and the ad-hoc uncached secrets `TaskStore` opened by
 `fn db vacuum` retries the VACUUM call itself (VACUUM requires an exclusive
 lock, the canonical transient-lock case) and closes the resolved store
 BEFORE each `process.exit()` call, since `runDbVacuum` always exits
-explicitly and a pending `finally` does not run after `process.exit()`. MCP
+explicitly and a pending `finally` does not run after `process.exit()`.
+`fn db neutralize-run-ids` retries the whole open-window pass on PostgreSQL
+contention within the same deadline — safe because the pass is idempotent and
+count-only — and closes the resolved store on every exit path before exiting. MCP
 global-scope settings live in the file-backed `GlobalSettingsStore`
 (`~/.fusion/settings.json`, no database handle) and are intentionally left
 with no close and no lock-retry. All of the above honor the same
@@ -2123,6 +2126,7 @@ fn db migrate --dry-run
 fn db migrate
 fn db schema
 fn db schema --json
+fn db neutralize-run-ids --yes
 ```
 
 `vacuum` runs `VACUUM`/`ANALYZE` against PostgreSQL (and `VACUUM` against a
@@ -2194,6 +2198,52 @@ reaches the output or a log.
 See [Schema drift repair runbook](./solutions/database-issues/schema-drift-repair-runbook.md)
 for the operator procedure per install method — that document, not this
 command, is the channel that reaches a build too old to contain `fn db schema`.
+
+### `fn db neutralize-run-ids` — reclaim over-cap `run_audit_events.run_id` text
+
+`fn db neutralize-run-ids` is the operator door for the historical backfill of
+the run-id length cap (RUFU-881): it shortens stored `run_audit_events.run_id`
+values longer than the 1,024-character cap back to the cap, project-scoped, one
+bounded pass per invocation (at most 5,000 rows unless `--max-rows` says
+otherwise). The pass is finite and re-runnable — run it repeatedly until it
+reports the population drained. It never runs on a schedule: no scheduler or
+startup path invokes it, because write normalisation makes a new over-long row
+impossible.
+
+```bash
+$ fn db neutralize-run-ids
+fn db neutralize-run-ids: this rewrites run_audit_events.run_id values longer than 1024 chars,
+project-scoped, one bounded pass per invocation (at most 5000 rows unless --max-rows says otherwise).
+Re-run with --yes to confirm.
+$ echo $?
+2
+$ fn db neutralize-run-ids --yes --json
+{"neutralizedCount":17833,"windowMs":null,"hitRowBudget":false}
+```
+
+Flags:
+
+- `--yes` — required confirmation. Without it the command refuses, writes
+  nothing, and exits 2.
+- `--json` — machine face: exactly one JSON object with `neutralizedCount`,
+  `windowMs` (always `null` for this open-window pass), and `hitRowBudget`.
+- `--max-rows=<positive integer>` — override the per-pass row budget.
+
+Output is counts-only: no run_id value, row payload, or candidate id is ever
+printed. The human face has three states — rewrote N values with the row budget
+reached (another pass is owed, and the re-invocation is named), rewrote N
+values with no further pass owed, and the population already drained.
+
+| Code | Meaning |
+| --- | --- |
+| `0` | A pass ran (including a drained zero) |
+| `1` | The pass could not run |
+| `2` | Refused without `--yes`, or a bad `--max-rows` |
+
+The rewrite leaves dead tuples — the table does not shrink until `VACUUM`,
+which this command never runs; physical shrink stays the operator's separate
+decision. Note that `fn db schema`'s exit `2` means "database ahead" — a
+different contract that is deliberately not unified with this command's exit 2.
 
 ---
 

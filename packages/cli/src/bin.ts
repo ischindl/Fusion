@@ -213,7 +213,7 @@ async function loadCommandHandlers() {
   const { runGitStatus, runGitFetch, runGitPull, runGitPush } = await import("./commands/git.js");
   const { runBranchGroupList, runBranchGroupShow, runBranchGroupPromote, runBranchGroupAbandon } = await import("./commands/branch-group.js");
   const { runBackupCreate, runBackupList, runBackupRestore, runBackupCleanup } = await import("./commands/backup.js");
-  const { runDbVacuum, runDbMigrate, runDbSchema } = await import("./commands/db.js");
+  const { runDbVacuum, runDbMigrate, runDbSchema, runDbNeutralizeRunIds } = await import("./commands/db.js");
   const { runMemoryBackupCreate, runMemoryBackupList, runMemoryBackupRestore } = await import("./commands/memory-backup.js");
   const { runKnowledgeGraphBuild } = await import("./commands/knowledge-graph.js");
   const { runMissionCreate, runMissionList, runMissionShow, runMissionDelete, runMissionActivateSlice, runMissionLinkGoal, runMissionUnlinkGoal, runMissionGoals } = await import("./commands/mission.js");
@@ -326,6 +326,7 @@ async function loadCommandHandlers() {
     runDbVacuum,
     runDbMigrate,
     runDbSchema,
+    runDbNeutralizeRunIds,
     runMemoryBackupCreate,
     runMemoryBackupList,
     runMemoryBackupRestore,
@@ -1354,6 +1355,7 @@ export async function main() {
     runDbVacuum,
     runDbMigrate,
     runDbSchema,
+    runDbNeutralizeRunIds,
     runMemoryBackupCreate,
     runMemoryBackupList,
     runMemoryBackupRestore,
@@ -2928,10 +2930,22 @@ export async function main() {
           await runDbVacuum(projectName);
         } else if (subcommand === "migrate") {
           await runDbMigrate(projectName, { dryRun: args.includes("--dry-run") });
+        } else if (subcommand === "neutralize-run-ids") {
+          const maxRowsToken = args.find((arg) => arg.startsWith("--max-rows="));
+          const maxRows = maxRowsToken
+            ? maxRowsToken.slice("--max-rows=".length)
+            : args.includes("--max-rows")
+              ? true
+              : undefined;
+          await runDbNeutralizeRunIds(projectName, {
+            yes: args.includes("--yes"),
+            json: args.includes("--json"),
+            maxRows,
+          });
         } else if (subcommand === "schema") {
           await runDbSchema({ json: args.includes("--json") });
         } else {
-          console.error("Usage: fn db vacuum | migrate | schema");
+          console.error("Usage: fn db vacuum | migrate | schema | neutralize-run-ids");
           console.error("  vacuum   — run VACUUM/ANALYZE (PostgreSQL) or VACUUM (legacy SQLite)");
           console.error("  migrate  — migrate legacy SQLite data into PostgreSQL (with pre-migration backup)");
           console.error("             options: --dry-run (report plan only, no writes)");
@@ -2939,6 +2953,12 @@ export async function main() {
           console.error("             and print the repair command for this install method");
           console.error("             options: --json (machine-readable report)");
           console.error("             exits: 0 aligned/database behind, 2 database ahead, 1 cannot read");
+          console.error("  neutralize-run-ids — rewrite over-cap run_audit_events.run_id values to the cap;");
+          console.error("             project-scoped, one bounded pass per invocation (at most 5000 rows unless --max-rows says otherwise);");
+          console.error("             requires --yes; options: --json, --max-rows=<positive integer>;");
+          console.error("             exits: 0 pass ran, 1 pass could not run, 2 refused or bad flag;");
+          console.error("             leaves dead tuples (no shrink until VACUUM, which this command never runs);");
+          console.error("             never runs on a schedule");
           process.exit(1);
         }
         break;

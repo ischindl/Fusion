@@ -104,6 +104,7 @@ const commandMocks = vi.hoisted(() => ({
   runDbVacuum: vi.fn(),
   runDbMigrate: vi.fn(),
   runDbSchema: vi.fn(),
+  runDbNeutralizeRunIds: vi.fn(),
 
   runMissionCreate: vi.fn(),
   runMissionList: vi.fn(),
@@ -385,6 +386,7 @@ vi.mock("../commands/db.js", () => ({
   runDbVacuum: commandMocks.runDbVacuum,
   runDbMigrate: commandMocks.runDbMigrate,
   runDbSchema: commandMocks.runDbSchema,
+  runDbNeutralizeRunIds: commandMocks.runDbNeutralizeRunIds,
 }));
 
 vi.mock("../commands/mission.js", () => ({
@@ -1474,12 +1476,33 @@ describe("bin command routing and fallbacks", () => {
     expect(commandMocks.runDbSchema).toHaveBeenCalledWith({ json: true });
   });
 
+  it("routes db neutralize-run-ids with confirmation and max rows", async () => {
+    await runBin(["db", "neutralize-run-ids", "--yes", "--max-rows=500"]);
+    expect(commandMocks.runDbNeutralizeRunIds).toHaveBeenCalledTimes(1);
+    expect(commandMocks.runDbNeutralizeRunIds).toHaveBeenCalledWith(undefined, {
+      yes: true,
+      json: false,
+      maxRows: "500",
+    });
+  });
+
+  it("routes db neutralize-run-ids without confirmation", async () => {
+    await runBin(["db", "neutralize-run-ids"]);
+    expect(commandMocks.runDbNeutralizeRunIds).toHaveBeenCalledTimes(1);
+    expect(commandMocks.runDbNeutralizeRunIds).toHaveBeenCalledWith(undefined, {
+      yes: false,
+      json: false,
+      maxRows: undefined,
+    });
+  });
+
   it("prints db usage naming schema, and exits 1 for an unknown db subcommand", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await expect(runBin(["db", "nope"])).rejects.toThrow("process.exit:1");
       const printed = errorSpy.mock.calls.map((call) => String(call[0])).join("\n");
       expect(printed).toContain("fn db vacuum | migrate | schema");
+      expect(printed).toContain("neutralize-run-ids");
       expect(printed).toContain("2 database ahead");
     } finally {
       errorSpy.mockRestore();
