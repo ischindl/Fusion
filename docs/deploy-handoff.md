@@ -489,9 +489,11 @@ RUFU-1204. Watchdog-log má svoj vlastný rúrkový tvar, lebo je to iný artifa
 
 ### Čo freeze nerobí
 
-Neruší merge, ktorý už beží (scheduler: "in-flight agents continue"). Stráž merge in-flight preto
-**zostáva** a mení len význam: z "dúfaj, že nameriaš dve nuly" sa stáva "počkaj, kým sa vyprázdni
-naposledy prijatý merge" - monotónny úkon s konečnou dobou, nie pretekaná pravdepodobnosť.
+Neruší merge, ktorý už beží (scheduler: "in-flight agents continue"). Freeze zastaví len NOVÉ merge —
+merge, ktoré už beží, a opustené `running` riadky na otvorených kartách (RUFU-642 trieda) držia počítadlo
+stále. Preto sa stráž merge in-flight **nezmení na monotónny úkon s konečnou dobou**: bound na to čakanie
+dodáva blok `docs/deploy/fusion-prod-redeploy-window-block.sh` (RUFU-1305) — drain deadline plus odmietnutie
+pri nerastúcom počte (`drain-not-monotonic`), nie samotný freeze.
 
 ### Povinný dôkaz o freeze v odpovedi
 
@@ -601,7 +603,9 @@ Postup pri kazdom kole:
       niesol lease `executor:<taskId>` bez ziveho procesu. Ochrana je spravna, predpoklad bol mrtvy:
       opusteny continuation nikto nezatvara, tak by guard odmietol kazdy dalsi deploy naveky. -->
 
-   Kanonicky predikat "je merge skutocne v behu" ma jeden zdroj a nie je nim text tohto dokumentu:
+   Kanonicky predikat "je merge skutocne v behu" ma jeden zdroj a nie je nim text tohto dokumentu.
+   Repo zdrojom knižnice je `docs/deploy/fusion-merge-liveness-lib.sh` (RUFU-1305); na hostiteľa sa
+   inštaluje na `$HOME/bin/lib/fusion-merge-liveness.sh` podľa `docs/deploy/INSTALL-RUFU-1305.md`.
 
    ```bash
    . "$HOME/bin/lib/fusion-merge-liveness.sh"
@@ -617,11 +621,30 @@ Postup pri kazdom kole:
    (d) karta MIMO terminal lane si svoj running ridok drzi aj bez procesu (RUFU-642) a pre tento guard je
        to ziva fronta - demovat ho moze iba engine sweep `reconcile-expired-work-item-claims`, nie deployer.
 
+   Bound na cakanie dodava blok `docs/deploy/fusion-prod-redeploy-window-block.sh` (RUFU-1305): odmietnutie
+   je trvala epizóda v stavovom adresári (nie premenná v 3-minutovom procese). Po prekroceni jedneho z dvoch
+   prahov (`DW_ESCAPE_AFTER_REFUSALS` default 20, asi 60 min pri 3-min kadencii, `DW_ESCAPE_AFTER_AGE_S`
+   default 10800 s = 3 h) stráz prepne na užšiu pozitívnu podmienku dôkazu (registračné okno dvoch odberov,
+   alebo dôkaz o landingu) a VŽDY zapíše, ktorý predikát rozhodol. `MERGE_STATUS != measured` zostáva
+   pomenovaným odmietnutím, ktoré nikdy neposúva únik smerom k uvoľneniu.
+
+   Slovník stavov, ktoré takáto odpoveď nesie: `merge-busy` (živá fronta pod oboma prahmi, epizóda sa
+   počíta), `merge-not-measured` (`MERGE_STATUS != measured`, jeden z uzavretých dôvodov knižnice),
+   `drain-not-monotonic` (počet medzi odbermi stúpal, menuje nové id), `freeze-ownership-lost` (marker
+   zmenil majiteľa počas drainu), `drain-deadline-exceeded` (drain prekročil deadline, log menuje živé id
+   s vekom každého riadku), `escape-proof-failed` (únik sa spustil, užšia podmienka zlyhala, počet
+   zostáva zachovaný). REFUSED odpoveď menuje, ktorý z týchto kódov stráž vypísala — čakanie má meno
+   a bound, nie je to neurčité čakanie bez konca.
+
 3b. Freeze okna (povinne, tesne pred aktivaciou): napis PUT /api/settings s {"enginePaused": true}
    (project scope, daemon token) a zaznamenal vek zamrazenia do
    /home/schindler/fusion-watchdogs/deploy-freeze/state (FREEZE_SINCE=<ISO>, FREEZE_FOR=<ID zaznamu>).
-   Potom pockaj, kym merge in-flight klesne na nulu - freeze nerusi beziaci merge, len nedovoli zacat
-   novy, preto drain musi byt monoticky. Zmrazenie VYMAZ (enginePaused false) na kazdej vystupnej ceste,
+   Potom pockaj, kym merge in-flight klesne na nulu pomocou bloku
+   `docs/deploy/fusion-prod-redeploy-window-block.sh` (RUFU-1305). Freeze nerusi beziaci merge, len
+   nedovoli zacat novy — opusteny running riadok na otvorenej karte (RUFU-642 trieda, ktoru menuje
+   pravidlo (d)) moze drzat pocitadlo stale. Drain preto bounds deadline (`DW_DRAIN_DEADLINE_S`, default
+   900 s) a odmietnutie pri nerastucom pocte (`drain-not-monotonic`), nie slub o konecnej dobe.
+   Zmrazenie VYMAZ (enginePaused false) na kazdej vystupnej ceste,
    teda aj pri REFUSED, neuspesnom buildi a zlyhanej health smycke. Nikdy nepouzivaj
    POST /api/projects/:id/pause (to je stop, nie freeze) a nikdy nepouzivaj globalPause.
 4. Pre DEPLOY je schvalena cesta (resolve beh z primary checkoutu /home/schindler/git/Fusion, nie z prod

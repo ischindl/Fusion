@@ -402,6 +402,8 @@ trap 'dfz_rc=$?; freeze_release || true; exit "$dfz_rc"' EXIT
 #      2026-11-28T06:2xZ); a freeze placed before the "nothing to activate" early exit would pause the
 #      engine on every timer tick.
 #   2. It must sit before the guard's two 60 s-apart samples and change nothing inside them. The freeze
-#      refuses NEW merges only, so the samples keep measuring real in-flight work and turn the guard
-#      from a two-in-a-row coin flip into a monotonic drain with a finite end.
+#      refuses NEW merges only — it does NOT interrupt a merge already in flight. Merges that entered
+#      before acquisition (and abandoned running rows on open cards) continue to hold the count. The
+#      bound on that wait is the window block (docs/deploy/fusion-prod-redeploy-window-block.sh, RUFU-1305):
+#      its drain deadline plus monotonicity refusal, not the freeze itself.
 # ===================================================================================================

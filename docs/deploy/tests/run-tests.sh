@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # RUFU-1187 stub harness. Every verdict is derived from the stub's request log and from on-disk state,
 # never from what the scripts claim about themselves. A fresh stub per case keeps every count exact.
+# FNXC:DeployHarnessAggregate 2026-12-20-09:59 (RUFU-1305):
+# RUFU-1305 extends this same aggregate with the merge-liveness library, the window block, and the
+# wrapper driver's W1-W9 window scenarios: one run now exercises every delivered deploy block, and the
+# harness still refuses to report PASS over a missing subject.
 # The stub listens on 127.0.0.1 with port 0; :4040 is the reserved production port and is never bound,
 # never frozen, and never killed by anything here.
 set -uo pipefail
@@ -452,10 +456,291 @@ bash -n "$TICK";    chk "bash -n on the tick block" "$?"
 bash -n "$WDRIVER"; chk "bash -n on the wrapper model" "$?"
 bash -n "$TDRIVER"; chk "bash -n on the tick model" "$?"
 
+# RUFU-1305 subjects: the merge-liveness library and the window block.
+WINDOW_BLOCK="$ROOT/fusion-prod-redeploy-window-block.sh"
+LIB_BLOCK="$ROOT/fusion-merge-liveness-lib.sh"
+if [ -r "$WINDOW_BLOCK" ]; then
+  bash -n "$WINDOW_BLOCK"; chk "bash -n on the window block" "$?"
+else
+  bad "window block is missing: $WINDOW_BLOCK"
+fi
+if [ -r "$LIB_BLOCK" ]; then
+  bash -n "$LIB_BLOCK"; chk "bash -n on the merge-liveness library" "$?"
+else
+  bad "merge-liveness library is missing: $LIB_BLOCK"
+fi
+
+# FNXC:DeployWindowScenarios 2026-12-20-09:53 (RUFU-1305):
+# The W1-W9 scenarios drive the wrapper driver WITH the window block active against a stateful psql
+# shim: the refusal episode must survive separate driver processes (the 3-minute watchdog restart),
+# the escape must fire on count or age and prove the narrower condition, every not-measured reason
+# must refuse without advancing the counter, a rising drain must refuse drain-not-monotonic naming
+# the new id, a foreign marker must refuse freeze-ownership-lost and survive, and a freeze that was
+# never acquired must write no release. The episode key is the pending request identity, never the
+# live id list. The code-only ratchets forbid the replaced shape inside the new block.
+# --- RUFU-1305 window-block driver scenarios -----------------------------------------------------
+# A stateful psql shim: each invocation answers the live-row count for its index in DW_SHIM_SEQ
+# (space-separated counts; the last value repeats), tracked in a counter file so every psql call
+# inside one driver invocation advances the sequence while separate driver invocations start fresh
+# (run_window resets the counter). DW_SHIM_MODE=fail|unparsable|timeout produce the not-measured
+# reasons without a database. Rows are live open-lane rows RUFU-W1..RUFU-W<n>, so the count the
+# library reports equals the sequence value.
+SHIMDIR="$OUT/mlv-shim"
+mkdir -p "$SHIMDIR"
+cat > "$SHIMDIR/psql" <<'SHIM'
+#!/usr/bin/env bash
+mode="${DW_SHIM_MODE:-ok}"
+case "$mode" in
+  fail) exit 1 ;;
+  unparsable) printf 'garbage-line-without-tabs\n'; exit 0 ;;
+  timeout) exec sleep 30 ;;
+esac
+count_file="${DW_SHIM_COUNTER:?DW_SHIM_COUNTER must point at the shim counter file}"
+idx=0
+[ -r "$count_file" ] && idx="$(cat "$count_file")"
+idx=$((idx + 1))
+printf '%s\n' "$idx" >"$count_file"
+read -r -a seqarr <<<"${DW_SHIM_SEQ:-0}"
+n=$((idx - 1))
+[ "$n" -ge "${#seqarr[@]}" ] && n=$((${#seqarr[@]} - 1))
+count="${seqarr[$n]:-0}"
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+i=1
+while [ "$i" -le "$count" ]; do
+  printf 'RUFU-W%d\ttodo\tfalse\texecutor:RUFU-W%d\t2099-01-01T00:00:00Z\t%s\t%s\tfalse\n' "$i" "$i" "$now" "$now"
+  i=$((i + 1))
+done
+exit 0
+SHIM
+chmod +x "$SHIMDIR/psql"
+
+# A PATH with every binary the driver and the blocks need EXCEPT psql — the psql-missing case.
+NOPSQLDIR="$OUT/nopsql-bin"
+mkdir -p "$NOPSQLDIR"
+for d in /usr/bin /bin; do
+  for f in "$d"/*; do
+    [ -f "$f" ] || continue
+    b="${f##*/}"
+    [ "$b" = "psql" ] && continue
+    [ -e "$NOPSQLDIR/$b" ] || ln -s "$f" "$NOPSQLDIR/$b" 2>/dev/null || true
+  done
+done
+
+# Run the wrapper driver WITH the window block active (RUFU-1305). Unlike run_wrapper, STATE_KEEP=1
+# preserves the scratch state directory across invocations — the durability cases drive separate
+# processes over ONE shared state directory, which is what a 3-minute watchdog restart looks like.
+# The shim counter resets on every invocation so each pass starts its DW_SHIM_SEQ at index 1.
+run_window() {
+  local mkr sdir dburl
+  mkr="$(marker_here)"; sdir="$CUR_DIR/run"
+  if [ "${STATE_KEEP:-0}" != "1" ]; then
+    rm -rf "$sdir"; mkdir -p "$sdir"
+  fi
+  rm -f "$sdir/shim-counter"
+  if [ "${DWDB+x}" = "x" ]; then dburl="$DWDB"; else dburl="postgresql://localhost:5432/fusion"; fi
+  local -a tokenv
+  read -r -a tokenv <<<"$(token_args)"
+  snap "$CHANNEL" "$CUR_DIR/w.base"
+  env "${tokenv[@]}" \
+    DEPLOY_FREEZE_STATE="$mkr" \
+    DEPLOY_FREEZE_LOG="$CUR_DIR/watchdog.log" \
+    DEPLOY_FREEZE_SETTINGS_FILE="$TOKEN_FILE" \
+    DEPLOY_FREEZE_TOKEN_SOURCES="${TOKSRC:-file}" \
+    DEPLOY_FREEZE_FOR="${FFOR:-D-0099}" \
+    STATE_DIR="$sdir" FREEZE_BLOCK="$BLOCK" \
+    FREEZE_TTL_S="${TTL:-2700}" \
+    PATH_KIND="${PK:-deployed}" \
+    BREAK_MARKER_AFTER_FREEZE="${BRK:-0}" \
+    LIBRARY="$LIB_BLOCK" WINDOW_BLOCK="$WINDOW_BLOCK" \
+    DW_DB_URL="$dburl" \
+    DW_REQUEST_ID="${DREQ:-D-WINDOW}" \
+    DW_SHIM_SEQ="${SEQ:-0}" DW_SHIM_COUNTER="$sdir/shim-counter" DW_SHIM_MODE="${SHIMMODE:-ok}" \
+    DW_ESCAPE_AFTER_REFUSALS="${EREF:-20}" DW_ESCAPE_AFTER_AGE_S="${EAGE:-10800}" \
+    DW_ESCAPE_SAMPLE_GAP_S="${EGAP:-0}" DW_DRAIN_INTERVAL_S="${DINT:-0}" DW_DRAIN_DEADLINE_S="${DDL:-900}" \
+    MERGE_LIVENESS_TIMEOUT_S="${MTMO:-15}" \
+    DW_NO_PREFREEZE="${NOPF:-0}" DW_EMPTY_LANES="${EMPTYL:-0}" \
+    PATH="${WPATH:-$SHIMDIR:$PATH}" \
+    bash "$WDRIVER" >"$CUR_DIR/run.out" 2>&1
+  RC=$?
+  CUR_MARK="$mkr"
+  witness "channel witness ($CUR_TAG)" "$CHANNEL" "$CUR_DIR/w.base"
+}
+
+printf '\n=============== Window W1/W2: the refusal episode survives the 3-minute restart ===========\n'
+# Two occupied passes in SEPARATE driver processes over ONE shared state directory must accumulate
+# one episode (durability across the watchdog restart), and the episode key must be the pending
+# request identity — never the fluctuating live id list (RUFU-442). Then a free pass activates.
+start_stub W1
+SEQ="1" run_window
+EP="$CUR_DIR/run/window/window-episode-D-WINDOW"
+chk "W1a: the first occupied pass refuses merge-busy" "$(grep -q 'REFUSED merge-busy' "$CUR_DIR/run/state"; echo $?)"
+chk "W1a: the episode file is keyed on the request identity" "$(test -f "$EP"; echo $?)"
+chk "W1a: no episode file is keyed on a live id" \
+  "$(test -z "$(find "$CUR_DIR/run/window" -name '*RUFU-W*' 2>/dev/null)"; echo $?)"
+chk "W1a: the episode recorded one refusal" "$(grep -q '^CONSECUTIVE_REFUSALS=1$' "$EP"; echo $?)"
+SEQ="1" STATE_KEEP=1 run_window
+chk "W1b: the second occupied pass (separate process) refuses merge-busy again" \
+  "$(test "$(grep -c 'REFUSED merge-busy' "$CUR_DIR/run/state")" = "2"; echo $?)"
+chk "W1b: the episode count survived the process boundary and accumulated to 2" \
+  "$(grep -q '^CONSECUTIVE_REFUSALS=2$' "$EP"; echo $?)"
+SEQ="0" STATE_KEEP=1 run_window
+chk "W2: a free pass activates and the episode is cleared" \
+  "$(grep -q 'DEPLOYED' "$CUR_DIR/run/state" && test ! -e "$EP"; echo $?)"
+stop_stub
+
+printf '\n=============== Window W3: escape by request age, drain decreasing to zero ===============\n'
+# Past the age threshold the guard switches to the narrower condition; the bounded drain samples a
+# strictly decreasing front to zero: activate, freeze released, decision record written.
+start_stub W3
+EAGE=0 SEQ="2 2 2 2 1 0" run_window
+WLOG="$CUR_DIR/run/watchdog-window.log"
+chk "W3: the escape fired (named in the window log)" "$(grep -q 'window: escape-fired' "$WLOG"; echo $?)"
+chk "W3: the drain reached zero and the run activated" "$(grep -q 'DEPLOYED' "$CUR_DIR/run/state"; echo $?)"
+chk "W3: the freeze was released on the activate path" \
+  "$(test "$(count_put False)" = "1" && test ! -e "$CUR_MARK"; echo $?)"
+chk "W3: the drain decision record names counter, value, condition and result" \
+  "$(grep -Eq 'window-decision: counter=drain value=0 threshold=0 age_s=0 condition=drain result=clear' "$WLOG"; echo $?)"
+chk "W3: the escape decision record names counter, value, threshold, age, condition and result" \
+  "$(grep -Eq 'window-decision: counter=escape value=[0-9]+ threshold=[0-9]+ age_s=[0-9]+ condition=drain result=clear' "$WLOG"; echo $?)"
+stop_stub
+
+printf '\n=============== Window W4: escape by count, drain deadline refuses, count persists ==========\n'
+# Crossing the consecutive-count threshold switches to the narrower condition; when the drain hits
+# its deadline the guard still REFUSES, names the live ids, and the accumulated episode persists.
+start_stub W4
+EREF=2 SEQ="1" run_window
+chk "W4a: the first pass below the count threshold refuses merge-busy" \
+  "$(grep -q 'REFUSED merge-busy' "$CUR_DIR/run/state"; echo $?)"
+SEQ="1 1 1 1" EREF=2 DDL=0 STATE_KEEP=1 run_window
+WLOG="$CUR_DIR/run/watchdog-window.log"
+EP="$CUR_DIR/run/window/window-episode-D-WINDOW"
+chk "W4b: the second pass crosses the count threshold and the drain deadline refuses by name" \
+  "$(grep -q 'REFUSED drain-deadline-exceeded' "$CUR_DIR/run/state"; echo $?)"
+chk "W4b: the accumulated count persisted across the process boundary (3, not cleared)" \
+  "$(grep -q '^CONSECUTIVE_REFUSALS=3$' "$EP"; echo $?)"
+chk "W4b: the deadline refusal names the live ids" \
+  "$(grep -q 'drain-deadline-exceeded live_ids=RUFU-W1' "$WLOG"; echo $?)"
+chk "W4b: the decision record names counter, threshold, age, condition and result" \
+  "$(grep -Eq 'window-decision: counter=drain value=deadline threshold=0 age_s=0 condition=drain result=deadline-exceeded live_ids=RUFU-W1' "$WLOG"; echo $?)"
+stop_stub
+
+printf '\n=============== Window W5: escape fires and the registration-window proof passes ===========\n'
+start_stub W5
+EREF=1 SEQ="1 1 0 0" run_window
+WLOG="$CUR_DIR/run/watchdog-window.log"
+chk "W5: the escape fired" "$(grep -q 'window: escape-fired' "$WLOG"; echo $?)"
+chk "W5: the registration window proved the front clear and the run activated" \
+  "$(grep -q 'DEPLOYED' "$CUR_DIR/run/state"; echo $?)"
+chk "W5: the decision record names the registration-window condition and its pass" \
+  "$(grep -Eq 'window-decision: counter=escape .*condition=registration-window result=passed' "$WLOG"; echo $?)"
+chk "W5: the episode was cleared on the proved release" \
+  "$(test ! -e "$CUR_DIR/run/window/window-episode-D-WINDOW"; echo $?)"
+stop_stub
+
+printf '\n=============== Window W6: not-measured can never leak into a release =====================\n'
+# Every reason in the closed vocabulary refuses, the escape counter does not advance, and no code
+# path reads a live count while the status is not measured.
+for reason in database-url-absent psql-missing psql-failed unparsable-output timeout lane-vocabulary-unreadable; do
+  start_stub "W6-$reason"
+  case "$reason" in
+    database-url-absent) DWDB="" SEQ="1" run_window ;;
+    psql-missing) WPATH="$NOPSQLDIR" SEQ="1" run_window ;;
+    psql-failed) SHIMMODE=fail SEQ="1" run_window ;;
+    unparsable-output) SHIMMODE=unparsable SEQ="1" run_window ;;
+    timeout) SHIMMODE=timeout MTMO=1 SEQ="1" run_window ;;
+    lane-vocabulary-unreadable) EMPTYL=1 SEQ="1" run_window ;;
+  esac
+  WLOG="$CUR_DIR/run/watchdog-window.log"
+  EP="$CUR_DIR/run/window/window-episode-D-WINDOW"
+  chk "W6 $reason: the run refuses merge-not-measured" \
+    "$(grep -q 'REFUSED merge-not-measured' "$CUR_DIR/run/state"; echo $?)"
+  chk "W6 $reason: the window log names the reason" \
+    "$(grep -q "window: not-measured reason=$reason" "$WLOG"; echo $?)"
+  chk "W6 $reason: the escape counter did not advance (still 0)" \
+    "$(grep -q '^CONSECUTIVE_REFUSALS=0$' "$EP"; echo $?)"
+  chk "W6 $reason: nothing was deployed" \
+    "$(test "$(grep -c 'DEPLOYED' "$CUR_DIR/run/state")" = "0"; echo $?)"
+  case "$reason" in
+    database-url-absent|lane-vocabulary-unreadable)
+      chk "W6 $reason: no psql call was made at all" \
+        "$(test ! -e "$CUR_DIR/run/shim-counter"; echo $?)" ;;
+  esac
+  stop_stub
+done
+
+printf '\n=============== Window W7: a rising drain refuses drain-not-monotonic and names the id ======\n'
+start_stub W7
+EREF=1 SEQ="1 1 1 1 2" run_window
+WLOG="$CUR_DIR/run/watchdog-window.log"
+chk "W7: the run refuses drain-not-monotonic" \
+  "$(grep -q 'REFUSED drain-not-monotonic' "$CUR_DIR/run/state"; echo $?)"
+chk "W7: the log names the newly appearing id" \
+  "$(grep -q 'drain-not-monotonic prev=1 now=2 new_ids=RUFU-W2' "$WLOG"; echo $?)"
+chk "W7: the decision record names the new id as the result" \
+  "$(grep -q 'result=drain-not-monotonic:RUFU-W2' "$WLOG"; echo $?)"
+stop_stub
+
+printf '\n=============== Window W8: a marker taken over mid-drain refuses freeze-ownership-lost ======\n'
+start_stub W8
+EREF=1 BRK=1 SEQ="1 1 1" run_window
+chk "W8: the run refuses freeze-ownership-lost" \
+  "$(grep -q 'REFUSED freeze-ownership-lost' "$CUR_DIR/run/state"; echo $?)"
+chk "W8: the foreign marker survived — it is not ours to delete or release" \
+  "$(test -e "$CUR_MARK" && grep -q 'FREEZE_WRITER=somebody-else' "$CUR_MARK"; echo $?)"
+chk "W8: no enginePaused false was written for a foreign marker" \
+  "$(test "$(count_put False)" = "0"; echo $?)"
+stop_stub
+
+printf '\n=============== Window W9: a freeze never acquired writes no release ========================\n'
+# DW_NO_PREFREEZE models the drain acquiring the freeze itself; when the freeze write is refused the
+# drain cannot start, the guard refuses escape-proof-failed, and NO release (enginePaused false)
+# is written — an unacquired freeze is not ours to release.
+STUB_FAIL_PUT=1 start_stub W9
+NOPF=1 EREF=1 SEQ="1 1 1" run_window
+chk "W9: the run refuses escape-proof-failed" \
+  "$(grep -q 'REFUSED escape-proof-failed' "$CUR_DIR/run/state"; echo $?)"
+chk "W9: no marker was created" "$(test ! -e "$CUR_MARK"; echo $?)"
+chk "W9: NO enginePaused false anywhere - an unacquired freeze is not ours to release" \
+  "$(test "$(count_put False)" = "0"; echo $?)"
+stop_stub
+
+printf '\n=============== Window ratchets: code-only scans over the new blocks and the driver =========\n'
+# The replaced shape must not survive inside the new block: no mirror `merging` status literal, no
+# single-process probe, no direct enginePaused write, no curl, no kill, no port 4040, and no second
+# un-frozen sample (merging_now) in the block's code.
+win_code() { grep -v '^[[:space:]]*#' "$1"; }
+chk "ratchet: the window block has no executable mirror merging literal" \
+  "$(test "$(win_code "$WINDOW_BLOCK" | grep -c 'merging' || true)" = "0"; echo $?)"
+chk "ratchet: the window block has no single-process probe (pgrep)" \
+  "$(test "$(win_code "$WINDOW_BLOCK" | grep -c 'pgrep' || true)" = "0"; echo $?)"
+chk "ratchet: the window block never writes enginePaused directly" \
+  "$(test "$(win_code "$WINDOW_BLOCK" | grep -c 'enginePaused' || true)" = "0"; echo $?)"
+chk "ratchet: the window block has no curl" \
+  "$(test "$(win_code "$WINDOW_BLOCK" | grep -c 'curl' || true)" = "0"; echo $?)"
+chk "ratchet: the window block has no kill" \
+  "$(test "$(win_code "$WINDOW_BLOCK" | grep -cE '(^|[^a-z])kill ' || true)" = "0"; echo $?)"
+chk "ratchet: the window block never touches port 4040" \
+  "$(test "$(grep -c '4040' "$WINDOW_BLOCK" || true)" = "0"; echo $?)"
+chk "ratchet: the window block has no second un-frozen sample (merging_now)" \
+  "$(test "$(win_code "$WINDOW_BLOCK" | grep -c 'merging_now' || true)" = "0"; echo $?)"
+chk "ratchet: the driver has no curl, no kill, no 4040 in its code" \
+  "$(test "$(grep -v '^[[:space:]]*#' "$WDRIVER" | grep -cE 'curl|kill |4040' || true)" = "0"; echo $?)"
+bash -n "$WINDOW_BLOCK"; chk "ratchet: bash -n on the window block" "$?"
+bash -n "$WDRIVER"; chk "ratchet: bash -n on the wrapper driver" "$?"
+
 # The reply-fields block is a third subject with its own shims (a fake systemctl, a fake board), and it is the
 # only writer of the `engine:` and `oproti procesu:` figures. Run it here so `bash run-tests.sh` still means
 # "every delivered deploy block was exercised", and let its exit code count as one case of this run.
 bash "$HERE/run-reply-fields-tests.sh"; chk "the reply-fields block measures the engine figures it claims" "$?"
+
+# The merge-liveness library (RUFU-1305) is a fourth subject with its own psql shim. Run it here so the
+# aggregate harness still means "every delivered deploy block was exercised".
+LIB_SUBJECT="$ROOT/fusion-merge-liveness-lib.sh"
+if [ -r "$LIB_SUBJECT" ]; then
+  bash "$HERE/run-merge-liveness-tests.sh"; chk "the merge-liveness library classifies live vs ignored rows" "$?"
+else
+  bad "the merge-liveness library is missing: $LIB_SUBJECT"
+fi
 
 printf '\n===============================================================================================\n'
 printf 'RESULT  PASS=%s  FAIL=%s\n' "$pass" "$fail"
