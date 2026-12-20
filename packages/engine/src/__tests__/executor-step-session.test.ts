@@ -285,7 +285,7 @@ describe("Workflow Steps Execution", () => {
     expect(toolNames).toContain("fn_artifact_register");
   });
 
-  it("requeues to todo after 3 retries when the agent exits without calling fn_task_done", async () => {
+  it("retains the WIP card in place after 3 retries when the agent exits without calling fn_task_done", async () => {
     const store = createMockStore();
     store.getTask.mockResolvedValue({
       id: "FN-001",
@@ -339,15 +339,22 @@ describe("Workflow Steps Execution", () => {
     FN-6610 confirmed the intended executor.ts no-fn_task_done exhaustion behavior: after three in-session retries, tasks with remaining requeue budget return to todo with progress preserved; only exhausted requeue budget parks them in review.
     Keep these expectations aligned with Executor.execute()'s MAX_TASK_DONE_REQUEUE_RETRIES branch rather than treating the first in-session exhaustion as terminal.
     */
+    /*
+    RUFU-1131 (2026-12-19) removed the move this test used to pin: the no-fn_task_done requeue used
+    to rebound a WIP card to todo through the rebound seam. The seam now retains a governed card in
+    its own lane (the move authority refuses the undeclared automatic WIP -> hold step), so the
+    requeue is a fresh execution session in place — no moveTask reaches the store for the rebound,
+    and the narration no longer claims a lane move.
+    */
     expect(store.updateTask).toHaveBeenCalledWith("FN-001", {
       status: "queued",
       error: null,
       taskDoneRetryCount: 1,
     });
-    expect(store.moveTask).toHaveBeenCalledWith("FN-001", "todo", { preserveProgress: true });
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-001", "todo", expect.anything());
     expect(store.logEntry).toHaveBeenCalledWith(
       "FN-001",
-      "Agent finished without calling fn_task_done (after 3 retries) — requeued to todo immediately (1/3)",
+      "Agent finished without calling fn_task_done (after 3 retries) — requeued for a fresh execution session immediately (1/3)",
       undefined,
       expect.objectContaining({ agentId: "executor" }),
     );
@@ -417,7 +424,7 @@ describe("Workflow Steps Execution", () => {
     );
   });
 
-  it("clears a stale assistant-continuation resume session and requeues without marking the task failed", async () => {
+  it("clears a stale assistant-continuation resume session and retains the WIP card without marking the task failed", async () => {
     const store = createMockStore();
     const task = {
       id: "FN-ASSISTANT-STALE",
@@ -487,7 +494,13 @@ describe("Workflow Steps Execution", () => {
       "FN-ASSISTANT-STALE",
       { sessionFile: null, status: null, error: null },
     ]);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-ASSISTANT-STALE", "todo", { preserveResumeState: true });
+    /*
+    RUFU-1131 (2026-12-19): the stale-continuation rebound of a WIP card is now a retention in place
+    — the seam refuses the automatic WIP -> hold move and converts it to the retained disposition —
+    so no moveTask reaches the store for the rebound. The session cleanup writes and the graph
+    re-queue marker are unchanged.
+    */
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-ASSISTANT-STALE", "todo", expect.anything());
     expect(markGraphExecuteSelfRequeued).toHaveBeenCalledWith("FN-ASSISTANT-STALE");
     expect(executingTaskLock.has("FN-ASSISTANT-STALE")).toBe(false);
     expect((executor as any).activeWorktrees.has("FN-ASSISTANT-STALE")).toBe(false);
@@ -542,10 +555,12 @@ describe("Workflow Steps Execution", () => {
     two-argument store write retains its exact arity, distinguishing it from the graph wrapper path.
 
     FNXC:ReseedLaneDiscriminator 2026-11-12-15:06 (RUFU-575 code review P0):
-    The retained diagnostic is now the EXECUTION lane's value. This write also moves the card to `todo`
-    (asserted below) — the same lane the planner works in — so a diagnostic naming only "reseed" made an
-    execution-reseeded card indistinguishable from a planning run that gave up. `escalated-reseed` here
-    would re-arm a card whose spec and steps are intact onto a fresh planning pass.
+    The retained diagnostic is now the EXECUTION lane's value. `escalated-reseed` here would re-arm
+    a card whose spec and steps are intact onto a fresh planning pass.
+
+    RUFU-1131 (2026-12-19): the write no longer moves the card to `todo` — the rebound seam retains
+    the WIP card in place (the move authority refuses the undeclared automatic WIP -> hold step) —
+    so the diagnostic names the execution reseed, not a lane the card never left.
     */
     const exhaustedRecoveryWrite = store.updateTask.mock.calls.find(
       ([id, patch, runContext]) => id === "FN-ASSISTANT-STALE-EXHAUSTED"
@@ -558,7 +573,11 @@ describe("Workflow Steps Execution", () => {
     );
     expect(exhaustedRecoveryWrite).toHaveLength(2);
     expect(exhaustedRecoveryWrite?.[2]).toBeUndefined();
-    expect(store.moveTask).toHaveBeenCalledWith("FN-ASSISTANT-STALE-EXHAUSTED", "todo", { preserveResumeState: true });
+    /*
+    RUFU-1131 (2026-12-19): the exhausted-recovery rebound of a WIP card is a retention in place, so
+    no moveTask reaches the store for the rebound.
+    */
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-ASSISTANT-STALE-EXHAUSTED", "todo", expect.anything());
     expect(onError).not.toHaveBeenCalled();
   });
 

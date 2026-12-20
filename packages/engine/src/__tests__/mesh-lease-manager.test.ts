@@ -324,7 +324,15 @@ describe("MeshLeaseManager", () => {
     const manager = new MeshLeaseManager({ taskStore });
     const ok = await manager.recoverAbandonedLease("FN-1", "stale-heartbeat", { preserveProgress: true });
     expect(ok).toBe(true);
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true });
+    /*
+    FNXC:LifecycleContainment 2026-12-19 (RUFU-1131): the lease recovery's rebound move now declares
+    its automatic source explicitly — RUFU-1131 closed the option-less fail-open route, so an
+    undeclared backward rebound would be REFUSED at the store authority. The catch in the recovery
+    converts any residual authority refusal into the retained disposition (the lease clear above is
+    the recovery's essential write); this mock store always accepts the move, so the declared-source
+    call shape is what this assertion pins.
+    */
+    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true, moveSource: "engine" });
     expect(recordRunAuditEvent.mock.calls.some((call) => String(call[0].mutationType).includes("task:auto-recover-lease-"))).toBe(false);
   });
 

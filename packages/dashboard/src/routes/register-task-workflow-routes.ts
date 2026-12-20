@@ -4980,7 +4980,15 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
         await scopedStore.logEntry(req.params.id, `Retry requested from dashboard (unusable worktree session-start recovery → ${reboundColumn}, preserving progress${retryLogSuffix})`);
-        const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true });
+        /*
+        FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): dashboard Retry is the operator's
+        hand-pressed button — a human transport like `fn task move`, which already declares
+        `moveSource: "user"`. The re-queue below is a backward move from the failed card's WIP/review
+        lane; undeclared, the tightened move authority refuses it (F5/F2). Declaring the human source
+        keeps the operator door open; the missing-worktree shape's pointer clear above is conditioned
+        on the proven-unusable checkout that this branch exists for.
+        */
+        const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true, moveSource: "user" });
         res.json(updated);
         return;
       }
@@ -5013,7 +5021,13 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
               ? `Retry requested from dashboard (stranded in-review execution retry → ${reboundColumn}, preserving progress${retryLogSuffix})`
               : `Retry requested from dashboard (execution failure in-review → ${reboundColumn}, preserving progress${retryLogSuffix})`,
           );
-          const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true });
+          /*
+          FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): the board's Retry button is a human
+          transport; declare the same `moveSource: "user"` stamp `fn task move` carries so this
+          backward re-queue stays legal under the tightened move authority (RUFU-1131 closed the
+          option-less fail-open route at the store).
+          */
+          const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true, moveSource: "user" });
           res.json(updated);
           return;
         }
@@ -5116,7 +5130,12 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
 
       await scopedStore.logEntry(req.params.id, "Retry requested from dashboard (stuck kill budget reset)");
       const reboundColumn = await resolveReboundColumnForTask(scopedStore, req.params.id);
-      const updated = await scopedStore.moveTask(req.params.id, reboundColumn);
+      /*
+      FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): the dashboard Retry button is a human
+      transport — declare `moveSource: "user"` (the `fn task move` stamp) so this backward re-queue
+      stays legal under the tightened move authority.
+      */
+      const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { moveSource: "user" });
       res.json(updated);
     } catch (err: unknown) {
       /*

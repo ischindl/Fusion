@@ -300,16 +300,17 @@ describe("createTaskRetryTool", () => {
   });
 
   /*
-  FNXC:TaskRetrySurfaceSeparation 2026-09-22-10:14 (RUFU-261):
+  FNXC:TaskRetrySurfaceSeparation 2026-09-22-10:14 (RUFU-261), amended 2026-12-19 (RUFU-1131):
   Chat Retry is the third operator Retry surface, and it releases a failed card rather than parking
-  it — by a different mechanism than the CLI surfaces, which state the release explicitly
-  (`parkOnHold: false`) because they keep `moveSource: "user"` for attribution. This surface passes
-  NO move options at all, so `moveTask` derives `moveSource: "engine"` and the hold-lane park
-  predicate (`moveSource === "user"`) can never fire. Pinning the absence of a park-producing source
-  is the contract: adding operator attribution here later would silently make chat Retry the same
-  self-defeating park RUFU-261 removed, and no other case in this file exercises the re-queue branch.
+  it. RUFU-261 pinned the ABSENCE of a park-producing source (`moveTask` deriving `moveSource:
+  "engine"` so the hold-lane park predicate could never fire). RUFU-1131 closed the option-less
+  fail-open route at the move authority, under which an undeclared backward re-queue from a failed
+  card's WIP/review lane is REFUSED — so this surface now declares the honest `"user"` stamp
+  (agent-initiated intent, the same classification the operator Retry surfaces carry) and keeps
+  `parkOnHold: false` as the explicit RELEASE statement. The two halves together preserve RUFU-261's
+  intent: the user stamp cannot re-park the card because the release is stated explicitly.
   */
-  it("re-queues a failed task without a park-producing move source", async () => {
+  it("re-queues a failed task declaring the user source with the release intent stated", async () => {
     const failedTask = task({ column: "in-progress", status: "failed", error: "boom", userPaused: true, paused: true });
     const updateTask = vi.fn().mockResolvedValue(failedTask);
     const moveTask = vi.fn().mockResolvedValue(failedTask);
@@ -353,7 +354,10 @@ describe("createTaskRetryTool", () => {
     // is the parking lane, so the move's source is the only thing keeping this card dispatchable.
     expect(typeof targetColumn).toBe("string");
     expect(targetColumn.length).toBeGreaterThan(0);
-    expect(moveOptions?.moveSource).not.toBe("user");
+    // RUFU-1131: the tightened move authority refuses an undeclared backward re-queue, so the
+    // agent-initiated retry declares the honest "user" stamp; parkOnHold: false below keeps the
+    // RUFU-261 release intent so the user source cannot re-park the card.
+    expect(moveOptions?.moveSource).toBe("user");
     // FNXC:RetryPauseLiftParity 2026-12-02-16:39: RUFU-261's release intent is now stated explicitly on
     // this surface (it used to be implied by the ABSENCE of a move source). A retry that merely omits the
     // option relies on a default; a retry that says `parkOnHold: false` cannot be re-parked by a future

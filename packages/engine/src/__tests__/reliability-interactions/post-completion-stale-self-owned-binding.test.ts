@@ -41,6 +41,13 @@ describe("FN-5346 reliability interactions: post-completion stale self-owned bin
 
   it("recovers same stale registry entry on first attempt after restart-style fresh executor", async () => {
     const store = createMockStore();
+    /*
+    RUFU-1131 (2026-12-19): the dep-abort teardown is now gated on the tri-state unmerged-work
+    proof; a card with no recorded base answers `unknown` and withholds the removal entirely, so
+    this fixture records a base (the mocked git seam answers proven-zero) to keep pinning the
+    registry-reconciliation behavior this test is about.
+    */
+    store._setRow(TASK_ID, { baseCommitSha: "0123456789abcdef0123456789abcdef01234567" });
     const executor = new TaskExecutor(store, ROOT);
     activeSessionRegistry.registerPath(PATH, { taskId: TASK_ID, kind: "executor", ownerKey: TASK_ID });
     (activeSessionRegistry.lookupByPath(PATH) as any).registeredAt = 0;

@@ -1,4 +1,4 @@
-import { resolveReboundTarget, resolveWorkflowIrForTask } from "@fusion/core";
+import { resolveReboundTarget, resolveWorkflowIrForTask, TransitionRejectionError } from "@fusion/core";
 import type {
   AgentStore,
   CentralClaimStore,
@@ -162,7 +162,7 @@ export class MeshLeaseManager {
     context: LeaseRecoveryContext,
     nextEpoch: number,
     reboundColumn: string,
-  ): Promise<void> {
+  ): Promise<{ moved: boolean }> {
     await this.options.taskStore.updateTask(
       task.id,
       {
@@ -181,12 +181,41 @@ export class MeshLeaseManager {
       `${reason}; epoch=${nextEpoch}`,
       context.runContext,
     );
-    if (task.column !== reboundColumn) {
+    if (task.column === reboundColumn) return { moved: false };
+    /*
+    FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): the rebound move declares its automatic
+    source explicitly. RUFU-1131 closed the option-less fail-open route at the store authority, so an
+    undeclared backward rebound would be REFUSED (F5/F2) inside this recovery path; declaring the
+    engine source makes the provenance honest, and the catch below converts any residual authority
+    refusal into the retained disposition — the lease clear above already landed and is the
+    recovery's essential write.
+    */
+    try {
       await this.options.taskStore.moveTask(task.id, reboundColumn, {
         preserveProgress:
           context.preserveProgress ??
           (task.currentStep > 0 || task.steps.some((step) => step.status !== "pending")),
+        moveSource: "engine",
       });
+      return { moved: true };
+    } catch (error) {
+      /*
+      FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131):
+      The lease recovery's rebound move derives the option-less `engine` default, and RUFU-1131 closed
+      the fail-open route at the move authority: an undeclared automatic backward move is now REFUSED
+      (F5 for WIP -> hold, F2 for a review-class lane stepping back more than one rank). The lease
+      clear above is the recovery's essential write and already landed, so the refusal is not a
+      partial-write failure and must not trigger the caller's retry: the card is retained in its lane
+      with its checkout identity and step progress intact, and the card's History line says so.
+      */
+      if (!(error instanceof TransitionRejectionError)) throw error;
+      await this.options.taskStore.logEntry(
+        task.id,
+        "Lease recovered in place",
+        `The automatic rebound to '${reboundColumn}' was refused by the move authority (${error.rejection.code}); the card keeps its lane, checkout pointers and step progress [RUFU-1131]`,
+        context.runContext,
+      ).catch(() => undefined);
+      return { moved: false };
     }
   }
 
@@ -488,11 +517,12 @@ export class MeshLeaseManager {
     */
     const reboundColumn = await this.resolveReboundColumn(task.id);
 
+    let leaseMove = { moved: false };
     try {
-      await this.clearLocalLease(task, `${reason} (${stale.reason ?? "stale"})`, context, nextEpoch, reboundColumn);
+      leaseMove = await this.clearLocalLease(task, `${reason} (${stale.reason ?? "stale"})`, context, nextEpoch, reboundColumn);
     } catch (_error) {
       try {
-        await this.clearLocalLease(task, `${reason} (${stale.reason ?? "stale"})`, context, nextEpoch, reboundColumn);
+        leaseMove = await this.clearLocalLease(task, `${reason} (${stale.reason ?? "stale"})`, context, nextEpoch, reboundColumn);
       } catch (retryError) {
         if (this.options.centralClaimStore && this.options.projectId) {
           await this.emitLeaseAudit(task, "task:auto-recover-lease-partial-write", {
@@ -542,18 +572,17 @@ export class MeshLeaseManager {
       await emitNodeUnreachableRecovery({
         /*
         FNXC:WorkflowLifecycleColumns 2026-07-27-23:20 (Phase B / U5):
-        Both fields read the SAME resolved `reboundColumn` the move used, so the
-        audit can no longer claim a landing column the card never reached. Note
-        `task` is the pre-move snapshot, so `task.column` is still the ORIGINAL
-        column here — that is what makes the in-place comparison meaningful.
-
-        `decisionPath` keeps its legacy `lease-recovered-to-todo` wording: it is
-        a stable audit discriminator that existing queries and dashboards match
-        on, and renaming it would break them to describe the same decision. The
-        column that was actually used is carried by `newColumn`.
+        Both fields read the SAME resolution the move used, so the audit can no longer claim a landing
+        column the card never reached. RUFU-1131 (2026-12-19) made the move itself fallible: the move
+        authority may refuse the automatic rebound, in which case `clearLocalLease` reports
+        `moved: false` and the audit must say so — `decisionPath` is `lease-recovered-in-place` and
+        `newColumn` is the card's ORIGINAL lane (`task` is the pre-move snapshot), never the ready lane
+        the card stayed in. `decisionPath` keeps its legacy `lease-recovered-to-todo` wording: it is
+        a stable audit discriminator that existing queries and dashboards match on, and renaming it
+        would break them to describe the same decision.
         */
-        decisionPath: task.column === reboundColumn ? "lease-recovered-in-place" : "lease-recovered-to-todo",
-        newColumn: reboundColumn,
+        decisionPath: leaseMove.moved ? "lease-recovered-to-todo" : "lease-recovered-in-place",
+        newColumn: leaseMove.moved ? reboundColumn : task.column,
         leaseEpoch: nextEpoch,
         recoveryReason: reason,
         handoffPolicy,

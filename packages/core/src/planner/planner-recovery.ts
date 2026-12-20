@@ -47,7 +47,23 @@ export type PlannerRecoveryActionKind = "inject_guidance" | "retry_step" | "requ
 export type PlannerRecoveryWatchedStage = "executor" | "reviewer" | "merger" | "pull-request" | "workflow-gate";
 
 /** Mirrors the delivered `OverseerObservationSignal` union (FN-7511). */
-export type PlannerRecoveryObservationSignal = "progressing" | "stuck" | "failed" | "blocked" | "awaiting-human" | "complete";
+export type PlannerRecoveryObservationSignal =
+  | "progressing"
+  | "stuck"
+  | "failed"
+  | "blocked"
+  | "awaiting-human"
+  | "complete"
+  /*
+  FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+  Executor-stage-only additions mirroring the engine's `OverseerObservationSignal`:
+  `sessionless` (wired probe proved no live session, stuck verdict not yet due) and
+  `unknown` (wired probe could not answer). Both carry no activity claim: they are
+  neither healthy (never clear the controller's attempt registry) nor problem signals
+  (never steer while the DEAD_SESSION_GRACE_MS floor bounds the stuck verdict).
+  */
+  | "sessionless"
+  | "unknown";
 
 /** Mirrors the delivered `OverseerSourceLink` shape (FN-7511) structurally. */
 export interface PlannerRecoverySourceLink {
@@ -358,6 +374,29 @@ export function decidePlannerRecovery(input: DecidePlannerRecoveryInput): Planne
         sourceLinks,
         requiresConfirmation: requiresPlannerConfirmation(sideEffectClass),
         sideEffectClass,
+      };
+    }
+
+    /*
+    FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+    `sessionless` / `unknown` are executor-stage observations that carry NO activity claim
+    (the wired liveness probe proved no session, or could not answer). They are deliberately
+    NEITHER healthy NOR problem signals: healthy would clear the controller's attempt registry
+    and launder the bounded budget; problem would steer a card the DEAD_SESSION_GRACE_MS floor
+    still protects. The honest decision is "none" with a reason that says why — never the
+    healthy fall-through below, which would call an unproven-liveness card "healthy".
+    */
+    if (snapshot.signal === "sessionless" || snapshot.signal === "unknown") {
+      return {
+        action: "none",
+        reason: `Stage "${snapshot.stage}" signal "${snapshot.signal}" — no autonomous steering while executor liveness is unproven`,
+        attemptCount,
+        attemptLimit,
+        exhausted: false,
+        watchedStage,
+        sourceLinks,
+        requiresConfirmation: false,
+        sideEffectClass: "bounded_recovery",
       };
     }
 

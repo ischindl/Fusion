@@ -35,11 +35,11 @@ function planningOnlyIr(): WorkflowIr {
 }
 
 describe("dependency-abort cleanup requeues to a DECLARED column", () => {
-  it("uses the workflow's own planner column, never the literal triage", async () => {
+  it("retains a WIP card in place instead of rebelling it to the planner column", async () => {
     resetExecutorMocks();
     const store = createMockStore();
     const selection = { workflowId: WF, stepIds: [] };
-    store.getTask.mockResolvedValue({ id: "FN-DEP", column: "in-progress", branch: null } as unknown as TaskDetail);
+    store.getTask.mockResolvedValue({ id: "FN-DEP", column: "in-progress", branch: null, baseCommitSha: "0123456789abcdef0123456789abcdef01234567" } as unknown as TaskDetail);
     store.getTaskWorkflowSelection = vi.fn(() => selection);
     store.getTaskWorkflowSelectionAsync = vi.fn(async () => selection);
     store.getWorkflowDefinition = vi.fn(async () => ({ id: WF, ir: planningOnlyIr() }));
@@ -48,17 +48,16 @@ describe("dependency-abort cleanup requeues to a DECLARED column", () => {
     await (executor as any).handleDepAbortCleanup("FN-DEP", "/tmp/test/wt");
 
     /*
-    The failure this pins: the card was parked in a column its workflow does not declare, where
-    nothing routes it onward and only a restart-time reconcile could rescue it.
-
-    The third argument appears because the rebound now travels through `moveTaskToReboundLane`,
-    which forwards the caller's move options (RUFU-670). This dep-abort call site passes none, so the
-    forwarded value is `undefined`; the destination — the workflow's own planner column — is the
-    assertion, not the arity. `lifecycle-columns.ts` owns the seam, and
-    `review-lane-recovery-keeps-delivery-pending-card.test.ts` pins that the forwarded options reach
-    `moveTask` unchanged when a caller does supply them.
+    RUFU-1131 (2026-12-19) removed the behavior this test used to pin: the dep-abort rebound
+    used to move a WIP card to the planner/hold column through `moveTaskToReboundLane`, the
+    exact option-less backward rebound the RUFU-625 measurement described. The move authority
+    now refuses an undeclared automatic WIP -> hold step (F5) and the rebound seam converts
+    the refusal into the retained disposition — the card stays in its WIP lane with its
+    delivery owner re-entering it, and no moveTask call reaches the store for the rebound.
+    The destination assertion is replaced by the retention assertion; the never-literal-triage
+    guard is kept.
     */
-    expect(store.moveTask).toHaveBeenCalledWith("FN-DEP", "todo", undefined);
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-DEP", "todo", expect.anything());
     expect(store.moveTask).not.toHaveBeenCalledWith("FN-DEP", "triage", expect.anything());
   });
 

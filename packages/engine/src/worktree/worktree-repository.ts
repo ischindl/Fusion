@@ -392,6 +392,14 @@ export async function applyTaskWorktreeLivenessFailure(
   }
 
   if (priorRequeues < maxRequeues) {
+    /*
+    RUFU-1131 (2026-12-19, Step 3 target): this patch nulls the checkout pointers ahead of the
+    rebound. Production routes the requeue through the containment seam, which now RETAINS a
+    governed card in its own lane — so nulling `worktree`/`branch` here destroys the identity of a
+    checkout whose branch may still hold unlanded commits. Step 3 gates this wipe behind the
+    tri-state unmerged-work proof; until then it stays visible here as a named target, not a
+    silent one.
+    */
     await sinks.updateTask(task.id, {
       status: "queued",
       error: null,
@@ -403,11 +411,15 @@ export async function applyTaskWorktreeLivenessFailure(
       pausedByAgentId: null,
     });
     await sinks.logEntry(
-      `${failureMessage} — requeued to todo immediately (${nextRequeueCount}/${maxRequeues})`,
+      /*
+      RUFU-1131 (2026-12-19): the rebound seam retains a governed card in its own lane, so this
+      narration claims a fresh execution session, not a move to todo.
+      */
+      `${failureMessage} — requeued for a fresh execution session immediately (${nextRequeueCount}/${maxRequeues})`,
     );
     sinks.markSelfRequeued(task.id);
     await sinks.moveTask(task.id, await sinks.resolveRequeueColumn());
-    sinks.logInfo(`✗ ${task.id} worktree liveness failed — requeued to todo (${nextRequeueCount}/${maxRequeues})`);
+    sinks.logInfo(`✗ ${task.id} worktree liveness failed — requeued for a fresh execution session (${nextRequeueCount}/${maxRequeues})`);
   } else {
     await sinks.updateTask(task.id, {
       status: "failed",

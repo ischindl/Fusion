@@ -40,6 +40,7 @@ import {
   resolveReboundTarget,
   resolveTerminalColumns,
   resolveWorkflowIrForTask,
+  TransitionRejectionError,
 } from "@fusion/core";
 import {
   containmentLiveSignature,
@@ -201,17 +202,20 @@ hold column is WIP and that crossing is the scheduler's alone.
 
 So the destination is now checked against the SOURCE lane, using core's own adjacency rule
 (`resolveContainedBackwardTarget`: review/merge-class may step back to WIP, WIP may step back to
-hold, nothing else steps back automatically). Three dispositions:
+hold, nothing else steps back automatically). Since RUFU-1131 the store authority reads the RESOLVED
+mover source, so an undeclared automatic step to the ready lane is refused for every governed
+source. Three dispositions:
 
-- contained target IS the rebound column — the ordinary WIP → ready retry. Moves exactly as today.
-- the source is a review/merge/WIP lane and the rebound column is NOT that adjacent lane — the card
-  is retained where its delivery gate is, with one bounded History line. Review → ready skips
-  implementation, which is exactly what F2 already forbids when the mover declares itself.
-- the source lane is ungoverned (intake, or a column the workflow declares no role for), the IR
-  cannot be read, or the live row itself cannot be read — today's behaviour, unchanged. Containment
-  degrades; it never invents a destination, and it never refuses a move it was not asked about. A
-  row that merely does not exist (deleted card) is not this path — that one stops the move, because
-  there is nothing to move.
+- governed source (WIP/review/merge-class lane) — the card is RETAINED in place with one bounded
+  History line; its delivery owner (same-node re-arm, review-lane auto-merge retry, or an operator)
+  re-enters it. The seam never reaches the move below for a governed card.
+- ungoverned source (intake, or a lane the workflow declares no role for) — today's forward or
+  role-less move, now declared explicitly as `moveSource: "engine"`; a residual authority refusal is
+  converted into the retained disposition with a bounded History line instead of throwing inside a
+  recovery path.
+- the live row itself cannot be read — degrades to the declared engine move, the same fail-open
+  discipline the IR read below already follows. A row that merely does not exist (deleted card) is
+  not this path — that one stops the move, because there is nothing to move.
 
 The refusal is a sighting record, not a state record: it reuses `containmentLiveSignature` +
 `shouldLogContainmentRefusal` + `logDiagnosticOnce`, the same signature and window every other
@@ -269,29 +273,54 @@ export async function moveTaskToReboundLane(
       /*
       The adjacency answer is consumed, never re-derived (the FN-6064 / F2 lesson: a mover that
       re-encodes a shipped rule drifts from it). Both review-class lanes therefore land here with
-      different verdicts, and neither may be overruled by this seam: a human-review source resolves to
-      the implementation lane, so a ready-lane destination is RETAINED (RUFU-670's illegal hop), while
-      a merge-orchestration source resolves to the ready lane itself — RUFU-534 shipped `merge -> hold`
-      as that lane's release edge and classifies it as an ordinary work lane — so its rebound MOVES.
-      Adding a "never pull a merge lane back" arm here would refuse a crossing the workflow declares
-      legal.
+      different verdicts under RUFU-670, but RUFU-1131 (2026-12-19) tightens the store authority:
+      the validator now reads the RESOLVED source, so this seam's undeclared move is refused for EVERY
+      governed source — F5 refuses the WIP -> ready-lane crossing (no registered planning reason
+      authorises it), and F2 refuses a merge-orchestration lane stepping back two ranks to the ready
+      lane (RUFU-534's `merge -> hold` release edge predates the tightened reading and has no
+      registered reason either). A governed card therefore NEVER reaches the move below: it is
+      retained in place and its delivery owner (same-node re-arm, review-lane auto-merge retry, or an
+      operator) re-enters it. Only an UNGOVERNED source (intake, or a lane with no lifecycle role)
+      keeps today's forward/role-less move, declared explicitly as an engine move below.
       */
       const contained = resolveContainedBackwardTarget(ir, live.column);
-      if (contained !== reboundColumn) {
-        const signature = containmentLiveSignature(live);
-        if (shouldLogContainmentRefusal(store, taskId, `rebound-retained:${reboundColumn}`, signature)) {
-          await logDiagnosticOnce(store, taskId, {
-            action: contained
-              ? `Lifecycle rebound retained in '${live.column}' — an automatic retry may step this card back to '${contained}' at most, never into the ready lane '${reboundColumn}'; the card stays with its own delivery owner (review-lane auto-merge retry, or an operator) [RUFU-670]`
-              : `Lifecycle rebound retained in '${live.column}' — the workflow declares no adjacent implementation lane, so the ready lane '${reboundColumn}' is not a legal automatic destination; the card stays with its own delivery owner [RUFU-670]`,
-            dedupeKey: `lifecycle-containment:rebound-retained:${reboundColumn}:${diagnosticSignature(signature)}`,
-          });
-        }
-        return { reboundColumn, moved: false, column: live.column, disposition: "retained" };
+      const signature = containmentLiveSignature(live);
+      if (shouldLogContainmentRefusal(store, taskId, `rebound-retained:${reboundColumn}`, signature)) {
+        await logDiagnosticOnce(store, taskId, {
+          action: contained
+            ? `Lifecycle rebound retained in '${live.column}' — an automatic retry may step this card back to '${contained}' at most, never into the ready lane '${reboundColumn}'; the card stays with its own delivery owner (review-lane auto-merge retry, or an operator) [RUFU-670/RUFU-1131]`
+            : `Lifecycle rebound retained in '${live.column}' — the move authority refuses an undeclared automatic step to the ready lane '${reboundColumn}' (${contained ? `containment target '${contained}'` : 'no adjacent implementation lane'}); the card stays in place with its checkout and step progress intact [RUFU-1131]`,
+          dedupeKey: `lifecycle-containment:rebound-retained:${reboundColumn}:${diagnosticSignature(signature)}`,
+        });
       }
+      return { reboundColumn, moved: false, column: live.column, disposition: "retained" };
     }
   }
 
-  await store.moveTask(taskId, reboundColumn, options);
-  return { reboundColumn, moved: true, column: reboundColumn };
+  /*
+  FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131):
+  Only an UNGOVERNED source reaches this move (intake, or a lane with no lifecycle role): a forward
+  intake -> ready-lane progression or a role-less lane the direction policy does not rank, both legal
+  without a registered reason. The source is declared explicitly — RUFU-1131 closed the option-less
+  fail-open route at the store authority, so this move now says who it is. The catch remains as a
+  safety net: if a board's traits change under the resolver's feet and the authority still refuses,
+  the seam converts the refusal into the retained disposition with a bounded History line instead of
+  throwing inside a recovery path.
+  */
+  try {
+    await store.moveTask(taskId, reboundColumn, { ...options, moveSource: "engine" });
+    return { reboundColumn, moved: true, column: reboundColumn };
+  } catch (error) {
+    if (!(error instanceof TransitionRejectionError)) throw error;
+    if (rowReadable && live) {
+      const signature = containmentLiveSignature(live);
+      if (shouldLogContainmentRefusal(store, taskId, `rebound-refused:${reboundColumn}`, signature)) {
+        await logDiagnosticOnce(store, taskId, {
+          action: `Lifecycle rebound retained in '${live.column}' — the move authority refused the automatic step to the ready lane '${reboundColumn}' (${error.rejection.code}); the card stays in place with its checkout and step progress intact [RUFU-1131]`,
+          dedupeKey: `lifecycle-containment:rebound-refused:${reboundColumn}:${diagnosticSignature(signature)}`,
+        });
+      }
+    }
+    return { reboundColumn, moved: false, column: live?.column ?? reboundColumn, disposition: "retained" };
+  }
 }

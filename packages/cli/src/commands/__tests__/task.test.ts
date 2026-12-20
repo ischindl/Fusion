@@ -1829,7 +1829,11 @@ describe("project-aware task command behavior", () => {
     expect(getTask).toHaveBeenCalledWith("FN-123");
     expect(updateTask).toHaveBeenCalled();
     // FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): the project-aware pin must carry the release option too.
-    expect(moveTask).toHaveBeenCalledWith("FN-123", "todo", { parkOnHold: false });
+    // FNXC:LifecycleContainment 2026-12-19 (RUFU-1131): `fn task retry` is a human transport, so the
+    // backward re-queue declares the same `moveSource: "user"` stamp `fn task move` carries — the
+    // tightened move authority refuses an undeclared backward move, and parkOnHold: false keeps the
+    // RUFU-261 release intent so the user source cannot re-park the card.
+    expect(moveTask).toHaveBeenCalledWith("FN-123", "todo", { parkOnHold: false, moveSource: "user" });
     expect(logEntry).toHaveBeenCalled();
   });
 

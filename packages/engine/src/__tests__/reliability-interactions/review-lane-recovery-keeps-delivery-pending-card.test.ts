@@ -189,22 +189,32 @@ describe("RUFU-670 half one: a recovery rebound asks containment for its destina
     expect(h.moves).toEqual([]);
   });
 
-  it("still rebounds a work-lane card to the ready lane on both boards (the positive pair)", async () => {
+  it("retains a work-lane card in place on both boards (the RUFU-1131 positive pair)", async () => {
+    /*
+    RUFU-1131 (2026-12-19) removed the positive half of the RUFU-670 pair: a WIP-lane card rebounded
+    to the ready lane used to move (the option-less backward rebound measured on RUFU-625). The move
+    authority now refuses the undeclared automatic WIP -> hold step (F5) and this seam converts the
+    refusal into the retained disposition, so the work-lane card stays where its work is on both the
+    default and the renamed board. The review-lane and merge-lane refusals above are unchanged.
+    */
     const defaultBoard = harness({ column: "in-progress", id: "FN-WIP" });
     await expect(moveTaskToReboundLane(defaultBoard.store as never, "FN-WIP", { preserveProgress: true })).resolves.toMatchObject({
-      moved: true,
-      column: "todo",
+      moved: false,
+      disposition: "retained",
+      column: "in-progress",
     });
-    expect(defaultBoard.movedColumns()).toEqual(["todo"]);
-    expect(defaultBoard.logged).toEqual([]);
+    expect(defaultBoard.movedColumns()).toEqual([]);
+    expect(defaultBoard.logged).toHaveLength(1);
+    expect(defaultBoard.logged[0]!.action).toContain("Lifecycle rebound retained in 'in-progress'");
 
     const renamedBoard = harness({ column: "building", ir: RENAMED_IR, id: "SANE-501" });
     await expect(moveTaskToReboundLane(renamedBoard.store as never, "SANE-501", { preserveProgress: true })).resolves.toMatchObject({
-      moved: true,
-      column: "queued",
+      moved: false,
+      disposition: "retained",
+      column: "building",
     });
-    expect(renamedBoard.movedColumns()).toEqual(["queued"]);
-    expect(renamedBoard.logged).toEqual([]);
+    expect(renamedBoard.movedColumns()).toEqual([]);
+    expect(renamedBoard.logged).toHaveLength(1);
   });
 
   it("answers already-there without moving, so no reset-on-entry runs twice", async () => {
@@ -231,12 +241,17 @@ describe("RUFU-670 half one: a recovery rebound asks containment for its destina
     expect(h.logged).toEqual([]);
   });
 
-  it("carries the caller's move options through unchanged when it does move", async () => {
-    const h = harness({ column: "in-progress", id: "FN-OPTS" });
+  it("declares the engine source and carries the caller's options when an ungoverned card moves", async () => {
+    /*
+    RUFU-1131 (2026-12-19): the only moves this seam still performs are ungoverned-source moves
+    (intake or role-less lanes). Those now declare `moveSource: "engine"` explicitly — the
+    option-less fail-open route the move authority closed — and carry the caller's options through
+    alongside the declaration. A governed (WIP/review) card never reaches this move.
+    */
+    const h = harness({ column: "backlog", ir: RENAMED_IR, id: "FN-OPTS" });
 
     await moveTaskToReboundLane(h.store as never, "FN-OPTS", {
       preserveProgress: true,
-      moveSource: "engine",
       lifecycleReason: "self-healing-stranded-recovery",
     });
 
@@ -275,14 +290,17 @@ describe("RUFU-670 half one: a recovery rebound asks containment for its destina
     const result = await moveTaskToReboundLane(store as never, "FN-PARTIAL", { preserveProgress: true });
 
     expect(result.moved).toBe(true);
-    expect(moves).toEqual([{ id: "FN-PARTIAL", column: "todo", options: { preserveProgress: true } }]);
+    expect(moves).toEqual([{ id: "FN-PARTIAL", column: "todo", options: { preserveProgress: true, moveSource: "engine" } }]);
   });
 
   it("propagates a failed move instead of reporting a rebound that never happened", async () => {
-    // What the seam refuses to invent is a quiet success: the only failure it absorbs is the one it
-    // makes a judgement from (the row read above). A move that does not land is re-raised for the
-    // caller whose recovery handling owns it.
-    const h = harness({ column: "in-progress", id: "FN-OUTAGE" });
+    /*
+    RUFU-1131 (2026-12-19): only a TransitionRejectionError from the move authority is converted into
+    the retained disposition; any other move failure is still re-raised for the caller whose recovery
+    handling owns it. The source must be ungoverned (an intake lane) for the seam to reach the move
+    at all — a governed card is retained before any move is attempted.
+    */
+    const h = harness({ column: "backlog", ir: RENAMED_IR, id: "FN-OUTAGE" });
     (h.store as unknown as { moveTask: ReturnType<typeof vi.fn> }).moveTask.mockImplementation(async () => {
       throw new Error("store unavailable");
     });

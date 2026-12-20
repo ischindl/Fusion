@@ -1367,7 +1367,13 @@ export class WorktrunkWorktreeBackend implements WorktreeBackend {
 export const RemovalReason = {
   HardCancel: "hard-cancel",
   ExecutorTransientRetry: "executor-transient-retry",
-  ExecutorStuckKilled: "executor-stuck-killed",
+  /*
+  FNXC:LifecycleContainment 2026-12-19-18:23 (RUFU-1131):
+  `ExecutorStuckKilled` was deleted here: the stuck-session kill performs NO worktree or branch
+  teardown — the unwind arm (stuckAborted) preserves the checkout and re-dispatches in place — so the
+  enum member and its ALLOWED_FORCE_REASONS entry were an unused force authority (a shell). A future
+  stuck-kill teardown must pass a reason that exists and name its proof gate, not resurrect this one.
+  */
   ExecutorDispose: "executor-dispose",
   StepSessionCleanup: "step-session-cleanup",
   MergerPostMerge: "merger-post-merge",
@@ -1410,7 +1416,6 @@ const ALLOWED_FORCE_REASONS = new Set<RemovalReason>([
   RemovalReason.HardCancel,
   RemovalReason.ExecutorDispose,
   RemovalReason.ExecutorTransientRetry,
-  RemovalReason.ExecutorStuckKilled,
   RemovalReason.WorkspaceAcquireRollback,
   RemovalReason.TaskDeletion,
 ]);

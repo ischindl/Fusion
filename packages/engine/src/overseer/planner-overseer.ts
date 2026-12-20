@@ -44,7 +44,29 @@ export const OVERSEER_WATCHED_STAGES = ["executor", "reviewer", "merger", "pull-
 export type OverseerWatchedStage = (typeof OVERSEER_WATCHED_STAGES)[number];
 
 /** Normalized signal describing how a watched stage is currently progressing. */
-export type OverseerObservationSignal = "progressing" | "stuck" | "failed" | "blocked" | "awaiting-human" | "complete";
+export type OverseerObservationSignal =
+  | "progressing"
+  | "stuck"
+  | "failed"
+  | "blocked"
+  | "awaiting-human"
+  | "complete"
+  /*
+  FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+  Executor-stage-only additions, both carrying NO activity claim:
+  - `sessionless`: the wired liveness probe PROVED no live session, but the dead-session
+    `stuck` verdict is not yet due (inside the DEAD_SESSION_GRACE_MS floor, or the activity
+    timestamp is unparseable so the floor cannot be measured). A provably sessionless card
+    must never read "actively executing", yet the grace floor still forbids bouncing a
+    just-claimed card into `stuck` — this signal is the honest middle verdict.
+  - `unknown`: the probe is wired but could not answer; the uncertainty is visible in the
+    observation instead of defaulting to `progressing`.
+  Both are deliberately absent from the recovery layer's healthy set (they never clear the
+  attempt registry) and from its problem set (they never steer while the floor bounds the
+  stuck verdict) — see decidePlannerRecovery in @fusion/core.
+  */
+  | "sessionless"
+  | "unknown";
 
 /**
  * FNXC:Lifecycle 2026-07-16-09:40:
@@ -65,6 +87,15 @@ export const EXECUTOR_FAILED_INCOMPLETE_REASON = "Executor stage parked failed w
  * feed keys on `stage|signal|reason`, so it must never embed a duration or task detail.
  */
 export const EXECUTOR_SESSION_NOT_LIVE_REASON = "Executor stage has no live agent session";
+
+/*
+FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+The CONSTANT reason string for the executor stage's "liveness could not be determined"
+observation (`signal: "unknown"`). Dedup-safe for the same reason as the sibling constants:
+the FN-7577 feed keys on `stage|signal|reason`, so it must never embed task detail. A wired
+probe that cannot answer must not default to `progressing` — the uncertainty is the observation.
+*/
+export const EXECUTOR_LIVENESS_UNKNOWN_REASON = "Executor stage liveness could not be determined";
 
 /**
  * FNXC:PlannerOversight 2026-09-18-02:03:
@@ -454,6 +485,43 @@ function deriveSignalAndSources(
           return {
             signal: "stuck",
             reason: `Executor stage inactive for over ${inactiveHours}h with no execution activity`,
+            sources: [{ kind: "agent-log", ref: taskId }],
+          };
+        }
+      }
+
+      /*
+      FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+      RUFU-625 measured shape: this fall-through reported `progressing`
+      ("Task is actively executing in-progress work") from lane membership plus row-clock
+      freshness alone — while the wired liveness probe proved no session was running at all,
+      and the feed line `[planner] stage=executor signal=progressing` dragged every layer above
+      it into standing down on a lie. The fall-through may now claim activity only on POSITIVE
+      evidence, following the FN-7965 shape (read the evidence, name the honest verdict):
+        - probe wired + answered true   → `progressing` (a live session IS execution activity);
+        - probe wired + answered false  → `sessionless` (proven no live session; the dead-session
+          `stuck` verdict above keeps its DEAD_SESSION_GRACE_MS floor, so a just-claimed card is
+          still not bounced — it is simply never described as actively executing);
+        - probe wired + could not answer → `unknown` (the uncertainty is visible in the
+          observation instead of defaulting to `progressing`);
+        - probe not wired (undefined)   → bit-for-bit today's documented compatibility: the
+          fall-through `progressing` stays exactly as the isTaskLive contract above states.
+      The FN-7743 proxy above is unchanged: a cold card whose probe cannot answer still yields
+      the proxy's own hourly `stuck` verdict, never the dead-session one.
+      */
+      if (stallInput.isTaskLive) {
+        const liveReading = stallInput.isTaskLive(taskId);
+        if (liveReading === false) {
+          return {
+            signal: "sessionless",
+            reason: EXECUTOR_SESSION_NOT_LIVE_REASON,
+            sources: [{ kind: "agent-log", ref: taskId }],
+          };
+        }
+        if (liveReading === undefined) {
+          return {
+            signal: "unknown",
+            reason: EXECUTOR_LIVENESS_UNKNOWN_REASON,
             sources: [{ kind: "agent-log", ref: taskId }],
           };
         }

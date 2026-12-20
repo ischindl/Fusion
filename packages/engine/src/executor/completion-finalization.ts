@@ -67,13 +67,19 @@ export async function parkCompletedBlockedTask(
   literal comes back, or the stale snapshot does.
   */
   /*
-  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670):
+  FNXC:LifecycleContainment 2026-11-27-03:01 (RUFU-670), extended 2026-12-19 (RUFU-1131):
   The already-there guard now lives inside `moveTaskToReboundLane`, which also refuses a destination
   this card's lane may not reach. This site is the FN-7926 completed-but-blocked park: its card has
   finished implementation and may be sitting in review, and `recoveryRehome` skips the workflow move
   policies — the one option that previously let a completed review-lane card be deposited into the
   ready lane. Retaining it in place is the right answer here: the park below still records why the
   card is not advancing, and the review lane keeps owning its delivery.
+
+  RUFU-1131 extends the same answer to the WIP lane: the move authority refuses the undeclared
+  automatic WIP -> hold step (F5), so the seam now retains a work-lane card too instead of moving it
+  to the ready lane. The park is therefore a pause in place on any governed lane; the companion
+  sweep `reconcileCompletedBlockedTasks` keys candidacy on COMPLETED_BLOCKED_PAUSE_REASON (not on
+  hold-column membership) so a retained park still advances when the blocker clears.
   */
   await moveTaskToReboundLane(deps.store, task.id, {
     preserveProgress: true,

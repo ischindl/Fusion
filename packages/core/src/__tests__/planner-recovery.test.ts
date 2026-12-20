@@ -116,6 +116,25 @@ describe("decidePlannerRecovery", () => {
     }
   });
 
+  /*
+  FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+  `sessionless`/`unknown` carry no activity claim (RUFU-1131 Step 4): they must NOT steer
+  (the DEAD_SESSION_GRACE_MS floor still bounds the stuck verdict) and must NOT read as
+  healthy (the healthy fall-through reason would call an unproven-liveness card "healthy",
+  and clearing semantics must not launder the bounded budget). The honest decision is
+  "none" with a reason that names the unproven liveness.
+  */
+  it("returns none with an honest reason for sessionless/unknown signals (no activity claim)", () => {
+    for (const signal of ["sessionless", "unknown"] as const) {
+      const decision = decidePlannerRecovery({ snapshot: observation({ stage: "executor", signal }) });
+      expect(decision.action, `signal=${signal}`).toBe("none");
+      expect(decision.exhausted, `signal=${signal}`).toBe(false);
+      expect(decision.requiresConfirmation, `signal=${signal}`).toBe(false);
+      expect(decision.reason, `signal=${signal}`).toMatch(/liveness is unproven/);
+      expect(decision.reason, `signal=${signal}`).not.toMatch(/healthy or awaiting a human/);
+    }
+  });
+
   it("gates merger and pull-request stages behind confirmation (FN-7513) instead of none", () => {
     for (const stage of ["merger", "pull-request"] as const) {
       const decision = decidePlannerRecovery({ snapshot: observation({ stage, signal: "failed" }) });

@@ -85,7 +85,7 @@ describe("FN-4115 wrong-checkout completion rejection", () => {
   });
 
   it("FN-4115: fn_task_done refuses completion when git toplevel resolves to repo root", async () => {
-    const { store, tool } = await setup();
+    const { store, tool, getTask } = await setup();
     makeCompletionCheckoutVisible();
     mockedExecSync.mockImplementation((cmd: string) => {
       if (cmd.includes("rev-parse --show-toplevel")) return Buffer.from(`${rootDir}\n`);
@@ -105,12 +105,22 @@ describe("FN-4115 wrong-checkout completion rejection", () => {
     expect(
       store.updateStep.mock.calls.some(([id, , status]) => id === "FN-4115" && status === "done"),
     ).toBe(false);
-    expect(store.moveTask).toHaveBeenCalledWith("FN-4115", "todo", { preserveProgress: true });
+    /*
+    FNXC:LifecycleContainment 2026-12-19 (RUFU-1131):
+    The wrong-toplevel refusal is an automatic rebound. The card is governed (in-progress WIP lane),
+    so the rebound seam RETAINS it in place — no moveTask to the ready lane — and the refusal's
+    updateTask no longer nulls the checkout pointers. The card keeps its worktree and branch so the
+    fresh execution session can re-acquire or re-verify against the live checkout.
+    */
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-4115", "todo", expect.anything());
+    const afterRefusal = getTask();
+    expect(afterRefusal.worktree).toBe(worktreePath);
+    expect(afterRefusal.branch).toBe("fusion/fn-4115");
     expect(store.logEntry).not.toHaveBeenCalledWith("FN-4115", expect.stringContaining("Task marked done by agent"));
   });
 
   it("FN-4115: fn_task_done refuses completion when current branch is not fusion/<task-id>", async () => {
-    const { store, tool } = await setup();
+    const { store, tool, getTask } = await setup();
     makeCompletionCheckoutVisible();
     mockedExecSync.mockImplementation((cmd: string) => {
       if (cmd.includes("rev-parse --show-toplevel")) return Buffer.from(`${worktreePath}\n`);
@@ -120,11 +130,19 @@ describe("FN-4115 wrong-checkout completion rejection", () => {
     });
     const result = await tool.execute("id", {});
     expect(result.content[0].text).toContain("fn_task_done refused: wrong_branch");
-    expect(store.moveTask).toHaveBeenCalledWith("FN-4115", "todo", { preserveProgress: true });
+    /*
+    FNXC:LifecycleContainment 2026-12-19 (RUFU-1131): the wrong-branch refusal retains the card in
+    its WIP lane with its checkout pointers intact — the measured branch is the session's current
+    branch, not proof the card's own branch is gone.
+    */
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-4115", "todo", expect.anything());
+    const afterRefusal = getTask();
+    expect(afterRefusal.worktree).toBe(worktreePath);
+    expect(afterRefusal.branch).toBe("fusion/fn-4115");
   });
 
   it("FN-4115: fn_task_done refuses completion when there are zero commits beyond base", async () => {
-    const { store, tool } = await setup();
+    const { store, tool, getTask } = await setup();
     makeCompletionCheckoutVisible();
     mockedExecSync.mockImplementation((cmd: string) => {
       if (cmd.includes("rev-parse --show-toplevel")) return Buffer.from(`${worktreePath}\n`);
@@ -135,7 +153,15 @@ describe("FN-4115 wrong-checkout completion rejection", () => {
     });
     const result = await tool.execute("id", {});
     expect(result.content[0].text).toContain("fn_task_done refused: no_commits");
-    expect(store.moveTask).toHaveBeenCalledWith("FN-4115", "todo", { preserveProgress: true });
+    /*
+    FNXC:LifecycleContainment 2026-12-19 (RUFU-1131): the no-commits refusal measured zero commits
+    on the session's CURRENT checkout, which may not be the card's own branch. The pointers survive;
+    only a proven-zero unmerged-work proof may ever authorize teardown.
+    */
+    expect(store.moveTask).not.toHaveBeenCalledWith("FN-4115", "todo", expect.anything());
+    const afterRefusal = getTask();
+    expect(afterRefusal.worktree).toBe(worktreePath);
+    expect(afterRefusal.branch).toBe("fusion/fn-4115");
   });
 
   it("FN-4115: fn_task_done completes on valid worktree branch and commit state", async () => {

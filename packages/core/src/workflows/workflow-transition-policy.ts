@@ -65,7 +65,9 @@ export interface TransitionInvariantInput {
   from: TransitionColumnFacts;
   to: TransitionColumnFacts;
   mergeBlockerReason: string | null;
-  /** Raw caller option: optionless dashboard moves are deliberately exempt. */
+  /** Resolved mover source (`moves.ts` resolves an absent option to `"engine"`).
+ *  RUFU-1131: the policy and the History line must never disagree about who moved
+ *  the card, so this is the resolved value, never the raw option. */
   moveSource?: "user" | "engine" | "scheduler";
   /** Registered explanation for a remaining legal engine backward move. */
   lifecycleReason?: string;
@@ -183,6 +185,17 @@ export function evaluateTerminalReentryPostcondition(
  * Invariant 3: explicitly engine/scheduler-sourced moves must obey the lifecycle
  * deny-list and must name a sanctioned reason for a remaining backward step.
  */
+/*
+FNXC:LifecycleContainment 2026-12-19-20:04 (RUFU-1131):
+`moveSource` on this input is the RESOLVED mover source, never the raw option: `moves.ts` resolves an
+absent option to `"engine"` before calling `evaluateTransitionInvariants`, so an undeclared automatic
+caller is answered exactly as a declared `engine` mover with no sanctioned reason — backward moves
+into hold/intake and complete-lane exits are refused (F1/F2/F4/F5) instead of sailing through the
+`!== "engine"` early return fail-open. Measured on RUFU-625 (2026-11-20): the raw option reached the
+validator while the History line rendered the resolved `[source=engine]`, producing an unattributed
+automatic `in-progress -> todo` rebound. Forward and lateral legacy moves keep today's behavior; the
+early return still exempts `"user"` (the human door) and unclassified sources.
+*/
 export function evaluateLifecycleDirectionPostcondition(
   input: TransitionInvariantInput,
 ): TransitionRejection | null {

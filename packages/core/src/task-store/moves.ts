@@ -969,19 +969,35 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
             }) ?? null)
             : null;
         /*
+        FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131):
+        FN-207 applies the direction policy even to bypassed and recovery-rehome
+        moves, and the validator receives the RESOLVED `moveSource` (the same
+        value the History line and the `task:moved` emit render). The raw option
+        must never reach the policy: an absent option used to skip
+        `evaluateLifecycleDirectionPostcondition` entirely, so an option-less
+        automatic rebound moved a WIP card back to the ready lane while the
+        History line still read `[source=engine]` (measured on RUFU-625,
+        2026-11-20: `in-progress -> todo (backward) - unattributed automatic
+        move [source=engine]`). With the resolved source the policy and the
+        History line can no longer disagree about who moved the card: an
+        undeclared caller is answered exactly as a declared `engine` mover with
+        no sanctioned reason. Forward and lateral legacy moves are unaffected —
+        they are neither forbidden nor backward under the engine policy — and
+        human transports declare `moveSource: "user"`, which the policy exempts.
+        The `task:moved` emit keeps forwarding the raw provenance option as
+        `requestedSource`.
+
         FNXC:LifecycleContainment 2026-08-28-01:09:
         FN-207 applies the direction policy even to bypassed and recovery-rehome
-        moves, so this in-lock validator receives the raw option rather than the
-        resolved `moveSource`. An absent option remains an operator-compatible,
-        fail-open legacy route; explicit engine/scheduler movers are covered by
-        the move-reason census and forbidden-path tests.
+        moves. Superseded by the RUFU-1131 note above: the raw-option fail-open
+        route is closed.
         */
         const decision = evaluateTransitionInvariants({
           taskId: id,
           from: fromFacts,
           to: toFacts,
           mergeBlockerReason,
-          moveSource: options?.moveSource,
+          moveSource,
           lifecycleReason: options?.lifecycleReason,
         });
         if (!decision.allow) {

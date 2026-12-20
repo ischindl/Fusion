@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  EXECUTOR_LIVENESS_UNKNOWN_REASON,
   EXECUTOR_SESSION_NOT_LIVE_REASON,
   OVERSEER_WATCHED_STAGES,
   PlannerOverseerMonitor,
@@ -970,6 +971,13 @@ describe("PlannerOverseerMonitor.observeTask — executor dead-session detection
     expect(notLive?.reason).toBe(EXECUTOR_SESSION_NOT_LIVE_REASON);
   });
 
+  /*
+  FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+  RUFU-1131 Step 4 changed this verdict: a provably sessionless card inside the grace floor
+  must never read "actively executing", so the observation is now the honest `sessionless`
+  signal (no activity claim, no stuck bounce) instead of `progressing`. The grace floor still
+  holds — the stuck verdict does not fire inside it.
+  */
   it("holds the dead-session signal inside the grace floor so a just-claimed card is not bounced", async () => {
     const monitor = new PlannerOverseerMonitor();
     const task = taskFixture({ column: "in-progress", columnMovedAt: isoMsAgo(60 * 1000) });
@@ -980,7 +988,8 @@ describe("PlannerOverseerMonitor.observeTask — executor dead-session detection
       isTaskLive: () => false,
     });
 
-    expect(observation?.signal).toBe("progressing");
+    expect(observation?.signal).toBe("sessionless");
+    expect(observation?.reason).toBe(EXECUTOR_SESSION_NOT_LIVE_REASON);
   });
 
   it("bounds the grace floor by the operator's own stall threshold", async () => {
@@ -997,6 +1006,13 @@ describe("PlannerOverseerMonitor.observeTask — executor dead-session detection
     expect(observation?.reason).toBe(EXECUTOR_SESSION_NOT_LIVE_REASON);
   });
 
+  /*
+  FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131):
+  RUFU-1131 Step 4 changed the fresh half of this case: a wired probe that cannot answer must
+  not default to `progressing` — the uncertainty is now visible as the `unknown` signal. The
+  stale half is unchanged: the FN-7743 proxy's own hourly verdict still fires (it never
+  fabricates a stall from the probe alone).
+  */
   it("never fabricates a stall when the liveness probe cannot answer", async () => {
     const monitor = new PlannerOverseerMonitor();
     const fresh = taskFixture({ column: "in-progress", columnMovedAt: isoMsAgo(10 * 60 * 1000) });
@@ -1006,7 +1022,8 @@ describe("PlannerOverseerMonitor.observeTask — executor dead-session detection
     const freshObs = await monitor.observeTask(fresh, "autonomous", unknownFloors);
     const staleObs = await monitor.observeTask(pastProxy, "autonomous", unknownFloors);
 
-    expect(freshObs?.signal).toBe("progressing");
+    expect(freshObs?.signal).toBe("unknown");
+    expect(freshObs?.reason).toBe(EXECUTOR_LIVENESS_UNKNOWN_REASON);
     // The stale one is still the FN-7743 proxy's verdict, not the dead-session one.
     expect(staleObs?.signal).toBe("stuck");
     expect(staleObs?.reason).toMatch(/inactive for over \d+h/);

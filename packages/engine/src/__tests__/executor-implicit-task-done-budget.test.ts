@@ -50,7 +50,16 @@ describe("FN-4946 implicit refusal budget handling", () => {
     });
   });
 
-  it("requeues to todo under budget", async () => {
+  /*
+  FNXC:LifecycleContainment 2026-12-19 (RUFU-1131):
+  The under-budget refusal re-arm no longer REQUEUES a governed card to the ready lane: the rebound
+  seam (moveTaskToReboundLane) retains a WIP-lane card in place — the tightened move authority
+  refuses the undeclared automatic WIP -> hold step — and logs the bounded containment History line.
+  The card stays in `in-progress` with its checkout and step progress; the fresh execution session
+  re-enters it in its own lane. The retry-budget bookkeeping (status queued, count advanced) is
+  unchanged.
+  */
+  it("retains the governed card in its own lane under budget (RUFU-1131)", async () => {
     const store = createMockStore();
     const executor = new TaskExecutor(store as any, "/repo");
 
@@ -65,7 +74,10 @@ describe("FN-4946 implicit refusal budget handling", () => {
       pausedByAgentId: null,
       sessionFile: null,
     }));
-    expect(store.moveTask).toHaveBeenCalledWith("FN-4946-B", "todo", { preserveProgress: true });
+    // RUFU-1131: a governed (WIP-lane) card is retained in place — no lane move is attempted.
+    expect(store.moveTask).not.toHaveBeenCalled();
+    // The seam's bounded History line carries the retention verdict on the card.
+    expect(store.logEntry).toHaveBeenCalledWith("FN-4946-B", expect.stringContaining("Lifecycle rebound retained"));
     expect(executorLog.error).toHaveBeenCalledWith(expect.stringContaining("(implicit completion)"));
   });
 

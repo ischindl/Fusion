@@ -7012,7 +7012,17 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         // FNXC:RetryPauseLiftParity 2026-12-02-16:39: `parkOnHold: false` is the release statement every
         // Retry surface carries (RUFU-261); without it this move is a plain move and the hold-lane park
         // predicate is free to fire on any caller that resolves a user source.
-        await store.moveTask(params.id, retryTarget, { parkOnHold: false });
+        /*
+        FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131):
+        This Retry is agent-INITIATED intent, not automatic recovery: the chat tool was called by an
+        agent on a card the agent chose to retry, which this codebase classifies with the honest
+        `"user"` stamp (RUFU-406: an agent's CLI move keeps the "user" stamp). Declaring it keeps the
+        move legal under the tightened move authority — an undeclared automatic WIP -> hold rebound is
+        now refused at the store — and matches the operator Retry surfaces, which declare the same
+        source. The tool's own guards (approval-destroying refusal, review-evidence classification)
+        run before this tail and keep their authority unchanged.
+        */
+        await store.moveTask(params.id, retryTarget, { parkOnHold: false, moveSource: "user" });
         await store.logEntry(params.id, "Retry requested via chat tool", `Task reset to ${retryTarget} for retry`);
         return { content: [{ type: "text" as const, text: `Retried ${params.id} → ${retryTarget}` }], details: { taskId: params.id, newColumn: retryTarget } };
       } catch (err: unknown) {

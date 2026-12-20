@@ -330,7 +330,11 @@ describe("applyTaskWorktreeLivenessFailure — the durable consequence is real a
     expect(sinks.onError).toHaveBeenCalledTimes(1);
     const logged = sinks.logEntry.mock.calls.map((call) => String(call[0])).join("\n");
     expect(logged).toContain("outside_worktrees_dir");
-    expect(logged).toContain("requeued to todo immediately (1/3)");
+    /*
+    RUFU-1131 (2026-12-19): the narration is lane-neutral because the production sink routes the
+    requeue through the containment seam, which retains a governed card in its own lane.
+    */
+    expect(logged).toContain("requeued for a fresh execution session immediately (1/3)");
   });
 
   it("fails the card once the requeue budget is spent instead of requeueing again", async () => {

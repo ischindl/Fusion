@@ -85,7 +85,6 @@ import {
   resolveEffectiveSettingsById,
   resolveEffectivePlannerHeartbeatPatrolEnabled,
   resolveEffectiveMemoryConsolidationEnabled,
-  resolveReboundTarget,
   resolveWorkflowIrForTask,
   columnsWithFlag,
   resolveTaskLifecycleColumns,
@@ -398,6 +397,7 @@ import { acquireTaskWorktree, acquireWorkspaceTaskWorktrees, WorktreeBaseRefresh
 import { isTaskBranchBaseDivergedError } from "./worktree/task-base-resolution.js";
 import { OverlapResumeSynchronizationError } from "./executor/overlap-resume-gate.js";
 import { holdRefusedAcquisition, recordOverlapAcquisitionPark, attributeOverlapBlockers, type OverlapHoldWrite } from "./executor/overlap-acquisition-park.js";
+import { moveTaskToReboundLane } from "./executor/lifecycle-columns.js";
 import { isRecoverableOverlapWaitFailure } from "@fusion/core";
 /* RUFU-200: the phantom re-arm guard reuses the scheduler's dependency-satisfaction verdict rather
    than writing a second one — `getUnmetSchedulingDependencies` is the authority the scheduler, the
@@ -432,27 +432,6 @@ export async function dispatchHeartbeatTransportWithOverlapAck(input: {
   if (input.taskId && input.delivery) await acknowledgeOverlapResumeContext(input.store, input.taskId, input.delivery);
 }
 
-/*
-FNXC:WorkflowLifecycleColumns 2026-07-28-09:25 (U11 conversion):
-Where a worktree-acquisition failure requeues the card. KTD-10 ordering via
-`resolveReboundTarget` (hold -> intake -> first column) — the same helper
-self-healing and mesh-lease-manager use for "requeue a recovered card", so the
-recovery paths cannot drift apart.
-
-This matters beyond renamed workflows: U11 DELETES the `todo` column from the
-builtin workflows, after which the old literal would requeue every
-acquisition-failed card into a column that no longer exists.
-
-Fail-soft to the legacy id: a requeue must not be abandoned because a workflow
-lookup failed, or the card is left holding a worktree it could not acquire.
-*/
-async function resolveHeartbeatReboundColumn(taskStore: TaskStore, taskId: string): Promise<string> {
-  try {
-    return resolveReboundTarget(await resolveWorkflowIrForTask(taskStore, taskId)) ?? "todo";
-  } catch {
-    return "todo";
-  }
-}
 import { classifyReportHealth } from "./reports-health.js";
 import { describeHeartbeatThrottle, formatAgentTimestamp } from "@fusion/core";
 import { accumulateSessionTokenUsage, captureSessionTokenBaseline } from "./execution/session-token-usage.js";
@@ -7122,18 +7101,18 @@ export class HeartbeatMonitor {
                   `Worktree base refresh blocked heartbeat execution (${refreshKind})`,
                   detail,
                 );
-                await taskStore.moveTask(
-                  taskDetail.id,
-                  await resolveHeartbeatReboundColumn(taskStore, taskDetail.id),
-                  /*
-                  FNXC:MoveSource 2026-09-17-06:35: this recovery rebound declares its provenance
-                  explicitly instead of inheriting the implicit default — behavior-identical to
-                  `moveSource ?? "engine"`, but it keeps the move-target ratchet's unattributed
-                  heartbeat-call baseline at three, and the `Worktree base refresh blocked`
-                  task-log line above is the audit attribution for this rehome.
-                  */
-                  { preserveProgress: true, moveSource: "engine" },
-                );
+                /*
+                FNXC:LifecycleContainment 2026-12-19-22:45 (RUFU-1131):
+                The heartbeat acquisition rebound goes through the one sanctioned rebound seam
+                (`moveTaskToReboundLane`), which resolves the same KTD-10 target as the deleted
+                `resolveHeartbeatReboundColumn` helper. A card in a governed lane (WIP, review,
+                merge-class) is RETAINED in place with a bounded History line — the move authority
+                refuses an undeclared automatic WIP -> ready-lane step, and this recovery path must
+                not throw it (the RUFU-625 class). A card already in the ready lane declines the
+                redundant move, which would re-run reset-on-entry effects; only an ungoverned
+                source keeps today's move, declared `moveSource: "engine"` by the seam.
+                */
+                await moveTaskToReboundLane(taskStore, taskDetail.id, { preserveProgress: true });
               }
               await this.completeRun(agentId, run.id, {
                 status: "completed",
@@ -7165,11 +7144,13 @@ export class HeartbeatMonitor {
                   status: "failed",
                   error: detail,
                 });
-                await taskStore.moveTask(
-                  taskDetail.id,
-                  await resolveHeartbeatReboundColumn(taskStore, taskDetail.id),
-                  { preserveProgress: true, preserveStatus: true },
-                );
+                /*
+                FNXC:LifecycleContainment 2026-12-19-22:45 (RUFU-1131): sanctioned rebound seam.
+                A governed card is retained in place — the `failed` park stands and no move re-runs
+                reopen semantics; an ungoverned source keeps the declared engine move with
+                `preserveStatus` so the reopen wipe cannot clear the park (FN-7721).
+                */
+                await moveTaskToReboundLane(taskStore, taskDetail.id, { preserveProgress: true, preserveStatus: true });
               }
               await this.completeRun(agentId, run.id, {
                 status: "completed",
@@ -7227,11 +7208,12 @@ export class HeartbeatMonitor {
                     status: "failed",
                     error: detail,
                   });
-                  await taskStore.moveTask(
-                    taskDetail.id,
-                    await resolveHeartbeatReboundColumn(taskStore, taskDetail.id),
-                    { preserveProgress: true, preserveStatus: true },
-                  );
+                  /*
+                  FNXC:LifecycleContainment 2026-12-19-22:45 (RUFU-1131): sanctioned rebound seam —
+                  a governed card is retained in place with its `failed` park; an ungoverned source
+                  keeps the declared engine move with `preserveStatus` (FN-7721 reopen wipe).
+                  */
+                  await moveTaskToReboundLane(taskStore, taskDetail.id, { preserveProgress: true, preserveStatus: true });
                 }
               }
               await this.completeRun(agentId, run.id, {
@@ -7335,11 +7317,22 @@ export class HeartbeatMonitor {
                  * reassigned and retried from scratch, defeating the terminal-
                  * failure intent of this fix (FN-7721).
                  */
-                await taskStore.moveTask(taskDetail.id, await resolveHeartbeatReboundColumn(taskStore, taskDetail.id), { preserveProgress: true, preserveStatus: true });
+                /*
+                FNXC:LifecycleContainment 2026-12-19-22:45 (RUFU-1131): sanctioned rebound seam —
+                a governed card is retained in place with its `failed` park (no move, so no reopen
+                wipe); an ungoverned source keeps the declared engine move with `preserveStatus`.
+                */
+                await moveTaskToReboundLane(taskStore, taskDetail.id, { preserveProgress: true, preserveStatus: true });
                 this.onTaskAcquisitionExhausted?.(taskDetail.id, exhaustionMessage);
               } else {
                 await taskStore.updateTask(taskDetail.id, { recoveryRetryCount: attemptsSoFar });
-                await taskStore.moveTask(taskDetail.id, await resolveHeartbeatReboundColumn(taskStore, taskDetail.id), { preserveProgress: true });
+                /*
+                FNXC:LifecycleContainment 2026-12-19-22:45 (RUFU-1131): sanctioned rebound seam —
+                a governed (WIP) card is retained in place with a bounded History line instead of
+                being bounced to the ready lane; the strike budget keeps counting on the card's own
+                row until the cap arm parks it. An ungoverned source keeps the declared engine move.
+                */
+                await moveTaskToReboundLane(taskStore, taskDetail.id, { preserveProgress: true });
               }
             }
             await this.completeRun(agentId, run.id, {

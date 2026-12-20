@@ -13,7 +13,16 @@ describe("FN-5743 hard-cancel merge-request cutover", () => {
     const fixture = await makeReliabilityFixture();
     try {
       const { store, task } = fixture;
-      await store.moveTask(task.id, "todo");
+      /*
+      FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131):
+      The fixture creates the card directly in `in-review`, so this setup walk to `todo` is a BACKWARD
+      move. RUFU-1131 closed the option-less fail-open route at the move authority: an undeclared
+      caller may no longer step a review card back more than one rank (F2). This walk stands in for a
+      human-driven setup of the user hard-cancel scenario (the subject move at the bottom of the test
+      already declares `moveSource: "user"`), so it declares the same honest source. No merge request
+      record exists yet at this point, so the user hard-cancel side effect does not fire here.
+      */
+      await store.moveTask(task.id, "todo", { moveSource: "user" });
       await store.moveTask(task.id, "in-progress");
       await store.handoffToReview(task.id, {
         ownerAgentId: "agent",

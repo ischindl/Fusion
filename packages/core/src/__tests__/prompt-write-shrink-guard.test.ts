@@ -134,7 +134,11 @@ pgDescribe("PROMPT.md material-shrink guard at the authoritative store seam", ()
 
       await h.store.moveTask(task.id, "todo");
       await h.store.moveTask(task.id, "in-progress");
-      await h.store.moveTask(task.id, "todo");
+      /*
+      RUFU-1131 (2026-12-19): the reopen is a user-driven move, so it declares moveSource "user" —
+      the tightened move authority refuses only automatic (engine/scheduler) WIP -> hold steps.
+      */
+      await h.store.moveTask(task.id, "todo", { moveSource: "user" });
 
       const raw = await readFile(join(h.store.taskDir(task.id), "PROMPT.md"), "utf-8");
       // The reset landed and the bulk of the accepted spec survived it.

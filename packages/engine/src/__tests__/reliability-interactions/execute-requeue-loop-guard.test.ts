@@ -433,12 +433,20 @@ describe("execute requeue loop guard", () => {
     const shouldFinalize = await (h.executor as any).shouldFinalizeCompletedTask("FN-7926-TASKDONE", true);
 
     expect(shouldFinalize).toBe(false);
+    /*
+    RUFU-1131 (2026-12-19) removed the column move this test used to pin: the completed-blocked park
+    of a WIP card used to rebound it to the ready lane. The move authority now refuses the undeclared
+    automatic WIP -> hold step and the rebound seam converts the refusal into the retained
+    disposition, so the park is a pause in place; the advance sweep keys on the pause reason and
+    still advances the card when the blocker clears.
+    */
     expect(h.live).toMatchObject({
-      column: "todo",
+      column: "in-progress",
       paused: true,
       pausedReason: COMPLETED_BLOCKED_PAUSE_REASON,
       status: "queued",
     });
+    expect(h.store.moveTask).not.toHaveBeenCalledWith("FN-7926-TASKDONE", "todo", expect.anything());
   });
 
   /*
@@ -575,17 +583,18 @@ describe("execute requeue loop guard", () => {
 
     await failAtExecute(h.executor, h.live);
 
+    /*
+    RUFU-1131 (2026-12-19): the stale-self-requeue park of a WIP card is now a pause in place — the
+    rebound seam retains governed cards instead of moving them to the ready lane (see the sibling
+    taskDone test for the authority reason). No moveTask reaches the store for the rebound.
+    */
     expect(h.live).toMatchObject({
-      column: "todo",
+      column: "in-progress",
       paused: true,
       pausedReason: COMPLETED_BLOCKED_PAUSE_REASON,
       status: "queued",
     });
-    expect(h.store.moveTask).toHaveBeenCalledWith("FN-7926-STALE", "todo", expect.objectContaining({
-      preserveProgress: true,
-      preserveResumeState: true,
-      preserveWorktree: true,
-    }));
+    expect(h.store.moveTask).not.toHaveBeenCalledWith("FN-7926-STALE", "todo", expect.anything());
   });
 
   it.each([
@@ -661,14 +670,61 @@ describe("execute requeue loop guard", () => {
   });
 
   /*
-  FNXC:WorkflowResolvedColumns 2026-07-31-17:10:
-  `completedBlockedHoldColumns` was UNCOVERED on the #3115 map: every case here seeds the park in
-  `todo`, where the literal is correct, so blinding the resolver leaves the file green.
+  RUFU-1131 (2026-12-19): the completed-blocked park of a governed card is now a pause in place — the
+  rebound seam retains WIP/review cards instead of moving them to a hold lane — so the advance sweep
+  keys candidacy on the pause reason the park path exclusively writes, not on hold-column
+  membership. This case pins that a retained WIP park still advances once the blocker clears; the
+  hold-lane and renamed-lane cases below keep covering the lanes the old key selected.
+  */
+  it("auto-advances a completed-blocked park RETAINED in the WIP lane when the blocker clears", async () => {
+    const h = harness(
+      task({
+        id: "FN-7926-ADVANCE-WIP",
+        column: "in-progress",
+        blockedBy: "FN-BLOCKER",
+        paused: true,
+        pausedReason: COMPLETED_BLOCKED_PAUSE_REASON,
+        status: "queued",
+        steps: [{ name: "Implement", status: "done" }],
+      }),
+      [task({ id: "FN-BLOCKER", column: "todo" })],
+    );
+    const recoverCompletedTask = vi.fn(async (completed: TaskDetail) => {
+      h.setLive({
+        column: "in-review",
+        paused: false,
+        pausedReason: undefined,
+        status: null,
+        error: null,
+        blockedBy: null,
+      });
+      return completed.id === "FN-7926-ADVANCE-WIP";
+    });
+    const healer = new SelfHealingManager(h.store, {
+      rootDir: "/tmp/test",
+      recoverCompletedTask: recoverCompletedTask as any,
+      getExecutingTaskIds: () => new Set(),
+      isTaskActive: () => false,
+    });
 
-  A completed-blocked park rests in the board's HOLD lane, which is only called `todo` on the built-in
-  workflow. Keyed on the id the sweep selects nothing on a renamed board, so finished work stays
-  parked behind a blocker that has already cleared — stranded exactly as FN-7926 describes, and
-  silently, because a sweep that selects no rows reports success.
+    await (healer as any).reconcileCompletedBlockedTasks();
+    expect(recoverCompletedTask).not.toHaveBeenCalled();
+
+    h.setRelated("FN-BLOCKER", { column: "done" });
+    await (healer as any).reconcileCompletedBlockedTasks();
+
+    expect(recoverCompletedTask).toHaveBeenCalledWith(expect.objectContaining({ id: "FN-7926-ADVANCE-WIP" }));
+    expect(h.live).toMatchObject({ column: "in-review", paused: false, status: null, blockedBy: null });
+  });
+
+  /*
+  FNXC:WorkflowResolvedColumns 2026-07-31-17:10, amended 2026-12-19 (RUFU-1131):
+  Every case in this family seeds the park in a hold lane, where the old hold-column key was
+  correct. RUFU-1131 moved candidacy to the pause reason the park path exclusively writes, because
+  the park now RETAINS governed cards in place instead of relocating them to a hold lane — a
+  hold-column key would strand exactly those retained parks. The renamed-lane case below still
+  guards the resolver independence of the reason key: it seeds a hold lane whose id no default
+  vocabulary knows, and the sweep must still select it.
   */
   it("auto-advances a completed-blocked park resting in a RENAMED hold lane", async () => {
     const h = harness(

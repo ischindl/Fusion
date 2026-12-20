@@ -127,7 +127,6 @@ vi.mock("../worktree/worktree-pool.js", async () => {
   RemovalReason: {
     HardCancel: "hard-cancel",
     ExecutorTransientRetry: "executor-transient-retry",
-    ExecutorStuckKilled: "executor-stuck-killed",
     ExecutorDispose: "executor-dispose",
     StepSessionCleanup: "step-session-cleanup",
     MergerPostMerge: "merger-post-merge",

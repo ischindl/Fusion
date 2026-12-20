@@ -14108,16 +14108,23 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
     }
 
     const executingIds = this.options.getExecutingTaskIds?.() ?? new Set<string>();
-    const completedBlockedHoldColumns = await resolveProjectColumnsForRoles(this.store, ["hold"]);
     let recovered = 0;
+    const completedBlockedTerminalColumns = await resolveProjectColumnsForRoles(this.store, ["complete"]);
     for (const snapshot of tasks) {
       if (snapshot.deletedAt) continue;
-      /* FNXC:WorkflowLifecycleColumns 2026-07-31-22:30 (self-healing cluster): a completed-but-blocked
-         card is parked in the board's HOLD lane, not necessarily one named `todo`. Keyed on the literal
-         this sweep skipped every card on a renamed board, so work whose blocker had cleared stayed
-         parked instead of advancing to review. */
-      if (!completedBlockedHoldColumns.has(snapshot.column)) continue;
+      /*
+      FNXC:LifecycleContainment 2026-12-19 (RUFU-1131):
+      The completed-blocked park no longer relocates a governed (WIP/review) card to the hold lane —
+      the move authority refuses the undeclared automatic WIP -> hold step and the rebound seam
+      converts the refusal into the retained disposition — so candidacy can no longer key on
+      hold-column membership: a retained park would be stranded paused forever. COMPLETED_BLOCKED_PAUSE_REASON
+      is written only by the already-validated park path, so the reason is the durable candidacy
+      signal on any lane; terminal columns stay excluded because a paused card that reached its
+      terminal lane must not be advanced out of it. This also covers review-lane parks that the
+      hold-column key used to strand.
+      */
       if (snapshot.paused !== true || snapshot.pausedReason !== COMPLETED_BLOCKED_PAUSE_REASON) continue;
+      if (completedBlockedTerminalColumns.has(snapshot.column)) continue;
       if (snapshot.userPaused === true) continue;
       if (!allowsAutoMergeProcessing(snapshot, settings)) continue;
       if (executingIds.has(snapshot.id) || this.options.isTaskActive?.(snapshot.id) === true) continue;

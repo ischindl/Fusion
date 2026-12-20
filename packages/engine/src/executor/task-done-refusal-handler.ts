@@ -45,7 +45,11 @@ export async function handleImplicitTaskDoneRefusal(
     });
     await deps.store.logEntry(
       task.id,
-      `${refusal.message} — requeued to todo immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
+      /*
+      RUFU-1131 (2026-12-19): the rebound seam retains a governed card in its own lane, so this
+      narration claims a fresh execution session, not a move to todo.
+      */
+      `${refusal.message} — requeued for a fresh execution session immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
       undefined,
       deps.getRunContextFor(task.id),
     );

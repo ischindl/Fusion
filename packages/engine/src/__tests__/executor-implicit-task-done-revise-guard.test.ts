@@ -44,7 +44,13 @@ describe("FN-4946 implicit completion + REVISE verdict interaction", () => {
     });
   });
 
-  it("requeues with implicit-completion refusal shape and retry count", async () => {
+  /*
+  FNXC:LifecycleContainment 2026-12-19 (RUFU-1131):
+  Same retention contract as the budget suite: the implicit-completion refusal re-arm retains a
+  governed WIP-lane card in place instead of moving it to the ready lane — the rebound seam never
+  attempts the lane move, and the bounded containment History line carries the verdict.
+  */
+  it("retains the governed card with the implicit-completion refusal shape and retry count (RUFU-1131)", async () => {
     const store = createMockStore();
     const executor = new TaskExecutor(store as any, "/repo");
 
@@ -58,7 +64,10 @@ describe("FN-4946 implicit completion + REVISE verdict interaction", () => {
       pausedByAgentId: null,
       sessionFile: null,
     }));
-    expect(store.moveTask).toHaveBeenCalledWith("FN-4946-R1", "todo", { preserveProgress: true });
+    // RUFU-1131: a governed (WIP-lane) card is retained in place — no lane move is attempted.
+    expect(store.moveTask).not.toHaveBeenCalled();
+    // The seam's bounded History line carries the retention verdict on the card.
+    expect(store.logEntry).toHaveBeenCalledWith("FN-4946-R1", expect.stringContaining("Lifecycle rebound retained"));
     const refusalLogCall = store.logEntry.mock.calls.find(
       ([id, message]: [string, string]) => id === "FN-4946-R1" && message.includes("pending-code-review-revise"),
     );

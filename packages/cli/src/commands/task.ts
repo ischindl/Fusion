@@ -4224,6 +4224,18 @@ export async function runTaskRetry(id: string, projectName?: string) {
     guarantee explicit and regression-proof should the source attribution ever mirror the
     extension tool's `moveSource: "user"` (FNXC:ToolPermissionGates symmetry). `fn task move`
     (a genuine manual gesture) deliberately keeps parking.
+
+    FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131):
+    RUFU-1131 closed the option-less fail-open route at the move authority: an undeclared caller may
+    no longer step a card backward (WIP -> hold is F5, review -> hold is F2), so these three re-queues
+    — all backward moves from a failed card's WIP/review lane — are now REFUSED while they derive the
+    engine default. `fn task retry` is a human transport like `fn task move`, so each re-queue now
+    declares `moveSource: "user"`: the policy exempts the human door, `parkOnHold: false` keeps the
+    RUFU-261 release intent, and the user stamp's documented hard-cancel arm (review -> hold cancels a
+    live merge request) now correctly abandons the merge attempt a retry is sending back to
+    implementation. The alternative — leaving the source undeclared — would break every retry of a
+    failed WIP/review card with a TransitionRejectionError after the atomic reset had already cleared
+    the failure state, a half-state this comment exists to prevent.
     */
     if (isMissingWorktreeSessionRetry) {
       /*
@@ -4240,7 +4252,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
         ...autoPauseClearPatch,
         ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
-      await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true }));
+      await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true, moveSource: "user" }));
       const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`));
 
       console.log();
@@ -4261,7 +4273,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
       re-parking it in the hold lane would re-create the deadlock FN-9384 exists to clear.
       */
       if (isExecutionFailureInReview || isDeadlockAutoPauseRecovery) {
-        await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true, parkOnHold: false }));
+        await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true, parkOnHold: false, moveSource: "user" }));
         await retryBoardCall(context, id, "update task", () => applyRetryReset({
           status: null,
           error: null,
@@ -4314,7 +4326,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
     crashing. Found by review, not by me, and not by any tool: the census counts comparisons and sees
     none of these, and a same-file grep for the double-quoted form reports clean.
     */
-    await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { parkOnHold: false }));
+    await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { parkOnHold: false, moveSource: "user" }));
 
     // Clear failure state and stale branch refs so retry can choose a fresh base.
     await retryBoardCall(context, id, "update task", () => applyRetryReset({

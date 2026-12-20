@@ -701,26 +701,41 @@ export function createTaskDoneTool(
               taskDoneRetryCount: nextRequeueCount,
               paused: false,
               pausedByAgentId: null,
-              worktree: null,
-              branch: null, branchWriteOrigin: "engine" as const,
+              /*
+              FNXC:LifecycleContainment 2026-12-19 (RUFU-1131):
+              The invariant-check refusal (wrong_toplevel / wrong_branch / no_commits) is an automatic
+              rebound. The measured git state describes the CURRENT session's checkout, never the
+              card's recorded branch — so it cannot prove the card's worktree path is gone or that
+              its branch holds zero commits over base. Nulling worktree/branch here erased checkout
+              identity without proof; the pointers now survive, and the fresh execution session
+              re-acquires or re-verifies against the live checkout.
+              */
               sessionFile: null,
             });
             await store.logEntry(
               taskId,
-              `${refusalMessage} — requeued to todo immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
+              /*
+              RUFU-1131 (2026-12-19): the rebound seam retains a governed card in its own lane, so
+              this narration must not claim a lane move that no longer happens; the seam's own
+              bounded History line carries the lane truth on retention and the move audit on a move.
+              */
+              `${refusalMessage} — requeued for a fresh execution session immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
               undefined,
               deps.getRunContextFor(task.id),
             );
             await moveTaskToReboundLane(store, taskId, { preserveProgress: true });
-            executorLog.log(`✗ ${taskId} failed invariant check — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
+            executorLog.log(`✗ ${taskId} failed invariant check — requeued for a fresh execution session (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
           } else {
             await store.updateTask(taskId, {
               status: "failed",
               error: refusalMessage,
               paused: false,
               pausedByAgentId: null,
-              worktree: null,
-              branch: null, branchWriteOrigin: "engine" as const,
+              /*
+              FNXC:LifecycleContainment 2026-12-19 (RUFU-1131): same pointer-preservation rule as the
+              under-budget arm — a failed park must still name where the card's work lives, or the
+              operator cannot Retry into the right checkout.
+              */
               sessionFile: null,
             });
             await store.logEntry(taskId, `${refusalMessage} — invariant-check retry budget exhausted`, undefined, deps.getRunContextFor(task.id));
@@ -782,12 +797,12 @@ export function createTaskDoneTool(
             });
             await store.logEntry(
               taskId,
-              `${refusalMessage} — requeued to todo immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
+              `${refusalMessage} — requeued for a fresh execution session immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
               undefined,
               deps.getRunContextFor(task.id),
             );
             await moveTaskToReboundLane(store, taskId, { preserveProgress: true });
-            executorLog.log(`✗ ${taskId} fn_task_done refusal (${taskDoneRefusal.refusalClass}) — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
+            executorLog.log(`✗ ${taskId} fn_task_done refusal (${taskDoneRefusal.refusalClass}) — requeued for a fresh execution session (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
           } else {
             await store.updateTask(taskId, {
               status: "failed",

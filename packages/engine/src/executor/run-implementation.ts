@@ -249,6 +249,7 @@ import {
   worktreeCheckoutIsReleased,
   worktreePreservationRefusal,
 } from "../worktree/worktree-preservation.js";
+import { branchIdentityMustSurviveUnwind } from "../worktree/unmerged-work-proof.js";
 
 export async function finalizeImplementationTransportWithOverlapAck(input: {
   session: AgentSession;
@@ -2135,12 +2136,24 @@ export async function runImplementation(
                   }
                 }
               }
+              /*
+              FNXC:WorktreePreservation 2026-12-19-18:23 (RUFU-1131):
+              The worktree pointer null requires a removal that actually released the checkout (RUFU-278);
+              the branch pointer null additionally requires a proven-zero unmerged-work proof — a branch
+              holding commits over its recorded base keeps its identity through the unwind, and an unknown
+              proof is a holder, never an absence (the RUFU-625 shape: row branch null while the commits
+              sat on the branch).
+              */
+              const branchSurvivesUnwind = await branchIdentityMustSurviveUnwind({
+                rootDir: deps.rootDir,
+                branch: task.branch,
+                baseCommitSha: task.baseCommitSha,
+              });
               await deps.store.updateTask(task.id, {
                 recoveryRetryCount: decision.nextState.recoveryRetryCount,
                 nextRecoveryAt: decision.nextState.nextRecoveryAt,
-                // FNXC:WorktreePreservation 2026-11-08-05:10 (RUFU-278): a pointer null is a claim that the checkout is
-                // gone, so it is written only when something released it.
-                ...(retainedWorktree ? {} : { worktree: null, branch: null, branchWriteOrigin: "engine" as const }),
+                ...(retainedWorktree ? {} : { worktree: null }),
+                ...(branchSurvivesUnwind ? {} : { branch: null, branchWriteOrigin: "engine" as const }),
               });
               deps.markGraphExecuteSelfRequeued(task.id);
               await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
@@ -3582,10 +3595,15 @@ export async function runImplementation(
               // an agent failure — the agent never got a fair retry attempt. Silently requeue to todo
               // with preserved progress so a fresh worktree is created on next pickup. Do not mark
               // status=failed, do not surface onError, do not burn taskDoneRetryCount budget.
-              const silentMessage = `${task.id}: worktree/branch reclaimed mid-retry — requeued to todo (engine self-heal, no failure)`;
+              const silentMessage = `${task.id}: worktree/branch reclaimed mid-retry — requeued for a fresh execution session (engine self-heal, no failure)`;
               await deps.store.logEntry(
                 task.id,
-                "Worktree/branch reclaimed mid-retry — requeued to todo (engine self-heal, no failure)",
+                /*
+                RUFU-1131 (2026-12-19): the rebound seam retains a governed card in its own lane, so
+                this narration must not claim a move to todo that no longer happens. The pointer
+                wipe below is the Step 3 checkout-identity target of this card and is gated there.
+                */
+                "Worktree/branch reclaimed mid-retry — requeued for a fresh execution session (engine self-heal, no failure)",
                 undefined,
                 deps.getRunContextFor(task.id),
               );
@@ -3618,13 +3636,17 @@ export async function runImplementation(
                 });
                 await deps.store.logEntry(
                   task.id,
-                  `${errorMessage} — requeued to todo immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
+                  /*
+                  RUFU-1131 (2026-12-19): the rebound seam retains a governed card in its own lane,
+                  so this narration claims a fresh execution session, not a move to todo.
+                  */
+                  `${errorMessage} — requeued for a fresh execution session immediately (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`,
                   undefined,
                   deps.getRunContextFor(task.id),
                 );
                 deps.markGraphExecuteSelfRequeued(task.id);
                 await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
-                executorLog.log(`✗ ${task.id} failed after ${MAX_TASK_DONE_SESSION_RETRIES} retries — requeued to todo (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
+                executorLog.log(`✗ ${task.id} failed after ${MAX_TASK_DONE_SESSION_RETRIES} retries — requeued for a fresh execution session (${nextRequeueCount}/${MAX_TASK_DONE_REQUEUE_RETRIES})`);
               } else {
                 await deps.store.updateTask(task.id, { status: "failed", error: errorMessage });
                 await deps.store.logEntry(task.id, `${errorMessage} — execution failed after task-done retry budget was exhausted`, undefined, deps.getRunContextFor(task.id));
@@ -4561,12 +4583,23 @@ export async function runImplementation(
                 }
               }
             }
+            /*
+            FNXC:WorktreePreservation 2026-12-19-18:23 (RUFU-1131):
+            Same invariant as the step-session site above: the worktree pointer null requires a removal
+            that released the checkout (RUFU-278), and the branch pointer null requires a proven-zero
+            unmerged-work proof — a branch with commits over its recorded base keeps its identity, and an
+            unknown proof withholds the wipe.
+            */
+            const branchSurvivesUnwind = await branchIdentityMustSurviveUnwind({
+              rootDir: deps.rootDir,
+              branch: task.branch,
+              baseCommitSha: task.baseCommitSha,
+            });
             await deps.store.updateTask(task.id, {
               recoveryRetryCount: decision.nextState.recoveryRetryCount,
               nextRecoveryAt: decision.nextState.nextRecoveryAt,
-              // FNXC:WorktreePreservation 2026-11-08-05:10 (RUFU-278): nulling these two fields is the orphaning half
-              // of RUFU-260; it now requires a removal that actually released the checkout.
-              ...(retainedWorktree ? {} : { worktree: null, branch: null, branchWriteOrigin: "engine" as const }),
+              ...(retainedWorktree ? {} : { worktree: null }),
+              ...(branchSurvivesUnwind ? {} : { branch: null, branchWriteOrigin: "engine" as const }),
             });
             deps.markGraphExecuteSelfRequeued(task.id);
             await moveTaskToReboundLane(deps.store, task.id, { preserveProgress: true });
@@ -4733,16 +4766,26 @@ export async function runImplementation(
                 error: null,
               });
               const continuationReboundColumn = await resolveReboundColumnFor(deps.store, task.id);
+              let sessionClearedNote: string;
               if (latestTask.column !== continuationReboundColumn) {
                 deps.markGraphExecuteSelfRequeued(task.id);
                 deps.activeWorktrees.delete(task.id);
                 executingTaskLock.release(task.id, cleanupLease);
                 cleanupLockHeld = false;
-                await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
+                /*
+                RUFU-1131 (2026-12-19): the seam retains a governed (WIP) card instead of moving it
+                to the ready lane, so the narration follows the seam's actual disposition rather
+                than assuming the move happened.
+                */
+                const rebound = await moveTaskToReboundLane(deps.store, task.id, { preserveResumeState: true });
+                sessionClearedNote = rebound.moved
+                  ? `requeued to ${rebound.column} with progress preserved`
+                  : `retained in '${rebound.column}' by lifecycle containment (RUFU-1131) with progress preserved`;
               } else {
                 deps.activeWorktrees.delete(task.id);
+                sessionClearedNote = `already in '${latestTask.column}' with progress preserved`;
               }
-              executorLog.log(`${task.id} stale assistant-continuation session cleared — requeued to ${continuationReboundColumn} with progress preserved`);
+              executorLog.log(`${task.id} stale assistant-continuation session cleared — ${sessionClearedNote}`);
             } else {
               executorLog.debug(`${task.id} stale assistant-continuation requeue skipped — task is now in '${latestTask.column}'`);
             }

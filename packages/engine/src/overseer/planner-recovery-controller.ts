@@ -360,6 +360,14 @@ export class PlannerRecoveryController {
       // "watching" on the next `GET /api/tasks` serialization, and a later
       // genuine problem starts from a fresh bounded budget. A still-problematic
       // signal (`stuck`/`blocked`/`failed`) keeps its attempts so the bound holds.
+      //
+      // FNXC:PlannerOversight 2026-12-19-18:43 (RUFU-1131): the executor-stage
+      // `sessionless`/`unknown` signals DELIBERATELY stay out of this clearing
+      // set — they carry no activity claim, so treating them as healthy would
+      // launder the bounded recovery budget (a flaky or absent liveness reading
+      // could reset the budget mid-episode). They are non-healthy and
+      // non-problem: attempts are kept, no steering fires (see
+      // decidePlannerRecovery in @fusion/core).
       const signal = snapshot.signal;
       if (signal === "progressing" || signal === "complete" || signal === "awaiting-human") {
         this.attempts.delete(key);

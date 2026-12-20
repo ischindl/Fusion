@@ -104,7 +104,11 @@ pgDescribe("getTask PROMPT.md read resilience (task-write-API 500 regression)", 
       // in `triage`, so step through todo → in-progress → todo.)
       await expect(store.moveTask(task.id, "todo")).resolves.toBeTruthy();
       await expect(store.moveTask(task.id, "in-progress")).resolves.toBeTruthy();
-      await expect(store.moveTask(task.id, "todo")).resolves.toBeTruthy();
+      /*
+      RUFU-1131 (2026-12-19): the reopen is a user-driven move and declares moveSource "user" —
+      the tightened move authority refuses only automatic (engine/scheduler) WIP -> hold steps.
+      */
+      await expect(store.moveTask(task.id, "todo", { moveSource: "user" })).resolves.toBeTruthy();
 
       // Directly updating a step whose definition lives only in the unreadable
       // PROMPT.md genuinely cannot succeed, but the error must name the real

@@ -20,6 +20,17 @@ one and not the other would leave the rarer path — the one that fires only aft
 three consecutive failures — still writing the literal.
 
 Written against the literal implementation and observed FAILING first.
+
+FNXC:LifecycleContainment 2026-12-19-22:56 (RUFU-1131):
+The heartbeat acquisition rebound now goes through the sanctioned seam
+(`moveTaskToReboundLane`) instead of a raw `moveTask` to the resolved column. The
+seam declines a card that ALREADY sits in the rebound lane (the old code issued a
+redundant move that re-ran reset-on-entry effects), retains a governed card in
+place, and declares `moveSource: "engine"` on the move an ungoverned card keeps.
+These tests therefore seed the card in the INTAKE lane (`inbox`) — the only seed
+where a move to the renamed hold column still happens — and assert the declared
+source. A card already in the rebound lane is covered by the retention regression
+in `agent-heartbeat-worktree.test.ts`.
 */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Agent, AgentHeartbeatRun, WorkflowIr } from "@fusion/core";
@@ -100,13 +111,19 @@ describe("heartbeat worktree-acquisition requeue under a renamed hold column", (
     vi.restoreAllMocks();
   });
 
-  it("requeues to the workflow's HOLD column, not the literal todo", async () => {
+  it("requeues an ungoverned intake card to the workflow's HOLD column, not the literal todo", async () => {
+    // Seed in the intake lane: a card already IN the rebound lane is declined by the seam
+    // (no redundant move), which is the retention regression covered elsewhere.
+    taskStore.getTask.mockResolvedValue({
+      id: "FN-1", title: "t", description: "d", column: "inbox", dependencies: [], steps: [], log: [],
+    });
     vi.spyOn(worktreeAcquisition, "acquireTaskWorktree").mockRejectedValueOnce(new Error("nope"));
     const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "/repo" });
 
     await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
 
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "drafting", { preserveProgress: true });
+    // The seam declares its own engine source — RUFU-1131 closed the option-less fail-open route.
+    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "drafting", { preserveProgress: true, moveSource: "engine" });
     expect(taskStore.moveTask).not.toHaveBeenCalledWith("FN-1", "todo", expect.anything());
   });
 
@@ -128,7 +145,7 @@ describe("heartbeat worktree-acquisition requeue under a renamed hold column", (
 
     for (let cycle = 0; cycle < 3; cycle++) {
       taskStore.getTask.mockResolvedValue({
-        id: "FN-1", title: "t", description: "d", column: "drafting",
+        id: "FN-1", title: "t", description: "d", column: "inbox",
         dependencies: [], steps: [], log: [], recoveryRetryCount,
       });
       await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
@@ -137,6 +154,7 @@ describe("heartbeat worktree-acquisition requeue under a renamed hold column", (
     expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "drafting", {
       preserveProgress: true,
       preserveStatus: true,
+      moveSource: "engine",
     });
     expect(taskStore.moveTask).not.toHaveBeenCalledWith("FN-1", "todo", expect.anything());
   });
@@ -145,14 +163,16 @@ describe("heartbeat worktree-acquisition requeue under a renamed hold column", (
     /* Conservative fallback: an unresolvable workflow must behave exactly as it
        did before this conversion rather than guessing a column. */
     taskStore.getWorkflowDefinition = vi.fn(async () => null);
+    // Seed in the intake lane so the fallback move to `todo` still happens (a card already
+    // in `todo` is declined by the seam as already-there).
     taskStore.getTask.mockResolvedValue({
-      id: "FN-1", title: "t", description: "d", column: "todo", dependencies: [], steps: [], log: [],
+      id: "FN-1", title: "t", description: "d", column: "inbox", dependencies: [], steps: [], log: [],
     });
     vi.spyOn(worktreeAcquisition, "acquireTaskWorktree").mockRejectedValueOnce(new Error("nope"));
     const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "/repo" });
 
     await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
 
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true });
+    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true, moveSource: "engine" });
   });
 });

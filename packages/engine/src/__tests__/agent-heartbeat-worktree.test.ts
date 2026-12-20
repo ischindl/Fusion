@@ -120,7 +120,10 @@ describe("heartbeat worktree cwd", () => {
     const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "/repo" });
     await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
     expect(piModule.createFnAgent).not.toHaveBeenCalled();
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true });
+    // RUFU-1131: the card already sits in the rebound lane, so the sanctioned rebound seam
+    // (`moveTaskToReboundLane`) declines the redundant move — which would re-run reset-on-entry
+    // effects — and no moveTask is issued at all.
+    expect(taskStore.moveTask).not.toHaveBeenCalled();
     // FN-7721: first failure bumps the bounded cross-heartbeat retry counter
     // (reuses Task.recoveryRetryCount) rather than terminally failing the task.
     expect(taskStore.updateTask).toHaveBeenCalledWith("FN-1", { recoveryRetryCount: 1 });
@@ -151,9 +154,8 @@ describe("heartbeat worktree cwd", () => {
       "Worktree base refresh blocked heartbeat execution (base-reconciliation-required)",
       expect.any(String),
     );
-    // FNXC:MoveSource 2026-09-17-07:05: the rebound now declares moveSource explicitly (identical value
-    // to the implicit default) — the ratchet keeps unattributed heartbeat moves at three.
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true, moveSource: "engine" });
+    // RUFU-1131: the card is already in the rebound lane — the seam declines the redundant move.
+    expect(taskStore.moveTask).not.toHaveBeenCalled();
   });
 
   /*
@@ -187,8 +189,9 @@ describe("heartbeat worktree cwd", () => {
     // No retry budget: neither the increment nor the cap-exhaustion clear may appear.
     expect(taskStore.updateTask).not.toHaveBeenCalledWith("FN-1", expect.objectContaining({ recoveryRetryCount: expect.anything() }));
     expect(onTaskAcquisitionExhausted).not.toHaveBeenCalled();
-    // Terminal park survives the rebound move (FN-7721 preserveStatus semantics).
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true, preserveStatus: true });
+    // RUFU-1131: the card is already in the rebound lane — no move happens, so nothing can wipe
+    // the `failed` park through reopen semantics (FN-7721) either.
+    expect(taskStore.moveTask).not.toHaveBeenCalled();
     // The run record carries its own fixed reason, so the heartbeat lane is distinguishable from an
     // ordinary `worktree_acquisition_failed` (or the refresh hold) in run history.
     expect(store.saveRun).toHaveBeenCalledWith(expect.objectContaining({
@@ -241,13 +244,61 @@ describe("heartbeat worktree cwd", () => {
     expect(onTaskAcquisitionExhausted).toHaveBeenCalledTimes(1);
     expect(onTaskAcquisitionExhausted.mock.calls[0][0]).toBe("FN-1");
 
-    // FN-7721 regression: `moveTask(..., "todo", ...)` reopen-to-todo semantics
-    // clear task.status/error back to undefined unless `preserveStatus: true`
-    // is passed (see store.ts's isReopenToTodoOrTriage clause). Without this,
-    // the `status: "failed"` written just above is silently wiped, and the
-    // task looks like an ordinary todo task that gets reassigned and retried
-    // from scratch — defeating the terminal-failure intent of this fix.
-    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", expect.objectContaining({ preserveStatus: true }));
+    // FN-7721 regression: the `status: "failed"` written just above must survive. RUFU-1131: the
+    // card already sits in the rebound lane, so the sanctioned seam declines the move entirely —
+    // the park stands because no move re-ran reopen-to-todo semantics.
+    expect(taskStore.moveTask).not.toHaveBeenCalled();
+  });
+
+  /*
+  FNXC:LifecycleContainment 2026-12-19-22:45 (RUFU-1131):
+  Code-review P0 regression. Before the heartbeat acquisition-rebound family was routed through the
+  sanctioned rebound seam, an acquisition failure on a WIP card threw TransitionRejectionError out of
+  the catch arm at the tightened move authority (the resolved `engine` source meets F5: no registered
+  reason authorises WIP -> ready-lane). The throw escaped to the outer heartbeat catch: the run never
+  completed with its intended recovery reason, and in the cap arm the `status: "failed"` write had
+  already landed while `onTaskAcquisitionExhausted` was skipped. A governed card is now RETAINED in
+  its WIP lane with one bounded History line — the heartbeat lane keeps owning re-entry through its
+  own strike budget.
+  */
+  it("retains a WIP card in place when acquisition fails instead of throwing at the move authority", async () => {
+    taskStore.getTask.mockResolvedValue({
+      id: "FN-1", title: "t", description: "d", column: "in-progress", dependencies: [], steps: [], log: [],
+    });
+    vi.spyOn(worktreeAcquisition, "acquireTaskWorktree").mockRejectedValueOnce(new Error("nope"));
+    const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "/repo" });
+
+    await expect(monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" })).resolves.toBeDefined();
+
+    // Governed source (the default board's in-progress column carries the wip trait): the seam
+    // retains the card in place — no moveTask is issued at all.
+    expect(taskStore.moveTask).not.toHaveBeenCalled();
+    // One bounded History line names the retention on the card.
+    expect(taskStore.logEntry).toHaveBeenCalledWith(
+      "FN-1",
+      expect.stringContaining("Lifecycle rebound retained in 'in-progress'"),
+    );
+    // The strike budget still counts on the card's own row.
+    expect(taskStore.updateTask).toHaveBeenCalledWith("FN-1", { recoveryRetryCount: 1 });
+    // The run completes with the intended recovery reason instead of throwing.
+    expect(store.saveRun).toHaveBeenCalledWith(expect.objectContaining({
+      status: "completed",
+      resultJson: expect.objectContaining({ reason: "worktree_acquisition_failed" }),
+    }));
+  });
+
+  it("still moves an ungoverned intake card to the rebound lane with a declared engine source", async () => {
+    taskStore.getTask.mockResolvedValue({
+      id: "FN-1", title: "t", description: "d", column: "triage", dependencies: [], steps: [], log: [],
+    });
+    vi.spyOn(worktreeAcquisition, "acquireTaskWorktree").mockRejectedValueOnce(new Error("nope"));
+    const monitor = new HeartbeatMonitor({ store, taskStore, rootDir: "/repo" });
+
+    await monitor.executeHeartbeat({ agentId: "a1", source: "on_demand" });
+
+    // Ungoverned source (intake): today's forward move is kept, now declared explicitly — the seam
+    // supplies `moveSource: "engine"` itself.
+    expect(taskStore.moveTask).toHaveBeenCalledWith("FN-1", "todo", { preserveProgress: true, moveSource: "engine" });
   });
 });
 
