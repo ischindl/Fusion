@@ -7035,7 +7035,31 @@ export function createTaskRetryTool(store: TaskStore, options: TaskRetryToolOpti
         source. The tool's own guards (approval-destroying refusal, review-evidence classification)
         run before this tail and keep their authority unchanged.
         */
-        await store.moveTask(params.id, retryTarget, { parkOnHold: false, moveSource: "user" });
+        /*
+        FNXC:CliRetryWriteOrder 2026-12-20-08:40 (RUFU-1213, chat-tool surface):
+        Canonical order — refusal checks -> retry reset -> moveTask -> logEntry. This surface writes
+        the reset through plain `store.updateTask` (the RUFU-562 pause-lift parity is stated inline
+        above), which is safe under this order precisely because the reset runs FIRST: an unfenced
+        write cannot throw a supersession, and the move's reopen hooks clear branch/worktree only
+        after the reset has committed. A move failure after the committed reset narrates the partial
+        application through the shared refusal-notice seam instead of failing silently.
+        */
+        try {
+          await store.moveTask(params.id, retryTarget, { parkOnHold: false, moveSource: "user" });
+        } catch (moveFailure) {
+          const reason = moveFailure instanceof Error ? moveFailure.message : String(moveFailure);
+          await fusionCore.recordRetryRefusalNotice(store, params.id, {
+            sentence:
+              `the move to ${retryTarget} was refused (${reason}) after the retry reset had already landed — ` +
+              `the failure state, pause and retry counters are cleared and the card remains in ${task.column}; ` +
+              `run the retry again to complete it`,
+            dedupeKey: `retry-partial-application:${params.id}:${retryTarget}`,
+          }, "chat-tool");
+          throw new Error(
+            `Retry partially applied for ${params.id}: the retry reset landed but the move to ${retryTarget} failed (${reason}). ` +
+            `The card remains in ${task.column}; run the retry again to complete it.`,
+          );
+        }
         await store.logEntry(params.id, "Retry requested via chat tool", `Task reset to ${retryTarget} for retry`);
         return { content: [{ type: "text" as const, text: `Retried ${params.id} → ${retryTarget}` }], details: { taskId: params.id, newColumn: retryTarget } };
       } catch (err: unknown) {

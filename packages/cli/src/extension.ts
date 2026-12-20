@@ -4907,6 +4907,37 @@ export default function kbExtension(pi: ExtensionAPI) {
         if (!applied) throw new Error("Retry was superseded by a newer task lifecycle update");
         return updated;
       };
+      /*
+      FNXC:CliRetryWriteOrder 2026-12-20-08:40 (RUFU-1213, extension-tool surface):
+      Same canonical order as the CLI command — refusal checks -> fenced applyRetryReset -> moveTask
+      -> logEntry — so a fence rejection writes zero lifecycle bytes, and a move failure after the
+      committed reset narrates the partial application instead of throwing the supersession sentence
+      over landed bytes. The applyRetryReset fallback (plain updateTask when the store has no
+      updateTaskAtomic) is safe under this order precisely because the reset runs FIRST: an unfenced
+      write cannot throw a supersession, and the move's reopen hooks clear branch/worktree only after
+      the reset has already committed.
+      */
+      const moveWithPartialApplicationReport = async (
+        target: string,
+        options: NonNullable<Parameters<typeof store.moveTask>[2]>,
+      ) => {
+        try {
+          return await store.moveTask(params.id, target, options);
+        } catch (moveFailure) {
+          const reason = moveFailure instanceof Error ? moveFailure.message : String(moveFailure);
+          await fusionCore.recordRetryRefusalNotice(store, params.id, {
+            sentence:
+              `the move to ${target} was refused (${reason}) after the retry reset had already landed — ` +
+              `the failure state, pause and retry counters are cleared and the card remains in ${task.column}; ` +
+              `run the retry again to complete it`,
+            dedupeKey: `retry-partial-application:${params.id}:${target}`,
+          }, "extension-tool");
+          throw new Error(
+            `Retry partially applied for ${params.id}: the retry reset landed but the move to ${target} failed (${reason}). ` +
+            `The card remains in ${task.column}; run the retry again to complete it.`,
+          );
+        }
+      };
 
       /*
       FNXC:ReviewEvidenceRetry 2026-12-12-18:30 (RUFU-979, measured on RUFU-379 at 2026-11-12T08:33:53Z):
@@ -5029,12 +5060,12 @@ export default function kbExtension(pi: ExtensionAPI) {
           ...autoPauseClearPatch,
           ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
-        await store.logEntry(params.id, `Retry requested via Fusion extension (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`);
         /* FNXC:WorkflowResolvedColumns 2026-07-30-22:20: census-invisible moveTask DESTINATION — a call argument, not a comparison. This is an OPERATOR-triggered Retry: on a board that does not declare `todo` the move is REJECTED and the retry fails in the operator's face. The reply text below uses the SAME resolved value so it cannot name a lane the card did not go to. */
         const retryTarget = await fusionCore.resolveReboundTargetForTask(store, params.id);
         /* FNXC:ToolPermissionGates 2026-07-30-13:55: fn_task_retry is a user-facing lever — carry the user move source (target resolves by role). */
         /* FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): the user source is the AUDIT trail; `parkOnHold: false` states RELEASE intent so the hold-lane park (reserved for a drag-back-to-stop) does not park the card the operator just asked to run — the collision with the AGENTS.md Move-Task contract ("Engine rebounds must not set userPaused") is gone. */
-        await store.moveTask(params.id, retryTarget, { preserveProgress: true, moveSource: "user", parkOnHold: false });
+        await moveWithPartialApplicationReport(retryTarget, { preserveProgress: true, moveSource: "user", parkOnHold: false });
+        await store.logEntry(params.id, `Retry requested via Fusion extension (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`);
         return {
           content: [{ type: "text", text: `Retried ${params.id} → ${retryTarget} (unusable worktree session metadata cleared)` }],
           details: { taskId: params.id, newColumn: 'todo' },
@@ -5051,16 +5082,16 @@ export default function kbExtension(pi: ExtensionAPI) {
             ...driftRetryPinClear,
             ...buildManualRetryResetPatch({ reopenGateReseedEpisode: true }),
           });
+          /* FNXC:WorkflowResolvedColumns 2026-07-30-22:20: census-invisible moveTask DESTINATION — same operator Retry path as above. */
+          const executionRetryTarget = await fusionCore.resolveReboundTargetForTask(store, params.id);
+          /* FNXC:ToolPermissionGates 2026-07-30-13:55: fn_task_retry is a user-facing lever — carry the user move source (target resolves by role). FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): parkOnHold:false = release intent, the user source stays as audit attribution. */
+          await moveWithPartialApplicationReport(executionRetryTarget, { preserveProgress: true, moveSource: "user", parkOnHold: false });
           await store.logEntry(
             params.id,
             isInReviewExecutionStall
               ? `Retry requested via Fusion extension (stranded in-review execution retry → todo, preserving progress${retryLogSuffix})`
               : `Retry requested via Fusion extension (execution failure in-review → todo, preserving progress${retryLogSuffix})`,
           );
-          /* FNXC:WorkflowResolvedColumns 2026-07-30-22:20: census-invisible moveTask DESTINATION — same operator Retry path as above. */
-          const executionRetryTarget = await fusionCore.resolveReboundTargetForTask(store, params.id);
-          /* FNXC:ToolPermissionGates 2026-07-30-13:55: fn_task_retry is a user-facing lever — carry the user move source (target resolves by role). FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): parkOnHold:false = release intent, the user source stays as audit attribution. */
-          await store.moveTask(params.id, executionRetryTarget, { preserveProgress: true, moveSource: "user", parkOnHold: false });
           return {
             content: [{ type: "text", text: `Retried ${params.id} → ${executionRetryTarget} (execution failure, preserving step progress)` }],
             details: { taskId: params.id, newColumn: 'todo' },
@@ -5112,7 +5143,7 @@ export default function kbExtension(pi: ExtensionAPI) {
       // FNXC:TaskRetryReleaseIntent 2026-09-22-07:39 (RUFU-261): parkOnHold:false states release intent —
       // without it this generic branch self-inflicted the hold-lane park (RUFU-195 et al.) on a user-sourced move.
       const retryTarget = await fusionCore.resolveReboundTargetForTask(store, params.id);
-      await store.moveTask(params.id, retryTarget, { moveSource: "user", parkOnHold: false });
+      await moveWithPartialApplicationReport(retryTarget, { moveSource: "user", parkOnHold: false });
 
       // Log the retry action
       await store.logEntry(params.id, "Retry requested via Fusion extension", `Task reset to ${retryTarget} for retry`);

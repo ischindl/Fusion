@@ -1,4 +1,4 @@
-import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, recordMergeRetryAdmissionRefusal, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, isOperatorCommentAuthor, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, OPERATOR_COMMENT_AUTHOR, StoredTextCharsetError } from "@fusion/core";
+import { agentLogRowCreditsForLane, AGENT_LOG_LANES, assertAgentLogTaskId, classifyWorkflowGateReadFailure, createIngestedCheckResolver, createLogger, DuplicateWorkflowSelectionError, isCurrentSpecDriftReport, MAX_TASK_MESSAGE_LENGTH, recordMergeRetryAdmissionRefusal, resolveRequiredCheckNames, isFollowUpIneligibleError, isOperatorClosureDisposition, isOperatorCommentAuthor, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, OPERATOR_COMMENT_AUTHOR, recordRetryRefusalNotice, StoredTextCharsetError } from "@fusion/core";
 /*
 FNXC:DuplicateKeepReplan 2026-12-18-18:05 (RUFU-709):
 The Keep patch is built by the SAME shared builder triage and self-healing use, exported from
@@ -4902,6 +4902,35 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         if (!applied) throw new Error("Retry was superseded by a newer task lifecycle update");
         return updated;
       };
+      /*
+      FNXC:CliRetryWriteOrder 2026-12-20-08:40 (RUFU-1213, dashboard surface):
+      Same canonical order as the CLI command — refusal checks -> fenced applyRetryReset -> moveTask
+      -> logEntry — so a fence rejection writes zero lifecycle bytes, and a move failure after the
+      committed reset narrates the partial application instead of throwing the supersession sentence
+      over landed bytes. The narration rides the shared refusal-notice seam (bounded, deduped,
+      swallow-everything) under the dashboard-restart source.
+      */
+      const moveWithPartialApplicationReport = async (
+        target: string,
+        options: NonNullable<Parameters<typeof scopedStore.moveTask>[2]>,
+      ) => {
+        try {
+          return await scopedStore.moveTask(req.params.id, target, options);
+        } catch (moveFailure) {
+          const reason = moveFailure instanceof Error ? moveFailure.message : String(moveFailure);
+          await recordRetryRefusalNotice(scopedStore, req.params.id, {
+            sentence:
+              `the move to ${target} was refused (${reason}) after the retry reset had already landed — ` +
+              `the failure state, pause and retry counters are cleared and the card remains in ${task.column}; ` +
+              `press Retry again to complete it`,
+            dedupeKey: `retry-partial-application:${req.params.id}:${target}`,
+          }, "dashboard-restart");
+          throw new Error(
+            `Retry partially applied for ${req.params.id}: the retry reset landed but the move to ${target} failed (${reason}). ` +
+            `The card remains in ${task.column}; press Retry again to complete it.`,
+          );
+        }
+      };
       // FNXC:TaskWedgeNotifications 2026-08-10-20:15: dashboard Retry is explicit operator intervention, so it clears the spent generic-terminal budget.
       await scopedStore.resetTerminalFailureAutoRecoveryBudget(req.params.id);
 
@@ -4979,7 +5008,6 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
           ...autoPauseClearPatch,
           ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
         });
-        await scopedStore.logEntry(req.params.id, `Retry requested from dashboard (unusable worktree session-start recovery → ${reboundColumn}, preserving progress${retryLogSuffix})`);
         /*
         FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): dashboard Retry is the operator's
         hand-pressed button — a human transport like `fn task move`, which already declares
@@ -4988,7 +5016,8 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         keeps the operator door open; the missing-worktree shape's pointer clear above is conditioned
         on the proven-unusable checkout that this branch exists for.
         */
-        const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true, moveSource: "user" });
+        const updated = await moveWithPartialApplicationReport(reboundColumn, { preserveProgress: true, moveSource: "user" });
+        await scopedStore.logEntry(req.params.id, `Retry requested from dashboard (unusable worktree session-start recovery → ${reboundColumn}, preserving progress${retryLogSuffix})`);
         res.json(updated);
         return;
       }
@@ -5015,19 +5044,19 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
             ...driftRetryPinClear,
             ...buildManualRetryResetPatch({ reopenGateReseedEpisode: true }),
           });
-          await scopedStore.logEntry(
-            req.params.id,
-            isInReviewExecutionStall
-              ? `Retry requested from dashboard (stranded in-review execution retry → ${reboundColumn}, preserving progress${retryLogSuffix})`
-              : `Retry requested from dashboard (execution failure in-review → ${reboundColumn}, preserving progress${retryLogSuffix})`,
-          );
           /*
           FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): the board's Retry button is a human
           transport; declare the same `moveSource: "user"` stamp `fn task move` carries so this
           backward re-queue stays legal under the tightened move authority (RUFU-1131 closed the
           option-less fail-open route at the store).
           */
-          const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { preserveProgress: true, moveSource: "user" });
+          const updated = await moveWithPartialApplicationReport(reboundColumn, { preserveProgress: true, moveSource: "user" });
+          await scopedStore.logEntry(
+            req.params.id,
+            isInReviewExecutionStall
+              ? `Retry requested from dashboard (stranded in-review execution retry → ${reboundColumn}, preserving progress${retryLogSuffix})`
+              : `Retry requested from dashboard (execution failure in-review → ${reboundColumn}, preserving progress${retryLogSuffix})`,
+          );
           res.json(updated);
           return;
         }
@@ -5128,14 +5157,14 @@ export function registerTaskWorkflowRoutes(ctx: ApiRoutesContext, deps: TaskWork
         }
       }
 
-      await scopedStore.logEntry(req.params.id, "Retry requested from dashboard (stuck kill budget reset)");
       const reboundColumn = await resolveReboundColumnForTask(scopedStore, req.params.id);
       /*
       FNXC:LifecycleContainment 2026-12-19-16:25 (RUFU-1131): the dashboard Retry button is a human
       transport — declare `moveSource: "user"` (the `fn task move` stamp) so this backward re-queue
       stays legal under the tightened move authority.
       */
-      const updated = await scopedStore.moveTask(req.params.id, reboundColumn, { moveSource: "user" });
+      const updated = await moveWithPartialApplicationReport(reboundColumn, { moveSource: "user" });
+      await scopedStore.logEntry(req.params.id, "Retry requested from dashboard (stuck kill budget reset)");
       res.json(updated);
     } catch (err: unknown) {
       /*

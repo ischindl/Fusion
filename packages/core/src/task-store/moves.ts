@@ -412,6 +412,56 @@ export function recordCompleteColumnGateRefusal(
 }
 
 /**
+ * FNXC:GateEvidenceWipeNarration 2026-12-20-10:02 (RUFU-1213 review remediation):
+ * Post-commit History line for a move whose reopen hooks discarded required gate evidence.
+ * Exported so the non-pg unit lane can pin the hostile-sink property without driving the whole
+ * move seam; the PG sibling (postgres/move-evidence-wipe-narration.pg.test.ts) pins the
+ * committed-move integration. Fire-and-forget exactly like the RUFU-297 pair - the move's per-task
+ * lock is still held, so awaiting would deadlock - and synchronous-throw safe like
+ * `recordCompleteColumnGateRefusal`: an absent, sync-throwing, or rejecting `logEntry` must never
+ * fail a committed move. The line names the from/to columns, the move source, the discarded
+ * gate-row count, and whether the branch and worktree references were discarded; no verdict text,
+ * findings prose, or error strings.
+ */
+export function recordGateEvidenceWipeNarration(
+  store: TaskStore,
+  args: {
+    taskId: string;
+    fromColumn: string;
+    toColumn: string;
+    moveSource: string;
+    discardedRowCount: number;
+    branchDiscarded: boolean;
+    worktreeDiscarded: boolean;
+  },
+): void {
+  const { taskId, fromColumn, toColumn, moveSource, discardedRowCount, branchDiscarded, worktreeDiscarded } = args;
+  if (typeof store.logEntry !== "function") {
+    // A store without a History writer keeps the committed move; the D2 sourceMetadata episode is
+    // the durable record either way.
+    return;
+  }
+  const line =
+    `Gate evidence wiped by move ${fromColumn} → ${toColumn} (move source: ${moveSource}): ` +
+    `the reopen hooks discarded ${discardedRowCount} required gate row(s); ` +
+    `branch reference ${branchDiscarded ? "discarded" : "not discarded"}, ` +
+    `worktree reference ${worktreeDiscarded ? "discarded" : "not discarded"}`;
+  const warn = (err: unknown) => {
+    storeLog.warn("Failed to record gate-evidence wipe log entry (degraded)", {
+      phase: "moveTaskInternal:gate-evidence-wipe",
+      taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  };
+  try {
+    void store.logEntry(taskId, line, "gate-evidence-wiped").catch(warn);
+  } catch (err: unknown) {
+    // A sync-throwing History writer must not fail the committed move.
+    warn(err);
+  }
+}
+
+/**
  * FNXC:RuntimeTaskOrchestrationAsync 2026-07-29-12:00:
  * FN-8361 recovery releases must read, predicate, and transition under one task
  * lock because updateTaskAtomic cannot express a column move. `{ task, moved }`
@@ -1430,6 +1480,16 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
       into two files drifts, and the hooks own it.
       */
       const preMoveWorkflowStepResults = task.workflowStepResults;
+      /*
+      FNXC:GateEvidenceWipeNarration 2026-12-20-10:02 (RUFU-1213 review remediation, P1):
+      Pre-move branch/worktree references for the post-commit History line. The contracted line
+      shape names whether the move discarded the branch proof - the core of the RUFU-928 complaint -
+      and the RUFU-908 D2 witness records neither fact. Observed-effect pair, never a re-derived
+      `applyReopenFieldClears` predicate: the pre value is captured HERE (before the hooks run) and
+      the post-hook value is read at the D2 condition below; the hooks own the clear.
+      */
+      const preMoveBranchRef = task.branch;
+      const preMoveWorktreeRef = task.worktree;
       const { warnings } = applyDefaultWorkflowMoveEffects(ctx);
       for (const warning of warnings) {
         storeLog.warn("Default-workflow trait hook degraded to no-op", {
@@ -1609,7 +1669,13 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
     otherwise. Ungated by `isTaskBlockedOnApproval` and by `moveSource` (D1): any move whose hooks
     destroyed non-empty rows leaves the record.
     */
+    let gateEvidenceWipedDuringMove = false;
+    let branchRefDiscardedDuringMove = false;
+    let worktreeRefDiscardedDuringMove = false;
     if (preMoveWorkflowStepResults && preMoveWorkflowStepResults.length > 0 && task.workflowStepResults === undefined) {
+      gateEvidenceWipedDuringMove = true;
+      branchRefDiscardedDuringMove = preMoveBranchRef != null && task.branch == null;
+      worktreeRefDiscardedDuringMove = preMoveWorktreeRef != null && task.worktree == null;
       task.sourceMetadata = buildGateEvidenceWipedSourceMetadata(task.sourceMetadata, {
         wipedAt: movedAt,
         movedFrom: fromColumn,
@@ -2297,6 +2363,33 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
         },
         { log: { warn: (detail) => storeLog.warn("approval-hold clear audit write failed", { taskId: id, detail }) } },
       );
+    }
+    /*
+    FNXC:GateEvidenceWipeNarration 2026-12-20-10:02 (RUFU-1213 review remediation, P0):
+    When ANY move wipes required gate evidence out of `workflowStepResults` (the reopen hooks on a
+    review-lane -> planning/WIP crossing), the operator must see the wipe on the card's History
+    line - for EVERY move source, not only user-attributed ones. The RUFU-908 D2 detection is
+    deliberately ungated by `moveSource`, so the narration must not be narrower than the detection:
+    engine-sourced rebounds and operator drags that wipe evidence were witnessed in
+    `sourceMetadata` (which no board surface renders) but left unnarrated. The gate is therefore
+    the D2 observed effect alone, deduped against the RUFU-297 pair: when `clearedApprovalHold` is
+    set, that pair already narrated this move and this line is skipped. The line names the from/to
+    columns, the move source, the discarded gate-row count, and whether the branch/worktree
+    references were discarded. Delegated to the exported `recordGateEvidenceWipeNarration` helper
+    so the hostile-sink property is unit-testable without PostgreSQL; fire-and-forget like the
+    RUFU-297 pair - the move has committed, `store.logEntry` re-enters the per-task lock the move
+    still holds, and a hostile log sink must never fail a committed move.
+    */
+    if (gateEvidenceWipedDuringMove && !clearedApprovalHold) {
+      recordGateEvidenceWipeNarration(store, {
+        taskId: id,
+        fromColumn,
+        toColumn,
+        moveSource,
+        discardedRowCount: preMoveWorkflowStepResults?.length ?? 0,
+        branchDiscarded: branchRefDiscardedDuringMove,
+        worktreeDiscarded: worktreeRefDiscardedDuringMove,
+      });
     }
     if (toColumn === (moveLifecycle?.complete ?? "done")) {
       /* FNXC:WorkflowResolvedColumns 2026-07-31-04:20 (#2823 review): the sibling of the call above —

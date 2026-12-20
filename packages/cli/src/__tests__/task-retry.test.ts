@@ -14,11 +14,12 @@
  * rather than the removed `createStore()` helper.
  */
 
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pgDescribe } from "../../../core/src/__test-utils__/pg-test-harness.js";
+import { readGateEvidenceWitness } from "../../../core/src/workflows/gate-evidence-witness.js";
 import { IN_REVIEW_STALL_DEADLOCK_ERROR_PREFIX } from "../../../engine/src/merge/pre-merge-gate-reseed.js";
 import { createPgExtensionHarness } from "./pg-extension-harness.js";
 
@@ -853,5 +854,375 @@ pgTest("runTaskRetry", () => {
     expect(after.paused).toBeTruthy();
     expect(after.pausedReason).toBe("merge-publish-hold");
     expect(after.mergeRetries).toBe(3);
+  });
+
+  /*
+  FNXC:CliRetryWriteOrder 2026-12-20-08:24 (RUFU-1213):
+  The RUFU-928 fixture shapes. A review-lane card parked by the branch-conflict recovery lane
+  (`pausedReason: branch-conflict-recovery-exhausted`, an engine-authored reason inside
+  `buildAutoPauseClearPatch`'s allow-list) carrying branch/worktree, pending steps and gate rows.
+  `withPlanApproval` adds the plan-review APPROVE_WITH_NOTES row — the exact measured RUFU-928
+  shape, which RUFU-979's `classifyReviewEvidenceRetry` now answers in place; without it the card
+  reaches the command's destructive execution branch, which is where the write-order defect lives
+  (measured 2026-12-20 on this tree: move committed, `Retry was superseded...` thrown over it, zero
+  History lines, mergeRetries left at 2).
+  */
+  async function seedParkedReviewCard(store: ReturnType<typeof h.store>, withPlanApproval: boolean) {
+    const task = await store.createTask({ title: "RUFU-928 recovery-parked review card", description: "test", column: "todo" });
+    await store.moveTask(task.id, "in-progress");
+    await store.moveTask(task.id, "in-review");
+    await store.updateTask(task.id, {
+      status: "failed",
+      error: "branch conflict recovery exhausted",
+      paused: true,
+      pausedReason: "branch-conflict-recovery-exhausted",
+      branch: `fusion/${task.id}`,
+      branchWriteOrigin: "engine" as const,
+      worktree: `/tmp/fusion-${task.id}-worktree`,
+      steps: [{ name: "implemented", status: "done" }, { name: "verify", status: "pending" }],
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      workflowStepResults: [
+        ...(withPlanApproval ? [{
+          workflowStepId: "plan-review",
+          workflowStepName: "Plan Review",
+          phase: "pre-merge" as const,
+          status: "passed" as const,
+          verdict: "APPROVE_WITH_NOTES",
+          completedAt: "2026-11-25T00:00:00.000Z",
+        }] : []),
+        {
+          workflowStepId: "code-review",
+          workflowStepName: "Code Review",
+          phase: "pre-merge" as const,
+          status: "failed" as const,
+          verdict: "REVISE",
+          findings: [{ id: "rufu-1213-finding", severity: "major" }],
+          completedAt: "2026-11-25T00:05:00.000Z",
+        },
+      ],
+      mergeRetries: 2,
+      recoveryRetryCount: 4,
+      worktreeSessionRetryCount: 3,
+      sourceMetadataPatch: {
+        branchConflictRecoveryEpisode: { refusalCount: 4 },
+        wipAdmissionStall: { stallCount: 2, stallFirstAt: "2026-11-25T00:00:00.000Z" },
+      },
+    });
+    store.taskCache.delete(task.id);
+    return task;
+  }
+
+  /*
+  FNXC:CliRetryWriteOrder 2026-12-20-08:24 (RUFU-1213, Symptom Verification):
+  The defect pin. A review-lane card with an engine recovery park, branch/worktree set, pending
+  steps and a failed REVISE gate row (no approving row, so RUFU-979's classifiers do not claim it)
+  reaches the execution branch. Pre-fix the command moves the card FIRST; the reopen hook clears
+  branch/worktree, so the surface's own fence (`buildManualRetryResetPatchIfCurrent`) rejects its
+  own reset and the command throws `Retry was superseded...` OVER the committed move — the card
+  lands in todo with emptied gate rows, unreset counters and no History line. Post-fix the
+  invariant is the two-state one: either a byte-identical refusal, or the move landed WITH the
+  command's narration and the reset values stuck. This case asserts state (b) end to end.
+  */
+  it("pins the RUFU-928 two-state invariant: the recovery-parked review retry moves narrated with its reset stuck", async () => {
+    const store = h.store();
+    const task = await seedParkedReviewCard(store, false);
+    const seeded = await store.getTask(task.id);
+    // Fixture proof: the shape must actually carry the evidence the defect destroys.
+    expect(seeded.column).toBe("in-review");
+    expect(seeded.branch).toBe(`fusion/${task.id}`);
+    expect(seeded.workflowStepResults).toHaveLength(1);
+    const moveSpy = vi.spyOn(store, "moveTask");
+
+    await runTaskRetry(task.id);
+
+    store.taskCache.delete(task.id);
+    const after = await store.getTask(task.id);
+    // State (b): the move landed AND the command narrated it AND the reset values stuck.
+    expect(moveSpy).toHaveBeenCalled();
+    expect(after.column).toBe("todo");
+    expect(after.status ?? null).toBeNull();
+    expect(after.error ?? null).toBeNull();
+    expect(after.paused ?? false).toBeFalsy();
+    expect(after.branch ?? null).toBeNull();
+    expect(after.worktree ?? null).toBeNull();
+    expect(after.mergeRetries).toBe(0);
+    expect(after.worktreeSessionRetryCount).toBe(0);
+    // The reopen hook clears recoveryRetryCount AFTER the reset zeroed it; both read as zero.
+    expect(after.recoveryRetryCount ?? 0).toBe(0);
+    expect(after.steps?.map((step) => step.status)).toEqual(["done", "pending"]);
+    // The reopen hook discarded the gate rows; the landed RUFU-908 witness records the wipe.
+    expect(after.workflowStepResults ?? null).toBeNull();
+    const witness = readGateEvidenceWitness(after);
+    expect(witness).toBeDefined();
+    expect(witness?.movedFrom).toBe("in-review");
+    expect(witness?.movedTo).toBe(after.column);
+    // The reset's episode clears stuck; the RUFU-393 withheld key is NOT the manual patch's to clear.
+    expect(after.sourceMetadata?.branchConflictRecoveryEpisode ?? null).toBeNull();
+    expect(after.sourceMetadata?.wipAdmissionStall).toBeDefined();
+    // The command's own narration landed after the move.
+    const log = (after.log ?? []) as Array<{ action?: string }>;
+    expect(log.some((entry) => entry.action?.includes("Retry requested from CLI"))).toBe(true);
+  });
+
+  /*
+  FNXC:CliRetryWriteOrder 2026-12-20-08:24 (RUFU-1213):
+  The exact measured RUFU-928 shape (plan-review APPROVE_WITH_NOTES + code-review failed REVISE).
+  RUFU-979 (landed) owns whether a review-lane Retry may move at all while approvals stand; this
+  case pins only the write-integrity half of the invariant across that contract: the command must
+  never report a supersession over bytes that landed, and whichever honest outcome fires — the
+  RUFU-979 in-place clear, a refusal, or a move — the card's state must match the narration.
+  */
+  it("keeps the exact RUFU-928 shape honest: no supersession error over a committed move", async () => {
+    const store = h.store();
+    const task = await seedParkedReviewCard(store, true);
+    const seeded = await store.getTask(task.id);
+    expect(seeded.workflowStepResults).toHaveLength(2);
+    const moveSpy = vi.spyOn(store, "moveTask");
+
+    let thrown: Error | null = null;
+    try {
+      await runTaskRetry(task.id);
+    } catch (error) {
+      thrown = error as Error;
+    }
+
+    store.taskCache.delete(task.id);
+    const after = await store.getTask(task.id);
+    // The command must never report a supersession over bytes that landed.
+    expect(thrown === null || !/superseded/.test(thrown.message)).toBe(true);
+    const log = (after.log ?? []) as Array<{ action?: string }>;
+    const narrated = log.some((entry) => entry.action?.includes("Retry requested") || entry.action?.includes("Retry refused"));
+    if (moveSpy.mock.calls.length > 0) {
+      // State (b): moved AND narrated.
+      expect(narrated).toBe(true);
+    } else {
+      // Not moved: the lane and every gate row survived byte-identical (the RUFU-979 in-place shape).
+      expect(after.column).toBe("in-review");
+      expect(after.workflowStepResults).toEqual(seeded.workflowStepResults);
+    }
+  });
+
+  /*
+  FNXC:CliRetryWriteOrder 2026-12-20-08:24 (RUFU-1213, Symptom Verification case 2):
+  A concurrent lifecycle writer changes the branch after the command captured its snapshot. The
+  fenced reset must then reject — and because the reset is the FIRST lifecycle write in the
+  canonical order, the rejection writes zero lifecycle bytes: no move, no gate-row wipe, no
+  narration. Pre-fix the move runs first and commits, so this case is red against the defect.
+  The injected branch write is the concurrent writer's own; the assertions name everything else.
+  */
+  it("writes zero lifecycle bytes when a concurrent writer invalidates the fence before the reset", async () => {
+    const store = h.store();
+    const task = await seedParkedReviewCard(store, false);
+    const seeded = await store.getTask(task.id);
+    const concurrentBranch = `fusion/concurrent-writer-${task.id}`;
+    const originalAtomic = store.updateTaskAtomic.bind(store);
+    const originalUpdate = store.updateTask.bind(store);
+    let injected = false;
+    vi.spyOn(store, "updateTaskAtomic").mockImplementation((async (id: string, fn: (live: never) => unknown) => {
+      if (!injected) {
+        injected = true;
+        // Simulate a concurrent lifecycle writer changing the branch after the command's snapshot.
+        await originalUpdate(id, { branch: concurrentBranch, branchWriteOrigin: "engine" as const });
+      }
+      return originalAtomic(id, fn);
+    }) as never);
+    const moveSpy = vi.spyOn(store, "moveTask");
+
+    await expect(runTaskRetry(task.id)).rejects.toThrow(/superseded/);
+
+    expect(injected).toBe(true);
+    expect(moveSpy).not.toHaveBeenCalled();
+    store.taskCache.delete(task.id);
+    const after = await store.getTask(task.id);
+    expect(after.column).toBe("in-review");
+    expect(after.workflowStepResults).toEqual(seeded.workflowStepResults);
+    expect(after.branch).toBe(concurrentBranch);
+    const log = (after.log ?? []) as Array<{ action?: string }>;
+    expect(log.some((entry) => entry.action?.includes("Retry requested"))).toBe(false);
+  });
+
+  /*
+  FNXC:CliRetryWriteOrder 2026-12-20-08:24 (RUFU-1213, Symptom Verification case 3):
+  The fenced reset commits, then the move fails. The command must not throw the supersession
+  sentence over landed bytes: it names what landed (the reset) and what did not (the move), writes
+  one History line naming the partial application, and reports the partial application honestly.
+  Pre-fix the move is the first write, so nothing has landed when it fails and this case is red.
+  */
+  it("narrates and honestly reports a partial application when the move fails after the fenced reset landed", async () => {
+    const store = h.store();
+    const task = await seedParkedReviewCard(store, false);
+    vi.spyOn(store, "moveTask").mockRejectedValue(new Error("injected move failure"));
+
+    await expect(runTaskRetry(task.id)).rejects.toThrow(/partially applied/);
+
+    store.taskCache.delete(task.id);
+    const after = await store.getTask(task.id);
+    // The fenced reset landed before the move failed: the failure state and counters are cleared,
+    // and the card never left its lane.
+    expect(after.column).toBe("in-review");
+    expect(after.status ?? null).toBeNull();
+    expect(after.error ?? null).toBeNull();
+    expect(after.mergeRetries).toBe(0);
+    // The card's History names the partial application.
+    const log = (after.log ?? []) as Array<{ action?: string }>;
+    expect(log.some((entry) => entry.action?.includes("fenced reset had already landed"))).toBe(true);
+  });
+});
+
+/*
+FNXC:CliRetryWriteOrder 2026-12-20-08:24 (RUFU-1213):
+Non-PG unit lane for the write order: a recording fake TaskStore captures the call sequence of
+`runTaskRetry`'s destructive branches and proves the fenced reset is observed BEFORE `moveTask`
+and the `logEntry` narration AFTER it. The fake's `moveTask` simulates the reopen hooks
+(`applyReopenFieldClears` / `applyResetOnEntryEffects`) by clearing branch, worktree, gate rows and
+transient failure state, so a move-first regression makes the command's own fence
+(`buildManualRetryResetPatchIfCurrent`) reject its reset and the ordering assertion fails — the
+test has teeth without PostgreSQL, which matters because the pg lane self-skips when the shared
+test database is unreachable.
+*/
+describe("runTaskRetry write order (recording fake store)", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resolveProjectMock.mockReset();
+    closeProjectStoreMock.mockClear();
+  });
+
+  function makeRecordingStore(initial: Record<string, unknown>) {
+    let state: Record<string, unknown> = { ...initial };
+    const calls: string[] = [];
+    let stateAtMove: Record<string, unknown> | null = null;
+    const applyPatch = (patch: Record<string, unknown>) => {
+      const { sourceMetadataPatch, ...rest } = patch;
+      const next: Record<string, unknown> = { ...state, ...rest };
+      if (sourceMetadataPatch && typeof sourceMetadataPatch === "object") {
+        const sm: Record<string, unknown> = { ...((state.sourceMetadata as Record<string, unknown>) ?? {}) };
+        for (const [key, value] of Object.entries(sourceMetadataPatch as Record<string, unknown>)) {
+          if (value === null) delete sm[key];
+          else sm[key] = value;
+        }
+        next.sourceMetadata = sm;
+      }
+      state = next;
+    };
+    const store = {
+      getTask: async () => ({ ...state }),
+      getSettings: async () => ({}),
+      resetTerminalFailureAutoRecoveryBudget: async () => {},
+      updateTaskAtomic: async (_id: string, fn: (live: Record<string, unknown>) => unknown) => {
+        const patch = await fn(state);
+        calls.push(patch ? "updateTaskAtomic:applied" : "updateTaskAtomic:skipped");
+        if (patch) applyPatch(patch as Record<string, unknown>);
+        return { ...state };
+      },
+      moveTask: async (_id: string, toColumn: string) => {
+        calls.push("moveTask");
+        stateAtMove = { ...state };
+        // Simulate the reopen hooks the real move seam runs on a live-work -> planning crossing.
+        state = {
+          ...state,
+          column: toColumn,
+          branch: undefined,
+          worktree: undefined,
+          workflowStepResults: undefined,
+          status: undefined,
+          error: undefined,
+          paused: undefined,
+          recoveryRetryCount: undefined,
+        };
+        return { ...state };
+      },
+      logEntry: async (_id: string, action: string) => {
+        calls.push(`logEntry:${action}`);
+        return null;
+      },
+    };
+    resolveProjectMock.mockResolvedValue({
+      store,
+      projectId: "fake-root",
+      projectPath: "/tmp/fake-root",
+      projectName: "fake",
+      isRegistered: false,
+    });
+    return {
+      calls,
+      getState: () => ({ ...state }),
+      getStateAtMove: () => stateAtMove,
+    };
+  }
+
+  function fakeParkedReviewTask(): Record<string, unknown> {
+    return {
+      id: "KB-900",
+      title: "fake parked review card",
+      description: "test",
+      column: "in-review",
+      status: "failed",
+      error: "branch conflict recovery exhausted",
+      paused: true,
+      pausedReason: "branch-conflict-recovery-exhausted",
+      userPaused: false,
+      branch: "fusion/KB-900",
+      branchWriteOrigin: "engine",
+      worktree: "/tmp/fake-worktree",
+      steps: [{ name: "implemented", status: "done" }, { name: "verify", status: "pending" }],
+      mergeRetries: 2,
+      recoveryRetryCount: 4,
+      workflowStepResults: [{
+        workflowStepId: "code-review",
+        workflowStepName: "Code Review",
+        phase: "pre-merge",
+        status: "failed",
+        verdict: "REVISE",
+        findings: [{ id: "f1", severity: "major" }],
+      }],
+      enabledWorkflowSteps: ["plan-review", "code-review"],
+      sourceMetadata: {},
+    };
+  }
+
+  it("execution branch: the fenced reset is observed before moveTask and the narration after it", async () => {
+    const rec = makeRecordingStore(fakeParkedReviewTask());
+
+    await runTaskRetry("KB-900");
+
+    const resetIndex = rec.calls.indexOf("updateTaskAtomic:applied");
+    const moveIndex = rec.calls.indexOf("moveTask");
+    const logIndex = rec.calls.findIndex((call) => call.startsWith("logEntry:"));
+    expect(resetIndex).toBeGreaterThanOrEqual(0);
+    expect(moveIndex).toBeGreaterThan(resetIndex);
+    expect(logIndex).toBeGreaterThan(moveIndex);
+    // No task patch may be applied after the move: the reset is the only one this branch writes.
+    expect(rec.calls.indexOf("updateTaskAtomic:applied", moveIndex)).toBe(-1);
+    expect(rec.getState().column).toBe("todo");
+  });
+
+  it("generic fallthrough: the fenced reset (branch/worktree clear included) lands before the move", async () => {
+    const rec = makeRecordingStore({
+      ...fakeParkedReviewTask(),
+      id: "KB-901",
+      column: "in-progress",
+      workflowStepResults: [],
+      enabledWorkflowSteps: undefined,
+    });
+
+    await runTaskRetry("KB-901");
+
+    const resetIndex = rec.calls.indexOf("updateTaskAtomic:applied");
+    const moveIndex = rec.calls.indexOf("moveTask");
+    const logIndex = rec.calls.findIndex((call) => call.startsWith("logEntry:"));
+    expect(resetIndex).toBeGreaterThanOrEqual(0);
+    expect(moveIndex).toBeGreaterThan(resetIndex);
+    expect(logIndex).toBeGreaterThan(moveIndex);
+    // The generic fallthrough's reset patch itself clears the branch refs (to null); they must be
+    // gone BEFORE the move runs, not cleared by the move afterwards.
+    const atMove = rec.getStateAtMove();
+    expect(atMove?.branch).toBeNull();
+    expect(atMove?.worktree).toBeNull();
+    expect(atMove?.mergeRetries).toBe(0);
+    expect(rec.getState().column).toBe("todo");
   });
 });

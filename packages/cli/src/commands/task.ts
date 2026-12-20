@@ -14,7 +14,7 @@ The archive call sites exist again — `runTaskArchive`/`runTaskUnarchive` below
 is an operator-facing surface; archiving without the liveness guard would let the CLI remove a worktree that
 still holds a running session, which is exactly what the trio refuses.
 */
-import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, deriveTaskOwnership, formatTaskOwnershipLine, describeOperatorCommentAuthor, isOperatorCommentAuthor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, describeDeliveryEvidence, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
+import {ChatStore, readOperatorChatCarry, TaskStore, COLUMNS, COLUMN_LABELS, deriveTaskLabelFromDescription, deriveCreateTaskTitleFloor, deriveTaskOwnership, formatTaskOwnershipLine, describeOperatorCommentAuthor, isOperatorCommentAuthor, describeCreateTaskTitleRejection, describeTaskTitleRejection, isFollowUpTask, MAX_TASK_MESSAGE_LENGTH, normalizeTitleForTaskId, resolveProjectColumnsForRoles, TERMINAL_ROLES, resolveReviewColumns, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, resolvePreMergeGateForTask, resolveWorkflowIrForTaskWithProvenance, workflowHasColumn, columnHasFlag, resolveEffectiveAutoMerge, CentralCore, buildAutoPauseClearPatch, buildManualRetryResetPatch, buildManualRetryResetPatchIfCurrent, buildStrandedGateRetryPatch, classifyStrandedGateRetry, findApprovalDestroyingRetry, recordApprovalDestroyingRetryRefusal, classifyReviewEvidenceRetry, recordReviewEvidenceRetryRefusal, recordRetryRefusalNotice, REVIEW_EVIDENCE_RETRY_PARK_HELD_CODE, buildPlanningStrandedRetryPatch, classifyPlanningStrandedRetry, describePlanningStrandedRetryAdmission, readTaskPlanningContinuations, extractIntentSignature, findNearDuplicates, getTaskDuplicateLineage, isValidRepoSlug, isWorkspaceTask, reconcileDeterministicDuplicate, resolveTaskGithubTracking, runDeterministicDuplicateGuard, deliverTaskCommentFromStore, describeTaskCommentDelivery, formatAgentTimestamp, renderTaskGateEvidenceSection, isOperatorClosureDisposition, describeOutsideWorkflowClosureRefusal, describeDeliveryEvidence, OPERATOR_CLOSE_REQUIRED, OPERATOR_CLOSURE_CLEAR_ACTION, isWorkflowDriftParkError, resolveWorkflowDriftGraph, workflowDriftRetryPinClear, resolveColumnFlags, resolveQueuePresence, buildTaskLogNotPersistedMessage, type Settings, type Column, type ColumnId, type StepStatus, type AgentLogType, type AgentLogEntry, type AgentLogLane, type IntentSignature, type NearDuplicateCandidate, type NearDuplicateMatch, type TaskDependencyMutation, evaluateArchiveTaskLiveness, describeArchiveLiveness, TaskIsLiveError, StoredTextCharsetError} from "@fusion/core";
 import { describeBodyRefusalSuffix } from "./task-text-intake.js";
 import { resolveCommentAuthor } from "../comment-author.js";
 import {isFailedNoVerdictPreMergeReviewResult, admitTaskToWip, isFirstPlanningToWipAdmission, isInReviewMissingWorktreeSessionStartFailure, planTaskWorktreePath, runAiMerge, landWorkspaceTask, withWorkspaceMergeDispatchLease, clearOwnedMergeStamp, reconcileUnownedStaleMergeStamp, SelfHealingManager, resolveIntegrationBranch, resolveProjectNamespace, readLandedRefVanishedVerdict, type LandedRefVanishedOutcome, type LandedRefVerdictRead, type PreMergeGateApprovalDetail, installBaselineArchiveWorktreeDisposer} from "@fusion/engine";
@@ -4200,6 +4200,40 @@ export async function runTaskRetry(id: string, projectName?: string) {
     */
     const retryHoldColumn = (await resolveTaskLifecycleColumns(context.store, id))?.hold ?? "todo";
 
+    /*
+    FNXC:CliRetryWriteOrder 2026-12-20-08:26 (RUFU-1213):
+    CANONICAL RETRY WRITE ORDER for every branch that both resets and moves: refusal checks ->
+    fenced applyRetryReset -> moveTask -> logEntry. The fenced reset is the FIRST lifecycle write,
+    so a fence rejection (a concurrent writer changed branch/worktree after the command's snapshot)
+    writes zero lifecycle bytes and the supersession error is truthful. The move runs second; if IT
+    fails after the reset committed, the command must never throw the supersession sentence over
+    landed bytes — it narrates the partial application through the shared refusal-notice seam
+    (bounded, swallow-everything, one deduped line per card+target) and throws an error that names
+    what landed and what did not. The seam's fixed "Retry refused (cli):" prefix is kept on purpose:
+    the sentence itself states that the reset landed and the move was refused, so the card never
+    reads as untouched — the offer/accept drift RUFU-599 exists to end applies here too.
+    */
+    const moveWithPartialApplicationReport = async (
+      options: NonNullable<Parameters<typeof context.store.moveTask>[2]>,
+    ): Promise<void> => {
+      try {
+        await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, options));
+      } catch (moveFailure) {
+        const reason = moveFailure instanceof Error ? moveFailure.message : String(moveFailure);
+        await recordRetryRefusalNotice(context.store, id, {
+          sentence:
+            `the move to ${retryHoldColumn} was refused (${reason}) after the fenced reset had already landed — ` +
+            `the failure state, pause and retry counters are cleared and the card remains in ${task.column}; ` +
+            `press Retry again to complete the retry`,
+          dedupeKey: `retry-partial-application:${id}:${retryHoldColumn}`,
+        }, "cli");
+        throw new Error(
+          `Retry partially applied for ${id}: the fenced reset landed but the move to ${retryHoldColumn} failed (${reason}). ` +
+          `The card remains in ${task.column}; press Retry again to complete the retry.`,
+        );
+      }
+    };
+
     // FNXC:TaskWedgeNotifications 2026-08-10-20:15: a human Retry proves intervention and mints a fresh bounded terminal-failure budget.
     await context.store.resetTerminalFailureAutoRecoveryBudget(id);
 
@@ -4289,9 +4323,19 @@ export async function runTaskRetry(id: string, projectName?: string) {
     */
     if (isMissingWorktreeSessionRetry) {
       /*
-      FNXC:CliRetryFence 2026-10-04-08:01:
-      The atomic reset fences the snapshot captured before retry. Clear stale session metadata before
-      moving columns, otherwise the move changes `columnMovedAt` and correctly rejects the reset as stale.
+      FNXC:CliRetryFence 2026-12-20-08:26 (RUFU-1213, rewrites the 2026-10-04-08:01 note):
+      GENERAL RULE: every retry branch that both resets and moves writes in ONE canonical order —
+      refusal checks, then the fenced applyRetryReset, then moveTask, then the logEntry narration.
+      The fence (`buildManualRetryResetPatchIfCurrent`) compares the live branch/worktree against the
+      snapshot captured before the command, and the move's reopen hooks clear exactly those fields —
+      so a move-first order guarantees the fence rejects the surface's OWN reset. That is the RUFU-928
+      defect: the command threw "Retry was superseded by a newer task lifecycle update" over an
+      already-committed destructive move, leaving the card in todo with emptied gate rows, unreset
+      counters and no History line. COUNTER-STICK PROOF: with the reset first, the reopen hooks clear
+      status/error/pause/recoveryRetryCount/branch/worktree but never restore mergeRetries, the reset
+      counter keys, or any sourceMetadata episode key — the final read shows the reset values (this
+      branch's and the execution branch's tests assert worktreeSessionRetryCount and mergeRetries
+      reach 0 after reset-then-move).
       */
       await retryBoardCall(context, id, "update task", () => applyRetryReset({
         status: null,
@@ -4302,7 +4346,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
         ...autoPauseClearPatch,
         ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
       }));
-      await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true, moveSource: "user" }));
+      await moveWithPartialApplicationReport({ preserveProgress: true, moveSource: "user" });
       const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(id, `Retry requested from CLI (unusable worktree session-start recovery → todo, preserving progress${retryLogSuffix})`));
 
       console.log();
@@ -4323,7 +4367,9 @@ export async function runTaskRetry(id: string, projectName?: string) {
       re-parking it in the hold lane would re-create the deadlock FN-9384 exists to clear.
       */
       if (isExecutionFailureInReview || isDeadlockAutoPauseRecovery) {
-        await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { preserveProgress: true, parkOnHold: false, moveSource: "user" }));
+        // Canonical order (FNXC:CliRetryWriteOrder): the fenced reset FIRST — the move's reopen
+        // hooks clear branch/worktree, the very fields the fence compares, so move-first would make
+        // the fence reject this surface's own reset over an already-committed move (RUFU-928).
         await retryBoardCall(context, id, "update task", () => applyRetryReset({
           status: null,
           error: null,
@@ -4331,6 +4377,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
           ...driftRetryPinClear,
           ...buildManualRetryResetPatch({ resetMergeRetries: isDeadlockAutoPauseRecovery, reopenGateReseedEpisode: true }),
         }));
+        await moveWithPartialApplicationReport({ preserveProgress: true, parkOnHold: false, moveSource: "user" });
         const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
           id,
           isInReviewExecutionStall
@@ -4363,22 +4410,22 @@ export async function runTaskRetry(id: string, projectName?: string) {
       return;
     }
 
-    // Move to the hold column before applying retry resets. `moveTask` reads from the
-    // store's durable index and may overwrite task.json-only updates, so apply the
-    // manual retry reset patch after the move to make the cleared counters stick.
     /*
-    FNXC:WorkflowLifecycleColumns 2026-07-31-12:30 (PR #2752 review — greptile P1):
-    THE FOURTH TARGET, and the one that matters most.
-
-    This is the GENERIC retry fallthrough — a plainly `failed` or `stuck-killed` card, which is the
-    ordinary case, not the in-review stall paths above. It was written with SINGLE quotes while its
-    three siblings used double, so my first pass converted three of four and left the common path
-    crashing. Found by review, not by me, and not by any tool: the census counts comparisons and sees
-    none of these, and a same-file grep for the double-quoted form reports clean.
+    FNXC:WorkflowLifecycleColumns 2026-12-20-08:26 (RUFU-1213, rewrites the 2026-07-31-12:30 note):
+    THE GENERIC RETRY FALLTHROUGH — a plainly `failed` or `stuck-killed` card. CANONICAL ORDER, the
+    same rule every moving branch now shares: refusal checks -> fenced applyRetryReset -> moveTask ->
+    logEntry. The old move-first rationale ("moveTask reads from the store's durable index and may
+    overwrite task.json-only updates, so apply the manual retry reset patch after the move") is
+    OBSOLETE: the fenced reset now runs FIRST, while the live row still matches the command's
+    snapshot, so the fence admits it. The move then runs its reopen hooks, which clear
+    status/error/pause/recoveryRetryCount/branch/worktree but never restore mergeRetries, the reset
+    counter keys, or any sourceMetadata episode key — the counter-stick proof is asserted on the
+    final read by the missing-worktree and execution-branch tests (worktreeSessionRetryCount and
+    mergeRetries reach 0 after reset-then-move).
     */
-    await retryBoardCall(context, id, "move task", () => context.store.moveTask(id, retryHoldColumn as never, { parkOnHold: false, moveSource: "user" }));
-
-    // Clear failure state and stale branch refs so retry can choose a fresh base.
+    // Clear failure state and stale branch refs so retry can choose a fresh base. The fenced reset
+    // runs BEFORE the move (FNXC:CliRetryWriteOrder): move-first would clear branch/worktree via the
+    // reopen hooks and make the fence reject the surface's own reset over a committed move.
     await retryBoardCall(context, id, "update task", () => applyRetryReset({
       status: null,
       error: null,
@@ -4389,6 +4436,7 @@ export async function runTaskRetry(id: string, projectName?: string) {
       ...autoPauseClearPatch,
       ...buildManualRetryResetPatch({ resetMergeRetries: true, reopenGateReseedEpisode: true }),
     }));
+    await moveWithPartialApplicationReport({ parkOnHold: false, moveSource: "user" });
 
     // Log the retry action
     const loggedEntry = await retryBoardCall(context, id, "log entry", () => context.store.logEntry(
