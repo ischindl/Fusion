@@ -58,9 +58,50 @@ adds the second bounded pass. Both default false — every host-path boot keeps 
 backlog — because these are warn-degraded conveniences whose work self-heals on the next
 full-boot host (engine/dashboard) or via the completion-time writers.
 */
-export async function initImpl(store: TaskStore, options?: { skipArchiveReintegration?: boolean; skipPatchnodeReconcile?: boolean }): Promise<void> {
+export async function initImpl(store: TaskStore, options?: { skipArchiveReintegration?: boolean; skipPatchnodeReconcile?: boolean; skipTaskLogCatchUp?: boolean; canStartInitPass?: (pass: string) => boolean; onInitPass?: (pass: string, durationMs: number) => void }): Promise<void> {
     store.closing = false;
     await mkdir(store.tasksDir, { recursive: true });
+
+    /*
+    FNXC:TaskStoreInitPassTiming 2026-12-20-05:40 (RUFU-1284 Step 2):
+    End-only per-pass timer feeding the optional onInitPass hook. Each backlog pass reports its
+    own duration under the same phase label its storeLog warning already carries, so a slow open
+    can be split into named work items instead of one opaque init() window. The timer reports in
+    `finally`: a pass that throws still reports its cost, and a skipped pass (light-boot flags)
+    never reports at all.
+    */
+    const timePass = async <T>(pass: string, run: () => Promise<T>): Promise<T> => {
+      const t0 = Date.now();
+      try {
+        return await run();
+      } finally {
+        options?.onInitPass?.(pass, Date.now() - t0);
+      }
+    };
+
+    /*
+    FNXC:TaskStoreBootAbandonment 2026-12-20-06:40 (RUFU-1284 Step 4):
+    The abandonment gate. Node cannot cancel an in-flight statement, so this gate does NOT kill a
+    running query — the guarantee is "no further backlog pass is STARTED once the caller has
+    abandoned the boot", never "the running query was killed". The two correctness-critical passes
+    (async-allocator-reconcile: ID-allocation state; task-log-shape-repair: a poisoned log row
+    throws every project-wide read) are NEVER gated: an abandoned boot still caches its store and
+    serves later callers, and those two passes are what make the cached store usable. Every pass
+    behind this gate is deferrable backlog with a named owner — a long-lived host open (engine,
+    dashboard, daemon/serve, desktop) runs initImpl with default flags and re-runs it. A gated pass
+    the gate refuses is skipped, logged at this site, and never reported through onInitPass:
+    absence from the report means the pass did not run.
+    */
+    const mayStartBacklogPass = (pass: string): boolean => {
+      if (options?.canStartInitPass && options.canStartInitPass(pass) === false) {
+        storeLog.log("Store-open backlog pass stopped short of (boot abandoned)", {
+          phase: pass,
+          stoppedShort: true,
+        });
+        return false;
+      }
+      return true;
+    };
 
     // U4: register the default-workflow trait hook implementations into the
     // shared trait registry (the flag-ON moveTaskInternal path resolves the
@@ -77,7 +118,7 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     Run async allocator reconciliation so sequences are bumped to the high-water mark on store open (VAL-DATA-007/008). Soft-deleted/archived IDs stay reserved because the reconciliation scans them.
     */
     try {
-      await reconcileTaskIdStateAsync(store.asyncLayer!);
+      await timePass("init:async-allocator-reconcile", () => reconcileTaskIdStateAsync(store.asyncLayer!));
       store.taskIdStateReconciled = true;
     } catch (error) {
       storeLog.warn("Async allocator reconciliation failed during backend init", {
@@ -94,7 +135,7 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     stop the store from opening.
     */
     try {
-      await repairDoubleEncodedTaskLogsAsync(store);
+      await timePass("init:task-log-shape-repair", () => repairDoubleEncodedTaskLogsAsync(store));
     } catch (error) {
       storeLog.warn("Task log jsonb shape repair failed during backend init", {
         phase: "init:task-log-shape-repair",
@@ -108,7 +149,9 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     return would make it dead code exactly where pre-cutover rows actually live. Uses the
     async store API (listTasks/updateTask), so it is PG-safe.
     */
-    await adoptLegacyTaskRowsOnOpen(store);
+    if (mayStartBacklogPass("init:legacy-adoption")) {
+      await timePass("init:legacy-adoption", () => adoptLegacyTaskRowsOnOpen(store));
+    }
     /*
     FNXC:ChatStaleSweepShared 2026-12-10-21:45 (RUFU-510):
     Engine-free sweep of stale in-flight chat generations. The engine's RUFU-144 sweep only runs
@@ -139,8 +182,8 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     */
     try {
       const lightBootOnly = options?.skipArchiveReintegration === true && options?.skipPatchnodeReconcile === true;
-      if (store.asyncLayer && !lightBootOnly) {
-        await sweepStaleInFlightChatGenerationsOnStoreOpen(store);
+      if (store.asyncLayer && !lightBootOnly && mayStartBacklogPass("init:chat-in-flight-sweep")) {
+        await timePass("init:chat-in-flight-sweep", () => sweepStaleInFlightChatGenerationsOnStoreOpen(store));
       }
     } catch (error) {
       storeLog.warn("Chat in-flight generation sweep failed during backend init", {
@@ -155,7 +198,7 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     completed task before later completion-column consumers run.
     */
     try {
-      if (!options?.skipArchiveReintegration) await store.reconcileArchivedTasksIntoDone();
+      if (!options?.skipArchiveReintegration && mayStartBacklogPass("init:archive-reintegration")) await timePass("init:archive-reintegration", () => store.reconcileArchivedTasksIntoDone());
     } catch (error) {
       storeLog.warn("Archived task reintegration failed during backend init", {
         phase: "init:archive-reintegration",
@@ -167,7 +210,7 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     Store-open reconciliation is a warn-degraded backlog convenience, not the live durability guarantee. Init runs once per process; completion writers capture in their own transactions, while the TTL-rearmed read path revisits surviving legacy evidence.
     */
     try {
-      if (!options?.skipPatchnodeReconcile) await store.reconcilePatchnodeLedger({ force: true });
+      if (!options?.skipPatchnodeReconcile && mayStartBacklogPass("init:patchnode-reconcile")) await timePass("init:patchnode-reconcile", () => store.reconcilePatchnodeLedger({ force: true }));
     } catch (error) {
       storeLog.warn("Patchnode reconciliation failed during backend init", {
         phase: "init:patchnode-reconcile",
@@ -229,17 +272,39 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     awaited because the first read of History after boot must not see a card whose mirror carried lines the
     board has not rebuilt yet, and it is wrapped because a storage catch-up is not allowed to take down the
     store: a failed pass leaves the marker unwritten, so the next boot retries.
+
+    FNXC:TaskStoreConstructWindowAttribution 2026-12-20-06:10 (RUFU-1284 Step 3):
+    Two corrections to the note above, both measured (store-open-window.pg.test.ts, fielded shape):
+    (1) the marker does NOT make the pass run at most once per project ever — the pass re-runs its
+    candidate scan on EVERY open and reports examinedTaskCount=200 (the cap) every time; the candidate
+    set never shrinks while every legacy entry is newer than the mark. That is a distinct finding with
+    its own follow-up, not a semantics change in this card.
+    (2) The pass is SAFE to defer on the transient path: reads merge the legacy array with the side
+    table (hydrateTaskLogEntries), so an uncopied entry is still visible; the pass is a storage
+    reconciliation, not a read prerequisite, and its own design already says "the next boot takes the
+    rest". skipTaskLogCatchUp defers exactly this pass — the one Step 2 measured dominant (76% of a
+    light open at board calibre) — with the owner named here: every long-lived host open (engine,
+    dashboard, daemon/serve, desktop) runs initImpl with default flags and re-runs the pass. The
+    deferral is logged at this site; there is no silent skip. TASK_LOG_CATCH_UP_TASK_LIMIT stays 200.
     */
-    try {
-      const catchUp = await catchUpLegacyTaskLogEntries(store.asyncLayer!);
-      if (catchUp.examinedTaskCount > 0) {
-        storeLog.log("Task-log side-table catch-up completed", { phase: "init:task-log-catch-up", ...catchUp });
-      }
-    } catch (error) {
-      storeLog.warn("Task-log side-table catch-up failed; will retry on next boot", {
+    if (options?.skipTaskLogCatchUp) {
+      storeLog.log("Task-log side-table catch-up deferred on transient open", {
         phase: "init:task-log-catch-up",
-        error: error instanceof Error ? error.message : String(error),
+        deferred: true,
+        owner: "long-lived host open (engine/dashboard/daemon/desktop) runs initImpl with default flags",
       });
+    } else if (mayStartBacklogPass("init:task-log-catch-up")) {
+      try {
+        const catchUp = await timePass("init:task-log-catch-up", () => catchUpLegacyTaskLogEntries(store.asyncLayer!));
+        if (catchUp.examinedTaskCount > 0) {
+          storeLog.log("Task-log side-table catch-up completed", { phase: "init:task-log-catch-up", ...catchUp });
+        }
+      } catch (error) {
+        storeLog.warn("Task-log side-table catch-up failed; will retry on next boot", {
+          phase: "init:task-log-catch-up",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
     /*
     FNXC:RunAuditSink 2026-09-30 (RUFU-453):

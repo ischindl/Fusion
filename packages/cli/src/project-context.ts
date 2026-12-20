@@ -583,7 +583,18 @@ export async function createLocalStore(
     rootDir: projectPath,
     globalSettingsDir,
     ...(options?.lightBoot
-      ? { skipArchiveReintegrationOnInit: true, skipPatchnodeReconcileOnInit: true }
+      ? {
+          skipArchiveReintegrationOnInit: true,
+          skipPatchnodeReconcileOnInit: true,
+          /*
+          FNXC:TaskStoreConstructWindowAttribution 2026-12-20-06:10 (RUFU-1284 Step 3):
+          The one-shot verb pays the same per-open cost as the agent-tool seam (every open runs
+          the catch-up candidate scan), so the existing lightBoot channel carries the deferral
+          too: the measured-dominant task-log catch-up is skipped on a light verb boot, and every
+          full-boot host (or a full verb) re-runs it. Default (full) verb boots are unchanged.
+          */
+          skipTaskLogCatchUpOnInit: true,
+        }
       : {}),
     /* FNXC:CrossProcessDeleteObservation 2026-08-01-11:39: CLI owns its factory-created store, so role-only identity is restart-stable. */
     consumerId: buildConsumerId("cli"),

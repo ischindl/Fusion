@@ -69,9 +69,15 @@ FNXC:TaskStoreLightBoot 2026-09-26-19:31 (RUFU-275):
 The transient agent-tool boot must be LIGHT (no archive reintegration, no forced patchnode
 reconcile — the saneca >30 s store-open bytes) and must never dual-boot when the host already
 owns a store (FN-7956). These pin the two halves of that contract at the registry seam itself.
+
+FNXC:TaskStoreConstructWindowAttribution 2026-12-20-06:10 (RUFU-1284 Step 3):
+The light contract grew a third flag: the calibrated measurement named the task-log side-table
+catch-up the dominant transient-open pass (76% of the open at board calibre), so the seam now
+skips it too. The pin asserts the factory receives ALL THREE flags and that a cold call still
+starts exactly one boot for the shared root.
 */
 describe("extension TaskStore boot is light and host-shared (RUFU-275)", () => {
-  it("passes both backlog-skip flags to the boot factory (light boot for transient tool opens)", async () => {
+  it("passes all three backlog-skip flags to the boot factory (light boot for transient tool opens)", async () => {
     const bootOptions: Array<Record<string, unknown>> = [];
     __setExtensionStoreBootFactoryForTesting(
       bootFactory(async (options: Record<string, unknown>) => {
@@ -87,6 +93,7 @@ describe("extension TaskStore boot is light and host-shared (RUFU-275)", () => {
       rootDir: PROJECT_ROOT,
       skipArchiveReintegrationOnInit: true,
       skipPatchnodeReconcileOnInit: true,
+      skipTaskLogCatchUpOnInit: true,
     });
   });
 
@@ -124,6 +131,69 @@ describe("extension TaskStore boot is one bounded attempt (STAS-251)", () => {
 
     expect(boots).toBe(1);
     expect(new Set(stores).size).toBe(1);
+  });
+
+  /*
+  FNXC:TaskStoreBootAbandonment 2026-12-20-06:40 (RUFU-1284 Step 4):
+  The abandonment scenario, deterministic by construction: the injected factory HOLDS the open on
+  a promise the test controls, so the caller's budget always expires while the open is still
+  in flight and no timer race can flip which side of the abandon point a pass lands on. After the
+  deadline the test releases the open; it consults the seam's gate for each backlog pass and none
+  may begin. The orphan still resolves, caches, and serves the third call without a new boot —
+  and the attempt's own [taskstore-boot] record names the passes it stopped short of.
+  */
+  it("stops starting backlog passes after the budget expires, while the orphan still caches and serves", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const bootOptions: Array<Record<string, unknown>> = [];
+    let boots = 0;
+    let releaseOpen: () => void = () => {};
+    const heldOpen = new Promise<void>((resolve) => { releaseOpen = resolve; });
+    let begunAfterAbandon: string[] | null = null;
+    __setExtensionStoreBootFactoryForTesting(
+      bootFactory(async (options: Record<string, unknown>) => {
+        boots += 1;
+        bootOptions.push(options ?? {});
+        const canStart = options?.canStartInitPass as ((pass: string) => boolean) | undefined;
+        expect(canStart).toBeTypeOf("function");
+        // Hold the open until the test has abandoned it (the caller's budget expires meanwhile).
+        await heldOpen;
+        // Simulate the open's backlog pass list; a pass begins only if the gate allows it.
+        const begun: string[] = [];
+        for (const pass of ["init:legacy-adoption", "init:task-log-catch-up"]) {
+          if (canStart && !canStart(pass)) continue;
+          begun.push(pass);
+        }
+        begunAfterAbandon = begun;
+        return bootedStore("gated-orphan");
+      }),
+    );
+
+    // 1) One cold tool call whose budget expires while the shared boot is in flight.
+    await expect(__getStoreForTesting(PROJECT_ROOT, 40)).rejects.toThrow(/timed out after 40ms/);
+
+    // 2) A second call inside the cooldown is refused at once — no second budget, no new boot.
+    const secondElapsed = await rejectsWithin(__getStoreForTesting(PROJECT_ROOT, 250));
+    expect(secondElapsed).toBeLessThan(IMMEDIATE_MS);
+    expect(boots).toBe(1);
+
+    // 3) Release the orphan: every backlog pass it has not started is refused by the gate.
+    releaseOpen();
+    await vi.waitFor(() => {
+      expect(__peekCachedStoreForTesting(PROJECT_ROOT)).toBeDefined();
+    });
+    expect(begunAfterAbandon).toEqual([]);
+    expect(boots).toBe(1);
+
+    // 4) A third call after the orphan finished is served from the cache, no new open.
+    const served = await __getStoreForTesting(PROJECT_ROOT, 5_000);
+    expect(served).toBeDefined();
+    expect(boots).toBe(1);
+
+    // 5) The attempt's own attribution names the passes it stopped short of.
+    const records = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.includes("taskstore-boot"));
+    const lateSuccess = records.find((line) => line.includes('"outcome":"late-success"'));
+    expect(lateSuccess).toBeDefined();
+    expect(lateSuccess).toContain('"stoppedShortOf":["init:legacy-adoption","init:task-log-catch-up"]');
   });
 
   it("rejects the waiter at the deadline without caching an unverified store", async () => {

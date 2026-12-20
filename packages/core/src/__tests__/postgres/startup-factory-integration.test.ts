@@ -1118,6 +1118,7 @@ pgDescribe("startup-factory: external PostgreSQL boot (integration)", () => {
         "projectIdentity",
         "connectionRebind",
         "taskStore.construct",
+        "taskStore.constructor",
         "taskStore.init",
         "backupSettingsMigration",
       ]) {
@@ -1132,7 +1133,7 @@ pgDescribe("startup-factory: external PostgreSQL boot (integration)", () => {
       const known = new Set([
         "resolveDatabaseOptions", "schemaBackend", "connect", "applySchema", "embeddedStart",
         "joinedInstanceRetryBackoff", "sqliteAutoMigration", "partitionReconciliation", "projectIdentity",
-        "connectionRebind", "taskStore.construct", "taskStore.init", "backupSettingsMigration", "factory.total",
+        "connectionRebind", "taskStore.construct", "taskStore.constructor", "taskStore.init", "backupSettingsMigration", "factory.total",
       ]);
       for (const phase of phases) {
         expect(known.has(phase), `unknown phase name ${phase}`).toBe(true);

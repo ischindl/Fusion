@@ -8,7 +8,7 @@
  * behavior-preserving refactor. Each function receives the TaskStore
  * instance as its first parameter and performs byte-identical work.
  */
-import {TaskStore, storeLog, WORKFLOW_COMPILED_STEP_TEMPLATE_PREFIX, WORKFLOW_MOVE_POLICY_TIMEOUT_MS} from "../store.js";
+import {TaskStore, storeLog, WORKFLOW_COMPILED_STEP_TEMPLATE_PREFIX, WORKFLOW_MOVE_POLICY_TIMEOUT_MS, type BootStageReporter} from "../store.js";
 import { resolveCapacityPoolId } from "../workflows/workflow-capacity.js";
 import { isFailedWipPark } from "../agents/live-agent-count.js";
 import {resolveWorkflowIntakeFacts} from "./task-creation.js";
@@ -58,7 +58,7 @@ import type {RunAuditEventRow} from "../task-store/row-types.js";
 import { DuplicateWorkflowSelectionError, resolveDuplicateTargetWorkflowId } from "./duplicate-workflow-selection.js";
 import { observeOverlapWaitTransitionInTransaction } from "./overlap-wait-ops.js";
 
-export async function getOrCreateForProjectImpl(store: typeof TaskStore, projectId?: string, centralCore?: CentralCore, globalSettingsDir?: string, asyncLayer?: AsyncDataLayer, consumerId?: string,): Promise<TaskStore> {
+export async function getOrCreateForProjectImpl(store: typeof TaskStore, projectId?: string, centralCore?: CentralCore, globalSettingsDir?: string, asyncLayer?: AsyncDataLayer, consumerId?: string, onBootStage?: BootStageReporter,): Promise<TaskStore> {
     if (!asyncLayer) {
       throw new Error("TaskStore.getOrCreateForProject requires a project-bound PostgreSQL AsyncDataLayer");
     }
@@ -94,7 +94,23 @@ export async function getOrCreateForProjectImpl(store: typeof TaskStore, project
         resolvedGlobalSettingsDir,
         { asyncLayer, ...(consumerId ? { consumerId } : {}) },
       );
-      await store.init();
+      /*
+      FNXC:TaskStoreConstructSubstages 2026-12-20-05:12 (RUFU-1284):
+      The projectId-only boot path constructs and initializes the store inside
+      getOrCreateForProjectImpl, away from the factory's construct window. The factory threads its
+      stage channel through (TaskStore.getOrCreateForProject's trailing onBootStage parameter) so
+      the store-open backlog is named taskStore.init here exactly as on the rootDir path — a stall
+      inside init is otherwise attributable only to the outer taskStore.construct stage.
+      */
+      onBootStage?.({ phase: "taskStore.init", durationMs: 0, ok: true, state: "started" });
+      const storeInitT0 = Date.now();
+      try {
+        await store.init();
+        onBootStage?.({ phase: "taskStore.init", durationMs: Date.now() - storeInitT0, ok: true });
+      } catch (error) {
+        onBootStage?.({ phase: "taskStore.init", durationMs: Date.now() - storeInitT0, ok: false });
+        throw error;
+      }
       return store;
     } catch (error) {
       if (error instanceof ProjectRequiredError) {

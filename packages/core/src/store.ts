@@ -810,6 +810,15 @@ function repairLeaseLanesForWorkflow(
 
 export const PATCHNODE_RECONCILE_TTL_MS = 15 * 60_000;
 
+/*
+FNXC:TaskStoreConstructSubstages 2026-12-20-05:12 (RUFU-1284):
+Structural boot-stage reporter for the store-open backlog attribution. Declared here instead of
+importing the factory's BootStage type so store.ts keeps no import edge toward
+postgres/startup-factory.ts (which itself constructs TaskStore); the shape is structurally
+identical to that callback's parameter.
+*/
+export type BootStageReporter = (stage: { phase: string; durationMs: number; ok: boolean; state?: "started" }) => void;
+
 export class TaskStore extends EventEmitter<TaskStoreEvents> {
   public static readonly ACTIVE_TASKS_WHERE = '"deletedAt" IS NULL';
   /**
@@ -824,8 +833,8 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
   public static readonly DEFAULT_WORKFLOW_POOL_ID = DEFAULT_WORKFLOW_POOL_ID;
 
   /** FNXC:RuntimeBackendInjection 2026-06-24-14:20: Backend-mode factory. */
-  static async getOrCreateForProject( projectId?: string, centralCore?: CentralCore, globalSettingsDir?: string, asyncLayer?: AsyncDataLayer, consumerId?: string, ): Promise<TaskStore> {
-    return getOrCreateForProjectImpl(this, projectId, centralCore, globalSettingsDir, asyncLayer, consumerId);
+  static async getOrCreateForProject( projectId?: string, centralCore?: CentralCore, globalSettingsDir?: string, asyncLayer?: AsyncDataLayer, consumerId?: string, onBootStage?: BootStageReporter, ): Promise<TaskStore> {
+    return getOrCreateForProjectImpl(this, projectId, centralCore, globalSettingsDir, asyncLayer, consumerId, onBootStage);
   }
 
   /** FNXC:PostgresRuntimeStorage 2026-07-14-18:47: Task metadata is authoritative in PostgreSQL; task document/blob files remain on disk. */
@@ -1297,10 +1306,23 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
     return reconcileDistributedTaskIdStateOnOpenImpl(this);
   }
   /**
-   * Store-open backlog. Both skip flags default false (full backlog) so host boots are
+   * Store-open backlog. All skip flags default false (full backlog) so host boots are
    * unchanged; transient agent-tool opens pass them to boot light (RUFU-275, see initImpl).
+   * `canStartInitPass` is the abandonment gate (RUFU-1284 Step 4): once the caller has given up
+   * on the boot, initImpl consults it before STARTING each backlog pass and skips the ones it
+   * refuses. It is never supplied by host boots and defaults to allowing every pass.
    */
-  async init(options?: { skipArchiveReintegration?: boolean; skipPatchnodeReconcile?: boolean }): Promise<void> {
+  /*
+  FNXC:TaskStoreInitPassTiming 2026-12-20-05:40 (RUFU-1284 Step 2):
+  Optional per-pass timing hook for the store-open backlog. initImpl runs several passes on EVERY
+  open (allocator reconcile, task-log shape repair, legacy adoption, chat sweep, archive
+  reintegration, patchnode reconcile, task-log catch-up); only the whole init() window was
+  attributable before, which is why a 152 s construct could not be split into named work items.
+  The hook is end-only and opt-in: the calibrated pg fixture (store-open-window.pg.test.ts) uses
+  it to attribute each pass; hosts that do not pass it are unaffected. Skipped passes (light-boot
+  flags) never report — absence from the report means the pass did not run.
+  */
+  async init(options?: { skipArchiveReintegration?: boolean; skipPatchnodeReconcile?: boolean; skipTaskLogCatchUp?: boolean; canStartInitPass?: (pass: string) => boolean; onInitPass?: (pass: string, durationMs: number) => void }): Promise<void> {
     return initImpl(this, options);
   }
 

@@ -1327,6 +1327,7 @@ function reportStoreBoot(
   durationMs: number,
   detail?: string,
   stages?: readonly ObservedBootStage[],
+  stoppedShortOf?: readonly string[],
 ): void {
   console.warn(
     `[taskstore-boot] ${JSON.stringify({
@@ -1334,6 +1335,7 @@ function reportStoreBoot(
       outcome,
       durationMs,
       ...(stages && stages.length > 0 ? { stages } : {}),
+      ...(stoppedShortOf && stoppedShortOf.length > 0 ? { stoppedShortOf } : {}),
       ...(detail ? { detail } : {}),
     })}`,
   );
@@ -1356,6 +1358,18 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
   let deadlineBudgetMsRecorded = 0;
   /* STAS-335: the factory reports each stage as it lands, so an abandoned waiter can say how far it got. */
   const stages: ObservedBootStage[] = [];
+  /*
+  FNXC:TaskStoreBootAbandonment 2026-12-20-06:40 (RUFU-1284 Step 4):
+  Once a waiter reports the deadline the caller has abandoned this boot. Node cannot cancel the
+  in-flight statement, so the attempt's guarantee is "no further backlog pass is STARTED after this
+  point", never "the running query was killed": the gate below is consulted by initImpl before each
+  backlog pass, and every pass it refuses is recorded here so the attempt's own attribution names
+  what it stopped short of. The two correctness-critical passes (allocator reconcile, shape repair)
+  are never gated — the orphan still caches and must serve later callers. The abandonment trigger
+  is the reported deadline; the AbortSignal wait path is a separate trigger left unchanged here.
+  */
+  let abandoned = false;
+  const stoppedShortOf: string[] = [];
 
   const promise = (async () => {
     try {
@@ -1368,11 +1382,20 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
       boot (FN-7956 path, unchanged), the same passes run as engine maintenance and on every
       host-path boot, and completion-time writers capture ledger entries in their own
       transactions. Host-path boots keep the full backlog — the flags default false.
+
+      FNXC:TaskStoreConstructWindowAttribution 2026-12-20-06:10 (RUFU-1284 Step 3):
+      The boot also skips the task-log side-table catch-up: the calibrated measurement
+      (store-open-window.pg.test.ts) named it the dominant light-open pass (76% of the open,
+      examinedTaskCount=200 every open — the field log line's phase). Defensible because reads
+      merge the legacy array with the side table and every host-path boot re-runs the pass with
+      default flags. The shape-repair scan stays: it measured 7% and is a read-correctness
+      guard, not deferrable backlog.
       */
       const boot = await extensionStoreBootFactory({
         rootDir: projectRoot,
         skipArchiveReintegrationOnInit: true,
         skipPatchnodeReconcileOnInit: true,
+        skipTaskLogCatchUpOnInit: true,
         onBootStage: (stage) => {
           /*
           FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
@@ -1381,18 +1404,29 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
           */
           stages.push({ ...stage, observedAtMs: Date.now() - startedAtMs });
         },
+        /*
+        FNXC:TaskStoreBootAbandonment 2026-12-20-06:40 (RUFU-1284 Step 4):
+        The abandonment gate handed to the open. Once the deadline is reported, every backlog pass
+        initImpl has not started yet is refused and named in stoppedShortOf; a pass already running
+        is NOT cancelled (Node cannot) — it finishes, and the boot still caches and serves callers.
+        */
+        canStartInitPass: (pass) => {
+          if (!abandoned) return true;
+          stoppedShortOf.push(pass);
+          return false;
+        },
       });
       storeBootFailureCooldown.delete(projectRoot);
       // Do not overwrite a host-injected external store that landed while we were booting.
       const raced = storeCache.get(projectRoot);
       if (raced?.external) {
         await boot.shutdown().catch(() => undefined);
-        reportStoreBoot(projectRoot, deadlineReported ? "late-success" : "ok", Date.now() - startedAtMs, "host-injected store served instead", stages);
+        reportStoreBoot(projectRoot, deadlineReported ? "late-success" : "ok", Date.now() - startedAtMs, "host-injected store served instead", stages, stoppedShortOf);
         return raced.store;
       }
       /* FNXC:TaskLifecycleTools 2026-08-15-06:35: Agent tools intentionally install the protective baseline with no force path; only a human CLI invocation can override live removal. */
       storeCache.set(projectRoot, { store: boot.taskStore, shutdown: boot.shutdown });
-      reportStoreBoot(projectRoot, deadlineReported ? "late-success" : "ok", Date.now() - startedAtMs, undefined, stages);
+      reportStoreBoot(projectRoot, deadlineReported ? "late-success" : "ok", Date.now() - startedAtMs, undefined, stages, stoppedShortOf);
       return boot.taskStore;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1403,7 +1437,7 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
         stages: stages.slice(),
         elapsedMs: Date.now() - startedAtMs,
       });
-      reportStoreBoot(projectRoot, deadlineReported ? "late-failure" : "failed", Date.now() - startedAtMs, message, stages);
+      reportStoreBoot(projectRoot, deadlineReported ? "late-failure" : "failed", Date.now() - startedAtMs, message, stages, stoppedShortOf);
       throw error;
     } finally {
       storeBootInflight.delete(projectRoot);
@@ -1422,6 +1456,7 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
     // Snapshot: a stage landing after the deadline can never pair with an earlier frozen elapsedMs.
     stages: () => stages.slice(),
     reportDeadline(budgetMs: number): void {
+      abandoned = true;
       deadlineReported = true;
       deadlineBudgetMsRecorded = budgetMs;
       const elapsedMs = Date.now() - startedAtMs;
@@ -1440,7 +1475,7 @@ function startStoreBoot(projectRoot: string): StoreBootAttempt {
         stages: stages.slice(),
         elapsedMs,
       });
-      reportStoreBoot(projectRoot, "deadline", elapsedMs, detail, stages);
+      reportStoreBoot(projectRoot, "deadline", elapsedMs, detail, stages, stoppedShortOf);
     },
   };
 }

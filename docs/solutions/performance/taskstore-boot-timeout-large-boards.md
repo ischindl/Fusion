@@ -129,3 +129,26 @@ boot settles in either direction (late-success serves from the cache, late-failu
 cause), a cache hit outranks it, and host injection clears it. Pinned by
 `packages/cli/src/__tests__/extension-boot-waiter-attribution.test.ts` (fake timers only; no
 boot-time ratio is asserted, per the Boundaries rules above).
+
+## Addendum 2026-12-20 — RUFU-1284 re-sighting and what the shipped fix did not cover
+
+The class re-sighted three times after RUFU-275/RUFU-377 closed it: 2026-11-30 (prod build
+ae62b1c4ae, `taskStore.construct` 152-203 s, 28 `outcome=deadline` records in 5 h), 2026-12-11
+(new projectRoot `/home/schindler/git/stash`, construct 164-166 s), 2026-12-12 (new stage shape:
+`projectIdentity` + `applySchema` consumed the budget before construct reported). The shipped
+light boot (archive reintegration + patchnode reconcile skipped) did not cover the task-log
+side-table catch-up pass, which runs unconditionally on every open and measured 75-76 % of the
+light open at board calibre.
+
+The fixture blind spot: `boot-backlog-attribution.pg.test.ts`'s light-boot wire proof filtered
+issued statements with `/FROM\s+"?project"?\."?tasks"?/i` and then matched only the quoted
+drizzle projection token `/"log"/`. The two heaviest passes a light open still performed —
+`repairDoubleEncodedTaskLogsAsync` and `catchUpLegacyTaskLogEntries` — issue RAW SQL naming the
+`log` column unquoted (`jsonb_typeof(log)`, `jsonb_array_elements(log)`), which the matcher could
+never see. The matcher now carries two patterns: the quoted projection contract (unchanged) and
+a wire-truth matcher (quoted OR bare `log`).
+
+RUFU-1284's remedy: the transient seam defers the catch-up via `skipTaskLogCatchUpOnInit`, and an
+abandoned boot stops starting new backlog passes after the caller's deadline (the orphan still
+caches and serves later callers). The 30 s budget and 5 s cooldown are unchanged. Full attribution:
+`docs/solutions/performance/taskstore-construct-window-attribution.md`.

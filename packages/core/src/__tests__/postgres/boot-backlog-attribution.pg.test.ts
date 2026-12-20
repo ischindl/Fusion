@@ -101,16 +101,23 @@ interface PhaseMeasurement {
 }
 
 /*
-FNXC:TaskStoreBootAttribution 2026-09-26-20:42 (RUFU-275 merge):
-Wire matcher for "this issued SELECT names the heavy `log` column". Drizzle qualifies every
-projection column, so the captured statement text is `"tasks"."log"`, never a bare `log`.
-`/\b"log"\b/` can therefore never match it — a quoted identifier is already its own boundary, and
-between `.` and `"` there is no word/non-word transition for `\b` to assert. That made the
-positive pin (cold init names `log`) unsatisfiable and both negative pins vacuously true. Match
-the exact quoted token instead: the negative pins now actually prove the slim projection excludes
-the column, and the positive pin proves the archive live page pulls it.
+FNXC:TaskStoreLightBootWireTruth 2026-12-20-05:45 (RUFU-1284 Step 2):
+TWO matchers, because the file pins two different contracts:
+- SELECTS_LOG_COLUMN_QUOTED (/"log"/) is the RUFU-275 projection contract: drizzle qualifies every
+  projection column as `"tasks"."log"`, and the census / cold-init / archived-lane pins assert on
+  THAT token — "the boot does not hydrate the heavy column through a projection". The raw-SQL boot
+  passes name the column BARE (repairDoubleEncodedTaskLogsAsync issues
+  `SELECT id, jsonb_typeof(log) AS shape, log::text AS raw FROM project.tasks ...`; the catch-up
+  EXISTS predicate interpolates it inside sql`` fragments), which is why a quoted-only matcher
+  could never see them.
+- SELECTS_LOG_COLUMN (/"log"|\blog\b/i) is the corrected WIRE-TRUTH matcher for those raw-SQL
+  passes. The old single matcher made the light-boot absence pin vacuous against exactly the
+  passes RUFU-275's doc claimed a light open no longer pays for. Inside statements already
+  filtered to project.tasks the only bare `log` word is the column itself (log_recent /
+  log_projection_at do not match — `_` is a word char, so no word boundary follows `log`).
 */
-const SELECTS_LOG_COLUMN = /"log"/;
+const SELECTS_LOG_COLUMN_QUOTED = /"log"/;
+const SELECTS_LOG_COLUMN = /"log"|\blog\b/i;
 
 pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () => {
   it("attributes the open backlog and pins the census read shape", async () => {
@@ -370,10 +377,10 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     );
     const censusTasksSelects = tasksSelectsFrom(censusOnSql);
     expect(censusTasksSelects.length).toBeGreaterThan(0);
-    expect(censusTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(false);
+    expect(censusTasksSelects.some((statement) => SELECTS_LOG_COLUMN_QUOTED.test(statement))).toBe(false);
     const censusOffTasksSelects = tasksSelectsFrom(censusOffSql);
     expect(censusOffTasksSelects.length).toBeGreaterThan(0);
-    expect(censusOffTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(false);
+    expect(censusOffTasksSelects.some((statement) => SELECTS_LOG_COLUMN_QUOTED.test(statement))).toBe(false);
 
     // Wire proof 2: cold init does NOT name `log` any more, and the positive control below is what
     // keeps that claim honest rather than vacuous.
@@ -396,7 +403,15 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     full-row archived-lane read the boot no longer performs. It also measures Invariant 1 at
     saneca scale: after a full cold init the lane still holds every card it was seeded with.
     */
-    expect(coldInitTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(false);
+    /*
+    FNXC:TaskStoreLightBootWireTruth 2026-12-20-05:45 (RUFU-1284 Step 2):
+    This pin asserts on SELECTS_LOG_COLUMN_QUOTED — the projection contract. It is deliberately
+    NOT widened to the corrected matcher: the raw-SQL repair scan names the column bare on every
+    init (full and light) and can never satisfy an absence pin, so widening would silently change
+    what the pin guards. The scan's server-side shape scan does not hydrate the column into the
+    store, which is the contract this pin actually guards.
+    */
+    expect(coldInitTasksSelects.some((statement) => SELECTS_LOG_COLUMN_QUOTED.test(statement))).toBe(false);
 
     issued.length = 0;
     capturing = true;
@@ -410,7 +425,7 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     const archivedLaneSql = issued.splice(0);
     capturing = false;
     expect(archivedLaneRows).toHaveLength(LIVE_ARCHIVED_CARDS);
-    expect(archivedLaneSql.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(true);
+    expect(archivedLaneSql.some((statement) => SELECTS_LOG_COLUMN_QUOTED.test(statement))).toBe(true);
 
     // 7. Light boot (the shipped RUFU-275 fix shape) on the same board, wire-captured.
     const lightStore = new TaskStore(harness.rootDir, undefined, {
@@ -419,7 +434,7 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     issued.length = 0;
     capturing = true;
     t = Date.now();
-    await lightStore.init({ skipArchiveReintegration: true, skipPatchnodeReconcile: true });
+    await lightStore.init({ skipArchiveReintegration: true, skipPatchnodeReconcile: true, skipTaskLogCatchUp: true });
     record("init() light boot [fix shape]", t);
     capturing = false;
     const lightMs = measurements[measurements.length - 1]!.ms;
@@ -432,11 +447,31 @@ pgDescribe("store-open boot backlog attribution at saneca scale (RUFU-275)", () 
     Plus the absolute budget ceiling: saneca crossed the shipped 30 s extension timeout; a board
     of this calibre must light-boot far inside it on any hardware (measured single-digit ms on
     warm-marker state here). No timing RATIOS — ratios flake; ceilings only.
+
+    FNXC:TaskStoreLightBootWireTruth 2026-12-20-05:45 (RUFU-1284 Step 2, correction):
+    That contract held for the archive live page but not for the whole boot: the raw-SQL
+    repairDoubleEncodedTaskLogsAsync scan names the heavy column BARE and runs on every open,
+    light flags or not — the absence pin below could never have seen it (quoted-only matcher).
+    RUFU-1284 Step 2 measured this at board calibre; Step 3 defers the measured dominant pass
+    (the task-log catch-up) on the transient path, which this light boot now passes.
     */
     const lightTasksSelects = issued.filter(
       (statement) => /^\s*SELECT/i.test(statement) && /FROM\s+"?project"?\."?tasks"?/i.test(statement),
     );
-    expect(lightTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(false);
+    /*
+    FNXC:TaskStoreLightBootWireTruth 2026-12-20-06:10 (RUFU-1284 Step 3, POST-FIX TRUTH):
+    The light boot now passes skipTaskLogCatchUp, so the catch-up's raw statement
+    (jsonb_array_elements over the legacy log) is ABSENT from the capture — the deferral the
+    Step 2 wire-truth arm demanded. The shape-repair scan's jsonb_typeof(log) statement stays
+    PRESENT by design: it measured 7% at calibre (not dominant) and its own contract makes it a
+    read-correctness guard (a poisoned row throws project-wide reads), so it is not deferred.
+    The corrected matcher therefore still sees the heavy column through the repair scan — the
+    light boot touches the column only through that server-side scan, never through a drizzle
+    projection or the catch-up.
+    */
+    expect(lightTasksSelects.some((statement) => SELECTS_LOG_COLUMN.test(statement))).toBe(true);
+    expect(lightTasksSelects.some((statement) => /jsonb_typeof\(log\)/.test(statement))).toBe(true);
+    expect(lightTasksSelects.some((statement) => /jsonb_array_elements/.test(statement))).toBe(false);
     expect(lightMs).toBeLessThan(LIGHT_BOOT_CEILING_MS);
 
     // Sanity: the measurement phases all ran (the report above is the deliverable).

@@ -1237,6 +1237,33 @@ export interface CreateTaskStoreForBackendOptions {
   /** Light-boot escape hatch: skip the store-open Patchnode ledger reconcile. */
   readonly skipPatchnodeReconcileOnInit?: boolean;
   /*
+  FNXC:TaskStoreConstructWindowAttribution 2026-12-20-06:10 (RUFU-1284 Step 3):
+  Transient agent-tool opens skip the task-log side-table catch-up too. Measured at board calibre
+  (store-open-window.pg.test.ts), the catch-up pass is the dominant light-open cost (76% of the
+  open: a 200-candidate per-candidate loop on every open, examinedTaskCount=200 in the field log
+  line too). It is safe to defer — reads merge the legacy array with the side table, and every
+  long-lived host open (engine/dashboard/daemon/desktop) runs initImpl with default flags and
+  re-runs the pass — and the deferral is logged at the pass site. Defaults false: host-path boots
+  keep the complete backlog. The shape-repair scan (jsonb_typeof(log) over every project row) is
+  deliberately NOT deferred: it measured 7% at calibre and its own contract makes it a
+  read-correctness guard (a poisoned row throws project-wide reads), so deferring it would weaken
+  a correctness pass to shave the timer.
+  */
+  /** Light-boot escape hatch: skip the store-open task-log side-table catch-up. */
+  readonly skipTaskLogCatchUpOnInit?: boolean;
+  /*
+  FNXC:TaskStoreBootAbandonment 2026-12-20-06:40 (RUFU-1284 Step 4):
+  The abandonment gate, threaded to TaskStore.init. The transient agent-tool seam supplies it:
+  once a waiter reports the boot deadline, initImpl consults it before STARTING each backlog
+  pass and skips the ones it refuses. Node cannot cancel an in-flight statement — the gate's
+  guarantee is "no further backlog work is taken on", never "the running query was killed" — and
+  the two correctness-critical passes (allocator reconcile, shape repair) are never gated, because
+  the abandoned boot still caches its store and must serve later callers. Host boots supply no
+  gate and run the complete backlog unchanged.
+  */
+  /** Abandonment gate for the store-open backlog passes; absent = every pass may start. */
+  readonly canStartInitPass?: (pass: string) => boolean;
+  /*
   FNXC:MigrationHoldingPage 2026-07-17-12:20:
   During the one-time SQLite→PostgreSQL auto-migration the caller's HTTP server is
   not yet listening, so the CLI binds a temporary holding server on the dashboard
@@ -1818,6 +1845,13 @@ export async function createTaskStoreForBackend(
       throw error;
     }
   }
+  /*
+  FNXC:TaskStoreConstructSubstages 2026-12-20-05:12 (RUFU-1284):
+  createAsyncDataLayer is synchronous object construction with no async boundary, so it can never
+  be the phase holding the clock at a deadline — naming it would add noise, not attribution. The
+  measurable sub-items of the construct region are the connection rebind (named above),
+  taskStore.constructor and taskStore.init (named below).
+  */
   const asyncLayer = createAsyncDataLayer(connections, { projectId: resolvedProjectId });
   /*
   FNXC:ClusterOwnership 2026-11-23-08:05 (RUFU-929):
@@ -1846,19 +1880,35 @@ export async function createTaskStoreForBackend(
      so a stall inside construction or nested init is attributable at the deadline. */
   emitBootStart(options.onBootStage, "taskStore.construct");
   try {
+    /*
+    FNXC:TaskStoreConstructSubstages 2026-12-20-05:12 (RUFU-1284):
+    The construct window named only its outer stage and, on the rootDir path, taskStore.init.
+    The TaskStore constructor itself emitted nothing, and on the projectId-only path
+    getOrCreateForProject hid its whole body — including the internal store.init — inside the
+    outer stage, so a stall inside construction was attributable only to the window as a whole.
+    Each sub-item now reports through the same channel: taskStore.constructor wraps both
+    construction branches and taskStore.init is named on BOTH paths (the projectId path threads
+    onBootStage into getOrCreateForProject). The outer taskStore.construct stage and the
+    `startup phase backend.taskStore.construct:` log line stay byte-identical.
+    */
     if (options.projectId && !options.rootDir) {
-      taskStore = await TaskStore.getOrCreateForProject(
-        options.projectId,
-        undefined,
-        options.globalSettingsDir,
-        asyncLayer,
-        options.consumerId,
+      taskStore = await withBootStage(options.onBootStage, "taskStore.constructor", () =>
+        TaskStore.getOrCreateForProject(
+          options.projectId,
+          undefined,
+          options.globalSettingsDir,
+          asyncLayer,
+          options.consumerId,
+          options.onBootStage,
+        ),
       );
     } else {
-      taskStore = new TaskStore(rootDir, options.globalSettingsDir, {
-        asyncLayer,
-        ...(options.consumerId ? { consumerId: options.consumerId } : {}),
-      });
+      taskStore = await withBootStage(options.onBootStage, "taskStore.constructor", async () =>
+        new TaskStore(rootDir, options.globalSettingsDir, {
+          asyncLayer,
+          ...(options.consumerId ? { consumerId: options.consumerId } : {}),
+        }),
+      );
       /*
       FNXC:BootStageAccountClosure 2026-12-11-07:40 (RUFU-988):
       The nested TaskStore.init (archive reintegration, patchnode reconcile, the store:open
@@ -1869,6 +1919,8 @@ export async function createTaskStoreForBackend(
         taskStore.init({
           skipArchiveReintegration: options.skipArchiveReintegrationOnInit,
           skipPatchnodeReconcile: options.skipPatchnodeReconcileOnInit,
+          skipTaskLogCatchUp: options.skipTaskLogCatchUpOnInit,
+          canStartInitPass: options.canStartInitPass,
         }),
       );
     }
