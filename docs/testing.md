@@ -2116,6 +2116,13 @@ commensurably. Untimed packages are named in a logged warning.
 
 ### Snapshot staleness policy
 
+The committed snapshot is validated for **integrity**, never for age: it must be parseable and
+non-empty, carry a valid non-future `capturedAt`, and reference only test files that still exist.
+The guard uses a supplied clock, so an old snapshot remains valid and cannot turn the lane red by
+aging.
+
+<!-- FNXC:CITestSharding 2026-12-20-14:22: A committed timing snapshot is validated for integrity at a supplied clock, never for age; staleness remains a planner warning and a separate operator-invoked freshness gate. -->
+
 The snapshot carries `capturedAt`. If it is older than **30 days**, the planner prints a
 prominent warning and proceeds (balance degrades gracefully toward the file-count status
 quo, never below it) — it does **not** fail the build. Refresh is **manual/scheduled from
@@ -2129,14 +2136,15 @@ shard artifacts into `.timings/` first (the default lookup directory), or pass
 When deleted test files leave phantom snapshot entries, run
 `node scripts/ci-test-shard.mjs --prune-timings`. Pruning removes only paths absent from disk,
 drops packages with no remaining paths, and **never restamps `capturedAt`**. A real refresh still
-requires `--write-timings` with timing artifacts, and the 30-day staleness budget still applies. A future
-scheduled job can gate on freshness via `node scripts/ci-test-shard.mjs --check-timings-staleness`,
-which exits non-zero when the snapshot is missing or older than the 30-day budget. Package test
-wrappers that launch Vitest (including `@fusion/desktop`) must forward caller reporter/output
-arguments unchanged: shard telemetry uses `--reporter=json` plus a package-relative
-`--outputFile.json=.timings/timings-*.json`. Wrappers may default to dot only when callers do
-not select a reporter; a successful artifact set must include parseable, non-empty desktop
-`testResults` under `packages/desktop/.timings/`.
+requires `--write-timings` with timing artifacts. The 30-day staleness budget remains a planner
+warning plus a non-zero `--check-timings-staleness` exit code when the snapshot is missing or
+older than the budget; an operator or scheduled job may invoke that gate, and CI never consults
+it. The staleness mechanism and its non-zero exit are covered by synthetic fixtures in
+`scripts/__tests__/ci-test-shard.test.mjs`. Package test wrappers that launch Vitest (including
+`@fusion/desktop`) must forward caller reporter/output arguments unchanged: shard telemetry uses
+`--reporter=json` plus a package-relative `--outputFile.json=.timings/timings-*.json`. Wrappers
+may default to dot only when callers do not select a reporter; a successful artifact set must
+include parseable, non-empty desktop `testResults` under `packages/desktop/.timings/`.
 
 ### Heap-floor probe: the bounded board-read measurement
 

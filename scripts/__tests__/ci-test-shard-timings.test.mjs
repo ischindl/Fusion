@@ -49,14 +49,60 @@ function tmpRoot() {
   return mkdtempSync(path.join(tmpdir(), "fusion-timings-test-"));
 }
 
+/**
+ * Pure integrity check for a timing snapshot. The caller supplies the clock so
+ * an old snapshot can be tested without making the result depend on wall time.
+ */
+function timingSnapshotViolations({ snapshot, projectRoot, nowMs }) {
+  const violations = [];
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return ["timing snapshot must be a JSON object"];
+  }
+  if (!Number.isFinite(nowMs)) {
+    violations.push("nowMs must be a finite timestamp");
+  }
+
+  const packages = snapshot.packages && typeof snapshot.packages === "object" && !Array.isArray(snapshot.packages)
+    ? snapshot.packages
+    : {};
+  if (Object.keys(packages).length === 0) {
+    violations.push("snapshot must contain package timings");
+  }
+
+  const capturedAtMs = typeof snapshot.capturedAt === "string"
+    ? new Date(snapshot.capturedAt).getTime()
+    : Number.NaN;
+  if (!Number.isFinite(capturedAtMs)) {
+    violations.push(`capturedAt must be a valid ISO timestamp: ${snapshot.capturedAt}`);
+  } else if (Number.isFinite(nowMs) && capturedAtMs > nowMs) {
+    violations.push(`capturedAt must not be future-dated: ${snapshot.capturedAt}`);
+  }
+
+  for (const [packageName, packageEntry] of Object.entries(packages)) {
+    const files = packageEntry && typeof packageEntry === "object" && !Array.isArray(packageEntry)
+      ? packageEntry.files
+      : null;
+    if (!files || typeof files !== "object" || Array.isArray(files) || Object.keys(files).length === 0) {
+      violations.push(`timing snapshot package ${packageName} has no file timings`);
+      continue;
+    }
+    for (const file of Object.keys(files)) {
+      if (!existsSync(path.join(projectRoot, file))) {
+        violations.push(`timing snapshot references missing test file: ${file}`);
+      }
+    }
+  }
+  return violations;
+}
+
 /*
- * FNXC:CITestSharding 2026-07-27-03:20:
- * The committed timing snapshot must remain current and refer only to live test
- * files. Stale or phantom-path entries silently degrade CI shard balancing and
- * can hide merge-gate regressions, so this guard fails before that drift lands.
+ * FNXC:CITestSharding 2026-12-20-13:13:
+ * A committed data snapshot cannot be kept younger than a constant. Validate its
+ * integrity at a supplied clock, never its age; staleness remains a planner warning
+ * plus the separate operator-invoked --check-timings-staleness gate.
  */
 
-test("committed timing snapshot is fresh, parseable, and references live test files", () => {
+test("committed timing snapshot is parseable and passes integrity at any host clock", () => {
   const snapshotPath = path.join(REPO_ROOT, TIMINGS_SNAPSHOT_RELATIVE);
   const snapshot = JSON.parse(readFileSync(snapshotPath, "utf8"));
   assert.ok(snapshot.packages && typeof snapshot.packages === "object");
@@ -64,11 +110,6 @@ test("committed timing snapshot is fresh, parseable, and references live test fi
 
   const capturedAtMs = new Date(snapshot.capturedAt).getTime();
   assert.ok(Number.isFinite(capturedAtMs), `capturedAt must be a valid ISO timestamp: ${snapshot.capturedAt}`);
-  assert.ok(capturedAtMs <= Date.now(), `capturedAt must not be future-dated: ${snapshot.capturedAt}`);
-  assert.ok(
-    (Date.now() - capturedAtMs) / 86_400_000 <= TIMINGS_STALENESS_DAYS,
-    `capturedAt exceeds the ${TIMINGS_STALENESS_DAYS}-day staleness budget: ${snapshot.capturedAt}`,
-  );
 
   const recordedFiles = Object.values(snapshot.packages).flatMap((pkg) => Object.keys(pkg.files ?? {}));
   const missingFiles = recordedFiles.filter(
@@ -76,21 +117,80 @@ test("committed timing snapshot is fresh, parseable, and references live test fi
   );
   assert.deepEqual(missingFiles, [], `timing snapshot references missing test files:\n${missingFiles.join("\n")}`);
 
+  assert.deepEqual(
+    timingSnapshotViolations({ snapshot, projectRoot: REPO_ROOT, nowMs: Date.now() }),
+    [],
+  );
+  const farPastBudgetMs = capturedAtMs + (TIMINGS_STALENESS_DAYS + 400) * 86_400_000;
+  assert.deepEqual(
+    timingSnapshotViolations({ snapshot, projectRoot: REPO_ROOT, nowMs: farPastBudgetMs }),
+    [],
+    "an old snapshot is a warning condition, not an integrity violation",
+  );
+
   const timings = loadPlanningTimings({ projectRoot: REPO_ROOT });
   assert.equal(timings.present, true);
-  assert.equal(timings.stale, false);
   assert.ok(timings.fileDurations.size > 0, "committed snapshot must expose duration-weighted files");
+});
 
+test("timing snapshot integrity names phantom paths and future timestamps", () => {
+  const nowMs = Date.parse("2026-01-02T00:00:00.000Z");
+  const liveFile = "packages/core/src/__tests__/active-merge-status.test.ts";
+  const phantomFile = "packages/core/definitely-missing-rufu-1331.test.ts";
+  const phantom = {
+    capturedAt: "2026-01-01T00:00:00.000Z",
+    packages: { "@fusion/core": { files: { [phantomFile]: 100 } } },
+  };
+  assert.deepEqual(
+    timingSnapshotViolations({ snapshot: phantom, projectRoot: REPO_ROOT, nowMs }),
+    [`timing snapshot references missing test file: ${phantomFile}`],
+  );
+
+  const future = {
+    capturedAt: "2026-01-03T00:00:00.000Z",
+    packages: { "@fusion/core": { files: { [liveFile]: 100 } } },
+  };
+  assert.deepEqual(
+    timingSnapshotViolations({ snapshot: future, projectRoot: REPO_ROOT, nowMs }),
+    [`capturedAt must not be future-dated: ${future.capturedAt}`],
+  );
+});
+
+test("timing snapshot integrity rejects missing or malformed snapshots", () => {
+  const nowMs = Date.parse("2026-01-02T00:00:00.000Z");
+  assert.ok(timingSnapshotViolations({ snapshot: null, projectRoot: REPO_ROOT, nowMs }).length > 0);
+
+  const liveFile = "packages/core/src/__tests__/active-merge-status.test.ts";
+  const malformed = {
+    capturedAt: "not-a-date",
+    packages: { "@fusion/core": { files: { [liveFile]: 100 } } },
+  };
+  assert.ok(
+    timingSnapshotViolations({ snapshot: malformed, projectRoot: REPO_ROOT, nowMs })
+      .some((violation) => /valid ISO timestamp/.test(violation)),
+  );
+
+  const empty = { capturedAt: "2026-01-01T00:00:00.000Z", packages: {} };
+  assert.ok(
+    timingSnapshotViolations({ snapshot: empty, projectRoot: REPO_ROOT, nowMs })
+      .some((violation) => /package timings/.test(violation)),
+  );
+});
+
+test("planner warning tracks real snapshot staleness without a missing-snapshot warning", () => {
+  const timings = loadPlanningTimings({ projectRoot: REPO_ROOT });
   const dryRun = spawnSync(
     process.execPath,
     [path.join(REPO_ROOT, "scripts/ci-test-shard.mjs"), "--dry-run", "--total", "4"],
     { cwd: REPO_ROOT, encoding: "utf8" },
   );
   assert.equal(dryRun.status, 0, dryRun.stderr);
-  assert.doesNotMatch(
-    `${dryRun.stdout}\n${dryRun.stderr}`,
-    /timing snapshot is stale|no timing snapshot found/i,
-    "dry-run must use the committed duration snapshot without missing or stale warnings",
+  const output = `${dryRun.stdout}\n${dryRun.stderr}`;
+  assert.doesNotMatch(output, /no timing snapshot found/i);
+  assert.equal(
+    /timing snapshot is \d+ days old/.test(output),
+    timings.stale,
+    "the planner warning must be present exactly when the real snapshot is stale",
   );
 });
 

@@ -42,6 +42,14 @@ async function listAllCompleted(store) {
 }
 
 async function readForensicTask(store, id) {
+  /*
+  FNXC:TaskArchiveReintegration 2026-12-20-13:31:
+  getTask intentionally resolves cold archive snapshots. Reconciliation's live-won decision must ask only the live-row presence seam; otherwise a cold-only card is misclassified as live-won and never restored.
+  */
+  if (typeof store.getTaskPresence === "function") {
+    const presence = await store.getTaskPresence([id]);
+    if (presence.length === 0) return undefined;
+  }
   try {
     return await store.getTask(id, { includeDeleted: true });
   } catch {

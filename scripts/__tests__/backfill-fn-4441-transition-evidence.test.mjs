@@ -52,6 +52,11 @@ test("composeTransitionEvidence includes required evidence fields", () => {
 test("TaskStore upsertTaskDocument increments revision and round-trips latest content", async () => {
   const createTaskStoreForBackend = await loadBackendFactory();
   const projectRoot = mkdtempSync(path.join(os.tmpdir(), "fn-4441-transition-evidence-"));
+  /*
+  FNXC:PostgresOperationalScriptTests 2026-12-20-13:31:
+  Reserved ids are claimed database-wide, not merely project-scoped. Use a per-run suffix so a repeated run against one provisioned database cannot inherit another project's claim; every assertion continues to use the generated id.
+  */
+  const taskId = `FN-4441-${process.pid}-${Date.now()}`;
   /* FNXC:PostgresOperationalScriptTests 2026-07-14-18:44: Script integration coverage must exercise the same authoritative PostgreSQL bootstrap as the backfill instead of constructing the removed in-memory SQLite store. */
   const boot = await createTaskStoreForBackend({
     rootDir: projectRoot,
@@ -60,14 +65,14 @@ test("TaskStore upsertTaskDocument increments revision and round-trips latest co
   const store = boot.taskStore;
 
   try {
-    await store.createTaskWithReservedId({ description: "seed" }, { taskId: "FN-4441" });
+    await store.createTaskWithReservedId({ description: "seed" }, { taskId });
 
-    const first = await store.upsertTaskDocument("FN-4441", {
+    const first = await store.upsertTaskDocument(taskId, {
       key: "transition-evidence",
       content: "first",
       author: "test",
     });
-    const second = await store.upsertTaskDocument("FN-4441", {
+    const second = await store.upsertTaskDocument(taskId, {
       key: "transition-evidence",
       content: "second",
       author: "test",
@@ -76,7 +81,7 @@ test("TaskStore upsertTaskDocument increments revision and round-trips latest co
     assert.equal(first.revision, 1);
     assert.equal(second.revision, 2);
 
-    const doc = await store.getTaskDocument("FN-4441", "transition-evidence");
+    const doc = await store.getTaskDocument(taskId, "transition-evidence");
     assert.equal(doc?.revision, 2);
     assert.equal(doc?.content, "second");
   } finally {

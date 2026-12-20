@@ -26,6 +26,33 @@ function task(id, overrides = {}) {
   };
 }
 
+/*
+FNXC:TaskArchiveReintegration 2026-12-20-13:31:
+RUFU-564 gates the archive drain while any declared board has an archive lane. This production-path fixture states a lane-free board for both vocabulary and move-policy readers, matching the core reintegration contract instead of expecting a normal archived board to drain itself.
+*/
+const LANE_FREE_IR = {
+  version: "v2",
+  name: "Lane-free reconcile fixture",
+  columns: [
+    { id: "todo", name: "Planning", traits: [{ trait: "intake" }, { trait: "hold" }] },
+    { id: "done", name: "Done", traits: [{ trait: "complete" }] },
+  ],
+  nodes: [
+    { id: "start", kind: "start", column: "todo" },
+    { id: "end", kind: "end", column: "done" },
+  ],
+  edges: [{ from: "start", to: "end", condition: "success" }],
+};
+
+async function laneFreeStore(store) {
+  const definition = await store.createWorkflowDefinition({ name: LANE_FREE_IR.name, ir: LANE_FREE_IR });
+  return Object.create(store, {
+    listWorkflowDefinitions: { value: async () => [{ id: definition.id, kind: "custom", ir: LANE_FREE_IR }] },
+    getDefaultWorkflowId: { value: async () => definition.id },
+    getTaskWorkflowSelectionAsync: { value: async () => undefined },
+  });
+}
+
 function fakeStore({ done = [], liveSentinels = [], coldEntries = [], malformedColdEntryIds = [], artifacts = {}, projectId = "project-exact" } = {}) {
   const rows = new Map([...done, ...liveSentinels].map((value) => [value.id, clone(value)]));
   let cold = coldEntries.map((entry) => clone(entry));
@@ -239,9 +266,17 @@ test("PostgreSQL orchestration keeps live proof and repairs snapshot, artifact, 
   const layer = store.getAsyncLayer();
 
   try {
+    /*
+    FNXC:PostgresOperationalScriptTests 2026-12-20-13:31:
+    Reserved ids are claimed database-wide, not merely project-scoped. Derive a per-run suffix so repeated runs against one provisioned database cannot inherit another project's claim; the same generated ids drive every assertion.
+    */
+    const runSuffix = `${process.pid}-${Date.now()}`;
+    const liveId = `FN-30301-${runSuffix}`;
+    const coldId = `FN-30302-${runSuffix}`;
+    const gitBackedId = `FN-30303-${runSuffix}`;
     const live = await store.createTaskWithReservedId(
       { description: "live artifact proof", column: "done" },
-      { taskId: "FN-30301", applyDefaultWorkflowSteps: false },
+      { taskId: liveId, applyDefaultWorkflowSteps: false },
     );
     await store.updateTask(live.id, {
       cumulativeActiveMs: 100,
@@ -270,7 +305,7 @@ test("PostgreSQL orchestration keeps live proof and repairs snapshot, artifact, 
           lastUsedAt: "2026-09-01T10:05:00.000Z",
         },
       },
-      { taskId: "FN-30302", applyDefaultWorkflowSteps: false },
+      { taskId: coldId, applyDefaultWorkflowSteps: false },
     );
     const coldEntry = await store.taskToArchiveEntry(cold, "2026-09-01T12:30:00.000Z");
     await upsertArchivedTaskEntry(layer.db, coldEntry, layer.projectId);
@@ -280,7 +315,7 @@ test("PostgreSQL orchestration keeps live proof and repairs snapshot, artifact, 
 
     const gitBacked = await store.createTaskWithReservedId(
       { description: "commit association proof", column: "done" },
-      { taskId: "FN-30303", applyDefaultWorkflowSteps: false },
+      { taskId: gitBackedId, applyDefaultWorkflowSteps: false },
     );
     await store.upsertTaskCommitAssociation({
       taskLineageId: gitBacked.lineageId,
@@ -304,9 +339,20 @@ test("PostgreSQL orchestration keeps live proof and repairs snapshot, artifact, 
       drizzleSql`${schema.project.tasks.projectId} = ${layer.projectId} AND ${schema.project.tasks.id} = ${gitBacked.id}`,
     );
 
-    const dryRun = await reconcileArchivedTaskHistory({ store, apply: false });
+    const reconcileStore = await laneFreeStore(store);
+    const dryRun = await reconcileArchivedTaskHistory({ store: reconcileStore, apply: false });
     assert.equal((await store.getTask(live.id)).executionCompletedAt, undefined);
-    await assert.rejects(store.getTask(cold.id));
+    /*
+    FNXC:TaskArchiveReintegration 2026-12-20-13:31:
+    getTask intentionally falls back to the project archive snapshot. The dry-run check therefore proves both that the cold card remains readable as archived and that reconciliation did not recreate its live row.
+    */
+    const archivedCold = await store.getTask(cold.id);
+    assert.equal(archivedCold.column, "archived");
+    const liveColdRows = await layer.db
+      .select({ id: schema.project.tasks.id })
+      .from(schema.project.tasks)
+      .where(drizzleSql`${schema.project.tasks.projectId} = ${layer.projectId} AND ${schema.project.tasks.id} = ${cold.id}`);
+    assert.equal(liveColdRows.length, 0);
     assert(dryRun.recoveredFields.some(({ taskId, field }) => taskId === live.id && field === "executionCompletedAt"));
     assert(dryRun.recoveredFields.some(({ taskId, field }) => taskId === gitBacked.id && field === "modifiedFiles"));
     assert.deepEqual(dryRun.gitEvidence.find(({ taskId }) => taskId === gitBacked.id), {
@@ -315,14 +361,14 @@ test("PostgreSQL orchestration keeps live proof and repairs snapshot, artifact, 
       unavailable: 1,
     });
 
-    const applied = await reconcileArchivedTaskHistory({ store, apply: true });
+    const applied = await reconcileArchivedTaskHistory({ store: reconcileStore, apply: true });
     assert.equal(applied.totalDoneAfter, 3);
     assert.equal((await store.getTask(live.id)).cumulativeActiveMs, 900);
     assert.equal((await store.getTask(live.id)).executionCompletedAt, "2026-09-01T12:00:00.000Z");
     assert.equal((await store.getTask(cold.id)).tokenUsage?.totalTokens, 10);
     assert.deepEqual((await store.getTask(gitBacked.id)).modifiedFiles, ["src/exact.ts"]);
 
-    const repeated = await reconcileArchivedTaskHistory({ store, apply: true });
+    const repeated = await reconcileArchivedTaskHistory({ store: reconcileStore, apply: true });
     assert.equal(repeated.totalDoneBefore, 3);
     assert.equal(repeated.totalDoneAfter, 3);
     assert.deepEqual(repeated.restored, []);

@@ -16,6 +16,14 @@ function makeFakeChild() {
   const child = new EventEmitter();
   child.pid = 999999;
   child.kill = () => {};
+  /*
+  FNXC:TestInfrastructure 2026-12-20-13:38:
+  node:test cancels a pending promise when the event loop has no referenced handles. A real ChildProcess keeps one; model that in the fake so the watchdog's intentionally unref'd timers can fire without weakening timeout assertions.
+  */
+  const keepAlive = setInterval(() => {}, 1000);
+  const release = () => clearInterval(keepAlive);
+  child.on("close", release);
+  child.on("error", release);
   return child;
 }
 
