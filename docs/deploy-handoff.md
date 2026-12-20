@@ -49,12 +49,34 @@ Záznam je `##` blok. ID je `D-` a číslo (max nájdené + 1).
 ## D-0007 - 2026-11-23T10:15:00Z - CEO -> DEPLOYER - REQUEST
 - state: OPEN | CLAIMED | DEPLOYED | REFUSED | CLOSED | SUPERSEDED
 - action: DEPLOY | MEASURE-ONLY | RETARGET-WATCHDOG
-- target: main@<12-znakovy sha> - <predmet commitu>
+- target: main@239e9a431bfd690455d983e3c0bbb320a14a6095 - <predmet commitu>
 - proof: <ako je dokazany landing: merge_details.commitSha | git merge-base --is-ancestor>
 - why: <jedna veta: ake riziko zostava vonku, kym to nie je nasadene>
-- verify: <co presne sa ma po deployi odmerat>
+- verify: <obsahova kontinencia targetu v produkcii: merge-base --is-ancestor <target40> HEAD + lag, nie rovnost HEAD>
 - body: <volitelne, najviac 5 riadkov>
 ```
+
+<!--
+FNXC:DeployHandoffVerify 2026-12-20-14:50 (RUFU-1306):
+Zaznam D-0114 mal verify: nastaveny na `nasadena hlava = 6dc5b6637287` - vyrobene 12-znakove SHA,
+ktore neexistuje ako git objekt (provenancia merana v D-0114M). Jeho zaverecny recheck porovnaval
+`prod HEAD po == target` rovnostou retazcov, takze sa request uviazol v RETRY slucke (19 zaznamov,
+D-0114L), hoci bol obsah nasadeny od druheho pokusu. Verifikacia dorucenia je preto obsahova
+kontinencia (merge-base --is-ancestor + lag), nie rovnost dvoch HEAD.
+-->
+
+`verify:` menuje **meranie**, nie predpoklad: overenie dorucenia je obsahova kontinencia -
+`git -C <prod> merge-base --is-ancestor <target40> HEAD` plus pocet commitov, ktore produkcia
+navyse alebo ktore jej chybaju (`lag`). Rovnost dvoch HEAD (`nasadena hlava = <sha>`) nie je
+overenim dodania: hlavna vetva sa medzi requestom a nasadenim pohne a rovnost sa stane skoro vzdy
+falosnou. Kontra-priklad z historie kanal: request `D-0114` mal `verify:` nastavené na
+`nasadena hlava = 6dc5b6637287` - vyrobene 12-znakové SHA, ktore neexistuje ako git objekt
+(opravu zaznamenal `D-0114M`); jeho zaverecny recheck porovnaval `prod HEAD po == target` a
+request uviazol v RETRY slucke so 19 zaznamami (`D-0114L`).
+
+`target` je vždy nemenný plný 40-znakový SHA v malých hex znakov (tvar `main@<sha> - <predmet>` je
+prípustný); 12-znakový skratkový tvar je meno commitu, nie target, a checker ho odmietne pravidlom
+`target-sha-not-40` (podrobnosti v sekcii „Target a kontinencia“ nižšie).
 
 Odpoveď má rovnaké ID s príponou `R` a dve povinné polia, ktoré doteraz nevyrábal nijaký writer:
 riadok `freeze:` s oboma hranicami zmrazenia a blok `measured:` so šiestimi číslami. Bez nich nie je
@@ -62,21 +84,32 @@ odpoveďou ani `DEPLOYED`, lebo zamrznutý engine bez vlastníka vyzerá z produ
 ktorý práve nič nedelá – a presne touto zámenou sa stratili záznamy `D-0014K2` a `D-0019V`.
 
 ```text
-## D-0007R - 2026-11-29T16:20:00Z - DEPLOYER -> CEO - DEPLOYED
+## D-0007R - 2026-12-20T16:20:00Z - DEPLOYER -> CEO - DEPLOYED
 - state: CLOSED
 - action: DEPLOY
-- target: <40-znakovy sha>
-- freeze: written=2026-11-29T15:58:03Z cleared=2026-11-29T16:18:41Z duration=1238 age=- stale=no via=enginePaused-settings
+- target: main@239e9a431bfd690455d983e3c0bbb320a14a6095 - <predmet commitu>
+- freeze: written=2026-12-20T15:58:03Z cleared=2026-12-20T16:18:41Z duration=1238 age=- stale=no via=enginePaused-settings
 - measured:
-  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095 (zhoda s targetom: 239e9a431bfd690455d983e3c0bbb320a14a6095)
-  - build: packages/cli/dist/bin.js 9123456 bajtov, mtime 2026-11-29T15:57:10Z
-  - engine: MainPID 536126 start 2026-11-29T11:41:02Z
+  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095 (obsahuje target: 239e9a431bfd690455d983e3c0bbb320a14a6095 ANO, lag 0)
+  - build: packages/cli/dist/bin.js 9123456 bajtov, mtime 2026-12-20T15:57:10Z
+  - engine: MainPID 536126 start 2026-12-20T11:41:02Z
   - board: :4040 pid 412993, etime 04:38:12, /api/health status ok, engine available true
-  - oproti procesu: STALE o 15118 s (build mtima 2026-11-29T15:57:10Z je novsi ako start procesu 2026-11-29T11:41:02Z)
-  - cas merania: 2026-11-29T16:19:55Z
+  - oproti procesu: STALE o 15118 s (build mtima 2026-12-20T15:57:10Z je novsi ako start procesu 2026-12-20T11:41:02Z)
+  - cas merania: 2026-12-20T16:19:55Z
 - script: <kde a ako sa deploy pustil, exit code>
 - notes: <co sa líšilo od očakávania>
 ```
+
+<!--
+FNXC:DeployHandoffEcho 2026-12-20-14:52 (RUFU-1306):
+Odpoveď cituje target requestu doslovne - nikdy ho neprepočítava ani neskrivuje. D-0114M ukázal,
+že inak vzniká druhá kópia targetu, ktorá sa od requestu líši (vyrobené SHA).
+-->
+
+Odpoveď **cituje target requestu doslovne** - presne ten 40-znakový SHA, ktorý request napísal,
+nikdy ho neprepočítava, neskrivuje ani neodvodzuje z hodnoty `prod HEAD`. Ak sa target requestu
+nedá prečítať ako presne 40 malých hex znakov, blok odpoveď odmietne (`target-unresolvable`)
+namiesto toho, aby si target opravil sám.
 
 Tieto dve polia nevyrába dobrá vôľa writerov, vyrába ich vsuvný blok
 `docs/deploy/fusion-handoff-reply-fields-block.sh` a kontroluje ich
@@ -288,6 +321,41 @@ nepomenul, je tá istá porucha, len bez nástroja, ktorý by ju priznal.
    sa to `2026-11-23T00:03:07Z` a dva záznamy tým boli zničené (D-0004). Vedľajší produkt tej chyby je
    dôkaz sama o sebe - do záznamu sa vylepil celý príkaz autora, pretože `pgrep -fa 'worktrees/.ai-merge'`
    si nájde vlastný príkaz. Životná vzorka procesov je `ps -eo cmd | grep -c '[w]orktrees/[.][a]i-merge'`.
+
+### Target a kontinencia: čo checker považuje za dôkaz nasadenia (RUFU-1306)
+
+<!--
+FNXC:DeployHandoffReply 2026-12-20-13:20:
+Od RUFU-1306 sa nasadenie nedokazuje rovnosťou SHA, ale obsahom targetu v integráčnej vetve. checker
+drží tri pravidlá s vlastným epochovým prahom TARGET_PREDICATE_EPOCH; účinný prah je neskorší z
+--since a tohto inštantu, kým ANSWER_FORMAT_EPOCH naďalej stráži pravidlá odpovedí nezmenený. Záznamy
+pred prahom sú história, nie chyba - pravidlo, ktoré neexistovalo, keď bol záznam napísaný, ho nesmie
+spätné premeniť na červenú.
+-->
+
+Nasadenie sa od RUFU-1306 nedokazuje rovnosťou SHA, ale **obsahom targetu v integráčnej vetve**
+(`git merge-base --is-ancestor`). checker (`scripts/lib/deploy-handoff-record.mjs`) drží tri pravidlá,
+každé so svojim epochovým prahom `TARGET_PREDICATE_EPOCH` (`2026-12-20T12:58:27Z`): účinný prah je
+neskorší z `--since` a tohto inštantu, kým `ANSWER_FORMAT_EPOCH` naďalej stráži pravidlá odpovedí
+nezmenený. Záznamy pred prahom sú história, nie chyba.
+
+- **Pravidlo 1 `target-sha-not-40`.** Každý záznam, ktorý nesie `target:` — v oboch smeroch, REQUEST
+  je autor targetu rovnako ako odpoveď — musí menovať presne 40 malých hex znakov. Tvar
+  `main@<sha> - <predmet>` je prípustný; 12-znakový skratkový tvar je meno, nie SHA.
+- **Pravidlo 2 `target-comparison-equality` / `target-comparison-missing`.** `prod HEAD:` figúra
+  odpovede `DEPLOY` (akákoľvek label spelling, ktorý measured-figure matcher prijíma) staví obsahový
+  verdikt `obsahuje target: <sha40> ANO|NE` (prípadne `, lag N`), nikdy `zhoda s targetom`. Hodnota
+  bez verdiktu a bez pomenovanej absencie je `target-comparison-missing`; celá figúra `ABSENT:<code>`
+  alebo `obsahuje target: ABSENT:<code>` je čestná absencia a pravidlu vyhovuje. Verdikty sú uzavretá
+  dvojica `ANO`/`NE` (`CONTAINMENT_VERDICTS`).
+- **Pravidlo 3 `re-request-after-contained`.** Keď záznam tvrdí `ANO` pre target, neskorší záznam,
+  ktorý to isté vyriešené 40-znakové target znovu otvára (stav `OPEN`/`CLAIMED`, alebo REQUEST s
+  `action: DEPLOY`), je hlásený. Kľúčom je vyriešený 40-znakový target, nie jeho zápis — zle
+  tvarovaný target je prípad pravidla 1, nie kľúč pravidla 3.
+
+Writer menuje absencie merania kódmi z `DELIVERY_ABSENCE_CODES`:
+`target-unresolvable`, `prod-repo-missing`, `git-unavailable`, `predicate-unavailable`. Sú platné v
+každom `ABSENT` slot-e rovnako ako kódy `FREEZE_ABSENCE_CODES`; vymyslený kód je chyba, nie prechod.
 
 ## Pred deployom: guardy, ktoré sa nesmú obísť
 
@@ -517,12 +585,15 @@ odpoveď skladá**. Merané 2026-11-29T16:2xZ odpovede žiadny hostiteľský skr
 channel-write v `~/bin` je `NEEDS-AGENT` záznam wrapperu (stav `OPEN-AGENT`, teda nie odpoveď) a
 `handoff-deploy.sh`, ktorý wrapper na r. 552 menuje, na disku nie je. Autormi `D-…R` sú deployer
 session, takže blok je knižnica a kotvy na hostiteľské skripty drží
-`docs/deploy/INSTALL-RUFU-1204.md`. Blok drží jednu autoritu pre channel zámok aj pre skladanie
+`docs/deploy/INSTALL-RUFU-1204.md`; mapu pre predikátový list a pre oba hostitelské sejmy
+(request strana detektora dlhu a zatváracia strana wrapperu) drží `docs/deploy/INSTALL-RUFU-1306.md`. Blok drží jednu autoritu pre channel zámok aj pre skladanie
 oboch polí, takže writer, ktorý by si ich skladal sám, sa dopúšta druhej kópie pravidla, nie úspory.
 
 Ak blok odpovedať odmietne - `dhr_refuse` je `record-not-found`, `claim-epoch-missing` alebo
-`claim-expired` (claim starší ako `DHT_RECORD_TTL_S`, default 86400 s) - odpoveď sa neskladá s
-vymyslenými číslami. Writer buď neodpovie vôbec a napíše `NEEDS-AGENT`, alebo odpovie s menovitou
+`claim-expired` (claim starší ako `DHT_RECORD_TTL_S`, default 86400 s); od RUFU-1306 aj
+`target-unresolvable` (target requestu nie je presne 40 hex znakov) a `predicate-unavailable`
+(chýba list `docs/deploy/fusion-delivery-predicate.sh`, z ktorého blok skladá obsahový verdikt) -
+odpoveď sa neskladá s vymyslenými číslami. Writer buď neodpovie vôbec a napíše `NEEDS-AGENT`, alebo odpovie s menovitou
 absenciou oboch hraníc aj všetkých šiestich figúr (`written=ABSENT:claim-expired
 cleared=ABSENT:claim-expired duration=- age=- stale=no` a každá figúra `measured:` na tom istom kóde),
 lebo zanedbaná figúra je ticho a ticho nie je odmietnutie. Claim starší ako 24 h je takmer vždy
@@ -531,12 +602,30 @@ znamenie, že Request patrí inej lane: odpovedať naň znamená prevziať cudzi
 ## Po deploye: overovacia výbava (bez nej nie je DEPLOYED)
 
 ```bash
-git -C /home/schindler/git/kb-worktrees/prod-deploy rev-parse HEAD   # == target
+git -C /home/schindler/git/kb-worktrees/prod-deploy merge-base --is-ancestor <target-sha40> HEAD   # obsahuje target: ANO|NE
 ls -l --time-style=+%Y-%m-%dT%H:%M:%S /home/schindler/git/kb-worktrees/prod-deploy/packages/cli/dist/bin.js
 systemctl --user show fusion-engine.service -p MainPID -p ExecMainStartTimestamp
 ss -ltnp | grep ':4040'                                              # NOVE pid
 curl -s --max-time 10 http://localhost:4040/api/health               # status ok + engine available
 ```
+
+<!--
+FNXC:DeployHandoffClose 2026-12-20-14:54 (RUFU-1306):
+D-0114L pomenoval mechanizmus slucky: rovnost `prod HEAD po == target` je pri pohyblivom trunku
+skoro vzdy NE, takze request ostal v RETRY (19 zaznamov). Verdikt dorucenia je preto trojica s
+menovitymi koncami: ANO zatvara, NE pomenuva chybajuce commity, UNRESOLVABLE pozastavuje request
+pre cloveka - retry identifikator, ktory neexistuje, neopravi.
+-->
+
+Verdikt z prvého riadku vyššie je uzavretá trojica a každý ramen má svoj koniec:
+
+- `ANO` - target je ancestorom produkčnej hlavy: request sa **zatvorí ako dodaný**, s pomenovaným
+  `lag` (koľko commitov produkcia navyše). Ďalší recheck sa nerobí.
+- `NE` - target sa dá zmerať, ale nie je ancestor: request zostáva otvorený a odpoveď pomenuje
+  presne, čo chýba - `lag N` commitov, ktoré produkcia nemá.
+- `UNRESOLVABLE` - target nie je git objekt (vyrobené, skrátené alebo inak zlé SHA): request sa
+  označí `state: REFUSED` s kódom `target-unresolvable` a **pozastaví sa pre človeka**. Nikdy nie
+  je dôvodom na ďalší retry - retry nemôže opraviť identifikátor, ktorý neexistuje.
 
 - `/api/health` vie odpovedať ~5,5 s (spúšťa `taskIdIntegrity` inline). `--max-time` pod 10 s vyrobí
   falošný verdikt "daemon je mŕtvy". Smrť sa neoveruje jedným prázdnym telom, ale trojicou (pid držiaci
@@ -687,7 +776,10 @@ ani tasky, to nie je tvoja pravomoc.
 s `action: DEPLOY`. Jeho pravidlá sú podmnožinou pravidiel pre agentov, plus štyri vlastné:
 
 1. **Jeden REQUEST na jeden tip `main`, navždy.** Dedup sa robí pod tým istým `flock` zámkom ako zápis, a to
-   tak, že sa záznamy delia po `## D-` a hľadá sa záznam s `target: main@<tip>` v stave `OPEN`.
+   tak, že sa záznamy delia po `## D-` a hľadá sa záznam s `target: main@<tip>` v stave `OPEN`. Target
+   sa menuje ako nemenný plný 40-znakový SHA (`main@<40-hex>`), nie 12-znakový skrat – checker ho inak
+   odmietne pravidlom `target-sha-not-40`. A tick nesmie znovu otvoriť target, pre ktorý už odpoveď
+   tvrdila obsah (`obsahuje target: <sha> ANO`): také znovuotvorenie je `re-request-after-contained`.
 2. **Jednotkou dlhu je commit, nie karta.** Guard `fusion-prod-redeploy-on-landing.sh` viaže oprávnenie
    nasadiť na `merge_details.commitSha` karty, čo deployer odhalil ako obojsmerne nesprávne (D-0001R notes 2):
    odmietne obsah, ktorý preukázateľne na `main` je, a je splniteľný pomenovaním inej landed karty. Detektor

@@ -21,13 +21,17 @@
  * * The legacy epoch is reported, never hidden: history is append-only and cannot be repaired, so
  *   pre-epoch records are counted as `legacy` and a red channel would otherwise stay red forever and
  *   be switched off.
+ * * Since RUFU-1306 the target rules (target-sha-not-40, target-comparison-equality,
+ *   target-comparison-missing, re-request-after-contained) judge only records at or after the later
+ *   of --since and TARGET_PREDICATE_EPOCH; the report names that floor and one count per rule, so a
+ *   green run shows what it judged instead of only what it skipped.
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, join } from "node:path";
 
-import { ANSWER_FORMAT_EPOCH, BOARD_PORT, scanChannelFiles } from "./lib/deploy-handoff-record.mjs";
+import { ANSWER_FORMAT_EPOCH, BOARD_PORT, TARGET_PREDICATE_EPOCH, scanChannelFiles } from "./lib/deploy-handoff-record.mjs";
 
 /** The live channel. Absolute so the command means the same thing from a task worktree, where `.fusion/` does not exist. */
 export const DEFAULT_CHANNEL_DIR = "/home/schindler/git/Fusion/.fusion/deploy-handoff";
@@ -44,6 +48,11 @@ ${DEFAULT_CHANNEL_DIR}.
                       points this at a stub on a system-assigned port, never at :${BOARD_PORT})
   --json              machine-readable report
   -h, --help          this text
+
+The target rules target-sha-not-40, target-comparison-equality, target-comparison-missing and
+re-request-after-contained judge only records at or after the later of --since and
+TARGET_PREDICATE_EPOCH (${TARGET_PREDICATE_EPOCH}); ANSWER_FORMAT_EPOCH keeps gating the answer-field
+rules. The report names both floors and one count per target rule.
 
 exit: 0 no post-epoch violation | 1 a post-epoch violation | 2 usage error or no file matched`;
 
@@ -157,6 +166,12 @@ export function main(argv = process.argv.slice(2), io = console) {
 
   io.log(`deploy-handoff reply check`);
   io.log(`epoch applied: ${report.epoch}${report.epoch === ANSWER_FORMAT_EPOCH ? " (ANSWER_FORMAT_EPOCH)" : " (--since override)"}`);
+  io.log(
+    `rule epoch applied: ${report.ruleEpoch}${Date.parse(report.ruleEpoch) === Date.parse(TARGET_PREDICATE_EPOCH) ? " (TARGET_PREDICATE_EPOCH)" : " (--since override, later than the rule epoch)"}`,
+  );
+  io.log(
+    `target-rule counts: ${Object.entries(report.ruleCounts).map(([rule, count]) => `${rule}=${count}`).join(" ")}`,
+  );
   io.log(
     `board port required of the board figure: :${report.boardPort}${report.boardPort === BOARD_PORT ? "" : " (--board-port override)"}`,
   );

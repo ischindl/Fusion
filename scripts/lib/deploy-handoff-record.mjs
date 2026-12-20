@@ -43,6 +43,38 @@
  */
 export const ANSWER_FORMAT_EPOCH = "2026-11-29T16:04:14Z";
 
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+The delivery-predicate epoch (RUFU-1306). The reply block stopped composing equality verdicts and now
+composes an ancestry containment verdict, so the checker gains target rules that judge only records at
+or after the later of the caller's --since and this instant. Pre-epoch history is never re-judged:
+ANSWER_FORMAT_EPOCH keeps gating the answer-field rules unchanged, and the new rules get their own
+floor so an old record cannot turn red because a new rule exists.
+*/
+export const TARGET_PREDICATE_EPOCH = "2026-12-20T12:58:27Z";
+
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+Absence codes the delivery-predicate writer can honestly name (RUFU-1306). The block refuses composition
+when a target or the predicate leaf is missing and names the repo/git/predicate boundary when a
+measurement cannot run. The checker accepts exactly these codes in every ABSENT boundary slot, so a
+refusal fallback is protocol-valid instead of an invented-code violation.
+*/
+export const DELIVERY_ABSENCE_CODES = Object.freeze([
+  "target-unresolvable",
+  "prod-repo-missing",
+  "git-unavailable",
+  "predicate-unavailable",
+]);
+
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+The containment verdict vocabulary the reply block composes (RUFU-1306): ANO when the integration ref
+contains the target, NE when it provably lags. A verdict without one of these two words is not a
+containment verdict and the target-comparison rules treat the figure as carrying none.
+*/
+export const CONTAINMENT_VERDICTS = Object.freeze(["ANO", "NE"]);
+
 /** Direction that authors an answer. Every other direction is another actor's record. */
 export const ANSWER_DIRECTION = { from: "DEPLOYER", to: "CEO" };
 
@@ -221,7 +253,11 @@ function absenceCode(value) {
   if (!match) {
     return null;
   }
-  return FREEZE_ABSENCE_CODES.includes(match[1]) ? match[1] : `unknown-code:${match[1]}`;
+  // Both families are documented: the freeze owner's refusal codes and the delivery-predicate
+  // writer's (RUFU-1306). A code from either family is a stated absence; anything else is invented.
+  return [...FREEZE_ABSENCE_CODES, ...DELIVERY_ABSENCE_CODES].includes(match[1])
+    ? match[1]
+    : `unknown-code:${match[1]}`;
 }
 
 function toEpoch(value) {
@@ -609,6 +645,141 @@ export function checkAnswerRecord(record, { boardPort = BOARD_PORT } = {}) {
   return { classification, findings, freeze: freeze ? freeze.value : null };
 }
 
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+The one target shape the delivery predicate accepts (RUFU-1306). Mirrors fdp_target_sha in
+docs/deploy/fusion-delivery-predicate.sh byte for byte: trim, strip a leading main@, take the first
+whitespace-delimited token, and accept only exactly 40 lowercase hex. Returns the candidate together
+with its shape verdict so the checker and the writer can never disagree about what a target is — a
+12-character abbreviation is a name the predicate cannot resolve, never a SHA.
+*/
+export function parseTargetSha(value) {
+  let body = String(value ?? "").trim();
+  if (body.startsWith("main@")) {
+    body = body.slice("main@".length);
+  }
+  const candidate = body.split(/\s+/)[0] ?? "";
+  return { candidate, ok: /^[0-9a-f]{40}$/.test(candidate) };
+}
+
+/* The figure haystack, identical to checkMeasuredFigures: nested measured: fields plus record fields. */
+function figureHaystack(record) {
+  return [...(record.measured?.fields ?? []), ...record.fields];
+}
+
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+Rule target-sha-not-40 (RUFU-1306): any record that carries a target: field whose SHA is not exactly
+40 lowercase hex. Applies to both directions — a request is a target author just as much as an answer
+— so this check lives per record and the scan applies it to every record class, not only answers.
+A record that carries no target field is not judged by this rule.
+*/
+export function checkTargetShape(record) {
+  const targetField = record.fields.find((f) => !f.nested && fold(f.key) === "target");
+  if (!targetField) {
+    return [];
+  }
+  const { ok } = parseTargetSha(targetField.value);
+  if (ok) {
+    return [];
+  }
+  return [
+    {
+      rule: "target-sha-not-40",
+      detail: `target ${JSON.stringify(targetField.value)} is not exactly 40 lowercase hex`,
+    },
+  ];
+}
+
+const CONTAINMENT_VERDICT_RE = /obsahuje target:\s*[0-9a-f]{40}\s+(ANO|NE)\b/;
+const CONTAINMENT_ABSENCE_RE = /obsahuje target:\s*ABSENT:[a-z0-9-]+/;
+const WHOLE_FIGURE_ABSENCE_RE = /^ABSENT:[a-z0-9-]+$/;
+
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+Rule target-comparison-equality / target-comparison-missing (RUFU-1306): a DEPLOY answer's prod HEAD
+figure (any label spelling the measured-figure matcher accepts) must state the ancestry containment
+verdict, never the old equality vocabulary. The rule reads the figure's value, never a new figure:
+`zhoda s targetom` is target-comparison-equality; a value with no containment verdict and no named
+absence at all is target-comparison-missing. A whole-figure ABSENT:<code> or an
+`obsahuje target: ABSENT:<code>` parenthetical is an honest absence and satisfies the rule.
+*/
+export function checkDeliveryComparison(record, classification) {
+  if (classification.kind !== "answer" || classification.action !== "DEPLOY") {
+    return [];
+  }
+  const findings = [];
+  // Nested measured: fields also appear in record.fields, so dedupe by line: one figure, one verdict.
+  const seenLines = new Set();
+  for (const field of figureHaystack(record)) {
+    if (seenLines.has(field.lineNo)) {
+      continue;
+    }
+    seenLines.add(field.lineNo);
+    if (!MEASURED_FIGURES[0].match(fold(field.key))) {
+      continue;
+    }
+    const value = field.value;
+    if (/zhoda s targetom/i.test(value)) {
+      findings.push({
+        rule: "target-comparison-equality",
+        detail: `prod HEAD figure states delivery with the equality vocabulary: ${value}`,
+      });
+      continue;
+    }
+    if (
+      CONTAINMENT_VERDICT_RE.test(value) ||
+      CONTAINMENT_ABSENCE_RE.test(value) ||
+      WHOLE_FIGURE_ABSENCE_RE.test(value.trim())
+    ) {
+      continue;
+    }
+    findings.push({
+      rule: "target-comparison-missing",
+      detail: `prod HEAD figure carries no containment verdict and names no absence: ${value}`,
+    });
+  }
+  return findings;
+}
+
+/* Every 40-hex target this record asserts ANOVA containment for, from any figure value. */
+function containmentAssertions(record) {
+  const targets = new Set();
+  for (const field of figureHaystack(record)) {
+    for (const match of field.value.matchAll(/obsahuje target:\s*([0-9a-f]{40})\s+ANO\b/g)) {
+      targets.add(match[1]);
+    }
+  }
+  return targets;
+}
+
+/*
+FNXC:DeployHandoffReply 2026-12-20-13:14:
+Rule re-request-after-contained (RUFU-1306): once a record asserts containment for a target, a later
+record that re-opens the work for the same resolved 40-hex target contradicts it. Re-opening means
+state OPEN or CLAIMED, or a request with action DEPLOY. The key is the resolved 40-hex target, never
+the raw spelling: a malformed target is the target-sha-not-40 case, not a rule-3 key.
+*/
+function reopensWork(record) {
+  const stateField = record.fields.find((f) => !f.nested && fold(f.key) === "state");
+  const state = stateField ? stateField.value.trim().toUpperCase() : null;
+  if (state === "OPEN" || state === "CLAIMED") {
+    return true;
+  }
+  const actionField = record.fields.find((f) => !f.nested && fold(f.key) === "action");
+  const action = actionField ? actionField.value.trim().toUpperCase() : null;
+  const verb = String(record.header.verb ?? "").toUpperCase();
+  return verb === "REQUEST" && action === "DEPLOY";
+}
+
+/* The closed set of target-rule ids, for the per-rule counts the report carries. */
+const TARGET_RULE_IDS = [
+  "target-sha-not-40",
+  "target-comparison-equality",
+  "target-comparison-missing",
+  "re-request-after-contained",
+];
+
 function emptyCounts(path) {
   return {
     path,
@@ -629,15 +800,65 @@ function emptyCounts(path) {
  * append-only and cannot be repaired, so pre-epoch records are counted as `legacy` and reported
  * nowhere else. Returns per-file counts plus a total and one finding per line, so a rotated archive
  * can never be skipped silently and legacy can never be mistaken for drift.
+ *
+ * The target rules (target-sha-not-40, target-comparison-equality, target-comparison-missing and
+ * re-request-after-contained, RUFU-1306) carry their own floor: the later of `since` and
+ * TARGET_PREDICATE_EPOCH. ANSWER_FORMAT_EPOCH keeps gating the answer-field rules unchanged, and the
+ * report names both floors plus one count per target rule so a green run can show what it judged.
  */
 export function scanChannelFiles(readFile, paths, { since = ANSWER_FORMAT_EPOCH, boardPort = BOARD_PORT } = {}) {
   const epochMs = Date.parse(since);
+  const targetEpochMs = Date.parse(TARGET_PREDICATE_EPOCH);
+  const ruleEpochMs = Number.isNaN(epochMs) ? targetEpochMs : Math.max(epochMs, targetEpochMs);
   const files = [];
   const findings = [];
   const total = emptyCounts("TOTAL");
+  const ruleCounts = Object.fromEntries(TARGET_RULE_IDS.map((rule) => [rule, 0]));
+  // Targets a post-floor record has asserted ANO containment for, in scan order across every file.
+  // Rule 3 needs the whole population, so this map lives at scan scope, never per file.
+  const containedTargets = new Set();
   for (const path of paths) {
     const counts = emptyCounts(path);
     files.push(counts);
+    const reportFindings = (record, list) => {
+      for (const finding of list) {
+        counts.errors += 1;
+        if (Object.hasOwn(ruleCounts, finding.rule)) {
+          ruleCounts[finding.rule] += 1;
+        }
+        findings.push({
+          path,
+          recordId: record.id,
+          line: record.startLine,
+          rule: finding.rule,
+          detail: finding.detail,
+        });
+      }
+    };
+    // The target rules judge only records at or after their own floor. Both the re-open check and the
+    // containment assertion are post-floor, so pre-epoch history can neither trigger nor satisfy rule 3.
+    const applyTargetRules = (record, classification, instantMs) => {
+      if (Number.isNaN(instantMs) || instantMs < ruleEpochMs) {
+        return;
+      }
+      reportFindings(record, checkTargetShape(record));
+      reportFindings(record, checkDeliveryComparison(record, classification));
+      const targetField = record.fields.find((f) => !f.nested && fold(f.key) === "target");
+      if (targetField && reopensWork(record)) {
+        const { candidate, ok } = parseTargetSha(targetField.value);
+        if (ok && containedTargets.has(candidate)) {
+          reportFindings(record, [
+            {
+              rule: "re-request-after-contained",
+              detail: `record re-opens target ${candidate} after a containment ANO assertion`,
+            },
+          ]);
+        }
+      }
+      for (const sha of containmentAssertions(record)) {
+        containedTargets.add(sha);
+      }
+    };
     const records = splitRecords(readFile(path));
     // Protocol rule 1 makes this file append-only, so a record is never younger than what follows it.
     // That gives a bound for the records this grammar cannot date at all: the earliest instant carried
@@ -691,29 +912,22 @@ export function scanChannelFiles(readFile, paths, { since = ANSWER_FORMAT_EPOCH,
         }
         continue;
       }
+      const instantMs = Date.parse(record.header.instant);
       if (classification.kind === "other") {
         counts.other += 1;
+        applyTargetRules(record, classification, instantMs);
         continue;
       }
       counts.answers += 1;
       if (freeze) {
         counts.withFreeze += 1;
       }
-      const instantMs = Date.parse(record.header.instant);
       if (!Number.isNaN(epochMs) && !Number.isNaN(instantMs) && instantMs < epochMs) {
         counts.legacy += 1;
         continue;
       }
-      for (const finding of recordFindings) {
-        counts.errors += 1;
-        findings.push({
-          path,
-          recordId: record.id,
-          line: record.startLine,
-          rule: finding.rule,
-          detail: finding.detail,
-        });
-      }
+      reportFindings(record, recordFindings);
+      applyTargetRules(record, classification, instantMs);
     }
     for (const key of Object.keys(total)) {
       if (key === "path") {
@@ -722,7 +936,16 @@ export function scanChannelFiles(readFile, paths, { since = ANSWER_FORMAT_EPOCH,
       total[key] += counts[key];
     }
   }
-  return { epoch: since, boardPort, files, total, findings };
+  return {
+    epoch: since,
+    ruleEpoch: new Date(ruleEpochMs).toISOString(),
+    targetPredicateEpoch: TARGET_PREDICATE_EPOCH,
+    boardPort,
+    files,
+    total,
+    findings,
+    ruleCounts,
+  };
 }
 
 export { isInstant, fold };

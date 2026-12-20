@@ -71,15 +71,27 @@ ENGINE_START_EPOCH=$(( $(date +%s) - 7200 ))
 export FAKE_ENGINE_PID=424242
 export ENGINE_START_EPOCH
 
-# The only systemctl the run may see. It answers `show … -p MainPID,ActiveEnterTimestamp --value` and
-# nothing else, so the block cannot accidentally talk to the real init system from a test.
+# The only systemctl the run may see. It answers the block's ACTUAL query —
+# `systemctl [--user] show <unit> -p MainPID -p ExecMainStartTimestamp` — with Key=Value lines read by
+# property name (RUFU-1300), and nothing else, so the block cannot accidentally talk to the real init
+# system from a test. The previous shim answered positionally and did not tolerate the `--user` scope
+# argument, so every composed answer carried `engine: ABSENT:engine-pid-unreadable` followed by prose the
+# checker cannot read as an absence — the pre-existing red this repair removes.
 cat >"$OUT/fakebin/systemctl" <<'SHIM'
 #!/usr/bin/env bash
-if [ "${1:-}" != "show" ]; then
-  exit 0
+want_show=0; want_pid=0; want_start=0
+for arg in "$@"; do
+  case "$arg" in
+    show) want_show=1 ;;
+    MainPID) want_pid=1 ;;
+    ExecMainStartTimestamp) want_start=1 ;;
+  esac
+done
+if [ "$want_show" = "1" ] && [ "$want_pid" = "1" ] && [ "$want_start" = "1" ]; then
+  printf 'MainPID=%s\n' "$FAKE_ENGINE_PID"
+  printf 'ExecMainStartTimestamp=%s\n' "$(date -u -d "@$ENGINE_START_EPOCH" +'%Y-%m-%d %H:%M:%S')"
 fi
-printf '%s\n' "$FAKE_ENGINE_PID"
-date -u -d "@$ENGINE_START_EPOCH" +'%Y-%m-%d %H:%M:%S'
+exit 0
 SHIM
 chmod +x "$OUT/fakebin/systemctl"
 export PATH="$OUT/fakebin:$PATH"
@@ -134,8 +146,9 @@ trap cleanup EXIT
 # forbids writing to it from a card, so the harness witnesses a mirror of the same file family.
 REQUEST_STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 write_channel() {
+  local tgt="${1:-${FAKE_HEAD:-unknown}}"
   printf '## D-0101 - %s - TICK -> DEPLOYER - REQUEST\n- state: OPEN\n- action: DEPLOY\n- measured-at-claim: %s\n- target: %s\n' \
-    "$REQUEST_STAMP" "$REQUEST_STAMP" "${FAKE_HEAD:-unknown}" >"$OUT/channel/HANDOFF.md"
+    "$REQUEST_STAMP" "$REQUEST_STAMP" "$tgt" >"$OUT/channel/HANDOFF.md"
 }
 write_channel
 
@@ -264,6 +277,14 @@ printf '%s' "$A_BODY" | grep -qF "$FAKE_HEAD" && ok "prod HEAD is the real 40-he
   || bad "prod HEAD is not the fixture HEAD"
 printf '%s' "$A_BODY" | grep -qE 'oproti procesu: čerstvý' && ok "M5 says čerstvý for an artifact older than the process" \
   || bad "M5 did not read čerstvý: $(printf '%s' "$A_BODY" | grep -m1 'oproti' || echo none)"
+# RUFU-1306: the prod HEAD figure carries a COMPUTED containment verdict, never the equality label.
+printf '%s' "$A_BODY" | grep -q 'obsahuje target:' \
+  && ok "the prod HEAD figure carries a containment verdict (obsahuje target:)" \
+  || bad "the prod HEAD figure carries no containment verdict"
+if printf '%s' "$A_BODY" | grep -q 'zhoda s targetom'; then bad "the equality label is back in a composed answer"; else ok "no composed answer carries the equality label"; fi
+printf '%s' "$A_BODY" | grep -qE "obsahuje target: $FAKE_HEAD ANO, lag 0" \
+  && ok "target equal to prod HEAD composes ANO with lag 0 (self-ancestor)" \
+  || bad "the self-ancestor case did not compose ANO lag 0: $(printf '%s' "$A_BODY" | grep -m1 'prod HEAD' || echo none)"
 
 printf '\nCase B  no evidence and no marker: the named absence, never a blank and never a number\n'
 rm -f "$OUT/marker/state" "$OUT/evidence/watchdog.log" "$OUT/state/D-0101"
@@ -522,6 +543,67 @@ L_TWO="$(compose answer | grep -E '^- freeze|^- measured|  - ' | sed "$L_FILTER"
 printf '%s\n' "$L_TWO" | grep -qE '  - oproti procesu: ' \
   && ok "the comparison against the running process is a field of its own, not prose inside another figure" \
   || bad "the figure set drifted: $(printf '%s' "$L_TWO" | tr '\n' '|')"
+
+printf '\nCase M  the loop case: a target behind prod HEAD composes ANO, never an equality verdict\n'
+# The exact D-0114L shape: the request's target is the FIRST of two commits and prod HEAD is the
+# SECOND. Literal string equality is false — the old recheck answered NE here forever — while ancestry
+# says the deployment carries the target, one commit beyond it.
+write_channel
+printf 'second\n' >"$FAKE_REPO/second.txt"
+git -C "$FAKE_REPO" add -A >/dev/null 2>&1
+git -C "$FAKE_REPO" commit -qm "second commit" >/dev/null 2>&1
+M_HEAD="$(git -C "$FAKE_REPO" rev-parse HEAD)"
+# A known-good S1 freeze state, so the case judges the containment figure and not leftover evidence.
+rm -f "$OUT/state/D-0101"
+record_instant written
+sleep 1
+record_instant cleared
+[ "$M_HEAD" != "$FAKE_HEAD" ] && ok "the fixture moved prod HEAD past the request target" \
+  || bad "the loop fixture did not move prod HEAD"
+M_BODY="$(compose answer)"
+printf '%s\n' "$M_BODY" >"$OUT/M.txt"
+printf '%s' "$M_BODY" | grep -qF "$M_HEAD" \
+  && ok "the prod HEAD figure names the real new HEAD" \
+  || bad "the prod HEAD figure does not name the new HEAD"
+printf '%s' "$M_BODY" | grep -qE "obsahuje target: $FAKE_HEAD ANO, lag 1" \
+  && ok "a target one commit behind prod HEAD composes ANO with lag 1" \
+  || bad "the loop case did not compose ANO lag 1: $(printf '%s' "$M_BODY" | grep -m1 'prod HEAD' || echo none)"
+if printf '%s' "$M_BODY" | grep -q 'zhoda s targetom'; then bad "the equality label is back in the loop-case answer"; else ok "the loop-case answer carries no equality label"; fi
+verify M "$M_BODY"
+chk "the checker accepts the containment-spelled loop-case answer" "$(code_of M)"
+
+printf '\nCase N  a vanished 40-hex target composes the named absence, never a verdict\n'
+# The target is well-formed (40 lowercase hex) but names no object in the prod repo: the figure must
+# say ABSENT:target-unresolvable and must never claim ANO or NE — "not resolvable" and "not contained"
+# are different dispositions with different remedies.
+write_channel "0000000000000000000000000000000000000000"
+N_BODY="$(compose answer)"
+printf '%s\n' "$N_BODY" >"$OUT/N.txt"
+printf '%s' "$N_BODY" | grep -q 'obsahuje target: ABSENT:target-unresolvable' \
+  && ok "the vanished target composes the named absence" \
+  || bad "the vanished target did not compose ABSENT:target-unresolvable: $(printf '%s' "$N_BODY" | grep -m1 'prod HEAD' || echo none)"
+if printf '%s' "$N_BODY" | grep -qE 'obsahuje target: [0-9a-f]{40} (ANO|NE)'; then bad "a verdict was claimed for a target nobody can re-measure"; else ok "no verdict is claimed for the vanished target"; fi
+verify N "$N_BODY"
+chk "the checker accepts the named-absence answer" "$(code_of N)"
+write_channel
+
+printf '\nCase O  a malformed target refuses composition instead of answering about it\n'
+# The D-0114M shape: a hand-padded 12-hex display SHA. The block must refuse with the named code and
+# compose nothing — a retry cannot repair an identifier that does not exist.
+write_channel "main@6dc5b6637287 - padded display sha"
+O_OUT="$(compose answer 2>&1)"; O_RC=$?
+printf '%s\n' "$O_OUT" | grep -q 'REFUSE=target-unresolvable' \
+  && ok "the malformed target refuses with target-unresolvable" \
+  || bad "the malformed target did not refuse with the named code: $O_OUT"
+[ "$O_RC" = "3" ] && ok "the refusal exits non-zero so the writer takes the fallback path" \
+  || bad "the refusal exit code drifted: $O_RC"
+if printf '%s\n' "$O_OUT" | grep -q 'DHR_MEASURED_BLOCK='; then bad "a measured block was composed for a target nobody can re-measure"; else ok "no measured block is composed for the malformed target"; fi
+# The documented fallback a writer pastes on refusal names the code in every slot.
+O_FB="$(compose fallback 2>&1)"
+printf '%s\n' "$O_FB" | grep -q 'ABSENT:target-unresolvable' \
+  && ok "the refusal fallback names target-unresolvable in every slot" \
+  || bad "the refusal fallback does not name the code: $O_FB"
+write_channel
 
 printf '\n----------------------------------------\n'
 printf 'reply-fields harness:  %s passed, %s failed\n' "$pass" "$fail"

@@ -75,14 +75,17 @@ printf 'x\n' > "$REPO/packages/cli/dist/bin.js" 2>/dev/null || { mkdir -p "$REPO
 touch -d '2026-11-30T16:15:38Z' "$REPO/packages/cli/dist/bin.js"
 
 measure() {
-  # measure <mode> <scope> -> prints the composed measured block
-  local mode="$1" scope="$2" out=""
+  # measure <mode> <scope> [target] -> prints the composed measured block
+  # The target defaults to a well-formed 40-hex literal that names NO object in the fixture repo, so
+  # the prod HEAD figure composes the named absence ABSENT:target-unresolvable (RUFU-1306) instead of
+  # an equality echo. Pass a real fixture SHA to exercise a computed verdict.
+  local mode="$1" scope="$2" target="${3:-239e9a431bfd690455d983e3c0bbb320a14a6095}" out=""
   out="$(
     set +u
     export PATH="$SHIM:$PATH" CALLS="$CALLS" REPLY_MODE="$mode"
     export DHT_HANDOFF_STATE_DIR="$SANDBOX/state" DEPLOY_MAIN_REPO="$REPO" DHT_SYSTEMCTL_SCOPE="$scope"
     . "$BLOCK"
-    dhr_compose_measured "239e9a431bfd690455d983e3c0bbb320a14a6095"
+    dhr_compose_measured "$target"
     printf '%s\n' "$DHR_MEASURED_BLOCK"
   )"
   printf '%s' "$out"
@@ -142,6 +145,42 @@ chk "an unstated scope refuses instead of falling back to a default manager" "$?
 [ "$(wc -l < "$CALLS" | tr -d ' ')" = "0" ]
 chk "the refusal asks systemd nothing (no silent fallback call)" "$?"
 
+printf '\n-- the prod HEAD figure: a computed containment verdict, never an equality echo (RUFU-1306) --\n'
+# FNXC:DeployHandoff 2026-12-20-13:08: D-0114L measured the loop the equality label caused and D-0114M
+# the fabricated 12-hex target that fed it. The figure must carry a verdict computed by the predicate
+# leaf — ANO/NE with a lag, or a named absence — and never the string-equality label.
+# The RUFU-1300 fixture repo was never git-initialized (its prod HEAD figure has always been
+# ABSENT:git-unavailable, and no assertion ever checked it), so initialize it here: the containment
+# verdict needs a real HEAD to measure against. Committing does not touch the pinned artifact mtime.
+git -C "$REPO" init -q
+git -C "$REPO" config user.email harness@example.invalid
+git -C "$REPO" config user.name "reply-fields harness"
+git -C "$REPO" add -A >/dev/null 2>&1
+git -C "$REPO" commit -qm "fixture" >/dev/null 2>&1
+B="$(measure ordered user)"
+printf '%s\n' "$B" | grep -m1 'prod HEAD'
+printf '%s' "$B" | grep -q 'obsahuje target: ABSENT:target-unresolvable'
+chk "a well-formed target that names no object composes the named absence" "$?"
+if printf '%s' "$B" | grep -q 'zhoda s targetom'; then bad "the equality label is back in the composed block"; else ok "no composed block carries the equality label"; fi
+if printf '%s' "$B" | grep -qE 'obsahuje target: [0-9a-f]{40} (ANO|NE)'; then bad "a verdict was claimed for a target nobody can re-measure"; else ok "no verdict is claimed for the vanished target"; fi
+
+printf '\n-- the loop case: a target behind prod HEAD composes ANO with its lag --\n'
+# The exact D-0114L shape: the request target is the FIRST of two commits and prod HEAD is the SECOND.
+# Literal string equality is false; ancestry says the deployment carries the target.
+LOOP_FIRST="$(git -C "$REPO" rev-parse HEAD)"
+printf 'second\n' >"$REPO/second.txt"
+git -C "$REPO" add -A >/dev/null 2>&1
+git -C "$REPO" commit -qm "second commit" >/dev/null 2>&1
+LOOP_HEAD="$(git -C "$REPO" rev-parse HEAD)"
+[ "$LOOP_HEAD" != "$LOOP_FIRST" ] && ok "the fixture moved prod HEAD past the request target" \
+  || bad "the loop fixture did not move prod HEAD"
+B="$(measure ordered user "$LOOP_FIRST")"
+printf '%s\n' "$B" | grep -m1 'prod HEAD'
+printf '%s' "$B" | grep -qF "$LOOP_HEAD"
+chk "the prod HEAD figure names the real new HEAD" "$?"
+printf '%s' "$B" | grep -qE "obsahuje target: $LOOP_FIRST ANO, lag 1"
+chk "a target one commit behind prod HEAD composes ANO with lag 1" "$?"
+
 printf '\n-- ratchet: the two reads that caused RUFU-1300 may not come back in CODE --\n'
 # Prose names the thing it forbids: this block's FNXC notes contain the words `--value` and
 # `ActiveEnterTimestamp` precisely to explain why neither may be used. A scan that matches comments would be a
@@ -156,6 +195,13 @@ if [ "$?" = "0" ]; then bad "ActiveEnterTimestamp is in the code: a re-activated
 CODE_ONLY | grep -Eq 'systemctl[^)]*show'
 chk "the engine query still goes through systemctl (the ratchet is not green because the call vanished)" "$?"
 bash -n "$BLOCK"; chk "bash -n on the reply block" "$?"
+
+printf '\n-- the delivery predicate leaf (RUFU-1306) --\n'
+# The predicate module is the single source of the containment verdict the reply block composes in
+# Step 2 of that card; this harness proves the leaf itself (R1 loop shape, R2 fabricated identifier)
+# before the block is allowed to trust it.
+bash "$HERE/delivery-predicate-run-tests.sh"
+chk "the delivery predicate harness passes (containment with a named third state)" "$?"
 
 printf '\n===============================================================================================\n'
 printf 'RESULT  PASS=%s  FAIL=%s\n' "$pass" "$fail"

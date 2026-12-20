@@ -5,16 +5,22 @@ import {
   ABSENT_PREFIX,
   ANSWER_FORMAT_EPOCH,
   ANSWER_STATES,
+  CONTAINMENT_VERDICTS,
+  DELIVERY_ABSENCE_CODES,
   FREEZE_ABSENCE_CODES,
   FREEZE_ABSENCE_EVIDENCE_KEY,
   FREEZE_KEYS,
   FREEZE_TTL_S,
   MEASURED_FIGURES,
+  TARGET_PREDICATE_EPOCH,
   checkAnswerRecord,
+  checkDeliveryComparison,
   checkMeasuredFigures,
+  checkTargetShape,
   classifyRecord,
   parseFreezeField,
   parseHeader,
+  parseTargetSha,
   scanChannelFiles,
   splitRecords,
 } from "../lib/deploy-handoff-record.mjs";
@@ -33,7 +39,7 @@ const RECENT = "2027-01-05T10:00:00Z";
 const RECENT_CLEAR = "2027-01-05T10:12:30Z";
 
 const FIGURES_BLOCK = [
-  "  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095 (zhoda s targetom: ANO)",
+  "  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095 (obsahuje target: 239e9a431bfd690455d983e3c0bbb320a14a6095 ANO, lag 0)",
   "  - build: packages/cli/dist/bin.js mtime 2027-01-05T09:58:11",
   "  - engine: MainPID 536126 start 2027-01-05T10:11:02",
   "  - board: :4040 pid 412993, etime 00:00:41, /api/health status ok, engine available true",
@@ -44,7 +50,7 @@ const FIGURES_BLOCK = [
 const COMPLIANT_DEPLOY = `## D-0099R - ${RECENT} - DEPLOYER -> CEO - DEPLOYED
 - state: CLOSED
 - action: DEPLOY
-- target: main@239e9a431bfd - fix something
+- target: main@239e9a431bfd690455d983e3c0bbb320a14a6095 - fix something
 - freeze: written=${RECENT} cleared=${RECENT_CLEAR} duration=750 age=- stale=no via=enginePaused-settings
 - measured:
 ${FIGURES_BLOCK}
@@ -54,7 +60,7 @@ ${FIGURES_BLOCK}
 const D0014K2_PROSE_ONLY = `## D-0014K2R - ${RECENT} - DEPLOYER -> CEO - DEPLOYED
 - state: CLOSED
 - action: DEPLOY
-- target: main@239e9a431bfd - feat: surface merge-claim lapsed verdict
+- target: main@239e9a431bfd690455d983e3c0bbb320a14a6095 - feat: surface merge-claim lapsed verdict
 - notes: PREDMET NASADENY je v produkcii. Merane po dokonceni: prod=239e9a431bfd690455d983e3c0bbb320a14a6095 engine=536126 board=<empty>.
 - kto to nasadil: deployer pi agent
 `;
@@ -62,10 +68,10 @@ const D0014K2_PROSE_ONLY = `## D-0014K2R - ${RECENT} - DEPLOYER -> CEO - DEPLOYE
 const STAGED_WAITING_SHORT = `## D-0100R - ${RECENT} - DEPLOYER -> CEO - STAGED-WAITING
 - state: STAGED-WAITING
 - action: DEPLOY
-- target: main@239e9a431bfd
+- target: main@239e9a431bfd690455d983e3c0bbb320a14a6095
 - freeze: written=${RECENT} cleared=NONE duration=- age=640 stale=no via=enginePaused-settings
 - measured:
-  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095
+  - prod HEAD: 239e9a431bfd690455d983e3c0bbb320a14a6095 (obsahuje target: 239e9a431bfd690455d983e3c0bbb320a14a6095 ANO, lag 0)
   - build: packages/cli/dist/bin.js mtime 2027-01-05T09:58:11
   - engine: MainPID 536126 start 2027-01-05T10:11:02
   - board: :4040 pid 412993, /api/health status ok
@@ -176,6 +182,50 @@ test("every documented absence code parses in every boundary slot", () => {
     "written=ABSENT:i-forgotten cleared=ABSENT:i-forgotten duration=- age=- stale=no via=ABSENT:i-forgotten",
   );
   assert.ok(invented.violations.length > 0, "an undocumented code is a violation, never a pass");
+});
+
+/*
+ * FNXC:DeployHandoffReply 2026-12-20-13:14:
+ * The delivery-predicate vocabulary (RUFU-1306). The writer's refusal fallbacks name these absence
+ * codes, so the checker must accept them in every boundary slot — a refusal that the checker reports
+ * as an invented code would make the honest fallback un-writable.
+ */
+test("the delivery-predicate absence codes parse in every boundary slot", () => {
+  assert.deepEqual(
+    [...DELIVERY_ABSENCE_CODES].sort(),
+    ["git-unavailable", "predicate-unavailable", "prod-repo-missing", "target-unresolvable"],
+  );
+  for (const code of DELIVERY_ABSENCE_CODES) {
+    const parsed = freezeOk(
+      `written=${ABSENT_PREFIX}${code} cleared=${ABSENT_PREFIX}${code} duration=- age=- stale=no via=${ABSENT_PREFIX}${code}`,
+    );
+    assert.deepEqual(parsed.violations, [], code);
+    assert.equal(parsed.ok, true, code);
+    const figure = onlyRecord(`## D-0110R - ${RECENT} - DEPLOYER -> CEO - HELD
+- state: HELD
+- action: MEASURE-ONLY
+- measured:
+${MEASURED_FIGURES.map((f) => `  - ${f.token.replace(/:$/, "")}: ${ABSENT_PREFIX}${code}`).join("\n")}
+`);
+    assert.deepEqual(checkMeasuredFigures(figure), [], code);
+  }
+});
+
+test("the containment verdict vocabulary is the closed ANO/NE pair", () => {
+  assert.deepEqual([...CONTAINMENT_VERDICTS], ["ANO", "NE"]);
+});
+
+test("parseTargetSha accepts the observed spellings and refuses everything else", () => {
+  const sha = "239e9a431bfd690455d983e3c0bbb320a14a6095";
+  assert.deepEqual(parseTargetSha(sha), { candidate: sha, ok: true });
+  assert.deepEqual(parseTargetSha(`main@${sha} - fix something`), { candidate: sha, ok: true });
+  assert.deepEqual(parseTargetSha(`${sha} extra words`), { candidate: sha, ok: true });
+  assert.deepEqual(parseTargetSha(`  main@${sha}  `), { candidate: sha, ok: true });
+  assert.equal(parseTargetSha("main@239e9a431bfd - fix something").ok, false, "a 12-character abbreviation is a name, not a SHA");
+  assert.equal(parseTargetSha("main tip").ok, false);
+  assert.equal(parseTargetSha("").ok, false);
+  assert.equal(parseTargetSha("main@").ok, false);
+  assert.equal(parseTargetSha(sha.toUpperCase()).ok, false, "only lowercase hex is a target");
 });
 
 test("a writer-refused answer stays checker-valid, because a refusal is not a silence", () => {
@@ -347,6 +397,143 @@ test("no record is dropped: every header in the file is counted", () => {
   assert.equal(counts.records, 5);
   assert.equal(counts.answers + counts.other + counts.undated + counts.headerUnparseable, counts.records);
   assert.equal(counts.answers, 3);
+});
+
+/* -----------------------------------------------------------------------------------------------
+ * FNXC:DeployHandoffReply 2026-12-20-13:14:
+ * The target rules (RUFU-1306). They carry their own epoch floor — the later of --since and
+ * TARGET_PREDICATE_EPOCH — so pre-epoch history is never re-judged by a rule that did not exist when
+ * it was written. The chain fixture reconstructs the real D-0114 shape: a request whose target is a
+ * 12-character abbreviation, an answer still stating delivery with the equality vocabulary, an answer
+ * asserting containment, and a later re-open of the same resolved target.
+ * ----------------------------------------------------------------------------------------------- */
+
+const TARGET_SHA = "239e9a431bfd690455d983e3c0bbb320a14a6095";
+const ABSENT_FREEZE = `written=${ABSENT_PREFIX}claim-expired cleared=${ABSENT_PREFIX}claim-expired duration=- age=- stale=no via=enginePaused-settings`;
+
+function deployAnswer({ id, instant, target, prodHead }) {
+  return `## ${id} - ${instant} - DEPLOYER -> CEO - DEPLOYED
+- state: CLOSED
+- action: DEPLOY
+- target: ${target}
+- freeze: ${ABSENT_FREEZE}
+- measured:
+  - prod HEAD: ${prodHead}
+  - build: packages/cli/dist/bin.js mtime 2027-01-05T09:58:11
+  - engine: MainPID 536126 start 2027-01-05T10:11:02
+  - board: :4040 pid 412993, etime 00:00:41, /api/health status ok, engine available true
+  - oproti procesu: cerstvy (build mtima je starsia ako start procesu)
+  - cas merania: 2027-01-05T10:12:29Z
+`;
+}
+
+function requestRecord({ id, instant, target, state = "OPEN" }) {
+  return `## ${id} - ${instant} - CEO -> DEPLOYER - REQUEST
+- state: ${state}
+- action: DEPLOY
+- target: ${target}
+`;
+}
+
+test("a post-epoch DEPLOY answer still stating the equality vocabulary is target-comparison-equality", () => {
+  const text = deployAnswer({
+    id: "D-9001R",
+    instant: RECENT,
+    target: `main@${TARGET_SHA}`,
+    prodHead: `${TARGET_SHA} (zhoda s targetom: ANO)`,
+  });
+  const scan = scanChannelFiles(() => text, ["HANDOFF.md"]);
+  assert.deepEqual(scan.findings.map((f) => f.rule), ["target-comparison-equality"]);
+  assert.equal(scan.ruleCounts["target-comparison-equality"], 1);
+});
+
+test("a prod HEAD figure with no verdict and no named absence is target-comparison-missing", () => {
+  const text = deployAnswer({ id: "D-9002R", instant: RECENT, target: `main@${TARGET_SHA}`, prodHead: TARGET_SHA });
+  const scan = scanChannelFiles(() => text, ["HANDOFF.md"]);
+  assert.deepEqual(scan.findings.map((f) => f.rule), ["target-comparison-missing"]);
+});
+
+test("a containment verdict or a named absence satisfies the comparison rule", () => {
+  const verdict = deployAnswer({
+    id: "D-9003R",
+    instant: RECENT,
+    target: `main@${TARGET_SHA}`,
+    prodHead: `${TARGET_SHA} (obsahuje target: ${TARGET_SHA} ANO, lag 0)`,
+  });
+  const absent = deployAnswer({
+    id: "D-9004R",
+    instant: RECENT,
+    target: `main@${TARGET_SHA}`,
+    prodHead: `ABSENT:prod-repo-missing`,
+  });
+  for (const text of [verdict, absent]) {
+    const scan = scanChannelFiles(() => text, ["HANDOFF.md"]);
+    assert.deepEqual(scan.findings, [], scan.findings.map((f) => f.detail).join("; "));
+    assert.deepEqual(scan.ruleCounts, {
+      "target-sha-not-40": 0,
+      "target-comparison-equality": 0,
+      "target-comparison-missing": 0,
+      "re-request-after-contained": 0,
+    });
+  }
+});
+
+test("the same record body is legacy before the target epoch and judged after it", () => {
+  const before = scanChannelFiles(() => requestRecord({ id: "D-9100", instant: "2026-12-01T00:00:00Z", target: "main@239e9a431bfd - fix something" }), ["HANDOFF.md"]);
+  assert.equal(before.files[0].errors, 0, "pre-epoch history is never re-judged by a rule that did not exist");
+  assert.equal(before.ruleCounts["target-sha-not-40"], 0);
+  assert.equal(Date.parse(before.ruleEpoch), Date.parse(TARGET_PREDICATE_EPOCH));
+
+  const after = scanChannelFiles(() => requestRecord({ id: "D-9100", instant: RECENT, target: "main@239e9a431bfd - fix something" }), ["HANDOFF.md"]);
+  assert.deepEqual(after.findings.map((f) => f.rule), ["target-sha-not-40"]);
+  assert.equal(after.ruleCounts["target-sha-not-40"], 1);
+
+  const laterSince = scanChannelFiles(
+    () => requestRecord({ id: "D-9100", instant: RECENT, target: "main@239e9a431bfd - fix something" }),
+    ["HANDOFF.md"],
+    { since: "2027-06-01T00:00:00Z" },
+  );
+  assert.equal(laterSince.files[0].errors, 0, "a --since later than the rule epoch moves the floor");
+  assert.equal(Date.parse(laterSince.ruleEpoch), Date.parse("2027-06-01T00:00:00Z"));
+});
+
+test("the containment-then-re-open chain yields all three target rules", () => {
+  const records = [
+    requestRecord({ id: "D-9001", instant: RECENT, target: "main@239e9a431bfd - fix something" }),
+    deployAnswer({ id: "D-9001R", instant: RECENT, target: `main@${TARGET_SHA}`, prodHead: `${TARGET_SHA} (zhoda s targetom: ANO)` }),
+    deployAnswer({ id: "D-9002R", instant: RECENT_CLEAR, target: `main@${TARGET_SHA}`, prodHead: `${TARGET_SHA} (obsahuje target: ${TARGET_SHA} ANO, lag 1)` }),
+    requestRecord({ id: "D-9003", instant: "2027-01-05T10:20:00Z", target: `main@${TARGET_SHA}` }),
+  ];
+  const scan = scanChannelFiles(() => records.join("\n"), ["HANDOFF.md"]);
+  const rules = scan.findings.map((f) => f.rule);
+  assert.ok(rules.includes("target-sha-not-40"), "the request's 12-character target is rule 1");
+  assert.ok(rules.includes("target-comparison-equality"), "the equality answer is rule 2");
+  assert.ok(rules.includes("re-request-after-contained"), "the later re-open of the contained target is rule 3");
+});
+
+test("rule 3 keys on the resolved target and only a later record can re-open it", () => {
+  const assertion = deployAnswer({
+    id: "D-9201R",
+    instant: RECENT,
+    target: `main@${TARGET_SHA}`,
+    prodHead: `${TARGET_SHA} (obsahuje target: ${TARGET_SHA} ANO, lag 1)`,
+  });
+  const otherTarget = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const different = requestRecord({ id: "D-9202", instant: RECENT_CLEAR, target: `main@${otherTarget}` });
+  const scan = scanChannelFiles(() => [assertion, different].join("\n"), ["HANDOFF.md"]);
+  assert.equal(scan.findings.filter((f) => f.rule === "re-request-after-contained").length, 0, "a different target is not a contradiction");
+
+  const reordered = requestRecord({ id: "D-9203", instant: RECENT_CLEAR, target: `main@${TARGET_SHA}` });
+  const beforeAssertion = scanChannelFiles(() => [reordered, assertion].join("\n"), ["HANDOFF.md"]);
+  assert.equal(beforeAssertion.findings.filter((f) => f.rule === "re-request-after-contained").length, 0, "order matters: no assertion yet");
+
+  const malformed = requestRecord({ id: "D-9204", instant: "2027-01-05T10:30:00Z", target: "main@239e9a431bfd" });
+  const malformedScan = scanChannelFiles(() => [assertion, malformed].join("\n"), ["HANDOFF.md"]);
+  assert.deepEqual(
+    malformedScan.findings.map((f) => f.rule),
+    ["target-sha-not-40"],
+    "a malformed target is the rule-1 case, never a rule-3 key",
+  );
 });
 
 test("figures may be nested under measured: or emitted as record fields, and a bare ABSENT satisfies them", () => {
@@ -662,11 +849,25 @@ test("the guide states the grammar the parser enforces, and names both of its ha
   for (const code of FREEZE_ABSENCE_CODES) {
     assert.ok(guide.includes(code), `absence code ${code} must be documented where a writer reads it`);
   }
+  for (const code of DELIVERY_ABSENCE_CODES) {
+    assert.ok(guide.includes(code), `delivery absence code ${code} must be documented where a writer reads it`);
+  }
+  for (const verdict of CONTAINMENT_VERDICTS) {
+    assert.ok(guide.includes(verdict), `containment verdict ${verdict} must be documented`);
+  }
+  for (const rule of ["target-sha-not-40", "target-comparison-equality", "target-comparison-missing", "re-request-after-contained"]) {
+    assert.ok(guide.includes(rule), `target rule ${rule} must be documented where a writer reads it`);
+  }
   for (const figure of MEASURED_FIGURES) {
     assert.ok(guide.includes(figure.token), `measured figure ${figure.token} must be named in the guide`);
   }
   assert.ok(guide.includes(FREEZE_ABSENCE_EVIDENCE_KEY), "the companion line must be documented");
   assert.ok(guide.includes(ANSWER_FORMAT_EPOCH), "the guide must name the epoch the checker applies");
+  assert.ok(guide.includes(TARGET_PREDICATE_EPOCH), "the guide must name the target-rule epoch");
+  assert.ok(
+    /TARGET_PREDICATE_EPOCH/.test(guide),
+    "the guide must point at the constant that owns the target-rule epoch",
+  );
   assert.ok(
     /ANSWER_FORMAT_EPOCH/.test(guide),
     "the guide must point at the constant that owns the epoch, so a reader can find its single source",
@@ -680,6 +881,10 @@ test("the guide states the grammar the parser enforces, and names both of its ha
     /INSTALL-RUFU-1204\.md/.test(guide),
     "the guide points at the install map for host anchors, so a reader is not left with a block and no host",
   );
+  assert.ok(
+    /INSTALL-RUFU-1306\.md/.test(guide),
+    "the guide points at the RUFU-1306 install map for the predicate leaf and the two host seams",
+  );
 
   // The install map is the other half of the same contract: it holds the host anchors the guide
   // deliberately does not, and it must point back at the artifacts it installs.
@@ -692,6 +897,36 @@ test("the guide states the grammar the parser enforces, and names both of its ha
   for (const ref of ["dhr_record_freeze_instant", "dhr_compose_reply_fields"]) {
     assert.ok(map.includes(ref), `the install map must show the real call line ${ref}`);
   }
+
+  // The RUFU-1306 map is the other half of the containment contract: it holds the predicate leaf's
+  // canonical source, its host destination and the missing-leaf refusal, so a block without its leaf
+  // is a documented state, not a mystery.
+  const predicateMap = readFileSync(new URL("../../docs/deploy/INSTALL-RUFU-1306.md", import.meta.url), "utf8");
+  assert.ok(
+    predicateMap.includes("docs/deploy/fusion-delivery-predicate.sh"),
+    "the predicate map must name the canonical leaf source",
+  );
+  assert.ok(
+    predicateMap.includes("/home/schindler/bin/fusion-delivery-predicate.sh"),
+    "the predicate map must name the host destination next to the block",
+  );
+  assert.ok(predicateMap.includes("check-deploy-handoff-replies.mjs"), "the predicate map must carry the verification command");
+  assert.ok(predicateMap.includes("predicate-unavailable"), "the predicate map must state the missing-leaf refusal");
+  // The map must also deliver the two host seams the containment contract depends on: the request
+  // side (the debt detector that writes REQUEST records) and the closing side (the redeploy wrapper
+  // that decides close-vs-retry). Both live outside the agent's worktree, so the map must quote the
+  // measured host-read refusal instead of claiming anchors it could not read.
+  for (const seam of ["fusion-deploy-debt-tick.sh", "fusion-prod-redeploy-on-landing.sh"]) {
+    assert.ok(predicateMap.includes(seam), `the predicate map must deliver the host seam ${seam}`);
+  }
+  assert.ok(
+    predicateMap.includes("Command targets a path outside the worktree boundary"),
+    "the predicate map must quote the measured host-read refusal for the seams",
+  );
+  assert.ok(
+    predicateMap.includes("fdp_contains") && predicateMap.includes("target-unresolvable"),
+    "the closing seam must name the containment predicate and the unresolvable-target park code",
+  );
 });
 
 test("every concrete example the guide prints is accepted by the parser it describes", () => {
@@ -720,15 +955,40 @@ test("every concrete example the guide prints is accepted by the parser it descr
       `the guide's example answer would be reported by its own checker: ${findings.map((f) => f.detail).join("; ")}`,
     );
     checkedRecords += 1;
+    // The same example must also survive the target rules: the guide may not print a target or a
+    // prod HEAD figure its own checker would refuse once the rule's epoch has passed.
+    const scan = scanChannelFiles(() => block, ["guide-example"]);
+    assert.deepEqual(
+      scan.findings.filter((f) => f.rule in scan.ruleCounts),
+      [],
+      `the guide's example would be reported by the target rules: ${scan.findings.map((f) => f.rule).join(", ")}`,
+    );
   }
   assert.ok(checkedRecords >= 1, "the guide must print at least one complete answer example");
   assert.ok(checkedFreezeLines >= 1, "the guide must print at least one concrete freeze line");
+
+  // The request example is a target author too: rule 1 binds both directions, so its target may not
+  // be a placeholder either.
+  const requestBlock = guideFencedBlocks(guide).find((b) => /^## D-.*CEO -> DEPLOYER/m.test(b));
+  assert.ok(requestBlock, "the guide must print a request example");
+  const [request] = splitRecords(requestBlock);
+  const targetField = request.fields.find((f) => !f.nested && f.key === "target");
+  assert.ok(
+    targetField && parseTargetSha(targetField.value).ok,
+    "the guide's request example must carry a resolvable 40-hex target, not a placeholder",
+  );
 });
 
 test("the epoch is a real clock reading, not a placeholder, and it is not in the future", () => {
   assert.match(ANSWER_FORMAT_EPOCH, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   assert.ok(Date.parse(ANSWER_FORMAT_EPOCH) <= Date.now(), "an epoch in the future would declare every record legacy");
   assert.notEqual(ANSWER_FORMAT_EPOCH, "2000-01-01T00:00:00Z", "the epoch names the moment the rule shipped, not a floor");
+  assert.match(TARGET_PREDICATE_EPOCH, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  assert.ok(Date.parse(TARGET_PREDICATE_EPOCH) <= Date.now(), "the target-rule epoch must be a real past reading");
+  assert.ok(
+    Date.parse(TARGET_PREDICATE_EPOCH) > Date.parse(ANSWER_FORMAT_EPOCH),
+    "the target rules are newer than the answer-field rules they complement",
+  );
 });
 
 /* -----------------------------------------------------------------------------------------------
@@ -751,7 +1011,7 @@ test("the writer block composes a record the checker accepts even when nothing c
   mkdirSync(channel, { recursive: true });
   writeFileSync(
     pathJoin(channel, "HANDOFF.md"),
-    `## D-0500 - ${claimInstant} - TICK -> DEPLOYER - REQUEST\n- state: OPEN\n- action: DEPLOY\n- measured-at-claim: ${claimInstant}\n`,
+    `## D-0500 - ${claimInstant} - TICK -> DEPLOYER - REQUEST\n- state: OPEN\n- action: DEPLOY\n- target: 0123456789abcdef0123456789abcdef01234567\n- measured-at-claim: ${claimInstant}\n`,
   );
 
   const script = [
@@ -800,5 +1060,41 @@ test("the writer block composes a record the checker accepts even when nothing c
     [],
     `the block's own bytes would be reported by the card's own checker: ${findings.map((f) => f.detail).join("; ")}`,
   );
+});
+
+/*
+ * FNXC:DeployHandoffReply 2026-12-20-13:14:
+ * The CLI contract for the target rules (RUFU-1306): the report names the rule epoch and one count
+ * per rule additively, and a post-epoch equality verdict exits 1 naming its rule.
+ */
+test("the CLI report names the rule epoch and one count per target rule", () => {
+  const dir = fixtureDir({ "HANDOFF.md": COMPLIANT_RECENT });
+  const { code, out } = runCli([dir, "--json"]);
+  assert.equal(code, 0, out);
+  const report = JSON.parse(out);
+  assert.equal(Date.parse(report.ruleEpoch), Date.parse(TARGET_PREDICATE_EPOCH));
+  assert.equal(report.targetPredicateEpoch, TARGET_PREDICATE_EPOCH);
+  assert.deepEqual(report.ruleCounts, {
+    "target-sha-not-40": 0,
+    "target-comparison-equality": 0,
+    "target-comparison-missing": 0,
+    "re-request-after-contained": 0,
+  });
+});
+
+test("the CLI reports a post-epoch equality verdict as target-comparison-equality", () => {
+  const dir = fixtureDir({
+    "HANDOFF.md": deployAnswer({
+      id: "D-9301R",
+      instant: RECENT,
+      target: `main@${TARGET_SHA}`,
+      prodHead: `${TARGET_SHA} (zhoda s targetom: ANO)`,
+    }),
+  });
+  const { code, out } = runCli([dir]);
+  assert.equal(code, 1, out);
+  assert.match(out, /target-comparison-equality/);
+  assert.match(out, /target-rule counts: .*target-comparison-equality=1/);
+  assert.match(out, /rule epoch applied: .*TARGET_PREDICATE_EPOCH/);
 });
 

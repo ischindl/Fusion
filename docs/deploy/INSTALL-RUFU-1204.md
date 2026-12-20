@@ -46,6 +46,11 @@ source /home/schindler/git/Fusion/docs/deploy/fusion-handoff-reply-fields-block.
 bash -n /home/schindler/git/Fusion/docs/deploy/fusion-handoff-reply-fields-block.sh && echo BLOCK-OK
 ```
 
+Od RUFU-1306 blok zdrojuje aj predikátový list `fusion-delivery-predicate.sh` z vlastného adresára;
+bez neho odmietne skladať odpoveď s `predicate-unavailable`. Inštalačná mapa pre ten list je
+`docs/deploy/INSTALL-RUFU-1306.md`: session z worktree ho blok nájde automatisky vedľa seba, a pre
+hostiteľské skripty v `/home/schindler/bin/` ho operátor nainštaluje podľa tej mapy.
+
 Poradie volaní je súčasťou kontraktu, nie detail:
 
 ```bash

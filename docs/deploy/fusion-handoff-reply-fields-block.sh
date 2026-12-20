@@ -108,6 +108,24 @@ DHT_RECORD_TTL_S="${DHT_RECORD_TTL_S:-86400}"
 DHT_LOCK_WAIT_S="${DHT_LOCK_WAIT_S:-10}"
 DHT_LOCK_STALE_S="${DHT_LOCK_STALE_S:-120}"
 
+# --- the delivery predicate (RUFU-1306) ---------------------------------------------------------------
+# FNXC:DeployHandoff 2026-12-20-13:06 (RUFU-1306): the D-0114 chain measured two defects in one record
+# shape — D-0114M recorded a FABRICATED target (a 10-character display SHA padded to 12 hex characters
+# that names no git object) and D-0114L recorded the LOOP it fed (the final recheck compared
+# `prod HEAD == target` by string equality, which a moving trunk almost always answers NE, so one
+# request produced 19 ledger records and ended NEEDS-OPERATOR while its content was deployed). The
+# containment verdict below is therefore COMPUTED by the predicate leaf, sourced from its single home
+# next to this block — a second copy of the rule is how D-0114 happened. The verdict rides INSIDE the
+# existing `prod HEAD` figure: adding a seventh figure would re-epoch every historical answer for no
+# operator gain, so the six-figure `measured:` contract stays byte-compatible.
+DHR_PREDICATE_LEAF="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/fusion-delivery-predicate.sh"
+DHR_PREDICATE_READY=0
+if [ -r "$DHR_PREDICATE_LEAF" ]; then
+  # shellcheck disable=SC1090
+  . "$DHR_PREDICATE_LEAF"
+  DHR_PREDICATE_READY=1
+fi
+
 DHR_FREEZE_LINE=""
 DHR_FREEZE_EVIDENCE_LINE=""
 DHR_MEASURED_BLOCK=""
@@ -509,19 +527,60 @@ dhr_compose_freeze() {
 # `ABSENT:comparison-impossible` on every host, which is the same blindness the card is fixing.
 DHR_FIG=""
 
+# FNXC:DeployHandoff 2026-12-20-13:06 (RUFU-1306): this figure used to echo the caller's target next to
+# a string-equality label (`zhoda s targetom: $target`, plus its `neuvedeny` variant). D-0114L measured
+# what that label did on a moving trunk: `prod HEAD po == target` is almost always NE, so the request
+# looped through 19 ledger records while its content was deployed from the second attempt onward. The
+# verdict is now COMPUTED at measurement time by the predicate leaf — never a caller-supplied word:
+#   CONTAINS  -> (obsahuje target: <sha40> ANO, lag N)  the deployment carries the target
+#   LAG       -> (obsahuje target: <sha40> NE, lag N)   the deployment lacks N commits
+#   UNRESOLVABLE / GIT-UNAVAILABLE -> (obsahuje target: ABSENT:<code>)
+# A commit is its own ancestor, so target == prod HEAD reports ANO with lag 0 — the existing harness
+# fixture depends on exactly that. The equality label is deleted from the producer; it survives only in
+# the checker's rejection vocabulary and in pre-epoch fixtures.
 dhr_figure_head() {
-  local sha target
+  local sha target resolved verdict lag
+  if [ ! -d "$DHT_MAIN_REPO" ]; then
+    DHR_FIG="  - prod HEAD: $(dhr_absent prod-repo-missing)"
+    return 0
+  fi
   sha="$(git -C "$DHT_MAIN_REPO" rev-parse HEAD 2>/dev/null || true)"
   if [ -z "$sha" ]; then
     DHR_FIG="  - prod HEAD: $(dhr_absent git-unavailable)"
     return 0
   fi
-  target="${1:-}"
-  if [ -n "$target" ]; then
-    DHR_FIG="  - prod HEAD: $sha (zhoda s targetom: $target)"
-  else
-    DHR_FIG="  - prod HEAD: $sha (zhoda s targetom: neuvedeny)"
+  if [ "$DHR_PREDICATE_READY" != "1" ]; then
+    DHR_FIG="  - prod HEAD: $sha (obsahuje target: $(dhr_absent predicate-unavailable))"
+    return 0
   fi
+  target="${1:-}"
+  if ! resolved="$(fdp_target_sha "$target" 2>/dev/null)"; then
+    # The record's own target is not exactly 40 lowercase hex: the figure names the absence instead
+    # of echoing a SHA nobody can re-measure (D-0114M's padded 12-hex fiction).
+    DHR_FIG="  - prod HEAD: $sha (obsahuje target: $(dhr_absent target-unresolvable))"
+    return 0
+  fi
+  verdict="$(fdp_contains "$DHT_MAIN_REPO" "$resolved")"
+  case "$verdict" in
+    CONTAINS\ *)
+      lag="${verdict#CONTAINS }"
+      DHR_FIG="  - prod HEAD: $sha (obsahuje target: $resolved ANO, lag $lag)"
+      ;;
+    LAG\ *)
+      lag="${verdict#LAG }"
+      DHR_FIG="  - prod HEAD: $sha (obsahuje target: $resolved NE, lag $lag)"
+      ;;
+    UNRESOLVABLE)
+      DHR_FIG="  - prod HEAD: $sha (obsahuje target: $(dhr_absent target-unresolvable))"
+      ;;
+    GIT-UNAVAILABLE)
+      DHR_FIG="  - prod HEAD: $sha (obsahuje target: $(dhr_absent git-unavailable))"
+      ;;
+    *)
+      DHR_FIG="  - prod HEAD: $sha (obsahuje target: $(dhr_absent predicate-unavailable))"
+      ;;
+  esac
+  return 0
 }
 
 dhr_figure_build() {
@@ -674,9 +733,22 @@ dhr_figure_against_process() {
 }
 
 dhr_compose_measured() {
-  local target="${1:-}"
+  local target="${1:-}" resolved
+  # FNXC:DeployHandoff 2026-12-20-13:06 (RUFU-1306): an answer whose target is not exactly 40 lowercase
+  # hex is REFUSED, not composed — the figure would describe a SHA nobody can re-measure (D-0114M's
+  # padded 12-hex fiction, and a retry cannot repair an identifier that does not exist). The refusal
+  # travels as dhr_refuse="target-unresolvable", the same named code the containment absence uses for a
+  # vanished object; a missing predicate leaf refuses as predicate-unavailable instead of guessing.
+  if [ "$DHR_PREDICATE_READY" != "1" ]; then
+    dhr_refuse="predicate-unavailable"
+    return 1
+  fi
+  if ! resolved="$(fdp_target_sha "$target" 2>/dev/null)"; then
+    dhr_refuse="target-unresolvable"
+    return 1
+  fi
   DHR_MEASURED_BLOCK="- measured:"
-  dhr_figure_head "$target";     DHR_MEASURED_BLOCK="$DHR_MEASURED_BLOCK
+  dhr_figure_head "$resolved";     DHR_MEASURED_BLOCK="$DHR_MEASURED_BLOCK
 $DHR_FIG"
   dhr_figure_build;               DHR_MEASURED_BLOCK="$DHR_MEASURED_BLOCK
 $DHR_FIG"
@@ -716,7 +788,10 @@ dhr_compose_reply_fields() {
     return 1
   fi
   dhr_compose_freeze "$record_id" "$for_target"
-  dhr_compose_measured "$(dhr_field_value 'target' "$body")"
+  if ! dhr_compose_measured "$(dhr_field_value 'target' "$body")"; then
+    printf 'dhr_refuse="%s"\n' "${dhr_refuse:-target-unresolvable}"
+    return 1
+  fi
   printf 'DHR_FREEZE_LINE=%q\n' "$DHR_FREEZE_LINE"
   printf 'DHR_FREEZE_EVIDENCE_LINE=%q\n' "$DHR_FREEZE_EVIDENCE_LINE"
   printf 'DHR_MEASURED_BLOCK=%q\n' "$DHR_MEASURED_BLOCK"
