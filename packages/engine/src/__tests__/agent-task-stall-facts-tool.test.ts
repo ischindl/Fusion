@@ -313,6 +313,25 @@ describe("fn_task_stall_facts admission projection", () => {
     expect(showText).not.toContain("Vocabulary gap");
   });
 
+  it("names the live-session absence in the disposition instead of omitting the fact", async () => {
+    const store = createStore({ getTask: vi.fn(async () => taskFixture({ id: "FN-109" })) });
+    const text = textOf(await createTaskStallFactsTool(store).execute("c1", { id: "FN-109" }));
+    /* The exact named-absence line: a constant, never a fabricated yes/no live-session value. */
+    expect(text).toContain("live-session ownership: not consulted (engine liveness registry is outside this read's dependency set)");
+  });
+
+  it("renders the same live-session named absence when a live WIP-admission episode is present", async () => {
+    const task = taskFixture({
+      id: "FN-110",
+      sourceMetadata: { wipAdmissionStall: wipEpisode({ poolId: "WF-001", occupants: 4, limit: 4 }) },
+    });
+    const store = createStore({ getTask: vi.fn(async () => task) });
+    const text = textOf(await createTaskStallFactsTool(store).execute("c1", { id: "FN-110" }));
+    /* Disposition-level fact: independent of episode presence. */
+    expect(text).toContain("Live withheld admission: kind=wip-admission code=column-capacity");
+    expect(text).toContain("live-session ownership: not consulted (engine liveness registry is outside this read's dependency set)");
+  });
+
   it("a missing id is a typed not-found, and a throwing store is the board being unavailable", async () => {
     const notFound = createStore({
       getTask: vi.fn(async () => {
@@ -577,6 +596,50 @@ describe("fn_task_stall_facts board scope and payload hygiene", () => {
     const store = createStore({ listTasks: vi.fn(async () => [taskFixture({ id: "FN-500", title: "Fine", column: "todo" })]) });
     const text = textOf(await createTaskStallFactsTool(store).execute("c1", { board: true }));
     expect(text).toContain("No held cards carry a stall signal");
+  });
+
+  it("an empty-string overlapBlockedBy is not counted held nor rendered as a signal", async () => {
+    resetSeams();
+    /* The A3 symptom: the row's only overlap field is "" and nothing else marks it held. */
+    const store = createStore({
+      listTasks: vi.fn(async () => [taskFixture({ id: "FN-502", title: "Empty overlap", column: "todo", overlapBlockedBy: "" })]),
+    });
+    const text = textOf(await createTaskStallFactsTool(store).execute("c1", { board: true }));
+    expect(text).toContain("Board stall summary (0 held of 1 active):");
+    expect(text).toContain("No held cards carry a stall signal on this board read.");
+    expect(text).not.toContain("overlap=");
+  });
+
+  it("a non-empty overlapBlockedBy is still held and renders its overlap signal", async () => {
+    resetSeams();
+    const store = createStore({
+      listTasks: vi.fn(async () => [taskFixture({ id: "FN-503", title: "Named overlap", column: "todo", overlapBlockedBy: "FN-999" })]),
+    });
+    const text = textOf(await createTaskStallFactsTool(store).execute("c1", { board: true }));
+    expect(text).toContain("Board stall summary (1 held of 1 active):");
+    expect(text).toContain("overlap=FN-999");
+  });
+
+  it("an empty overlap plus a live WIP episode is held via the episode and renders no overlap signal", async () => {
+    resetSeams();
+    const row = taskFixture({ id: "FN-504", title: "Mixed", column: "todo", overlapBlockedBy: "" });
+    row.sourceMetadata = { wipAdmissionStall: wipEpisode({ poolId: "WF-001" }) };
+    const store = createStore({ listTasks: vi.fn(async () => [row]) });
+    const text = textOf(await createTaskStallFactsTool(store).execute("c1", { board: true }));
+    expect(text).toContain("Board stall summary (1 held of 1 active):");
+    const rowLine = text.split("\n").find((line) => line.includes("FN-504")) ?? "";
+    expect(rowLine).toContain("admission=");
+    expect(rowLine).not.toContain("overlap=");
+  });
+
+  it("the board closing note names live-session ownership as a single-card-only fact", async () => {
+    resetSeams();
+    const store = createStore({ listTasks: vi.fn(async () => [taskFixture({ id: "FN-501", title: "Fine", column: "todo" })]) });
+    const text = textOf(await createTaskStallFactsTool(store).execute("c1", { board: true }));
+    expect(text).toContain("live-session ownership");
+    /* The pinned first sentence stays byte-identical. */
+    expect(text).toContain("Board rows carry the hydrated stall code and the WIP-admission episode only");
+    expect(text).toContain("live-session ownership need a single-card call with id.");
   });
 
   it("refuses a payload carrying a non-Latin letter by code point and never echoes the raw text", async () => {

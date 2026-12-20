@@ -3158,6 +3158,15 @@ function normalizeStallFactsSections(sections: readonly string[] | undefined): A
   return requested.length > 0 ? requested : ["admission", "gates"];
 }
 
+/*
+FNXC:StallFactsToolRead 2026-12-20-21:08 (RUFU-1511):
+Advisory A3 from the RUFU-1205 review: the held filter counted `typeof row.overlapBlockedBy === "string"`
+while the per-row signal renderer requires a truthy overlap (`typeof ... === "string" && row.overlapBlockedBy`),
+so a row whose only signal was the empty string was counted "held" while rendering zero signals. The filter
+and the renderer consume the same field semantics and must agree exactly: a row counted held always renders
+at least one signal, and a row rendering zero signals is never counted held. For string values both admit
+precisely the non-empty strings.
+*/
 /** Whether a board row carries a held signal worth naming in the board summary. Field reads only. */
 function hasStallFactsBoardSignal(row: Task): boolean {
   return row.stallReason !== undefined
@@ -3166,9 +3175,19 @@ function hasStallFactsBoardSignal(row: Task): boolean {
     || row.userPaused === true
     || row.status === "blocked"
     || row.status === "failed"
-    || typeof row.overlapBlockedBy === "string";
+    || (typeof row.overlapBlockedBy === "string" && row.overlapBlockedBy !== "");
 }
 
+/*
+FNXC:StallFactsToolRead 2026-12-20-21:08 (RUFU-1511):
+The RUFU-1205 intake enumerates live-session ownership under Card disposition, but the projection did not
+render that fact or a named absence for it. The owning authority is the engine-executor liveness triple
+(activeSessionRegistry / executingTaskLock / isTaskActive) in packages/engine/src/executor/task-liveness.ts,
+which is engine runtime state outside this store-only read's dependency set (resolution 1 of the RUFU-1205
+review: render the named absence, do not wire the liveness authority into this factory). The constant
+`not consulted` line keeps the honest-absence contract (RUFU-372): a reader can distinguish "this read did
+not consult the registry" from "nobody owns the card", which a silent omission cannot.
+*/
 /** The identity + disposition half of a single-card answer, so one answer is actionable alone. */
 function renderStallFactsDisposition(task: Task): string[] {
   const lines = [
@@ -3177,6 +3196,7 @@ function renderStallFactsDisposition(task: Task): string[] {
     `error: ${task.error?.trim() ? task.error.trim() : "none"}`,
     `overlapBlockedBy: ${task.overlapBlockedBy?.trim() || "none"}`,
     `dependencies: ${task.dependencies.length ? task.dependencies.join(", ") : "none"}`,
+    "live-session ownership: not consulted (engine liveness registry is outside this read's dependency set)",
   ];
   return lines;
 }
@@ -3507,7 +3527,7 @@ async function renderStallFactsBoard(store: TaskStore): Promise<string> {
   rendered as `no-episode`, which would claim a proven negative the board read never measured.
   */
   lines.push(
-    "Board rows carry the hydrated stall code and the WIP-admission episode only. Hold-release-starvation and planning-admission episodes, gate states, capacity, and delivery facts need a single-card call with id.",
+    "Board rows carry the hydrated stall code and the WIP-admission episode only. Hold-release-starvation and planning-admission episodes, gate states, capacity, delivery facts, and live-session ownership need a single-card call with id.",
   );
   return trimSemanticToolRead(
     lines.join("\n"),
