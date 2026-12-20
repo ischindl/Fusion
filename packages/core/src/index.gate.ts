@@ -314,6 +314,51 @@ export {
   isOperatorActionablePauseReason,
 } from "./agents/agent-pause-reasons.js";
 export type { AgentPauseReasonRecord } from "./agents/agent-pause-reasons.js";
+/*
+FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224): mirrored from `index.ts`. A symbol exported by one
+barrel and not the other makes an engine-lane import resolve under vitest and vanish in the gate build.
+*/
+export {
+  AGENT_LANE_DOWN_LINE_PREFIX,
+  AGENT_LANE_UP_LINE,
+  classifyAgentLaneState,
+  formatAgentLaneStateLine,
+  isAgentLaneDown,
+} from "./agents/agent-lane-state.js";
+export type { AgentLaneState } from "./agents/agent-lane-state.js";
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-10:40 (RUFU-1224): mirrored from `index.ts`. The sweep that authors
+the episode lives in engine and the derivation that reads it lives in core, so an export present in one
+barrel and absent from this one makes the gate build fail to resolve the notice id the sweep is named for.
+*/
+export {
+  ASSIGNED_AGENT_LANE_DOWN_HISTORY_PREFIX,
+  ASSIGNED_AGENT_LANE_DOWN_METADATA_KEY,
+  ASSIGNED_AGENT_LANE_DOWN_NOTICE_PREFIX,
+  ASSIGNED_AGENT_LANE_DOWN_REFRESH_FLOOR_MS,
+  ASSIGNED_AGENT_LANE_DOWN_STALL_CODE,
+  ASSIGNED_AGENT_LANE_DOWN_STALL_SENTENCE,
+  assignedAgentLaneDownEpisodeIsLive,
+  assignedAgentLaneDownEpisodeMatches,
+  assignedAgentLaneDownEpisodePatch,
+  assignedAgentLaneDownEpisodeSignature,
+  assignedAgentLaneDownNoticeBucket,
+  assignedAgentLaneDownNoticeId,
+  assignedAgentLaneDownSignature,
+  assignedAgentLaneDownStallSentence,
+  assignedAgentLaneDownRefreshDue,
+  clearAssignedAgentLaneDownPatch,
+  deriveAssignedAgentLaneDownStall,
+  formatAssignedAgentLaneDownHistoryLine,
+  formatAssignedAgentLaneDownNotice,
+  laneOwnerReasonCode,
+  readAssignedAgentLaneDownEpisode,
+} from "./tasks/assigned-agent-lane-down.js";
+export type {
+  AssignedAgentLaneDownEpisode,
+  LaneDownCard,
+  LaneOwnerSnapshot,
+} from "./tasks/assigned-agent-lane-down.js";
 export {
   collectAgentAssignedCards,
   formatAgentAssignedCardLines,

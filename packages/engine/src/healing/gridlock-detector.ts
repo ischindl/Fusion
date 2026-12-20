@@ -21,7 +21,7 @@ future cleanup revisits this, the question to ask is whether dependency and over
 deadlock are still possible — not whether capacity is simpler.
 */
 import type { AgentStore, MissionStore, Task, TaskStore, WorkflowIr } from "@fusion/core";
-import { compareTasksByQueueOrder, fileScopeLeaseBlocksCandidate, normalizeOverlapScopeForTask, prefetchWorkflowSelections, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, columnsWithFlag, taskHoldsUnmergedCheckout, type WorkflowSelectionCache } from "@fusion/core";
+import { compareTasksByQueueOrder, fileScopeLeaseBlocksCandidate, normalizeOverlapScopeForTask, prefetchWorkflowSelections, resolveTaskLifecycleColumns, resolveWorkflowIrForTask, columnsWithFlag, taskHoldsUnmergedCheckout, isAgentLaneDown, type WorkflowSelectionCache } from "@fusion/core";
 import { createLogger } from "../logger.js";
 import { classifyFileScopeLease, filterPathsByIgnoreList, isCoordinationOnlyTask, pathsOverlap, resolveDependencySatisfactionColumns } from "../scheduler.js";
 import { proveDormantCheckoutEmptiness } from "../worktree/checkout-emptiness.js";
@@ -394,7 +394,14 @@ export class GridlockDetector {
         if (this.agentStore) {
           const owner = await this.agentStore.getAgent(agentId);
           if (!owner) return { rootTaskId, agentId, reason: "missing-agent" };
-          if (owner.state === "paused" || owner.state === "error") {
+          /*
+          FNXC:AgentLaneState 2026-11-28-06:40 (RUFU-1224): the lane question is asked of the shared
+          authority, not of a local `state === "paused" || state === "error"` copy. This is also the one
+          place that already distinguishes "the owner could not be resolved" (`missing-agent`) from "the
+          owner is stopped" (`unavailable-agent`) - the split `classifyAgentLaneState` deliberately refuses
+          to make, because an unreadable row is not a stopped lane.
+          */
+          if (isAgentLaneDown(owner)) {
             return { rootTaskId, agentId, reason: "unavailable-agent" };
           }
         }

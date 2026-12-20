@@ -67,6 +67,19 @@ import type { AgentConfigActor } from "../types.js";
 import type { CentralClaimStore, CheckoutClaimContext, RunMutationContext } from "../types.js";
 import type { TaskStore } from "../store.js";
 import {columnsWithFlag, resolveTaskLifecycleColumns} from "../workflows/workflow-lifecycle-traits.js";
+/*
+FNXC:AgentLaneState 2026-11-28-06:40 (RUFU-1224): resume-time pause-marker cleanup asked a locally spelled
+`currentState === "paused" || currentState === "error"`. That is the shared stopped-lane vocabulary, and
+RUFU-247's rule is that consumers ask the leaf instead of re-spelling it - a copy here would silently stop
+clearing the marker for any state the registry adds.
+*/
+import { isAgentStateStopped } from "./agent-pause-reasons.js";
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-12:40 (RUFU-1224):
+The claim gate uses the shared lane verdict, not a local state test, so the surface that refuses to hand a
+card to a lane and the surface that tells the operator that lane is down ask one question of one authority.
+*/
+import { isAgentLaneDown } from "./agent-lane-state.js";
 import { classifyWorkflowAgentNode } from "../workflows/workflow-ir-types.js";
 import { findWorkflowNodeInstance } from "../workflows/workflow-node-instance.js";
 import { resolveWorkflowIrForTask } from "../workflows/workflow-ir-resolver.js";
@@ -1855,7 +1868,7 @@ export class AgentStore extends EventEmitter {
        * engine-side reports-health classifier remains the authoritative defense.
        * Preserve lastError as diagnostic history for operator triage.
        */
-      const clearsPauseReasonOnResume = (currentState === "paused" || currentState === "error")
+      const clearsPauseReasonOnResume = isAgentStateStopped(currentState)
         && (newState === "active" || newState === "idle" || newState === "running");
       const updated: Agent = {
         ...agent,
@@ -2216,6 +2229,32 @@ export class AgentStore extends EventEmitter {
     */
     if (task.userPaused === true) {
       return { ok: false, reason: "user_paused", task };
+    }
+
+    /*
+    FNXC:AssignedAgentLaneDown 2026-11-28-12:40 (RUFU-1224):
+    A durable lane that is not running may not CLAIM work, and the refusal is NAMED rather than silent.
+
+    Every other refusal in this function is about the card; this is the first that is about the claimer, and it
+    closes the hole that let a card accumulate an owner who cannot pick it up. The card-side symptoms were
+    measured on a real board: the card sat in `todo`, the column had room, and the operator's own summary read
+    "No execution slot / WIP full, Retry offered" while the assigned agent had been `paused` with
+    `error-retry-exhausted` for days. A claim that succeeds for a stopped lane manufactures exactly that state,
+    because the card now has a plausible owner and no lane that will ever poll it — and the scheduler's
+    candidacy filters already refuse to dispatch such a card, so the claim's only effect is to make a dead
+    assignment look intentional.
+
+    The predicate is the shared `isAgentLaneDown`, the same one the scheduler, the capacity count, the read
+    surfaces, and the stall announcement use, so the claim gate and the announcement can never disagree about
+    who is down. It is `isAgentStateStopped` (paused / error / error-retry-exhausted / error-unrecoverable),
+    which is also what `recoverUnavailableQueuedAgentOwnership` treats as an owner worth releasing.
+
+    This refuses the CLAIM and nothing else: it does not clear `assignedAgentId`, does not reset the agent's
+    retry budget, and does not unpause — repairing the lane stays an operator action on the Agents panel, and
+    an automatic clear here would burn the budget an exhaustion park exists to protect.
+    */
+    if (isAgentLaneDown(agent)) {
+      return { ok: false, reason: "agent_lane_down", task };
     }
 
     /*

@@ -39,7 +39,26 @@ import {
 } from "./assigned-task-ranking.js";
 import { formatCurrentTaskLine } from "./agent-store.js";
 import { describeHeartbeatThrottle } from "./heartbeat-recovery-state.js";
-import { agentPauseReasonLabel, classifyAgentStall } from "./agent-pause-reasons.js";
+import { agentPauseReasonLabel, classifyAgentStall, isAgentStateStopped } from "./agent-pause-reasons.js";
+import { formatAgentLaneStateLine } from "./agent-lane-state.js";
+
+/*
+FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224):
+The lane verdict is re-exported THROUGH this projection as well as from its own leaf, because every agent
+read surface already imports the projection and none of them should have to remember a second module name
+to ask "is this lane up?". Measured on one identity (`agent-bfca6568`) the roster printed `State: paused`
+with its pause reason while `fn_get_agent_config` printed a bare `State:` and nothing else, so the export
+here exists to make the shared line the path of least resistance at every surface rather than a second
+import a surface can forget.
+*/
+export {
+  AGENT_LANE_DOWN_LINE_PREFIX,
+  AGENT_LANE_UP_LINE,
+  classifyAgentLaneState,
+  formatAgentLaneStateLine,
+  isAgentLaneDown,
+} from "./agent-lane-state.js";
+export type { AgentLaneState } from "./agent-lane-state.js";
 
 export {
   AGENT_STALL_REASON_UNKNOWN,
@@ -162,18 +181,39 @@ export function formatAgentErrorRecoveryLine(agent: AgentDiagnosticProjectionInp
  *    `agent-5683bf15` idled 519M tokens of work unnoticed: a truthiness guard made "the lane recorded
  *    nothing" and "nothing happened" render identically.
  *
- * @param compact keep healthy-agent rows short (true = only stopped agents get lines, shorter `lastError`)
+ * @param compact keep healthy-agent rows short (true = only a stopped agent gets the DETAIL lines;
+ *                the `Lane:` verdict line is never gated by this flag)
+ *
+ * FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224): the FIRST line is now the lane verdict itself,
+ * emitted for EVERY agent including a healthy one, produced by the one shared classifier.
+ *
+ * Why it is unconditional when the three older lines are gated: every surface that calls this helper
+ * prints a `State:` line above it, and a bare `State:` word is exactly the read that let two surfaces
+ * answer differently about one identity. `State: active` is a word copied off the row; `Lane: up` is a
+ * verdict the classifier produced, and the verdict is what the board's stall code and the operator's
+ * mental model both key off. Suppressing it for a healthy lane would re-create the ambiguity by
+ * omission - an absent verdict line reads as "nothing to report" whether the lane is up or the surface
+ * simply stopped looking - and the roster and the single-agent config read would again differ for the
+ * one population where they currently differ silently. One extra line per row is the whole cost; the
+ * gain is that `fn_list_agents` and `fn_get_agent_config` print a byte-identical verdict for every
+ * identity, healthy included, which is what the two-surface agreement test asserts.
+ *
+ * The `Pause Reason:` line deliberately STAYS beside the verdict even though both name the same code.
+ * They answer different questions: `Lane:` is the go/no-go verdict a consumer greps, `Pause Reason:` is
+ * the RUFU-247 detail line whose prefix a month of byte pins depends on.
  */
 export function formatAgentDiagnosticLines(
   agent: AgentDiagnosticProjectionInput,
   options: { compact: boolean },
 ): string[] {
-  const shouldShowStateDetails = !options.compact || agent.state === "error" || agent.state === "paused";
+  // Unconditional verdict line; the JSDoc's RUFU-1224 block records why gating it is the defect.
+  const parts: string[] = [formatAgentLaneStateLine(agent)];
+
+  const shouldShowStateDetails = !options.compact || isAgentStateStopped(agent.state);
   if (!shouldShowStateDetails) {
-    return [];
+    return parts;
   }
 
-  const parts: string[] = [];
   if (agent.lastError) {
     const maxChars = options.compact ? AGENT_DIAGNOSTIC_LAST_ERROR_COMPACT_CHARS : AGENT_DIAGNOSTIC_LAST_ERROR_FULL_CHARS;
     parts.push(`Last Error: ${truncateAgentDiagnosticText(agent.lastError, maxChars)}`);

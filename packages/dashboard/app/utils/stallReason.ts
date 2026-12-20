@@ -164,6 +164,17 @@ export type StallReasonCode =
   */
   | "release-sweep-budget-starved"
   /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-13:40 (RUFU-1224):
+  Carried VERBATIM from `TaskStallReasonCode`, and it is the fourth distinct waiting cause an execution-lane
+  card can carry — the first one that is about the OWNER rather than the column. It must not collapse into
+  `wip-admission-throttled` even though the two look identical on a board: a card refused because its column
+  is full and a card whose assigned durable lane is not running are both "sitting in todo, nothing happening",
+  and the reported card was rendering the capacity wording for days because nothing named the second cause.
+  The remedies are unrelated — one clears when an occupant finishes, the other only when a person starts the
+  agent — which is the wrong-knob failure RUFU-393 records for the planning twin, one level up.
+  */
+  | "assigned-agent-lane-down"
+  /*
   FNXC:ProviderThrottleIsTransient 2026-09-30-14:45 (RUFU-286):
   Client-synthesized (like `agent-approval`, not carried from a server code): the card's own agent is
   sitting in a provider-throttle cooldown, so the card is not moving while the heartbeat re-probe is
@@ -625,6 +636,7 @@ function serverStallReason(subject: StallSubject, context: StallContext): StallR
     if (subject.paused === true || subject.userPaused === true) return undefined;
     return mergeWindowPhaseReason(server.code, server, context, subject);
   }
+  if (isAssignedAgentLaneDownCode(server.code)) return assignedAgentLaneDownReason(context);
   switch (server.code) {
     case "merge-blocker":
     // fallthrough: an enabled gate that has not run yet genuinely blocks the merge, so it shares the merge-blocker copy group; only its code (and therefore its test/data attribute) differs.
@@ -766,6 +778,20 @@ visibility all read this list, so the code cannot be mapped in one place and ign
 */
 const HOLD_RELEASE_STARVATION_CODES = ["release-sweep-budget-starved"] as const;
 
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-13:40 (RUFU-1224):
+Its own family rather than a case in the WIP arm, so the copy cannot be reached by a capacity card and a
+capacity label cannot be reached by this card. The two families' wording is allowed to differ because the
+ask differs: one says a slot is full, the other says a named person's agent is not running.
+*/
+const ASSIGNED_AGENT_LANE_DOWN_CODES = ["assigned-agent-lane-down"] as const;
+
+type AssignedAgentLaneDownCode = (typeof ASSIGNED_AGENT_LANE_DOWN_CODES)[number];
+
+function isAssignedAgentLaneDownCode(code: string): code is AssignedAgentLaneDownCode {
+  return (ASSIGNED_AGENT_LANE_DOWN_CODES as readonly string[]).includes(code);
+}
+
 type HoldReleaseStarvationCode = (typeof HOLD_RELEASE_STARVATION_CODES)[number];
 
 function isHoldReleaseStarvationCode(code: string): code is HoldReleaseStarvationCode {
@@ -791,6 +817,41 @@ The age comes from the server's `waitedMs`, measured in core from the episode's 
 one measurement. When it is absent the non-interpolating variant is used rather than a headline that reads
 "(waiting )", the honesty rule RUFU-393 and `dependency-block` both apply.
 */
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-13:45 (RUFU-1224):
+The copy for a card whose assigned durable lane is not running. Three wording rules, each one a defect this
+card removes:
+
+- It never says "slot", "queue", "WIP", or "capacity". Those are the words that sat on the card for days and
+  sent the operator to a column limit that had room. The chip must name the AGENT as the thing that is down,
+  which is the only fact that changes what a person does.
+- It never offers Retry as the remedy. On an owner whose retries are exhausted, Retry on the CARD is a no-op,
+  and offering it is what made the card look already handled. The action names the human's door: start the
+  agent, retry it from the Agents panel, or reassign the card.
+- It does not claim the card is broken. Nothing failed here; a lane is stopped. The card is correctly waiting,
+  and the sentence says so — a chip that reads like a fault sends operators to the delivery lane for an answer
+  about an agent.
+
+The server's own sentence is not passed through (unlike `merge-blocker`): the cause is a fixed statement of
+policy, and re-wording it per release would make it untranslatable.
+*/
+function assignedAgentLaneDownReason(context: StallContext): StallReason {
+  const { t } = context;
+  return {
+    code: "assigned-agent-lane-down",
+    badgeLabel: t("stall.assigned-agent-lane-down.badgeLabel", "Owner's lane is down"),
+    headline: t("stall.assigned-agent-lane-down.headline", "The agent this card is assigned to is not running"),
+    description: t(
+      "stall.assigned-agent-lane-down.description",
+      "This card is waiting on its assigned agent, and that agent's lane is stopped. It is not waiting for a free slot, and nothing on the card needs fixing — the column has room and the plan is approved.",
+    ),
+    suggestedAction: t(
+      "stall.assigned-agent-lane-down.suggestedAction",
+      "Start or retry that agent from the Agents panel, or assign the card to an agent that is running. Retrying the card itself does nothing while its owner is stopped.",
+    ),
+  };
+}
+
 function holdReleaseStarvationReason(
   server: TaskStallReason,
   context: StallContext,
@@ -1681,6 +1742,16 @@ export function stallReasonVisibleOnFace(
   operator has to know about without opening it.
   */
   if (isPlanningAdmissionStallCode(stall.code)) return true;
+  /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-13:50 (RUFU-1224):
+  Earns the card face unconditionally, at any age. This is the one cause in the family that needs no escalation
+  floor to justify speaking: the admission arms bound their cadence because a full column is a normal condition
+  that becomes reportable only once the wait outlives an ordinary pass. A stopped owner is never normal, and
+  the reported card sat in `todo` for DAYS reading as an idle card — a detail banner nobody opens leaves that
+  symptom exactly as unfixed as silence did. It is also the cause an operator can fix in one click from the
+  Agents panel, which is the strongest possible argument for putting it where they already look.
+  */
+  if (isAssignedAgentLaneDownCode(stall.code)) return true;
   /*
   FNXC:WipAdmissionPark 2026-11-02-07:10 (RUFU-393):
   Earns the card face for the reason RUFU-273 gives for the planning family: a card that has been refused

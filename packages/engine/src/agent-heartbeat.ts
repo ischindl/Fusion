@@ -433,7 +433,12 @@ export async function dispatchHeartbeatTransportWithOverlapAck(input: {
 }
 
 import { classifyReportHealth } from "./reports-health.js";
-import { describeHeartbeatThrottle, formatAgentTimestamp } from "@fusion/core";
+/*
+FNXC:AgentLaneState 2026-11-28-09:30 (RUFU-1224): the mailbox-wake reconcile loop asks the shared
+stopped-lane predicate instead of spelling `state === "paused" || state === "error"`, so a state the
+RUFU-247 registry grows is skipped here without a second edit.
+*/
+import { describeHeartbeatThrottle, formatAgentTimestamp, isAgentStateStopped } from "@fusion/core";
 import { accumulateSessionTokenUsage, captureSessionTokenBaseline } from "./execution/session-token-usage.js";
 
 const promptSizeLog = createLogger("prompt-size");
@@ -4872,7 +4877,12 @@ export class HeartbeatMonitor {
     try {
       const agents = await this.configStore.listAgents();
       for (const agent of agents) {
-        if (!this.isRunning || generation !== this.mailboxWakeGeneration || agent.state === "paused" || agent.state === "error") continue;
+        /*
+        FNXC:AgentLaneState 2026-11-28-09:30 (RUFU-1224): a stopped lane must not be woken by a mailbox
+        reconcile, which is the shared stopped-lane question rather than a local pair of state literals —
+        RUFU-247's registry owns that set, and a state it grows must reach this loop without a second edit.
+        */
+        if (!this.isRunning || generation !== this.mailboxWakeGeneration || isAgentStateStopped(agent.state)) continue;
         try {
           /*
           FNXC:MailboxWakeDisposition 2026-12-08-11:43 (RUFU-785):

@@ -48,6 +48,7 @@ import {
   isWipRefusalGate,
   isTaskWipAdmissionReadinessReason,
   isWorkItemClaimProvenNonLive,
+  readAssignedAgentLaneDownEpisode,
   readWipAdmissionStallEpisode,
   resolveWorkflowIrForTask,
   WIP_ADMISSION_READINESS_STALL_SENTENCES,
@@ -501,11 +502,22 @@ export function wipAdmissionSignatureFrom(context: WipAdmissionParkContext): str
  */
 export async function recordWipAdmissionPark(
   store: TaskStore,
-  task: Pick<Task, "id" | "sourceMetadata">,
+  task: Pick<Task, "id" | "assignedAgentId" | "sourceMetadata">,
   context: WipAdmissionParkContext,
   now: number = Date.now(),
 ): Promise<{ accepted: boolean; auditRowWarranted: boolean; episode?: TaskWipAdmissionStallEpisode }> {
   const existing = readWipAdmissionStallEpisode(task.sourceMetadata);
+  /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-12:30 (RUFU-1224):
+  The owner's lane-down episode rides on the SAME `sourceMetadata` this recorder already reads, so the
+  suppression needs no new plumbing from callers and cannot be forgotten by one. It is honoured only when the
+  episode names this card's CURRENT owner — a reassignment retires the claim positionally, exactly as the
+  stall derivation retires it, so neither surface can describe a former owner's downed lane as this card's
+  reason for waiting.
+  */
+  const ownerId = task.assignedAgentId?.trim();
+  const ownerLaneDown = readAssignedAgentLaneDownEpisode(task.sourceMetadata);
+  const laneDownForOwner = ownerLaneDown && ownerId && ownerLaneDown.agentId === ownerId ? ownerLaneDown : undefined;
   const episode = wipAdmissionStallWrite(
     existing,
     {
@@ -514,6 +526,7 @@ export async function recordWipAdmissionPark(
       nodeId: context.nodeId,
       fromColumn: context.fromColumn,
       toColumn: context.toColumn,
+      ...(laneDownForOwner ? { ownerLaneDownEpisode: laneDownForOwner } : {}),
       ...(context.poolId !== undefined ? { poolId: context.poolId } : {}),
       ...(context.occupants !== undefined ? { occupants: context.occupants } : {}),
       ...(context.limit !== undefined ? { limit: context.limit } : {}),

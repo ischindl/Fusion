@@ -49,6 +49,8 @@ import {
   compactBoardFeedRow,
   projectBoardSourceMetadata,
 } from "../../task-store/reads.js";
+import { deriveTaskStallReason } from "../../tasks/task-stall-reason.js";
+import { readAssignedAgentLaneDownEpisode } from "../../tasks/assigned-agent-lane-down.js";
 import { tasks as tasksTable } from "../schema/project.js";
 import postgres from "postgres";
 import {
@@ -266,6 +268,49 @@ describe("board-feed projection — shape invariants the parity claim rests on",
     for (const key of BOARD_SOURCE_METADATA_KEYS) {
       expect(params, `allowlist omitted ${key}`).toContain(key);
     }
+  });
+
+  /*
+  FNXC:AssignedAgentLaneDown 2026-12-20-05:25 (RUFU-1224 code-review P0):
+  REACHABILITY, not just membership. The board derives `stallReason` from the PROJECTED row — the SQL
+  allowlist strips every other key before hydration — so a test that hydrates a card with full
+  sourceMetadata (every branch test did) can never catch an allowlist that drops the episode. This
+  test drives the REAL projection path end to end: projected row -> hydration -> board compaction ->
+  `deriveTaskStallReason`, and asserts the lane-down code is derivable on the board's own read shape.
+  The pg half below additionally proves the SQL expression agrees with the TypeScript allowlist on
+  this exact shape, so the always-on test here and the server half cannot drift apart.
+  */
+  it("carries a live assigned-agent-lane-down episode through the projection so the board derives the chip", async () => {
+    const stamp = "2026-11-28T10:00:00.000Z";
+    const row = boardShapedRow({
+      id: "RUFU-1224",
+      column: "todo",
+      assignedAgentId: "agent-exec-1",
+      sourceMetadata: {
+        assignedAgentLaneDown: {
+          agentId: "agent-exec-1",
+          downCode: "error-retry-exhausted",
+          firstAt: stamp,
+          lastAt: stamp,
+          count: 1,
+          source: "self-healing:reconcile-assigned-agent-lane-down",
+        },
+        planEvidence: { spec: "off-allowlist payload that must be stripped" },
+      },
+    });
+    const projection = resolveBoardFeedProjection(TASK_SLIM_PROJECTION, { includeTokenUsage: false });
+    const projected = applyProjectionToRow(structuredClone(row), projection);
+    const task = hydrateBoardRow(projected, false);
+
+    // The episode survived the projection AND the post-hydration compaction; the foreign key did not.
+    expect(readAssignedAgentLaneDownEpisode(task.sourceMetadata)).toMatchObject({ agentId: "agent-exec-1" });
+    expect(task.sourceMetadata?.planEvidence).toBeUndefined();
+
+    // The board's own derivation answers the lane-down code from the projected row.
+    const stall = await deriveTaskStallReason(task, { now: Date.parse("2026-12-20T05:00:00.000Z") });
+    expect(stall?.code).toBe("assigned-agent-lane-down");
+    expect(stall?.reason).toContain("Assigned agent lane is down");
+    expect(stall?.reason).toContain("Automatic retries exhausted");
   });
 });
 
@@ -606,6 +651,22 @@ pgTest("board-feed projection against a real PostgreSQL (transaction semantics)"
         "just a string",
         null,
         { issueInfo: "not a metadata key", wipAdmissionStall: { signature: "sweep:902" } },
+        /*
+         * FNXC:AssignedAgentLaneDown 2026-12-20-05:25 (RUFU-1224 code-review P0): the lane-down episode
+         * MUST survive the SQL projection beside an off-allowlist key that must not — the board derives
+         * its chip from exactly this shape on the projected row.
+         */
+        {
+          assignedAgentLaneDown: {
+            agentId: "agent-exec-1",
+            downCode: "error-retry-exhausted",
+            firstAt: "2026-11-28T10:00:00.000Z",
+            lastAt: "2026-11-28T10:00:00.000Z",
+            count: 1,
+            source: "self-healing:reconcile-assigned-agent-lane-down",
+          },
+          planEvidence: { spec: "big" },
+        },
       ];
       const created: string[] = [];
       for (const [index, shape] of shapes.entries()) {

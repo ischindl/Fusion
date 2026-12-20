@@ -6,6 +6,19 @@ the drift this task exists to remove, and because it is `import type` it is eras
 classifier stays a pure function over declared inputs and `@fusion/core` still never depends on engine.
 */
 import type { HeartbeatTimerSkipReason } from "@fusion/core/heartbeat-timer-liveness";
+/*
+FNXC:AgentLaneState 2026-11-28-09:20 (RUFU-1224):
+The health classifier now asks "is this lane stopped?" of the shared authority instead of re-spelling
+`state === "paused" || state === "error"`. It stays engine-side and per-bucket on purpose: the two stopped
+states get DIFFERENT health buckets (`paused` vs `operator-actionable`), so the classifier cannot collapse
+them into one lane verdict — it consumes the shared set only where it genuinely asks the shared question.
+`OPERATOR_ACTIONABLE_PAUSE_REASONS` below is deliberately NOT `isOperatorActionablePauseReason`: that core
+predicate means "only a human can repair the credentials/billing", while this table means "this cell must
+say needs-operator-repair", which additionally covers `error-retry-exhausted` (a manual Retry click) and
+`heartbeat-model-unavailable`. A different question, so a different set — stated here rather than silently
+shared.
+*/
+import { isAgentStateStopped } from "@fusion/core";
 
 export type ReportHealthBucket =
   | "healthy"
@@ -239,7 +252,14 @@ export function classifyReportHealth(input: ReportHealthInput): ReportHealthClas
   if ((input.state === "active" || input.state === "idle") && input.heartbeatAgeMs > input.staleThresholdMs) {
     return { bucket: "stale", cellText: "**stale**" };
   }
-  if (input.state === "paused") {
+  /*
+  FNXC:AgentLaneState 2026-11-28-09:20 (RUFU-1224): the `error` half of the stopped set is read per-state
+  above (a throttle cooldown rides only on an `error` row, and `paused` must never read as credential
+  repair), so by the time control reaches here an `error` state has already been bucketed and the only
+  state left in the shared stopped set is `paused`. Asking the shared predicate rather than the literal
+  means a state the registry grows is still bucketed, not silently reported `healthy`.
+  */
+  if (isAgentStateStopped(input.state)) {
     return { bucket: "paused", cellText: "paused" };
   }
 

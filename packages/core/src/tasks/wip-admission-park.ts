@@ -329,6 +329,13 @@ export interface WipAdmissionStallObservation {
   per card for 2 d 19 h).
   */
   readinessReason?: TaskWipAdmissionReadinessReason;
+  /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-12:20 (RUFU-1224):
+  The card's own owner's live lane-down episode, passed by the caller when it read one off the card it is
+  refusing. Present means "this crossing was withheld from a card whose execution lane is not running", and
+  this author records NOTHING: a capacity episode would claim a measurement (a full pool) that no lane made.
+  */
+  ownerLaneDownEpisode?: AssignedAgentLaneDownEpisode;
 }
 
 /*
@@ -473,12 +480,42 @@ export function readWipAdmissionStallEpisode(
  * immediately) and `firstAt` is preserved across refreshes of the same signature, so an episode that
  * has run for two days reads as two days old rather than as fifteen minutes old.
  */
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-12:20 (RUFU-1224):
+A card whose assigned durable owner is a stopped lane must never carry a CAPACITY-labelled episode. The
+observation carries the owner's own lane record (the caller reads it off the card it is refusing) so this
+single author can refuse to stamp a capacity cause it did not measure — the same honest-absence discipline as
+RUFU-1059's `poolId` rule above, applied to a whole episode rather than to one field. Type-only import: the
+runtime dependency stays one-directional from here to `assigned-agent-lane-down.ts`.
+*/
+import type { AssignedAgentLaneDownEpisode } from "./assigned-agent-lane-down.js";
+
+/**
+ * Whether this refusal must not be recorded as an admission stall: the card's own owner is a downed lane,
+ * so no slot was ever sought and a capacity label would send the operator to a column limit that is not the
+ * binding constraint. Deliberately narrow — it refuses the RECORD, not the refusal itself, which stays
+ * whatever the caller's own lane decided.
+ */
+export function wipAdmissionRefusedByDownedOwner(
+  code: TaskWipAdmissionStallCode,
+  ownerLaneDownEpisode: AssignedAgentLaneDownEpisode | undefined,
+): boolean {
+  return ownerLaneDownEpisode !== undefined && WIP_ADMISSION_POOL_EXHAUSTION_CODES.includes(code);
+}
+
 export function wipAdmissionStallWrite(
   existing: TaskWipAdmissionStallEpisode | undefined,
   observation: WipAdmissionStallObservation,
   observedAt: number = Date.now(),
 ): TaskWipAdmissionStallEpisode | undefined {
   const now = new Date(observedAt).toISOString();
+  /*
+  A downed owner outranks this recorder entirely. The refusal is real — the card genuinely did not cross into
+  WIP — but the CAUSE is a lane nobody is polling, and RUFU-393's own rule is that precedence decides which
+  remedy an operator is handed. A capacity episode here would render "No execution slot" with Retry offered
+  while the owner sat paused with its retries spent, which is the exact dead end this feature removes.
+  */
+  if (wipAdmissionRefusedByDownedOwner(observation.code, observation.ownerLaneDownEpisode)) return undefined;
   /*
   FNXC:WipRefusalAttribution 2026-11-19-20:40 (RUFU-1059):
   The occupancy is copied only for a verdict whose own author measured it. This line is where the measured

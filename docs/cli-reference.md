@@ -1707,8 +1707,8 @@ List the project's agents with the stall facts that explain why a lane is not mo
 
 **Behavior notes:**
 - Usage: `fn agent list [--json] [--all]`.
-- Each row carries: id, name, roles, state, the stall code with its plain-language label, pending approvals, open assigned cards, and a truncated last error.
-- A stall code is printed only for a lane that actually stalled (`paused` or `error`). A `paused` agent whose `pauseReason` was never recorded prints as `unknown — no pause reason recorded (inspect agent logs/runlog)`, never as a blank — a silent owner agent is the failure this verb exists to catch.
+- Each row carries: id, name, roles, state, the lane verdict line (`Lane: up`, or `Lane: down - <pause-reason label> (<code>)` from the one shared classifier), the stall code with its plain-language label, pending approvals, open assigned cards, and a truncated last error.
+- A stall code is printed only for a lane that actually stalled (`paused` or `error`). A `paused` agent whose `pauseReason` was never recorded prints as `unknown — no pause reason recorded (inspect agent logs/runlog)`, never as a blank — a silent owner agent is the failure this verb exists to catch. The `Lane:` verdict line prints for every row, healthy ones included, so the roster and the single-agent read can never disagree about one identity.
 - A finished footer names the project and counts how many agents are stopped: `N agent(s) in project "<name>"; M stopped.`
 - Pending approval counts read the approval store once for the whole roster and report `0` when no store layer is reachable; the count never blocks the read.
 
@@ -1731,7 +1731,7 @@ Show one agent's stall state, the project that owns it, and the cards it is hold
 
 **Behavior notes:**
 - Usage: `fn agent show <id> [--json]`.
-- Prints identity (id, roles, state, reports-to), ownership (`Project: <name> (<id>)`), the bound card with its lane, then the stall block: `Last Error`, `Pause Reason`, `Error Recovery`, `Pending approvals`, and `Assigned cards` (id + column + title, with operator/engine parked counts).
+- Prints identity (id, roles, state, reports-to), ownership (`Project: <name> (<id>)`), the bound card with its lane, then the stall block: the lane verdict line (`Lane: up` / `Lane: down - <label> (<code>)`), `Last Error`, `Pause Reason`, `Error Recovery`, `Pending approvals`, and `Assigned cards` (id + column + title, with operator/engine parked counts). The verdict comes from the same classifier every other agent read surface uses, so `fn agent show`, `fn agent list`, and the Pi tools cannot drift apart on one identity.
 - The three honest stall cases read differently because they need different actions: `error-unrecoverable` is operator-actionable (credentials/OAuth/model access/billing), `error-retry-exhausted` means the automatic retry budget ran out, and a stop with no recorded reason prints as `unknown`. Words come from one shared vocabulary, so the dashboard board chips, the Pi tools, and the CLI cannot drift apart.
 - A miss names the project actually searched — `Agent <id> not found in project "<name>" (<id>).` plus a note that the lookup covered one project — so a cross-project id does not read as a deleted agent. Exits `1`.
 - Nothing here pauses, resumes, or restarts an agent; it is a read. Use `fn agent start <id>` to resume.

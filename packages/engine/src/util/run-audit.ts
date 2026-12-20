@@ -2772,6 +2772,22 @@ export type DatabaseMutationType =
   */
   | "task:merge-retry-admission-refused"
   /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-11:20 (RUFU-1224):
+  A card whose assigned durable owner is a stopped lane reported, on its own face, that it was waiting for a
+  slot — while its column had room and its owner had been `paused` with `error-retry-exhausted` for days.
+  This row is the durable record of that announcement: one per published or refreshed episode (and one for a
+  withdrawal), so a sustained down lane re-announces at most once per refresh floor rather than once per
+  poll. Deliberately OUTSIDE the curated delivery-pipeline catalogue — the curated table is locked
+  table-for-table by `run-audit-catalogue.test.ts` and this is a diagnostic, not a delivery step — documented
+  as prose in `docs/run-audit.md`, the same placement as `task:planning-reseed-cycle`.
+  Metadata (ids and fixed enums only): { taskId; agentId; agentState; pauseReason; outcome:
+  "published"|"refreshed"|"withdrawn"; source }. The agent's `lastError`, any provider response body, model
+  names and paths are unrepresentable in this key set, which is the point: the 400 that killed the lane is
+  diagnostic history on the agent row and must not be laundered into an audit stream that is readable by
+  anything with query access.
+  */
+  | "task:assigned-agent-lane-down"
+  /*
   FNXC:SweepFailureAudit 2026-11-18-17:29 (RUFU-898):
   A self-healing pass that catches its OWN exception, logs one console line and returns `0` was
   indistinguishable from a healthy pass that found no work — on the board, in every card's History, and

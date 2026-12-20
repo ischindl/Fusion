@@ -30,6 +30,15 @@ import {
   POST_MERGE_EVIDENCE_REFUSAL_METADATA_KEY,
   clearPostMergeEvidenceRefusalPatch,
 } from "../merge/post-merge-evidence-refusal-episode.js";
+/*
+FNXC:AssignedAgentLaneDown 2026-12-20-05:35 (RUFU-1224 code-review P2): the lane-down announcement episode
+is released by THIS column-change site like its siblings, so it cannot survive a move into a lane whose
+gates would otherwise mask it; the next sweep pass re-publishes it if the owner is still down.
+*/
+import {
+  ASSIGNED_AGENT_LANE_DOWN_METADATA_KEY,
+  clearAssignedAgentLaneDownPatch,
+} from "../tasks/assigned-agent-lane-down.js";
 import { WIP_ADMISSION_STALL_METADATA_KEY, HOLD_RELEASE_STARVATION_METADATA_KEY } from "../types.js";
 
 /** @internal A fenced terminal-failure apply lost ownership before its move transaction. */
@@ -2222,6 +2231,27 @@ export async function moveTaskInternalImpl(store: TaskStore, id: string, toColum
         .catch((err: unknown) => {
           storeLog.warn("Failed to clear post-merge evidence refusal episode on move (degraded)", {
             phase: "moveTaskInternal:post-merge-evidence-refusal-clear",
+            taskId: id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
+    /*
+    FNXC:AssignedAgentLaneDown 2026-12-20-05:35 (RUFU-1224 code-review P2):
+    Same one-site release as its siblings. The lane-down episode's claim is owner-scoped ("this owner is
+    not running NOW") rather than column-scoped, but it was authored to explain a card standing in a
+    specific lane, and a real column change is the moment the announcement must be re-proved: the next
+    sweep pass re-publishes it if the owner is still down, and the derivation's own gates already
+    suppress it on paused/status/terminal cards. Cleared on ANY real column change for the RUFU-258
+    reason the blocks above name — an incomplete clearing list is how a clear goes missing — key-preserving
+    and best-effort like its siblings, so a failed clear cannot fail the move.
+    */
+    if (fromColumn !== toColumn && task.sourceMetadata?.[ASSIGNED_AGENT_LANE_DOWN_METADATA_KEY] != null) {
+      void store
+        .updateTask(id, { sourceMetadataPatch: clearAssignedAgentLaneDownPatch() })
+        .catch((err: unknown) => {
+          storeLog.warn("Failed to clear assigned-agent lane-down episode on move (degraded)", {
+            phase: "moveTaskInternal:assigned-agent-lane-down-clear",
             taskId: id,
             error: err instanceof Error ? err.message : String(err),
           });

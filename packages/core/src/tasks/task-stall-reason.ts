@@ -40,6 +40,16 @@ import {
   readMergeWindowPhase,
   MERGE_WINDOW_AGE_ESCALATION_MS,
 } from "./merge-window-phase.js";
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-07:10 (RUFU-1224):
+The lane-down rung lives in its own module and reaches this one by import, so the code, the episode shape,
+the notice id and the History sentence have ONE author shared with the engine sweep that publishes them.
+`assigned-agent-lane-down.ts` imports only the `TaskStallReason` TYPE back from here, so the runtime import
+stays one-directional.
+*/
+import {
+  deriveAssignedAgentLaneDownStall,
+} from "./assigned-agent-lane-down.js";
 import type { LifecycleColumns } from "../workflows/workflow-lifecycle-traits.js";
 import {
   getTaskCompletionBlocker,
@@ -183,7 +193,24 @@ export type TaskStallReasonCode =
   /** The integration branch advanced mid-pass; the reviewed candidate is being rebuilt. */
   | "merge-tip-rebuilding"
   /** The last merge pass ended without landing and a recovery sweep found its stale stamp. */
-  | "merge-pass-abandoned";
+  | "merge-pass-abandoned"
+  /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-07:10 (RUFU-1224):
+  The card's assigned durable owner exists and its lane is stopped. This is neither admission code, and the
+  reason it needed its own is the measured defect this whole change removes: a card whose owner had been
+  `paused` with `error-retry-exhausted` for days was answered `wip-admission-throttled`, whose chip reads
+  "WIP full / No execution slot" and whose card face offered Retry. Retry cannot fix a stopped lane, and
+  the sentence was pointing at a knob that was not stuck - the column had room.
+
+  It sits beside the two admission families rather than inside them because it is not an admission verdict
+  at all: nothing refused this card. The admission family's question is "may this card cross into the next
+  column, and how many slots are free"; every answer to that presupposes a live owner on the far side of
+  the crossing, which is why a stopped lane makes them meaningless rather than merely wrong. The remedy is
+  also opposite - an admission stall clears itself when a slot frees, and this one clears itself only when
+  somebody starts the agent.
+  */
+  /** The assigned durable owner's lane is stopped, so nothing is polling this card at all. */
+  | "assigned-agent-lane-down";
 
 export interface TaskStallReason {
   code: TaskStallReasonCode;
@@ -197,6 +224,12 @@ export interface TaskStallReason {
    * OWN `firstAt` — never from `updatedAt`, which naming a card bumps (RUFU-350's measured
    * self-retraction). Present only for the throttle-class codes; every other code reports no measured
    * wait rather than a guessed one.
+   *
+   * FNXC:AssignedAgentLaneDown 2026-11-28-07:10 (RUFU-1224): `assigned-agent-lane-down` joins the codes
+   * that carry it, and it means the same thing there — the wait since this card's announcement episode for
+   * THIS owner and THIS recorded reason first published. The rung itself does not know when the lane
+   * stopped and never guesses; with no matching episode the code reports the stall with no age, which is
+   * the same honest absence the admission family uses.
    *
    * The field exists because "a two-day block must read differently from a fresh one", and every surface
    * that renders a stall resolves a CODE to its own localized copy and deliberately ignores this
@@ -1661,6 +1694,43 @@ export function deriveMergeWindowPhase(
   };
 }
 
+
+/*
+FNXC:AssignedAgentLaneDown 2026-11-28-07:10 (RUFU-1224):
+The rung, and why it precedes BOTH admission arms rather than sitting beside them.
+
+The two admission arms claim a wait on a RESOURCE — `wip-admission-throttled` says a slot is full and
+`plan-admission-throttled` says the planner is busy. A card whose assigned durable owner is stopped makes
+both claims false: no slot was sought because no lane exists to take one, and the measured card was
+rendering "No execution slot / WIP full" with Retry offered, while its column had room and its owner had
+been paused for days. Precedence here decides which remedy an operator is offered, and the wrong one of
+these two is not merely unhelpful — a Retry on an approved card with an exhausted owner does nothing at
+all, which is how a board accumulates cards that look retried.
+
+It is a RUNG and not a persisted field for the reason the whole derivation is derived: a card whose owner
+comes back up stops reporting this on the next read, with no clear-on-recovery writer to forget. That is the
+opposite of the parked-episode family this rung sits in front of — those episodes record a refusal the
+engine itself authored, so they may bound a cadence; this one may not, and the sweep's notice says so.
+
+Ordering is also lazy-cost honest: the owner is resolved only for a card that reaches here AND carries an
+`assignedAgentId`, so an unowned board read pays no agent lookup at all.
+*/
+async function deriveWaitingReason(
+  task: StallableTask,
+  context: TaskStallReasonContext,
+  observedAt: string,
+): Promise<TaskStallReason | undefined> {
+  /*
+  The same three suppression gates the admission arms apply to themselves, stated here rather than inherited:
+  a paused or operator-held card already has its badge in the pause family (two causes on one chip is a lie),
+  and a card carrying a live status is mid-flight, not waiting. Without these the rung would stamp a lane-down
+  chip over an operator's own hold, which is the RUFU-247/RUFU-758 "the operator's hold wins" rule.
+  */
+  if (task.paused === true || task.userPaused === true) return undefined;
+  if (typeof task.status === "string" && task.status.length > 0) return undefined;
+  return deriveAssignedAgentLaneDownStall(task, observedAt, context.now);
+}
+
 /**
  * Derive the canonical stall/hold reason for one task, or `undefined` when the card is moving,
  * terminal, suppressed, or the reason cannot be proven. Never throws: every probe failure degrades
@@ -1865,7 +1935,12 @@ export async function deriveTaskStallReason(
   */
   if (!hasBlockedBy && !hasDependencies) {
     try {
-      return deriveAdmissionStall(task, context, observedAt);
+      /*
+      FNXC:AssignedAgentLaneDown 2026-12-20-03:15 (RUFU-1224): the rung is ASYNC, so the ?? fallback only
+      works when the call site AWAITS it first — a bare deriveWaitingReason(...) ?? ... sees a truthy
+      Promise and silently drops every admission answer (measured: 53 planning/WIP admission tests red).
+      */
+      return (await deriveWaitingReason(task, context, observedAt)) ?? deriveAdmissionStall(task, context, observedAt);
     } catch {
       return undefined;
     }
@@ -1903,7 +1978,11 @@ export async function deriveTaskStallReason(
   unparseable `nextRecoveryAt` degrades to silence, never to a broken task read.
   */
   try {
-    return deriveAdmissionStall(task, context, observedAt);
+    /*
+    FNXC:AssignedAgentLaneDown 2026-12-20-03:15 (RUFU-1224): await the async rung before the ?? fallback,
+    same reason as the sibling call site above.
+    */
+    return (await deriveWaitingReason(task, context, observedAt)) ?? deriveAdmissionStall(task, context, observedAt);
   } catch {
     return undefined;
   }

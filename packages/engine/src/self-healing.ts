@@ -600,6 +600,12 @@ let laneCapabilityAgentStoreBailAnnounced = false;
 /* FNXC:IntakeHygiene 2026-12-07-20:38 (RUFU-313): the intake TTL sweep runner + pure classifier. */
 import { INTAKE_TTL_SWEEP_NAME, runIntakeTtlRetirementSweep } from "./self-healing/intake-ttl.js";
 /*
+FNXC:AssignedAgentLaneDown 2026-11-28-11:35 (RUFU-1224): the lane-down announcement pass. Imported as a
+module function rather than inlined so its contract — no agent write, no column move — is testable against a
+fake store without constructing a SelfHealingManager.
+*/
+import { reconcileAssignedAgentLaneDown } from "./self-healing/assigned-agent-lane-down.js";
+/*
 FNXC:SweepFailureAudit 2026-11-18-17:29 (RUFU-898):
 One shared observation seam for every sweep that catches its own exception, so a crashed recovery pass
 is distinguishable from a healthy pass that found no work without opening the daemon console.
@@ -5034,6 +5040,17 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       },
       { name: "recover-running-on-inactive-tasks", fn: () => this.recoverAgentsRunningOnInactiveTasks().then(() => undefined) },
       { name: "recover-unavailable-queued-agent-ownership", fn: () => this.recoverUnavailableQueuedAgentOwnership().then(() => undefined) },
+      {
+        /*
+        FNXC:AssignedAgentLaneDown 2026-11-28-11:05 (RUFU-1224): runs AFTER the ownership-recovery and
+        lane-misbind sweeps on purpose. Those two are the lanes that CHANGE a card's owner automatically, so
+        running before them would announce an owner that the same pass was about to release, and the operator
+        would get a Mailbox notice naming an agent the board had already unbound. This sweep is the only
+        writer of the ANNOUNCEMENT for a downed owner, and it writes nothing about the owner itself.
+        */
+        name: "reconcile-assigned-agent-lane-down",
+        fn: () => this.reconcileAssignedAgentLaneDownAnnouncements().then(() => undefined),
+      },
       { name: "recover-drifted-agent-task-links", fn: () => this.recoverDriftedAgentTaskLinks().then(() => undefined) },
       // RUFU-272: runs AFTER the two mirror sweeps so a link they re-created (or cleared) is seen
       // at its final state; this sweep is the only writer of the OWNER half for this defect class.
@@ -7389,6 +7406,15 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
           { name: "reattach-orphaned-assigned-executions", fn: () => this.reattachOrphanedAssignedExecutions() },
           { name: "recover-running-on-inactive-tasks", fn: () => this.recoverAgentsRunningOnInactiveTasks() },
           { name: "recover-unavailable-queued-agent-ownership", fn: () => this.recoverUnavailableQueuedAgentOwnership() },
+          /*
+          FNXC:AssignedAgentLaneDown 2026-11-28-11:05 (RUFU-1224): startup leg of the same ordering rule as
+          the maintenance batch — after every sweep that can change a card's owner automatically, so the
+          announcement never names an owner the board has already unbound in this same pass.
+          */
+          {
+            name: "reconcile-assigned-agent-lane-down",
+            fn: () => this.reconcileAssignedAgentLaneDownAnnouncements(),
+          },
           { name: "recover-drifted-agent-task-links", fn: () => this.recoverDriftedAgentTaskLinks() },
           // RUFU-272 startup leg — same ordering rule as the maintenance batch above.
           { name: "reconcile-lane-capability-misbind", fn: () => this.reconcileLaneCapabilityMisbinds() },
@@ -35311,6 +35337,39 @@ const reroute = await rerouteUnrunPreMergeGateToReview(this.store, task, {
     }
 
     return recoveredAgentIds.size;
+  }
+
+  /**
+   * FNXC:AssignedAgentLaneDown 2026-11-28-11:05 (RUFU-1224):
+   * Announce a downed execution lane to the cards waiting on it, and withdraw announcements that are no
+   * longer true. Thin by design: every decision lives in `self-healing/assigned-agent-lane-down.ts`, so the
+   * sweep's contract (no agent write, no column move, one row and one notice per episode) is testable
+   * without constructing a manager.
+   *
+   * This lane repairs NOTHING. Resetting `error-retry-exhausted` is operator Retry on the Agents panel, and
+   * an automatic clear would both burn the budget that park exists to protect (RUFU-7884) and hide the
+   * failure the operator was about to read.
+   */
+  async reconcileAssignedAgentLaneDownAnnouncements(): Promise<number> {
+    const result = await reconcileAssignedAgentLaneDown({
+      store: this.store,
+      agentStore: this.options.agentStore ?? null,
+      messageStore: this.options.messageStore ?? null,
+      isTaskLive: (taskId: string) => executingTaskLock.has(taskId)
+        || activeSessionRegistry.pathsForTask(taskId).length > 0
+        || this.options.isTaskActive?.(taskId) === true,
+    });
+    if (result.withheld) {
+      log.debug(`reconcile-assigned-agent-lane-down withheld: ${result.withheld}`);
+      return 0;
+    }
+    if (result.published || result.refreshed || result.withdrawn) {
+      log.log(
+        `Assigned-agent-lane-down announcements: ${result.published} published, ${result.refreshed} refreshed, ` +
+        `${result.withdrawn} withdrawn across ${result.scanned} owned card(s)`,
+      );
+    }
+    return result.published + result.refreshed + result.withdrawn;
   }
 
   /**

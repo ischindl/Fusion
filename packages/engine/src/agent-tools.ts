@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import * as fusionCore from "@fusion/core";
 import type { Agent, AgentState, AgentCapability, AgentUpdateInput, AgentLogEntry, AgentLogLane, Artifact, ArtifactCreateInput, ArtifactWithTask, Task, TaskDocument, TaskDocumentCreateInput, TaskStore, RunMutationContext, MessageStore, Message, SourceType, Settings, ResearchRun, ResearchRunStatus, TaskCreateInput, ReflectionStore, ApprovalRequestStore, ProjectSettings, ChatStore, WorkflowSettingDefinition, GoalStatus, WorkflowIrNode, IdeationCandidate, MissionWithHierarchy, DbTransaction, WorkflowIr, WorkflowSelection, WorkflowSelectionCache, WorkflowSelectionReadTally, WorkflowDefinitionReadTally } from "@fusion/core";
-import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader, applyQueueBoostAsAgent, resolveTaskQueueStanding, resolveEffectiveQueueBoost, type QueueBoostAttemptResult, type QueueBoostRefusalReason, type QueueStandingRankResult, type TaskQueueStanding, readWipAdmissionStallEpisode, wipAdmissionStallAgeMs, formatWipAdmissionStallWait, readHoldReleaseStarvationEpisode, holdReleaseStarvationAgeMs, readPlanAdmissionStallEpisode, liveWithheldAdmissionEpisode, resolvePreMergeGateForTask, deriveRequiredPreMergeStepIds, getTaskMergeBlocker, isTaskParkedAgainstRediscovery, type ResolvedPreMergeGate } from "@fusion/core";
+import { listTraits, isBuiltinWorkflowId, isTaskNotFoundError, renderTaskCommentSection, renderTaskGateEvidenceSection, AgentStore, agentConfigActorForAgentTool, validateColumnAgentBindings, ColumnAgentBindingError, stripApprovalBypassFlags, WorkflowSettingRejectionError, resolveEffectiveSettingsById, resolveWorkflowIrById, findOrphanedSettingValues, BUILTIN_WORKFLOW_SETTINGS, MAX_TASK_LIST_TEXT_CHARS, TASK_BOARD_READ_CAVEAT, applyTaskListNarrowing, type TaskListNarrowingResult, formatCurrentTaskLine, normalizeWorkflowIcon, parseWorkflowIr, WorkflowIrError, assertColumnTraitsValid, ColumnTraitValidationError, formatAgentTimestamp, formatAgentDiagnosticLines, withAgentPendingApprovalCounts, isArchiveMemoryFileName, applySpecCreatedHeader, applyQueueBoostAsAgent, resolveTaskQueueStanding, resolveEffectiveQueueBoost, type QueueBoostAttemptResult, type QueueBoostRefusalReason, type QueueStandingRankResult, type TaskQueueStanding, readWipAdmissionStallEpisode, wipAdmissionStallAgeMs, formatWipAdmissionStallWait, readHoldReleaseStarvationEpisode, holdReleaseStarvationAgeMs, readPlanAdmissionStallEpisode, liveWithheldAdmissionEpisode, resolvePreMergeGateForTask, deriveRequiredPreMergeStepIds, getTaskMergeBlocker, isTaskParkedAgainstRediscovery, type ResolvedPreMergeGate, formatAgentLaneStateLine, classifyAgentLaneState } from "@fusion/core";
 /*
 FNXC:StallFactsToolRead 2026-12-18-09:25 (RUFU-1205): the read authorities the stall-facts projection
 consumes. Every one is an existing owner of the fact it supplies - the safe capacity wrapper is the only
@@ -9830,10 +9830,28 @@ export function createGetAgentConfigTool(agentStore: AgentStore, callingAgentId:
       } catch {
         // Stats are diagnostic only: the config read must not fail because of them.
       }
+      /*
+      FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224):
+      This read answered the lane question by transcribing `target.state` and nothing else, while
+      `fn_list_agents` on the SAME identity pushed the shared projection and so also printed the pause
+      reason. Measured on `agent-bfca6568`: the roster said `paused` with `Pause Reason:
+      error-retry-exhausted`, and this tool, asked about that same agent one call later, printed a bare
+      `State:` word. Two surfaces, one identity, two answers, and no third place in the code that had
+      decided which one was true - an agent trying to find out why its own queue was not moving could not
+      get a single answer out of the tools it was given.
+
+      The repair is not to copy the roster's wording here. It is to stop composing a state answer locally
+      at all: the projection lines come from the same core function the roster, the CLI verbs, and the Pi
+      tools call, so the lane verdict in this output is byte-identical to theirs by construction, and a
+      future pause-reason code reaches every surface from the one registry entry. The raw `State:` line
+      stays because this tool's subject IS configuration, but it is no longer the only state fact shown.
+      */
       const lines: string[] = [
         `Agent Config: ${target.name} (${target.id})`,
         `Role: ${target.role}`,
         `State: ${target.state}`,
+        // The shared lane verdict and stall facts, from the same projection `fn_list_agents` renders.
+        ...formatAgentDiagnosticLines(target, { compact: false }),
         `Title: ${target.title ?? "(none)"}`,
         `Icon: ${target.icon ?? "(none)"}`,
         "",
@@ -10559,13 +10577,26 @@ export function createTaskAssignTool(
       const ownershipAnswer = params.takeOwnership === true
         ? ` Ownership before the bind: ${fusionCore.formatTaskOwnershipToken(ownership)}.`
         : ` Ownership answer acted on: ${fusionCore.formatTaskOwnershipToken(ownership)}.`;
+      /*
+      FNXC:AssignedAgentLaneDown 2026-11-28-12:50 (RUFU-1224):
+      The assignment succeeded, so the response says so — and then it states whether the lane that just took
+      the card is capable of running it. An assign to a `paused`/`error` durable owner is a legitimate action
+      (queuing work for a lane the operator is about to restart), so refusing would be wrong; returning a bare
+      success is what let a card be handed to a lane whose retries were spent and read, on the board, as work
+      in motion. One line from the shared projection, same words as `fn agent show` and the card chip.
+      */
+      const laneLine = formatAgentLaneStateLine(agent);
       return {
-        content: [{ type: "text" as const, text: `Assigned ${assigned.id} to ${agent.name} (${agent.id}).${ownershipAnswer}` }],
+        content: [{
+          type: "text" as const,
+          text: `Assigned ${assigned.id} to ${agent.name} (${agent.id}).${ownershipAnswer}\n${laneLine}`,
+        }],
         details: {
           taskId: assigned.id,
           agentId: agent.id,
           agentName: agent.name,
           ownership: { state: ownership.state, ...(ownership.holder ? { holder: ownership.holder } : {}), evidence: ownership.evidence },
+          agentLane: classifyAgentLaneState(agent),
         },
       };
     },

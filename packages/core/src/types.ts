@@ -51,6 +51,23 @@ export {
 } from "./agents/agent-pause-reasons.js";
 export type { AgentPauseReasonRecord } from "./agents/agent-pause-reasons.js";
 
+/*
+FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224):
+The lane verdict is re-exported through the browser leaf for the same reason the pause-reason registry is:
+it reads nothing but that registry, so the dashboard's fleet verdict and the CLI's roster line resolve the
+SAME function. A lane-state authority that lived only in `index.ts` would build green under vitest and
+resolve `undefined` in `vite build` - the RUFU-220 alias trap recorded in the note above. The Node-side
+projection stays out of this file.
+*/
+export {
+  AGENT_LANE_DOWN_LINE_PREFIX,
+  AGENT_LANE_UP_LINE,
+  classifyAgentLaneState,
+  formatAgentLaneStateLine,
+  isAgentLaneDown,
+} from "./agents/agent-lane-state.js";
+export type { AgentLaneState } from "./agents/agent-lane-state.js";
+
 export {
   computeCapacityRisk,
   DEFAULT_CAPACITY_RISK_TODO_THRESHOLD,

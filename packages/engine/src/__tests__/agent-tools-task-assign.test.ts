@@ -47,8 +47,10 @@ describe("createTaskAssignTool", () => {
     /*
     FNXC:TaskOwnershipRead 2026-12-18-20:20 (RUFU-1096): the success text now quotes the ownership answer
     it acted on, so the caller learns the read exists. The fixture is an unassigned fresh card.
+    FNXC:AssignedAgentLaneDown 2026-12-20-03:20 (RUFU-1224): the response also carries the shared lane
+    verdict line — an explicit assign onto a downed lane is never taken silently.
     */
-    expect((result.content[0] as { text: string }).text).toBe("Assigned FN-001 to Bea (agent-002). Ownership answer acted on: owner:none.");
+    expect((result.content[0] as { text: string }).text).toBe("Assigned FN-001 to Bea (agent-002). Ownership answer acted on: owner:none.\nLane: up");
   });
 
   it("reports missing tasks and agents", async () => {
@@ -84,7 +86,11 @@ describe("createTaskAssignTool", () => {
     }, undefined as never, undefined as never, undefined as never);
 
     expect(taskStore.updateTask).toHaveBeenCalledWith("FN-001", { assignedAgentId: "agent-audit" });
-    expect((result.content[0] as { text: string }).text).toBe("Assigned FN-001 to Audit Executor (agent-audit). Ownership answer acted on: owner:none.");
+    /*
+    FNXC:AssignedAgentLaneDown 2026-12-20-03:20 (RUFU-1224): the success text carries the shared lane
+    verdict line after the ownership answer (the audit-only agent fixture is active, so `Lane: up`).
+    */
+    expect((result.content[0] as { text: string }).text).toBe("Assigned FN-001 to Audit Executor (agent-audit). Ownership answer acted on: owner:none.\nLane: up");
   });
 
   it("rejects ephemeral and assignmentPolicy none agents", async () => {

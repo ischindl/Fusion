@@ -1,8 +1,9 @@
 import { Column, is, sql, type SQL } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
+import { ASSIGNED_AGENT_LANE_DOWN_METADATA_KEY } from "../tasks/assigned-agent-lane-down.js";
 
 /**
- * The project-settings key whose 12 members the board feed is allowed to carry, and the ONLY keys the
+ * The project-settings key whose members the board feed is allowed to carry, and the ONLY keys the
  * board surfaces. Declared here (rather than in `task-store/reads.ts`) because both the SQL projection
  * and the post-hydration compaction must spell the same allowlist — one spelling, one definition site.
  */
@@ -18,6 +19,22 @@ export const BOARD_SOURCE_METADATA_KEYS = [
   "handoffFrom",
   "transferredTo",
   "wipAdmissionStall",
+  /*
+  FNXC:AssignedAgentLaneDown 2026-12-20-05:20 (RUFU-1224 code-review P0):
+  ALLOWLISTED, beside `wipAdmissionStall`. The board derives `stallReason` from the row the SELECT
+  returned — `listTasksImpl` hydrates it from `card.sourceMetadata` AFTER the projection has already
+  stripped every non-allowlisted key in SQL — so an episode the allowlist drops can never produce the
+  `assigned-agent-lane-down` chip on ANY board surface (page, search arm, lane page); only the detail
+  read, which selects the full blob, would show it. The earlier draft of this comment argued the key
+  was unnecessary because "the cause is decided server-side during hydration into the carried
+  stallReason" — that premise is backwards: hydration READS the episode out of the projected row, it
+  does not receive it from anywhere else. An allowlist that drops the key makes the derivation
+  structurally blind, and every branch test hydrated cards directly with full sourceMetadata, so no
+  test caught it. The episode travels because the derivation needs it; the pause-reason code inside it
+  is a fixed vocabulary the card face already renders as a label through the carried `stallReason`, so
+  the wire exposure is the same fact the chip shows.
+  */
+  ASSIGNED_AGENT_LANE_DOWN_METADATA_KEY,
   "fusionBranchContext",
 ] as const;
 
@@ -64,9 +81,9 @@ export const BOARD_FEED_TOKEN_USAGE_NULL_COLUMNS: readonly string[] = [
  *   * object  — aggregate the allowlisted members. Keys the row does not hold are ABSENT, never
  *               JSON null, which is why this is an aggregate over `jsonb_each` and not
  *               `jsonb_build_object`: the latter invents a null member for every key the row omits,
- *               so `{}` would come back as 12 nulls and a card's chip would read a field that was
+ *               so `{}` would come back as one null per allowlisted key and a card's chip would read a field that was
  *               never written. A held-but-empty object stays `{}` in both implementations.
- *   * array   — the JS version iterates only the 12 named keys, so a JSON array projects to `{}`.
+ *   * array   — the JS version iterates only the allowlisted keys, so a JSON array projects to `{}`.
  *               `jsonb_each` over an array yields ordinal keys that match none of them, so the
  *               aggregate is `{}` on its own; the explicit arm only makes that intent readable.
  *   * else    — SQL NULL, JSON null, and scalars pass through untouched. This is the arm that keeps

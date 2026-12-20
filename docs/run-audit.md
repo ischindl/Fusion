@@ -5862,3 +5862,46 @@ service adds no second audit surface around the writer. The event is deliberatel
 curated delivery-pipeline catalogue — it is a coordination-lane advisory with no merge, review, or
 delivery role — so this section is prose, and `run-audit-catalogue.test.ts` keeps that exclusion
 from being mistaken for a missing table row.
+
+### Assigned-agent lane down (RUFU-1224)
+
+`task:assigned-agent-lane-down` records one accepted change to a card's public statement that **the durable
+agent owning it is not running**. Metadata is exactly `taskId`, `agentId`, `agentState`, `pauseReason`,
+`outcome`, and `source`; `outcome` is the closed set `published` / `refreshed` / `withdrawn`, and `pauseReason`
+is the agent's recorded code (`error-retry-exhausted`, `error-unrecoverable`, or the operator's own pause code),
+never `lastError`, a provider response body, a path, a card title, or free-text error prose. It is written by
+the self-healing sweep `reconcile-assigned-agent-lane-down` through the FN-9175 bounded seam, so an absent,
+throwing, rejecting, or hanging sink cannot stop the announcement, and it is intentionally outside the curated
+delivery-pipeline event catalogue — this row describes an *agent*, surfaced on a *card*, and the delivery
+pipeline did not fail.
+
+The cause it replaces was invisible rather than mislabelled. A card assigned to a durable agent parked at
+`error-retry-exhausted` sat in `todo` with room in its column, and the only account the board offered read as a
+capacity wait, so the operator was sent to a column limit that was not the problem while the lane that had to
+be started sat unreferenced. The card side now derives its own stall code (`assigned-agent-lane-down`) from an
+episode the sweep owns, earns the card face in every board mode, and re-announces at most once per imported
+refresh floor — one History line and one row per published record, not per poll. The mailbox notice is
+authored per `(owner, recorded reason, window)` through the idempotent `sendMessageOnce` seam rather than the
+`NotificationService` wedge path, because a card resting in a hold lane is classified as having progressed and
+would have its wedge cleared before anyone read it; correspondingly `STALL_WEDGE_ACTIONS["assigned-agent-lane-down"]`
+is `null`, which states that *this door cannot deliver*, not that the cause never alerts.
+
+Two rules bound what the sweep may do, and both are asserted rather than intended:
+
+- **It never touches the agent.** No `updateAgentState`, no pause clear, no unpause, no reset of a spent retry
+  budget, no reassignment, no column move. Repairing a lane whose retries are exhausted is operator Retry on
+  the Agents panel (RUFU-7884); an automatic unpause would burn the budget that exhaustion park exists to
+  protect and delete the evidence the operator was about to act on. The sweep test instruments every write
+  method on the roster fake, so the contract survives a future edit that "just" clears a pause.
+- **A missing or unreadable roster withholds the whole pass.** "Lane down" and "I do not know who owns this
+  lane" are different statements, and the second is not allowed to render as the first.
+
+To count the class:
+
+```sql
+SELECT metadata->>'outcome', metadata->>'agentState', metadata->>'pauseReason', count(*)
+FROM run_audit_events
+WHERE mutation_type = 'task:assigned-agent-lane-down'
+GROUP BY 1, 2, 3
+ORDER BY 4 DESC;
+```

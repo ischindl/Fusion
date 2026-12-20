@@ -1,4 +1,12 @@
 import type { Agent, AgentCapability, Task } from "../types.js";
+/*
+FNXC:AgentLaneState 2026-11-28-06:40 (RUFU-1224):
+The eligibility test used to spell `agent.state === "paused" || agent.state === "error"` locally. That is
+the same question the shared lane authority answers, and RUFU-247's registry already owns the state set;
+a consumer that re-spells it is the drift that let two surfaces disagree about one identity. Same verdict,
+one predicate.
+*/
+import { isAgentStateStopped } from "./agent-pause-reasons.js";
 
 /*
 FNXC:WorkflowResolvedColumns 2026-07-30-15:20 (found by a #2739 review thread):
@@ -174,7 +182,7 @@ export function isWorkflowPrincipalEligible(
   },
 ): boolean {
   // A paused or errored agent is genuinely unusable — that applies to built-ins too, so it is checked first.
-  if (agent.state === "paused" || agent.state === "error") return false;
+  if (isAgentStateStopped(agent.state)) return false;
   // Built-in owners route regardless of their heartbeat setting; see the note above.
   if (isBuiltinWorkflowRoleAgent(agent)) return true;
   return agent.runtimeConfig?.enabled !== false;

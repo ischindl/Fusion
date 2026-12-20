@@ -40,7 +40,7 @@ import {
   MIN_HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_INTERVAL_PRESETS,
 } from "../utils/heartbeatIntervals";
-import { isEphemeralAgent, getErrorMessage, resolvePermanentAgentEffectiveModel, type ColumnId, type Settings } from "@fusion/core";
+import { isEphemeralAgent, getErrorMessage, resolvePermanentAgentEffectiveModel, isAgentLaneDown, type ColumnId, type Settings } from "@fusion/core";
 import { classifyAgentSkill, formatAgentSkillBadgeLabel } from "../utils/agentSkills";
 import { useDiscoveredSkillsCache } from "../hooks/useDiscoveredSkillsCache";
 import { isInsidePortaledModelMenu } from "../utils/portalSurfaces";
@@ -217,7 +217,14 @@ function getOrgNodeHeartbeat(
   t: TFunction<"app">,
   dataAsOfMs: number,
 ): { text: string; title: string; overdue: boolean } | null {
-  if (agent.state === "paused" || agent.state === "error") return null;
+  /*
+  FNXC:AgentLaneState 2026-11-28-09:30 (RUFU-1224): "is this lane stopped" is the shared authority's
+  question, not this component's. A stopped runtime is named by the stall line and has no cadence to count
+  down to, which is exactly the set `AGENT_STOPPED_STATES` owns. The delete-button guards further down this
+  file keep their own `idle || paused || error` test: delete-eligibility is a genuinely different question
+  (it includes `idle`), so converting those would widen what the board lets you delete.
+  */
+  if (isAgentLaneDown(agent)) return null;
   if (!isAgentHeartbeatEnabled(agent)) return null;
   if (!agent.lastHeartbeatAt) return null;
 

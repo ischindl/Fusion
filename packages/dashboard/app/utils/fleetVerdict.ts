@@ -1,5 +1,13 @@
 import type { Agent } from "../api";
 import { describeHeartbeatThrottle } from "@fusion/core/heartbeat-recovery-state";
+/*
+FNXC:AgentLaneState 2026-11-28-09:25 (RUFU-1224): the roster's "stalled" verdict used to spell
+`state === "paused" || state === "error"` locally. That is the shared stopped-lane question and RUFU-247's
+registry owns the answer; the browser leaf re-exports the SAME predicate the CLI roster calls, so a state
+added to `AGENT_STOPPED_STATES` reaches the fleet tally and the agent list in one change, not two. Imported
+from the `@fusion/core` root, which the Vite alias resolves to the browser-safe `types.ts` leaf.
+*/
+import { isAgentLaneDown } from "@fusion/core";
 import {
   getAgentHealthStatus,
   AGENT_HEALTH_LABEL_HEARTBEAT_DISABLED,
@@ -95,7 +103,7 @@ function isWaitingOnHuman(agent: FleetRosterAgent, context: FleetVerdictContext)
  * These are the agent's own runtime facts; the module never re-derives heartbeat timings to decide "stalled".
  */
 function isRuntimeStalled(agent: FleetRosterAgent): boolean {
-  return agent.state === "paused" || agent.state === "error";
+  return isAgentLaneDown(agent);
 }
 
 /*

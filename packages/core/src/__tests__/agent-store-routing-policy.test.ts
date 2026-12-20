@@ -285,6 +285,37 @@ pgTest("task→agent routing policy (issue #2015)", () => {
       }
     });
 
+    /*
+    FNXC:AssignedAgentLaneDown 2026-12-20-02:27 (RUFU-1224):
+    A durable lane whose own row classifies down must not CLAIM work, and the refusal is NAMED
+    (`agent_lane_down`) rather than silent. The measured production shape: a card sat in `todo`
+    with a plausible owner whose agent was `paused` with `error-retry-exhausted` for days, and
+    nothing on the card said why nobody was picking it up. The refusal clears NOTHING — the
+    assignment, the pause and the pause reason all survive, because repairing the lane is an
+    operator action on the Agents panel, not an automatic side effect of a refused claim.
+    */
+    it("refuses a claim by a downed durable lane with agent_lane_down and clears nothing", async () => {
+      const executor = await agentStore.createAgent({ name: "Downed Lane", role: "executor" });
+      await agentStore.updateAgentState(executor.id, "paused");
+      await agentStore.updateAgent(executor.id, { pauseReason: "error-retry-exhausted" });
+
+      const task = await h.store().createTask({ description: "work a dead lane must not claim" });
+      await h.store().updateTask(task.id, { assignedAgentId: executor.id });
+
+      const claim = await agentStore.claimTaskForAgent(executor.id, task.id);
+      expect(claim.ok).toBe(false);
+      if (!claim.ok) {
+        expect(claim.reason).toBe("agent_lane_down");
+      }
+
+      // The refusal is claim-only: the assignment, the pause and the pause reason survive.
+      const afterTask = await h.store().getTask(task.id);
+      expect(afterTask?.assignedAgentId).toBe(executor.id);
+      const afterAgent = await agentStore.getAgent(executor.id);
+      expect(afterAgent?.state).toBe("paused");
+      expect(afterAgent?.pauseReason).toBe("error-retry-exhausted");
+    });
+
     it("refuses both-flag and engine-parked claims; engine park keeps reason 'paused'", async () => {
       const executor = await agentStore.createAgent({ name: "Bucket Checker", role: "executor" });
 

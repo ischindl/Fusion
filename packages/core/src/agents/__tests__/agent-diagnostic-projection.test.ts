@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AGENT_LANE_UP_LINE,
   collectAgentAssignedCards,
   formatAgentAssignedCardLines,
   formatAgentAssignedCardsCompact,
@@ -63,16 +64,34 @@ describe("formatAgentDiagnosticLines — the three honest stall cases", () => {
     expect(lines.some((line) => line.startsWith("Pause Reason: unknown"))).toBe(true);
   });
 
-  it("keeps an unknown reason off a healthy agent — nothing stalled, nothing to explain", () => {
-    expect(formatAgentDiagnosticLines({ state: "active" }, { compact: true })).toEqual([]);
-    expect(formatAgentDiagnosticLines({ state: "active" }, { compact: false })).toEqual([]);
+  it("keeps an unknown reason off a healthy agent - nothing stalled, nothing to explain", () => {
+    /*
+    FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224): the OLD assertion here was `toEqual([])` for both
+    modes, which is the shape of the defect: a healthy agent printed NO state fact at all from this
+    helper, so a surface that printed only the raw `State:` word was making the whole lane judgement from
+    a transcribed column. The lane verdict is now always stated, so the healthy row is exactly one line -
+    the verdict - and the RUFU-247 rule this test was actually guarding (no `Pause Reason:` line on a
+    healthy agent) is asserted directly instead of inferred from the array being empty.
+    */
+    for (const compact of [true, false]) {
+      const lines = formatAgentDiagnosticLines({ state: "active" }, { compact });
+      expect(lines).toEqual([AGENT_LANE_UP_LINE]);
+      expect(lines.some((line) => line.startsWith("Pause Reason:"))).toBe(false);
+    }
   });
 
   it("preserves the compact gating that keeps healthy-agent rows short", () => {
+    /*
+    FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224): the gating this test guards is still exactly what
+    FN-7859 built - a compact row gets NO detail lines for a healthy agent. What changed is that the row
+    now also carries the unconditional `Lane:` verdict, so the compact array is one line longer and the
+    detail-line assertions below are unchanged in substance.
+    */
     const input = { state: "active", lastError: "stale hidden error", pauseReason: "stale hidden pause" };
-    expect(formatAgentDiagnosticLines(input, { compact: true })).toEqual([]);
+    expect(formatAgentDiagnosticLines(input, { compact: true })).toEqual([AGENT_LANE_UP_LINE]);
     // Non-compact always shows a recorded reason (FN-7859 contract).
     expect(formatAgentDiagnosticLines(input, { compact: false })).toEqual([
+      AGENT_LANE_UP_LINE,
       "Last Error: stale hidden error",
       "Pause Reason: stale hidden pause — stale hidden pause",
     ]);
@@ -80,13 +99,14 @@ describe("formatAgentDiagnosticLines — the three honest stall cases", () => {
 
   it("keeps the Last Error bound byte-identical between modes (compact 180, full 500)", () => {
     const lastError = "E".repeat(600);
-    const compact = formatAgentDiagnosticLines({ state: "error", lastError }, { compact: true })[0]!;
-    const full = formatAgentDiagnosticLines({ state: "error", lastError }, { compact: false })[0]!;
+    // Index 1, not 0: the unconditional `Lane:` verdict precedes the detail lines (RUFU-1224).
+    const compact = formatAgentDiagnosticLines({ state: "error", lastError }, { compact: true })[1]!;
+    const full = formatAgentDiagnosticLines({ state: "error", lastError }, { compact: false })[1]!;
     expect(compact).toBe(`Last Error: ${"E".repeat(180)}…`);
     expect(full).toBe(`Last Error: ${"E".repeat(500)}…`);
   });
 
-  it("orders the lines Last Error, Pause Reason, Error Recovery", () => {
+  it("orders the lines Lane, Last Error, Pause Reason, Error Recovery", () => {
     const lines = formatAgentDiagnosticLines(
       {
         state: "paused",
@@ -97,10 +117,25 @@ describe("formatAgentDiagnosticLines — the three honest stall cases", () => {
       { compact: true },
     );
     expect(lines).toEqual([
+      "Lane: down - Automatic retries exhausted (error-retry-exhausted)",
       "Last Error: boom",
       "Pause Reason: error-retry-exhausted — Automatic retries exhausted",
       "Error Recovery: attempts 5, exhausted",
     ]);
+  });
+
+  it("states the same verdict text in both modes, which is what the two surfaces must agree on", () => {
+    /*
+    FNXC:AgentLaneState 2026-11-28-06:29 (RUFU-1224): `fn_list_agents` renders compact and
+    `fn_get_agent_config` renders full, and the contradiction RUFU-1224 removes is precisely those two
+    modes disagreeing about one identity. The verdict line must therefore be mode-INDEPENDENT; only the
+    detail lines may differ by mode.
+    */
+    const row = { state: "paused", pauseReason: "error-retry-exhausted", lastError: "boom" };
+    const compact = formatAgentDiagnosticLines(row, { compact: true });
+    const full = formatAgentDiagnosticLines(row, { compact: false });
+    expect(compact[0]).toBe(full[0]);
+    expect(compact[0]).toBe("Lane: down - Automatic retries exhausted (error-retry-exhausted)");
   });
 });
 
@@ -168,7 +203,8 @@ describe("truncateAgentDiagnosticText", () => {
       { state: "paused", pauseReason: "x".repeat(300) },
       { compact: true },
     );
-    expect(lines[0]!.startsWith(`Pause Reason: ${"x".repeat(180)}…`)).toBe(true);
+    // RUFU-1224 put the unconditional `Lane:` verdict at index 0; ask for the pause line by prefix.
+    expect(lines.find((line) => line.startsWith("Pause Reason:"))?.startsWith(`Pause Reason: ${"x".repeat(180)}…`)).toBe(true);
   });
 });
 

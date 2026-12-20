@@ -783,6 +783,22 @@ const STALL_WEDGE_ACTIONS: Record<TaskStallReasonCode, string | null> = {
   "merge-tip-rebuilding": null,
   // A terminal record of a pass that ended without landing; the next pass or the landed patch retires it.
   "merge-pass-abandoned": null,
+  /*
+  FNXC:AssignedAgentLaneDown 2026-11-28-11:30 (RUFU-1224):
+  `null` here is NOT "this cause never alerts" — it is "this cause alerts through a different door, and
+  this door structurally cannot deliver it". Two facts force that, and both are the reason the card this
+  code names sat silent for weeks:
+  1. No wedge discovery path reaches it. RUFU-180's discovery names only the three review-lane codes, and
+     this card's whole population lives in `todo`/`hold` — a lane the wedge scanner never consults.
+  2. Even if it were discovered, the delivery path's own revalidation clears any wedge whose card rests in a
+     `hold`-trait lane (`notification-service.ts`, `hasProgressed`). A lane-down card is *permanently* in a
+     hold lane while its owner stays down, so the wedge would clear itself on the pass after it fired.
+  The Mailbox notice therefore is authored by the sweep itself through `sendMessageOnce` under the idempotency
+  key `system:assigned-agent-lane-down:<agent>:<reason>:<bucket>` — one per (owner, reason) per window — which
+  is the same one-shot seam RUFU-259/RUFU-371 use precisely because the wedge service is the wrong vehicle.
+  A non-null string here would be a dead affordance, which is what RUFU-807 refuses above.
+  */
+  "assigned-agent-lane-down": null,
 };
 
 /**
