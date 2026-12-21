@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 
 import type { Task, TaskStore, WorkflowIr } from "@fusion/core";
-import { resolveWorkflowIrForTask, columnsWithFlag } from "@fusion/core";
+import { resolveWorkflowIrForTask, columnsWithFlag, extractFileScopeTokens, locateFileScopeSection } from "@fusion/core";
 
 import { classifyCommitAttribution } from "../execution/branch-attribution.js";
 
@@ -230,29 +230,28 @@ export async function evaluateScopeAutoWiden(params: EvaluateScopeAutoWidenParam
   return { widened, refused };
 }
 
-function splitPromptSections(prompt: string): { before: string; section: string; after: string } {
-  const headingMatch = prompt.match(/^##\s+File Scope\s*$/m);
-  if (!headingMatch || headingMatch.index == null) {
-    throw new ScopeAutoWidenPersistError("PROMPT.md missing ## File Scope section");
-  }
-
-  const sectionStart = headingMatch.index + headingMatch[0].length;
-  const rest = prompt.slice(sectionStart);
-  const nextHeadingIndex = rest.search(/\n##?\s/);
-  const sectionEnd = nextHeadingIndex === -1 ? prompt.length : sectionStart + nextHeadingIndex;
-
-  return {
-    before: prompt.slice(0, sectionStart),
-    section: prompt.slice(sectionStart, sectionEnd),
-    after: prompt.slice(sectionEnd),
-  };
-}
-
-function parseScopeEntries(section: string): Set<string> {
-  const tokens = section.match(/`([^`]+)`/g) ?? [];
-  return new Set(tokens.map((token) => token.slice(1, -1)));
-}
-
+/*
+FNXC:FileScopeSharedReader 2026-12-21-06:30 (RUFU-1459):
+RUFU-1186 removed this class of private rule from the remediation writer; this card removes the
+last two from the merge lane. Both are gone:
+1. Section boundaries: the private H2-only heading matcher had no fenced-block skipping and no
+   Original-Description masking, and its section end ran to end-of-document whenever only a
+   one-hash heading followed — the new bullet landed at the file tail where no reader of the
+   declaration looks. `locateFileScopeSection` is now the single locator: fence-aware,
+   marker-bounded OD-aware, closing the section on a one- or two-hash heading.
+2. The "already declared" set: the whole-section backtick scan treated every backticked token as
+   declared, so an ANNOTATION token (`- \`src/a.ts\` -- see \`src/b.ts\``) made a genuinely missing
+   path look declared and the widen never happened — merger.ts's re-parse through the shared reader
+   then saw nothing, the conflict stayed out-of-scope, and Layer 3 stripped the card's own work.
+   `extractFileScopeTokens` now builds the set: leading-candidate harvest only, the SAME declaration
+   set the merge re-parse reads, so the write decision and the re-parse decision cannot disagree.
+Two deliberate non-adoptions, mirroring the RUFU-1186 precedent: `isValidFileScopeEntry` filtering
+is NOT adopted (a silent drop of a git-candidate path is a different keep-the-work-vs-strip decision
+this card does not own), and no `originalDescription` argument is passed — both engine precedents
+call the pair argument-free and marker-bounded masking covers every generated PROMPT.md.
+The insertion shape (`- \`path\` <!-- scopeAutoWiden <taskId> -->` leading bullets, trailing trim,
+empty-section branch) and the single raw writeFile site are unchanged.
+*/
 export async function appendAutoWidenedScopeToPrompt(params: {
   store: Pick<TaskStore, "getTaskDir">;
   taskId: string;
@@ -263,14 +262,26 @@ export async function appendAutoWidenedScopeToPrompt(params: {
 
   const promptPath = join(store.getTaskDir(taskId), "PROMPT.md");
   const prompt = await readFile(promptPath, "utf-8");
-  const { before, section, after } = splitPromptSections(prompt);
-  const existing = parseScopeEntries(section);
+  const located = locateFileScopeSection(prompt);
+  if (!located) {
+    throw new ScopeAutoWidenPersistError("PROMPT.md missing ## File Scope section");
+  }
+  const existing = new Set(extractFileScopeTokens(prompt));
   const toAdd = files.filter((file) => !existing.has(file));
   if (toAdd.length === 0) return [];
 
   const insertion = toAdd.map((file) => `- \`${file}\` <!-- scopeAutoWiden ${taskId} -->`).join("\n");
+  const section = prompt.slice(located.sectionStart, located.sectionEnd);
   const sectionTrimmed = section.trimEnd();
   const normalizedSection = sectionTrimmed.length === 0 ? `\n\n${insertion}\n` : `${sectionTrimmed}\n${insertion}\n`;
-  await writeFile(promptPath, `${before}${normalizedSection}${after}`, "utf-8");
+  /*
+  locateFileScopeSection's sectionEnd is the next heading's line start; the previous private
+  splitter's `after` slice began at the line terminator BEFORE that heading. Keep that boundary so
+  the durable bytes of a well-formed document stay identical to the pre-change writer.
+  */
+  const afterStart = located.sectionEnd < prompt.length && prompt[located.sectionEnd - 1] === "\n"
+    ? located.sectionEnd - 1
+    : located.sectionEnd;
+  await writeFile(promptPath, `${prompt.slice(0, located.sectionStart)}${normalizedSection}${prompt.slice(afterStart)}`, "utf-8");
   return toAdd;
 }
