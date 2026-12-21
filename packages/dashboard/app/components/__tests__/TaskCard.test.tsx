@@ -23,7 +23,8 @@ vi.mock("../../hooks/useToast", () => ({
 import { NavigationHistoryProvider, useNavigationHistory } from "../../hooks/useNavigationHistory";
 import { useOverlayDismiss } from "../../hooks/useOverlayDismiss";
 import type { ConfirmOptions } from "../../hooks/useConfirm";
-import { type Task, type TaskDetail, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, STALE_CONTENT_APPROVAL_BLOCKER } from "@fusion/core";
+import { type Task, type TaskDetail, type MergeResult, type TaskStallReason, IN_REVIEW_STALL_DEADLOCK_PAUSE_REASON, STALE_CONTENT_APPROVAL_BLOCKER } from "@fusion/core";
+import type { BlockerFanoutEntry } from "../../hooks/useBlockerFanout";
 /*
 FNXC:TaskPriority 2026-10-09-16:15:
 FN-509 (fa5cdf67ce) retired task priority levels for an arrival-ordered queue plus a per-card Boost,
@@ -94,7 +95,17 @@ vi.mock("../PrCreateModal", () => ({
   ),
 }));
 
-const useTaskDiffStatsMock = vi.fn(() => ({ stats: null, loading: false }));
+/*
+FNXC:TaskCardDiffStatsMockTypes 2026-12-21-07:07 (RUFU-1460):
+Type-only repair for the changed-test-types gate: the mock declares the hook's result shape and takes
+rest args so both its own spread call site and every mockReturnValue with a populated stats object
+type-check. The implementation still returns { stats: null, loading: false } — runtime bytes unchanged.
+*/
+interface TaskCardDiffStatsMockResult {
+  stats: { filesChanged: number; additions: number; deletions: number } | null;
+  loading: boolean;
+}
+const useTaskDiffStatsMock = vi.fn((..._args: any[]): TaskCardDiffStatsMockResult => ({ stats: null, loading: false }));
 vi.mock("../../hooks/useTaskDiffStats", () => ({
   useTaskDiffStats: (...args: any[]) => useTaskDiffStatsMock(...args),
 }));
@@ -161,6 +172,27 @@ function makeTask(overrides: Partial<Task> = {}): Task {
   } as Task;
 }
 
+/*
+FNXC:TaskCardLeaseFixtures 2026-12-21-06:54 (RUFU-1460):
+A fixture that represents a LIVE review gate must carry `leaseOwner` plus a `startedAt` inside
+`PLAN_REVIEW_LEASE_STALENESS_MS` (15 min) of now — `classifyReviewLease` reclaims pending leases that
+are ownerless or older than the staleness floor, the card then reads idle through `isTaskAgentActive`,
+and every agent-active border / pulsing-badge / Ready-suppression assertion turns red. `startedAt` is
+derived per call, never a fixed date, so the fixture cannot rot again.
+*/
+function liveGateLease(
+  overrides: Partial<NonNullable<Task["workflowStepResults"]>[number]> = {},
+): NonNullable<Task["workflowStepResults"]>[number] {
+  return {
+    workflowStepId: "plan-review",
+    workflowStepName: "Plan Review",
+    status: "pending",
+    leaseOwner: "test-owner",
+    startedAt: new Date(Date.now() - 60_000).toISOString(),
+    ...overrides,
+  };
+}
+
 function ResettableTaskCardHarness({
   initialTask,
   requestReset,
@@ -184,6 +216,13 @@ function ResettableTaskCardHarness({
 }
 
 const noop = () => {};
+/*
+FNXC:TaskCardTypeOnlyRepairs 2026-12-21-07:07 (RUFU-1460):
+Type-only repairs in this file (changed-test-types gate): fixtures and mocks keep their exact runtime
+bytes; only annotations and casts change. noopUpdateTask is the SAME function object as noop, merely
+cast to the onUpdateTask prop signature, so no test behavior differs.
+*/
+const noopUpdateTask = noop as unknown as NonNullable<React.ComponentProps<typeof TaskCard>["onUpdateTask"]>;
 
 function seedAgentsCache(projectId: string, agents: Array<{ id: string; name: string; role?: string; state?: string }>) {
   writeCache(
@@ -301,7 +340,7 @@ function expectBoardContextMenuPortaled() {
   return popover!;
 }
 
-const highFanout = {
+const highFanout: BlockerFanoutEntry = {
   totalCount: 7,
   activeTodoCount: 3,
   dependentIds: ["FN-002", "FN-003"],
@@ -311,7 +350,7 @@ const highFanout = {
   overlapBlockedTodoCount: 3,
   staleBlockedByDependentIds: [],
   isHighFanout: true,
-} as const;
+};
 
 afterEach(() => {
   vi.useRealTimers();
@@ -618,8 +657,8 @@ describe("TaskCard", () => {
       description: "Original request",
       status: "executing",
       error: "old failure",
-      steps: [{ id: "old-step", title: "Old work", status: "done" } as Task["steps"][number]],
-      workflowStepResults: [{ stepId: "code-review", status: "failed" } as Task["workflowStepResults"][number]],
+      steps: [{ id: "old-step", title: "Old work", status: "done" } as unknown as Task["steps"][number]],
+      workflowStepResults: [{ stepId: "code-review", status: "failed" } as unknown as NonNullable<Task["workflowStepResults"]>[number]],
     });
     const { status: _status, error: _error, ...confirmedJson } = makeTask({
       column: "todo",
@@ -748,7 +787,7 @@ describe("TaskCard", () => {
     const cleanupGeometry = mockBoardContextMenuGeometry();
     const onPauseTask = vi.fn(async () => makeTask({ paused: true }));
     const nativeFocus = HTMLElement.prototype.focus;
-    const focusSpy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function focusWithBrowserScroll(options?: FocusOptions) {
+    const focusSpy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function focusWithBrowserScroll(this: HTMLElement, options?: FocusOptions) {
       nativeFocus.call(this);
       if (!options?.preventScroll) {
         window.setTimeout(() => window.dispatchEvent(new Event("scroll")), 0);
@@ -967,7 +1006,7 @@ describe("TaskCard", () => {
   });
 
   it("matches detail PR review labels before and during PR automation", () => {
-    const onMergeTask = vi.fn(async () => ({ merged: false }));
+    const onMergeTask = vi.fn(async (_id: string) => ({ merged: false }) as MergeResult);
     const { rerender } = render(
       <TaskCard
         task={makeTask({ column: "in-review" })}
@@ -1851,7 +1890,6 @@ describe("TaskCard", () => {
           prInfo: {
             url: "https://github.com/owner/repo/pull/42",
             number: 42,
-            status: "open",
             title: "PR",
             headBranch: "fusion/fn-001",
             baseBranch: "main",
@@ -1862,7 +1900,6 @@ describe("TaskCard", () => {
             {
               url: "https://github.com/owner/repo/pull/42",
               number: 42,
-              status: "open",
               title: "PR",
               headBranch: "fusion/fn-001",
               baseBranch: "main",
@@ -2512,7 +2549,7 @@ describe("TaskCard", () => {
   it.each([
     { name: "undefined results", workflowStepResults: undefined, shouldRender: false },
     { name: "pending but not started", workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "pending" }], shouldRender: false },
-    { name: "running", workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "pending", startedAt: "2026-07-11T12:00:00.000Z" }], shouldRender: true },
+    { name: "running", workflowStepResults: [liveGateLease()], shouldRender: true },
     { name: "passed", workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "passed", startedAt: "2026-07-11T12:00:00.000Z", completedAt: "2026-07-11T12:01:00.000Z" }], shouldRender: false },
     { name: "failed", workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "failed", startedAt: "2026-07-11T12:00:00.000Z", completedAt: "2026-07-11T12:01:00.000Z" }], shouldRender: false },
     { name: "skipped", workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "skipped", startedAt: "2026-07-11T12:00:00.000Z", completedAt: "2026-07-11T12:01:00.000Z" }], shouldRender: false },
@@ -2555,12 +2592,7 @@ describe("TaskCard", () => {
           column: "triage",
           status: null as any,
           enabledWorkflowSteps: ["plan-review"],
-          workflowStepResults: [{
-            workflowStepId: "plan-review",
-            workflowStepName: "Plan Review",
-            status: "pending",
-            startedAt: "2026-07-16T00:00:00.000Z",
-          }],
+          workflowStepResults: [liveGateLease()],
         })}
         onOpenDetail={noop}
         addToast={noop}
@@ -2579,7 +2611,7 @@ describe("TaskCard", () => {
           column: "triage",
           status: null as any,
           enabledWorkflowSteps: ["plan-review"],
-          workflowStepResults: [{ workflowStepId: "plan-review", workflowStepName: "Plan Review", status: "pending", startedAt: "2026-07-16T00:00:00.000Z" }],
+          workflowStepResults: [liveGateLease()],
         })}
         queued
         onOpenDetail={noop}
@@ -2619,12 +2651,7 @@ describe("TaskCard", () => {
           status: null as any,
           steps: [{ name: "Step 0", status: "done" }],
           enabledWorkflowSteps: [workflowStepId],
-          workflowStepResults: [{
-            workflowStepId,
-            workflowStepName,
-            status: "pending",
-            startedAt: "2026-07-11T12:00:00.000Z",
-          }],
+          workflowStepResults: [liveGateLease({ workflowStepId, workflowStepName })],
         })}
         onOpenDetail={noop}
         addToast={noop}
@@ -2748,7 +2775,7 @@ describe("TaskCard", () => {
           id: "FN-READY-IDLE",
           column: "todo",
           status: null as any,
-          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as unknown as Task["steps"],
           enabledWorkflowSteps: ["plan-review"],
           workflowStepResults: [{
             workflowStepId: "plan-review",
@@ -2788,7 +2815,7 @@ describe("TaskCard", () => {
           id: "FN-READY-LIVE-PLANNER",
           column: "todo",
           status: null as any,
-          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as unknown as Task["steps"],
           recentAgentActivityAt: new Date(Date.now() - 60_000).toISOString(),
         })}
         onOpenDetail={noop}
@@ -2808,7 +2835,7 @@ describe("TaskCard", () => {
           id: "FN-READY-STALE-STAMP",
           column: "todo",
           status: null as any,
-          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as unknown as Task["steps"],
           recentAgentActivityAt: new Date(Date.now() - 10 * 60_000).toISOString(),
         })}
         onOpenDetail={noop}
@@ -2827,14 +2854,9 @@ describe("TaskCard", () => {
           id: "FN-READY-REVIEW",
           column: "todo",
           status: null as any,
-          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as unknown as Task["steps"],
           enabledWorkflowSteps: ["plan-review"],
-          workflowStepResults: [{
-            workflowStepId: "plan-review",
-            workflowStepName: "Plan Review",
-            status: "pending",
-            startedAt: "2026-07-11T12:00:00.000Z",
-          }],
+          workflowStepResults: [liveGateLease()],
         })}
         onOpenDetail={noop}
         addToast={noop}
@@ -2852,14 +2874,9 @@ describe("TaskCard", () => {
           id: "FN-READY-QUEUED",
           column: "todo",
           status: null as any,
-          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as Task["steps"],
+          steps: [{ id: "s1", title: "Step 1", status: "pending" }] as unknown as Task["steps"],
           enabledWorkflowSteps: ["plan-review"],
-          workflowStepResults: [{
-            workflowStepId: "plan-review",
-            workflowStepName: "Plan Review",
-            status: "pending",
-            startedAt: "2026-07-11T12:00:00.000Z",
-          }],
+          workflowStepResults: [liveGateLease()],
         })}
         queued
         onOpenDetail={noop}
@@ -2957,12 +2974,7 @@ describe("TaskCard", () => {
         <TaskCard
           task={queuedToPlanTask({
             enabledWorkflowSteps: ["plan-review"],
-            workflowStepResults: [{
-              workflowStepId: "plan-review",
-              workflowStepName: "Plan Review",
-              status: "pending",
-              startedAt: "2026-07-11T12:00:00.000Z",
-            }],
+            workflowStepResults: [liveGateLease()],
           })}
           onOpenDetail={noop}
           addToast={noop}
@@ -4175,7 +4187,7 @@ describe("TaskCard", () => {
     the same handler, so it inherits the choice without a second code path.
     */
     describe("preserve-work choice", () => {
-      function renderRetryCard(flags: Record<string, boolean> | undefined, onRetryTask: ReturnType<typeof vi.fn>) {
+      function renderRetryCard(flags: Record<string, boolean> | undefined, onRetryTask: NonNullable<React.ComponentProps<typeof TaskCard>["onRetryTask"]>) {
         return render(
           <TaskCard
             task={makeTask({ column: "todo", status: "failed", error: "Executor crashed" })}
@@ -4378,12 +4390,7 @@ describe("TaskCard", () => {
           steps: [],
           enabledWorkflowSteps: ["plan-review", "code-review"],
           workflowStepResults: [
-            {
-              workflowStepId: "plan-review",
-              workflowStepName: "Plan Review",
-              status: "pending",
-              startedAt: "2026-07-04T00:00:00.000Z",
-            },
+            liveGateLease(),
           ],
         })}
         onOpenDetail={noop}
@@ -4836,7 +4843,7 @@ describe("TaskCard", () => {
     expect(sizeBadge).not.toBeNull();
     expect(sizeBadge?.parentElement).toBe(header);
     expect(cardId?.nextElementSibling).toBe(sizeBadge);
-    expect(sizeBadge?.compareDocumentPosition(headerBadges!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect((sizeBadge?.compareDocumentPosition(headerBadges!) ?? 0) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(actionsContainer?.contains(menuButton)).toBe(true);
     expect(actionsContainer?.contains(sizeBadge)).toBe(false);
   });
@@ -5083,7 +5090,7 @@ describe("TaskCard", () => {
       <TaskCard
         task={makeTask({
           column: "todo",
-          status: null,
+          status: null as any,
           sourceType: "dashboard_ui",
           githubTracking: {
             issue: {
@@ -8588,7 +8595,7 @@ describe("TaskCard trailing-row layout (FN-8631)", () => {
 
       const editing = render(
         // FNXC:TaskDescriptionEditing 2026-09-14-18:50: FN-391 — the inline editor lives in the manual-intake lane, so this layout probe renders the card there.
-        <TaskCard task={makeTask({ id: `FN-editing-${width}`, column: "ideas" as any })} onOpenDetail={noop} addToast={noop} onUpdateTask={noop} />,
+        <TaskCard task={makeTask({ id: `FN-editing-${width}`, column: "ideas" as any })} onOpenDetail={noop} addToast={noop} onUpdateTask={noopUpdateTask} />,
       );
       // Editing returns early with only edit content, so none of the normal trailing rows can leave an empty shell.
       fireEvent.click(editing.container.querySelector(".card-edit-btn") as HTMLButtonElement);
@@ -8624,7 +8631,7 @@ describe("TaskCard description editability resolves column traits (FN-391)", () 
       <TaskCard
         task={makeTask({ column: "backlog" as any })}
         taskColumnFlags={{ intake: true, manualIntake: true }}
-        onUpdateTask={noop}
+        onUpdateTask={noopUpdateTask}
         onOpenDetail={noop}
         addToast={noop}
       />,
@@ -8639,7 +8646,7 @@ describe("TaskCard description editability resolves column traits (FN-391)", () 
       <TaskCard
         task={makeTask({ column: "backlog" as any })}
         taskColumnFlags={{ intake: true }}
-        onUpdateTask={noop}
+        onUpdateTask={noopUpdateTask}
         onOpenDetail={noop}
         addToast={noop}
       />,
@@ -8651,7 +8658,7 @@ describe("TaskCard description editability resolves column traits (FN-391)", () 
       <TaskCard
         task={makeTask({ column: "waiting" as any })}
         taskColumnFlags={{ hold: true }}
-        onUpdateTask={noop}
+        onUpdateTask={noopUpdateTask}
         onOpenDetail={noop}
         addToast={noop}
       />,
@@ -8666,7 +8673,7 @@ describe("TaskCard description editability resolves column traits (FN-391)", () 
       <TaskCard
         task={makeTask({ column: "building" as any })}
         taskColumnFlags={{ countsTowardWip: true }}
-        onUpdateTask={noop}
+        onUpdateTask={noopUpdateTask}
         onOpenDetail={noop}
         addToast={noop}
       />,
@@ -8680,7 +8687,7 @@ describe("TaskCard description editability resolves column traits (FN-391)", () 
       <TaskCard
         task={makeTask({ column: "backlog" as any })}
         taskColumnFlags={{ manualIntake: true, mergeBlocker: true }}
-        onUpdateTask={noop}
+        onUpdateTask={noopUpdateTask}
         onOpenDetail={noop}
         addToast={noop}
       />,
@@ -8690,13 +8697,13 @@ describe("TaskCard description editability resolves column traits (FN-391)", () 
 
   it("still renders it for a legacy `ideas` card with no flags resolved", () => {
     // The pre-load window, and a card stranded in a column its workflow no longer declares.
-    render(<TaskCard task={makeTask({ column: "ideas" as any })} onUpdateTask={noop} onOpenDetail={noop} addToast={noop} />);
+    render(<TaskCard task={makeTask({ column: "ideas" as any })} onUpdateTask={noopUpdateTask} onOpenDetail={noop} addToast={noop} />);
     expect(screen.getByRole("button", EDIT_LABEL)).toBeInTheDocument();
   });
 
   it("does not render it for a legacy `todo` card with no flags resolved", () => {
     // `todo` is the merged PLANNING lane: a plan is being written from the description there.
-    render(<TaskCard task={makeTask({ column: "todo" as any })} onUpdateTask={noop} onOpenDetail={noop} addToast={noop} />);
+    render(<TaskCard task={makeTask({ column: "todo" as any })} onUpdateTask={noopUpdateTask} onOpenDetail={noop} addToast={noop} />);
     expect(screen.queryByRole("button", EDIT_LABEL)).not.toBeInTheDocument();
   });
 });
@@ -9259,7 +9266,7 @@ stall is still named on a phone.
 */
 describe("TaskCard planning-admission stall wiring (RUFU-273)", () => {
   const observedAt = "2026-09-25T00:00:00.000Z";
-  const planningStall = (code: string, reason: string) => ({ code, reason, observedAt });
+  const planningStall = (code: TaskStallReason["code"], reason: string): TaskStallReason => ({ code, reason, observedAt });
 
   it.each([
     ["plan-admission-throttled", "Waiting for a planner slot"],
