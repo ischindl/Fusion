@@ -147,6 +147,7 @@ FN-7088 links previously-unlinked first-class testing and baseline docs here so 
 | [Distributed Multi-Node Coordination Gap (FN-4819)](./design/fn-4819-distributed-multi-node-coordination-gap.md) | Gap analysis for distributed multi-node agent coordination and cross-node task assignment |
 | [Cross-Node Assignment Wake Contract (FN-4824)](./design/fn-4824-cross-node-assignment-wake-contract.md) | Contract specification for cross-node task assignment wake signaling |
 | [Multi-Node Coordination Validation Findings (FN-4820)](./findings/fn-4820-multi-node-coordination-validation.md) | Validation findings from multi-node coordination testing and edge-case analysis |
+| [Topology Findings: managed_docker_nodes, Role/Config Layer, Deterministic Node Identity (RUFU-1424)](./findings/rufu-1424-topology-role-config-node-identity.md) | Records three settled topology decisions: managed_docker_nodes is node provisioning (not workflow sandbox), the dashboard belongs to the role/config layer, and node identity must be deterministic |
 | [Secrets Sync Auth Parity Review (FN-4886)](./reviews/fn-4886-secrets-sync-auth-parity.md) | Review of node secrets sync API authentication parity and security boundaries |
 | [Test Speed Audit (FN-5048)](./test-speed-audit-FN-5048.md) | Measured baseline test performance, offender list, and optimization priorities |
 | [Soft-Delete Verification Matrix](./soft-delete-verification-matrix.md) | Authoritative checklist for the FN-5105 → FN-5143 soft-delete stream: scenario × layer coverage |
