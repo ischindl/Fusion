@@ -440,8 +440,15 @@ describe("workflow lane visibility for externally-arriving tasks (FN-7591 disapp
     // First fetches return the stale mapping (default workflow, no "ideas" column);
     // after the forced refetch the server returns the corrected Coding (Ideas) mapping.
     let corrected = false;
-    fetchBoardWorkflowsMock.mockImplementation((_projectId: unknown, options?: { forceFresh?: boolean }) => {
-      if (options?.forceFresh) corrected = true;
+    /*
+    FNXC:WorkflowBoard 2026-12-21-00:19 (RUFU-1431):
+    This mock keys on the real repair call shape (`partial === true` plus the named suspect
+    taskIds) introduced when the unmapped-workflow repair dropped its old force flag
+    (ce7b3a7aee, RUFU-479). Keying on that retired flag here re-stales the test: only the
+    SSE/force path still sends it, never the repair path.
+    */
+    fetchBoardWorkflowsMock.mockImplementation((_projectId: unknown, options?: { partial?: boolean; taskIds?: readonly string[] }) => {
+      if (options?.partial === true && (options.taskIds ?? []).includes("FN-stale")) corrected = true;
       return Promise.resolve(workflowPayload({
         "FN-stale": corrected ? CODING_IDEAS_WORKFLOW.id : DEFAULT_WORKFLOW.id,
       }));
