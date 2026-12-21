@@ -90,8 +90,8 @@ describe("commitOrAmendMergeWithFixes no-op finalize", () => {
     expect(committedFiles).toContain("feature-a.ts");
   });
 
-  it("still refuses real phantom finalize when nothing staged and HEAD belongs to another task", async () => {
-    // Real phantom case: no current-task squash state and HEAD belongs to another task.
+  it("refuses finalize with unproven branch authority when nothing is staged and HEAD belongs to another task", async () => {
+    // Unproven branch-authority case: no current-task squash state and HEAD belongs to another task.
     writeFileSync(join(dir, "outside.txt"), "outside\n");
     git(dir, "git add outside.txt");
     git(dir, 'git commit -m "feat: unrelated commit\n\nFusion-Task-Id: FN-OTHER"');
@@ -115,6 +115,6 @@ describe("commitOrAmendMergeWithFixes no-op finalize", () => {
     );
 
     expect(result.ok).toBe(false);
-    expect(result.reason).toBe("unknown-phantom");
+    expect(result.reason).toBe("branch-authority-unproven");
   });
 });

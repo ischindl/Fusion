@@ -3539,9 +3539,21 @@ async function buildDeterministicMergeMessage(params: {
   };
 }
 
+function classifyMergeFinalizeFailureReason(reason: string): string {
+  switch (reason) {
+    case "fix-produced-no-content":
+      return "fix produced no content";
+    case "branch-ref-ahead-reset":
+      return "branch-ref ahead of integration target (reset for retry)";
+    default:
+      return "branch authority unproven (no reset for retry)";
+  }
+}
+
 export { buildDeterministicMergeMessage as __testOnlyBuildDeterministicMergeMessage };
 export { resolveSafeCommitBody as __testOnlyResolveSafeCommitBody };
 export { resolveComplexRebaseConflictsWithAi as __testOnlyResolveComplexRebaseConflictsWithAi };
+export { classifyMergeFinalizeFailureReason as __testOnlyClassifyMergeFinalizeFailureReason };
 
 /**
  * Stage current changes and either:
@@ -3574,7 +3586,15 @@ type MergeFinalizeResult =
     mergeSha?: string;
     strategy?: AlreadyMergedDetectionStrategy;
   }
-  | { ok: false; reason: "fix-produced-no-content" | "unknown-phantom" | "branch-ref-ahead-reset"; originalError?: string; branchAuthority?: "ok" | string };
+  /*
+  FNXC:MergeFinalizeVocabulary 2026-12-21-00:29:
+  Merger never brands a branch phantom: an unproven `isBranchAuthoritativeForTask`
+  outcome is an attribution fact, and "phantom" vocabulary is reserved for proven
+  absence (SANE-480: a stale path is never evidence that a branch is phantom;
+  zero commits over one member's parent branch says nothing about sibling members).
+  RUFU-1450 reconciles the RUFU-569 task-document finding.
+  */
+  | { ok: false; reason: "fix-produced-no-content" | "branch-authority-unproven" | "branch-ref-ahead-reset"; originalError?: string; branchAuthority?: "ok" | string };
 
 async function persistFinalizeResetLeftovers(rootDir: string, taskId: string, store?: TaskStore): Promise<void> {
   try {
@@ -3896,6 +3916,12 @@ export async function commitOrAmendMergeWithFixes(
       const unstagedCount = unstagedCountOut.split("\n").filter(Boolean).length;
       const untrackedCount = untrackedCountOut.split("\n").filter(Boolean).length;
 
+      /*
+      FNXC:MergeFinalizeVocabulary 2026-12-21-00:29:
+      The historical "phantom-merge guard" name refers to the guard against FABRICATED
+      merge commits and deliberately stays; branch-existence claims never travel through
+      merger vocabulary.
+      */
       const diagnostics =
         `${taskId}: phantom-guard diagnostics\n` +
         `  taskId=${taskId}\n` +
@@ -4217,7 +4243,7 @@ export async function commitOrAmendMergeWithFixes(
     }
     return {
       ok: false,
-      reason: "unknown-phantom",
+      reason: "branch-authority-unproven",
       originalError: errorMessage,
       branchAuthority: authority.ok ? "ok" : authority.reason,
     };
@@ -9382,11 +9408,7 @@ export async function aiMergeTask(
                 const { stdout: currentHeadOut } = await execAsync("git rev-parse HEAD", { cwd: rootDir, encoding: "utf-8" });
                 const { stdout: branchTipOut } = await execAsync(`git rev-parse ${branch}`, { cwd: rootDir, encoding: "utf-8" });
                 resetMergeWithWarn(rootDir, taskId, "verification-fix finalize");
-                const classification = finalized.reason === "fix-produced-no-content"
-                  ? "fix produced no content"
-                  : finalized.reason === "branch-ref-ahead-reset"
-                    ? "branch-ref ahead of integration target (reset for retry)"
-                    : "unknown phantom";
+                const classification = classifyMergeFinalizeFailureReason(finalized.reason);
                 const originalErrorSuffix = finalized.originalError ? ` originalError="${finalized.originalError}";` : "";
                 const authoritySuffix = finalized.branchAuthority ? ` branchAuthority=${finalized.branchAuthority};` : "";
                 throw new Error(
@@ -9533,11 +9555,7 @@ export async function aiMergeTask(
               const { stdout: currentHeadOut } = await execAsync("git rev-parse HEAD", { cwd: rootDir, encoding: "utf-8" });
               const { stdout: branchTipOut } = await execAsync(`git rev-parse ${branch}`, { cwd: rootDir, encoding: "utf-8" });
               resetMergeWithWarn(rootDir, taskId, "build-verification fix finalize");
-              const classification = finalized.reason === "fix-produced-no-content"
-                ? "fix produced no content"
-                : finalized.reason === "branch-ref-ahead-reset"
-                  ? "branch-ref ahead of integration target (reset for retry)"
-                  : "unknown phantom";
+              const classification = classifyMergeFinalizeFailureReason(finalized.reason);
               const originalErrorSuffix = finalized.originalError ? ` originalError="${finalized.originalError}";` : "";
               const authoritySuffix = finalized.branchAuthority ? ` branchAuthority=${finalized.branchAuthority};` : "";
               throw new Error(
