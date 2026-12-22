@@ -581,7 +581,7 @@ machine-readable verdict, including `base`, `baseSha`, `candidatesTried`, per-pa
 three diagnostic buckets. No package `tsconfig.json` was edited to build this: `pnpm typecheck` behaves
 exactly as before, and the overlay is a generated file that is deleted on every exit path.
 
-Behavioural coverage is `scripts/__tests__/check-changed-test-types.test.mjs` - 49 cases, five of which
+Behavioural coverage is `scripts/__tests__/check-changed-test-types.test.mjs` - 50 cases, five of which
 spawn the real compiler over a throwaway fixture package (clean file green, planted error blocks, an
 untouched red file never compiled, a red imported helper held as context, and a suffix collision held as
 context), and the CI wiring is pinned by `packages/cli/src/__tests__/ci-workflow.test.ts`.

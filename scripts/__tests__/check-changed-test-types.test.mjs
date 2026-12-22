@@ -763,6 +763,24 @@ describe("parseTscDiagnostics / classifyDiagnostics", () => {
     assert.deepEqual(context.map((row) => row.file), ["packages/core/src/z.ts"]);
   });
 
+  it("keeps an unattributable diagnostic in the harness bucket instead of dropping or contextualizing it", () => {
+    const { blocking, context, harness } = classifyDiagnostics({
+      diagnostics: [
+        { file: "", line: 1, column: 1, code: "TS2322", message: "no file" },
+        { file: ".", line: 1, column: 1, code: "TS2322", message: "directory only" },
+      ],
+      changedFilePaths: [],
+      repoRoot: "/repo",
+      packageDir: "/repo/packages/fixture",
+      exitCode: 1,
+      spawnFailed: false,
+    });
+    assert.deepEqual(blocking, []);
+    assert.deepEqual(context, []);
+    assert.equal(harness.length, 2);
+    assert.deepEqual(harness.map((row) => row.code), ["TS2322", "TS2322"]);
+  });
+
   it("reports a compiler that died without diagnostics as harness trouble, never as a pass", () => {
     const { blocking, harness } = classifyDiagnostics({ diagnostics: [], changedFilePaths: [], exitCode: 2, spawnFailed: true });
     assert.deepEqual(blocking, [], "a crash is not evidence about the code under test");

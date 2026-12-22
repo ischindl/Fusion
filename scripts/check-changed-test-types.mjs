@@ -989,11 +989,13 @@ export function classifyDiagnostics({
     harness.push({ code: "SPAWN_FAILED", message: "the compiler could not be started" });
   }
   for (const diagnostic of diagnostics) {
+    const rawFile = String(diagnostic.file ?? "").replaceAll("\\", "/");
     const normalized = {
       ...diagnostic,
       file: normalizeDiagnosticPath(diagnostic.file, { repoRoot, packageDir }),
     };
-    if (HARNESS_DIAGNOSTIC_CODES.has(diagnostic.code)) harness.push(normalized);
+    const unattributable = !rawFile || rawFile === "." || rawFile === "./" || normalized.file === ".";
+    if (unattributable || HARNESS_DIAGNOSTIC_CODES.has(diagnostic.code)) harness.push(normalized);
     else if (changedPaths.has(normalized.file)) blocking.push(normalized);
     else context.push(normalized);
   }
