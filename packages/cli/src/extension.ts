@@ -2153,26 +2153,17 @@ interface AgentGateDenyResult {
   details: Record<string, unknown>;
 }
 
-/**
- * FNXC:ToolPermissionGates 2026-07-26-14:40:
- * Dedupe-key lookup that works in PostgreSQL backend mode.
- * ApprovalRequestStore.findLatestByDedupeKey's backend branch parses the jsonb
- * `targetContext` (already an object from drizzle) through the string-only fromJson
- * helper, so it never matches and every retry minted a duplicate request. Until that
- * core defect is fixed, fall back to list() — whose backend row mapping returns the
- * parsed context verbatim — and match `context.approvalDedupeKey` newest-first, the
- * same contract chat.ts uses.
- */
+/*
+FNXC:ToolPermissionGates 2026-12-22-01:00:
+Use the store's single dedupe authority for both backends. The former list() fallback
+could resurrect an expired pending row after the store correctly declined it, keeping
+the gate waiting forever; the store now applies the same pending TTL to this lookup.
+*/
 async function findLatestApprovalRequestByDedupeKey(
   approvalStore: ApprovalRequestStore,
   input: { requesterActorId: string; taskId?: string; dedupeKey: string },
 ): Promise<Awaited<ReturnType<ApprovalRequestStore["findLatestByDedupeKey"]>>> {
-  const direct = await approvalStore.findLatestByDedupeKey(input);
-  if (direct) return direct;
-  const rows = await approvalStore.list({ requesterActorId: input.requesterActorId, ...(input.taskId ? { taskId: input.taskId } : {}) });
-  return (
-    rows.find((row) => row.targetAction.context?.approvalDedupeKey === input.dedupeKey) ?? null
-  );
+  return approvalStore.findLatestByDedupeKey(input);
 }
 
 /**

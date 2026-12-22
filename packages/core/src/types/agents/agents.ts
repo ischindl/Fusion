@@ -500,7 +500,10 @@ export interface ApprovalRequestCompletionInput {
   expectedRequesterActorId?: string;
 }
 
-/** Query filters for approval request listings. */
+/**
+ * Query filters for approval request listings. `status: "pending"` returns only requests
+ * inside the pending decision window; unfiltered and terminal-status reads retain history.
+ */
 export interface ApprovalRequestListInput {
   status?: ApprovalRequestStatus;
   requesterActorId?: string;
@@ -543,6 +546,11 @@ Incident context: the live DB held 17 approved / 0 completed grants, each redeem
 grant never expired, so any later compromise could replay old approvals. These TTLs bound the window.
 Enforcement lands in both stores (decide throws on an expired pending row; markCompleted throws on an
 expired approved row); redemption-side enforcement also lands in the engine gate separately.
+
+FNXC:ApprovalRequestReadTtl 2026-12-22-01:03:
+Pending lists, per-actor counts, and dedupe lookups apply the pending TTL as well. Expiry is
+read-side only: stored rows and their audit history are preserved, while expired pending rows
+are not actionable or reusable.
 */
 
 /** Pending approval requests are decidable for 24 hours after requestedAt. */

@@ -259,10 +259,27 @@ export async function listApprovalRequests(
   const query = handle
     .select()
     .from(schema.project.approvalRequests)
-    .orderBy(desc(schema.project.approvalRequests.createdAt), desc(schema.project.approvalRequests.id))
-    .limit(limit)
-    .offset(offset);
-  const rows = conditions.length > 0 ? await query.where(and(...conditions)) : await query;
+    .orderBy(desc(schema.project.approvalRequests.createdAt), desc(schema.project.approvalRequests.id));
+
+  /*
+  FNXC:ApprovalRequestReadTtl 2026-12-22-01:00:
+  Pending rows remain stored after their 24-hour decision window, so a status=pending
+  read must apply the same lazy TTL as decide(). Filter before limit/offset: otherwise
+  an expired or invalid row can consume a page and hide a still-actionable request.
+  Terminal and unfiltered history reads deliberately keep every stored row.
+  */
+  if (input.status === "pending") {
+    const rows = await query.where(and(...conditions));
+    const nowMs = Date.now();
+    const requests = rows
+      .map((row) => rowToRequest(row as ApprovalRequestRow))
+      .filter((request) => !isApprovalRequestExpired(request, nowMs));
+    const end = offset + limit;
+    return requests.slice(offset, Number.isSafeInteger(end) ? end : undefined);
+  }
+
+  const paginated = query.limit(limit).offset(offset);
+  const rows = conditions.length > 0 ? await paginated.where(and(...conditions)) : await paginated;
   return rows.map((row) => rowToRequest(row as ApprovalRequestRow));
 }
 

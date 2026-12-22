@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { count, eq, desc, and } from "drizzle-orm";
+import { eq, desc, and } from "drizzle-orm";
 import type { Database } from "../db/db.js";
 import { fromJson } from "../db/db.js";
 import { projectScopeFor, type AsyncDataLayer } from "../postgres/data-layer.js";
@@ -7,6 +7,7 @@ import * as asyncApprovalRequestStore from "../async-stores/async-approval-reque
 import * as schema from "../postgres/schema/index.js";
 import { appendAgentActivityEvent } from "../task-store/async/async-agent-activity.js";
 import { resolveAgentActivityAttribution } from "../task-store/agent-activity-outbox.js";
+import { isApprovalRequestExpired } from "../types/agents/agents.js";
 import {
   normalizeApprovalRequestActionCategory,
   type ApprovalRequest,
@@ -212,16 +213,27 @@ export class ApprovalRequestStore {
 }
 
   async getPendingCountsByActor(): Promise<Map<string, number>> {
-        const table = schema.project.approvalRequests;
+    const table = schema.project.approvalRequests;
+    /*
+    FNXC:ApprovalRequestReadTtl 2026-12-22-01:00:
+    Agent health and mailbox badges consume this per-actor aggregate. Count only requests
+    whose pending TTL is still open; expired rows remain in the table for audit but must
+    not keep an otherwise healthy agent at "Waiting for approval".
+    */
     const rows = await this.asyncLayer!.db
       .select({
         actorId: table.requesterActorId,
-        requestCount: count(),
+        requestedAt: table.requestedAt,
       })
       .from(table)
-      .where(and(eq(table.status, "pending"), projectScopeFor(table.projectId, this.asyncLayer!.projectId)))
-      .groupBy(table.requesterActorId);
-    return new Map(rows.map((row) => [row.actorId, Number(row.requestCount)]));
+      .where(and(eq(table.status, "pending"), projectScopeFor(table.projectId, this.asyncLayer!.projectId)));
+    const counts = new Map<string, number>();
+    const nowMs = Date.now();
+    for (const row of rows) {
+      if (isApprovalRequestExpired({ status: "pending", requestedAt: row.requestedAt }, nowMs)) continue;
+      counts.set(row.actorId, (counts.get(row.actorId) ?? 0) + 1);
+    }
+    return counts;
 }
 
   async findLatestByDedupeKey(input: { requesterActorId: string; taskId?: string; dedupeKey: string }): Promise<ApprovalRequest | null> {
@@ -258,7 +270,15 @@ export class ApprovalRequestStore {
         // FNXC:ApprovalRedemption 2026-07-26-16:40: jsonb rows arrive parsed; see normalizeTargetContext.
         const context = ApprovalRequestStore.normalizeTargetContext(row.targetContext);
         if (context?.approvalDedupeKey === input.dedupeKey) {
-          return this.rowToRequest(row);
+          const request = this.rowToRequest(row);
+          /*
+          FNXC:ApprovalRequestReadTtl 2026-12-22-01:00:
+          An expired pending row is not a live dedupe carrier. Return null at the latest
+          match so the gate mints a fresh request instead of waiting on a dead one; do
+          not fall through to an older grant with the same key.
+          */
+          if (request.status === "pending" && isApprovalRequestExpired(request)) return null;
+          return request;
         }
       }
       return null;
@@ -285,7 +305,9 @@ export class ApprovalRequestStore {
     for (const row of rows) {
       const context = ApprovalRequestStore.normalizeTargetContext(row.targetContext);
       if (context?.approvalDedupeKey === input.dedupeKey) {
-        return this.rowToRequest(row);
+        const request = this.rowToRequest(row);
+        if (request.status === "pending" && isApprovalRequestExpired(request)) return null;
+        return request;
       }
     }
     return null;

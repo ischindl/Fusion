@@ -58,7 +58,12 @@ pgDescribe("approval request list ordering (PostgreSQL)", () => {
       targetContext: targetAction.context,
       taskId: "FN-9137",
       runId: "run-approval-ordering",
-      requestedAt: createdAt,
+      /*
+      FNXC:ApprovalRequestOrdering 2026-12-22-01:01:
+      Ordering stays pinned by createdAt; requestedAt is fresh so this historical
+      fixture remains actionable when the pending TTL filter is exercised.
+      */
+      requestedAt: new Date().toISOString(),
       decidedAt: null,
       completedAt: null,
       createdAt,
