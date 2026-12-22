@@ -556,9 +556,12 @@ to be missing test files from. A package with an unparseable `tsconfig.json`, or
 tsconfig at all, is reported as a named gap rather than assumed covered. An unprofiled package is
 reported too - that is how `plugins/fusion-plugin-roadmap` was found missing from the table.
 
-**The rule, stated exactly.** An error *inside a changed test file* blocks the PR. An error elsewhere is
-reported as context and does not: a red file you did not touch cannot hold your PR hostage, which is the
-RUFU-813 shape. The corollary is deliberate and it applies to this card's own PR - if you edit a file
+**The rule, stated exactly.** An error blocks the PR only when its normalized repository-relative path is
+exactly one of the paths in the change set. An error in an imported-but-untouched file is reported as
+context and does not block, even when its basename or a string suffix resembles a changed path: a red file
+you did not touch cannot hold your PR hostage, which is the RUFU-813 shape. A refusal names the package
+directory, profile id, base config, and generated overlay that judged the diagnostic; context lines say
+they are outside the change set and did not fail the run. The corollary is deliberate and it applies to this card's own PR - if you edit a file
 that already carries type errors, you fix them in that PR. Repairing the pre-existing red census is
 RUFU-446's work; this gate only makes new damage stop at the boundary.
 
@@ -578,10 +581,10 @@ machine-readable verdict, including `base`, `baseSha`, `candidatesTried`, per-pa
 three diagnostic buckets. No package `tsconfig.json` was edited to build this: `pnpm typecheck` behaves
 exactly as before, and the overlay is a generated file that is deleted on every exit path.
 
-Behavioural coverage is `scripts/__tests__/check-changed-test-types.test.mjs` - 44 cases, four of which
+Behavioural coverage is `scripts/__tests__/check-changed-test-types.test.mjs` - 49 cases, five of which
 spawn the real compiler over a throwaway fixture package (clean file green, planted error blocks, an
-untouched red file never compiled, a red imported helper held as context), and the CI wiring is pinned by
-`packages/cli/src/__tests__/ci-workflow.test.ts`.
+untouched red file never compiled, a red imported helper held as context, and a suffix collision held as
+context), and the CI wiring is pinned by `packages/cli/src/__tests__/ci-workflow.test.ts`.
 
 <!-- FNXC:EngineTestLintCoverage 2026-12-08-19:38 (RUFU-831):
 Engine test files joined the linted set when the global ignore globs were narrowed to
