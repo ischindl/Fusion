@@ -644,23 +644,68 @@ describe("parseTscDiagnostics / classifyDiagnostics", () => {
     ];
     const { blocking, context, harness } = classifyDiagnostics({
       diagnostics: rows,
-      changedFileNames: ["a.test.ts"],
+      changedFilePaths: ["packages/fixture/src/a.test.ts"],
+      repoRoot: "/repo",
+      packageDir: "/repo/packages/fixture",
       exitCode: 1,
       spawnFailed: false,
     });
-    assert.deepEqual(blocking.map((row) => row.file), ["src/a.test.ts"]);
-    assert.deepEqual(context.map((row) => row.file), ["src/helper.ts"]);
+    assert.deepEqual(blocking.map((row) => row.file), ["packages/fixture/src/a.test.ts"]);
+    assert.deepEqual(context.map((row) => row.file), ["packages/fixture/src/helper.ts"]);
     assert.deepEqual(harness, []);
   });
 
+  it("does not block a suffix collision between two different files", () => {
+    const { blocking, context } = classifyDiagnostics({
+      diagnostics: [{ file: "src/legacy-helper.ts", line: 1, column: 1, code: "TS2322", message: "red" }],
+      changedFilePaths: ["packages/fixture/src/helper.ts"],
+      repoRoot: "/repo",
+      packageDir: "/repo/packages/fixture",
+      exitCode: 1,
+      spawnFailed: false,
+    });
+    assert.deepEqual(blocking, []);
+    assert.deepEqual(context.map((row) => row.file), ["packages/fixture/src/legacy-helper.ts"]);
+  });
+
+  it("does not block a same-basename file in a sibling directory", () => {
+    const { blocking, context } = classifyDiagnostics({
+      diagnostics: [{ file: "src/other/helper.ts", line: 1, column: 1, code: "TS2322", message: "red" }],
+      changedFilePaths: ["packages/fixture/src/helper.ts"],
+      repoRoot: "/repo",
+      packageDir: "/repo/packages/fixture",
+      exitCode: 1,
+      spawnFailed: false,
+    });
+    assert.deepEqual(blocking, []);
+    assert.deepEqual(context.map((row) => row.file), ["packages/fixture/src/other/helper.ts"]);
+  });
+
+  it("normalizes cross-package and absolute paths before exact-path comparison", () => {
+    const { blocking, context } = classifyDiagnostics({
+      diagnostics: [
+        { file: "../core/src/x.ts", line: 1, column: 1, code: "TS2322", message: "relative red" },
+        { file: "/repo/packages/core/src/y.ts", line: 2, column: 1, code: "TS2322", message: "absolute red" },
+        { file: "../core/src/z.ts", line: 3, column: 1, code: "TS2322", message: "outside red" },
+      ],
+      changedFilePaths: ["packages/core/src/x.ts", "packages/core/src/y.ts"],
+      repoRoot: "/repo",
+      packageDir: "/repo/packages/cli",
+      exitCode: 1,
+      spawnFailed: false,
+    });
+    assert.deepEqual(blocking.map((row) => row.file), ["packages/core/src/x.ts", "packages/core/src/y.ts"]);
+    assert.deepEqual(context.map((row) => row.file), ["packages/core/src/z.ts"]);
+  });
+
   it("reports a compiler that died without diagnostics as harness trouble, never as a pass", () => {
-    const { blocking, harness } = classifyDiagnostics({ diagnostics: [], changedFileNames: [], exitCode: 2, spawnFailed: true });
+    const { blocking, harness } = classifyDiagnostics({ diagnostics: [], changedFilePaths: [], exitCode: 2, spawnFailed: true });
     assert.deepEqual(blocking, [], "a crash is not evidence about the code under test");
     assert.ok(harness.length > 0, "and it must fail loudly instead of passing");
   });
 
   it("routes an unknown exit code to harness rather than treating it as green", () => {
-    const { harness, blocking } = classifyDiagnostics({ diagnostics: [], changedFileNames: [], exitCode: 7, spawnFailed: false });
+    const { harness, blocking } = classifyDiagnostics({ diagnostics: [], changedFilePaths: [], exitCode: 7, spawnFailed: false });
     assert.deepEqual(blocking, []);
     assert.ok(harness.length > 0, "exit 2 is documented as 'no checks requested'; anything else this program never emits is a bug in THIS check");
   });
@@ -697,6 +742,8 @@ describe("compileProfilePackage over a throwaway package", () => {
     write("packages/fixture/src/clean.test.ts", "import { value } from './lib';\nexport const doubled: number = value * 2;\n");
     write("packages/fixture/src/planted.test.ts", "import { value } from './lib';\nexport const oops: string = value;\n");
     write("packages/fixture/src/untouched.test.ts", "import { broken } from './red-helper';\nexport const also: string = broken;\n");
+    write("packages/fixture/src/legacy-helper.test.ts", "export const broken: string = 7;\n");
+    write("packages/fixture/src/helper.test.ts", "import { broken } from './legacy-helper.test';\nexport const also: string = broken;\n");
     return root;
   }
 
@@ -776,6 +823,21 @@ describe("compileProfilePackage over a throwaway package", () => {
     assert.deepEqual(run.blocking, [], JSON.stringify(run.blocking));
     assert.ok(
       run.context.some((row) => /red-helper\.ts$/.test(row.file) && row.code === "TS2322"),
+      JSON.stringify(run.context),
+    );
+  });
+
+  it("holds a suffix-colliding red file as context in a real compiler run", (t) => {
+    const root = compileFixture(t);
+    const run = compileProfilePackage({
+      repoRoot: root,
+      profile: fixtureProfile({ pathPrefixes: ["packages/fixture/src"] }),
+      files: ["packages/fixture/src/helper.test.ts"],
+      tscPath,
+    });
+    assert.deepEqual(run.blocking, [], JSON.stringify(run.blocking));
+    assert.ok(
+      run.context.some((row) => row.file === "packages/fixture/src/legacy-helper.test.ts" && row.code === "TS2322"),
       JSON.stringify(run.context),
     );
   });

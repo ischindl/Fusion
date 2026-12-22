@@ -945,6 +945,24 @@ export function parseTscDiagnostics(output) {
   return diagnostics;
 }
 
+/*
+FNXC:ChangedTestPathIdentity 2026-12-22-13:13 (RUFU-1383):
+Diagnostics are printed relative to the package compile cwd, while the change set is repo-relative.
+Normalize both sides before comparing them: a basename or string suffix is not file identity and can
+credit an untouched harness file to an unrelated change.
+*/
+export function normalizeDiagnosticPath(diagnosticFile, { repoRoot, packageDir } = {}) {
+  const raw = String(diagnosticFile ?? "").replaceAll("\\", "/");
+  if (!raw) return raw;
+  const root = path.resolve(repoRoot ?? process.cwd());
+  const packageRoot = path.resolve(packageDir ?? root);
+  let absolute;
+  if (path.isAbsolute(raw)) absolute = path.resolve(raw);
+  else if (/^(packages|plugins)\//.test(raw)) absolute = path.resolve(root, raw);
+  else absolute = path.resolve(packageRoot, raw);
+  return path.relative(root, absolute).replaceAll("\\", "/") || ".";
+}
+
 /**
  * blocking = a diagnostic in a file this change touched; context = a diagnostic elsewhere, reported
  * and never failed on. Context separation is what keeps RUFU-446's and RUFU-813's known-red files
@@ -952,20 +970,32 @@ export function parseTscDiagnostics(output) {
  * blocks. Everything not attributable to a file is a harness failure and blocks too: a check that
  * cannot run must not report success.
  */
-export function classifyDiagnostics({ diagnostics, changedFileNames, exitCode, spawnFailed }) {
+export function classifyDiagnostics({
+  diagnostics,
+  changedFilePaths,
+  repoRoot = process.cwd(),
+  packageDir = repoRoot,
+  exitCode,
+  spawnFailed,
+}) {
   const blocking = [];
   const context = [];
   const harness = [];
-  const changedNames = new Set(changedFileNames ?? []);
+  const changedPaths = new Set(
+    (changedFilePaths ?? []).map((file) => normalizeDiagnosticPath(file, { repoRoot, packageDir: repoRoot })),
+  );
 
   if (spawnFailed) {
     harness.push({ code: "SPAWN_FAILED", message: "the compiler could not be started" });
   }
   for (const diagnostic of diagnostics) {
-    if (HARNESS_DIAGNOSTIC_CODES.has(diagnostic.code)) harness.push(diagnostic);
-    else if (changedNames.has(path.basename(diagnostic.file)) || [...changedNames].some((name) => diagnostic.file.endsWith(name))) {
-      blocking.push(diagnostic);
-    } else context.push(diagnostic);
+    const normalized = {
+      ...diagnostic,
+      file: normalizeDiagnosticPath(diagnostic.file, { repoRoot, packageDir }),
+    };
+    if (HARNESS_DIAGNOSTIC_CODES.has(diagnostic.code)) harness.push(normalized);
+    else if (changedPaths.has(normalized.file)) blocking.push(normalized);
+    else context.push(normalized);
   }
 
   if (!spawnFailed && diagnostics.length === 0 && exitCode !== 0) {
@@ -1022,10 +1052,11 @@ export function compileProfilePackage({ repoRoot, profile, files, tscPath, timeo
     });
     const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
     const diagnostics = parseTscDiagnostics(output);
-    const changedNames = files.map((relPath) => path.basename(relPath));
     const { blocking, context, harness } = classifyDiagnostics({
       diagnostics,
-      changedFileNames: changedNames,
+      changedFilePaths: files,
+      repoRoot,
+      packageDir,
       exitCode: result.status,
       spawnFailed: Boolean(result.error) || result.status === null,
     });
