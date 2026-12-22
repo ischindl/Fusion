@@ -411,8 +411,8 @@ describe("resolveChangedTestFiles over real repositories", () => {
 });
 
 describe("the validator as a command", () => {
-  function run(env, cwd) {
-    return spawnSync(process.execPath, [validatorPath], { cwd, encoding: "utf8", env: { ...process.env, ...env } });
+  function run(env, cwd, args = []) {
+    return spawnSync(process.execPath, [validatorPath, ...args], { cwd, encoding: "utf8", env: { ...process.env, ...env } });
   }
 
   it("refuses with base-unresolvable under REQUIRE_BASE instead of passing blind", (t) => {
@@ -454,6 +454,71 @@ describe("the validator as a command", () => {
     assert.match(text, /verdict=coverage-degraded/);
     assert.doesNotMatch(text, /verdict=covered/, "a run that saw no diff must not call itself covered");
     assert.ok(existsSync(path.join(fx.root, "packages", "core", "src", "a.test.ts")));
+  });
+
+  it("names only changed paths as blocking and identifies the package and config on refusal lines", (t) => {
+    const fx = makeRepo(t);
+    fx.write("package.json", JSON.stringify({ name: "@fixture/root", private: true }));
+    fx.write("packages/fixture/package.json", JSON.stringify({ name: "@fixture/pkg" }));
+    fx.write(
+      "packages/fixture/tsconfig.json",
+      JSON.stringify({ compilerOptions: { strict: true }, include: ["src"], exclude: ["src/**/*.test.ts"] }),
+    );
+    fx.write("packages/fixture/src/planted.test.ts", "export const planted = 1;\n");
+    fx.write(
+      "node_modules/typescript/bin/tsc",
+      [
+        "console.log(\"src/planted.test.ts(1,1): error TS2322: changed file red\");",
+        "console.log(\"src/missing.ts(1,1): error TS18003: harness red\");",
+        "console.log(\"src/other.ts(1,1): error TS2322: context red\");",
+        "process.exit(1);",
+        "",
+      ].join("\n"),
+    );
+    fx.commit("fixture");
+    const profilePath = path.join(fx.root, "profile.json");
+    fx.write(
+      "profile.json",
+      JSON.stringify([
+        {
+          id: "fix",
+          dir: "packages/fixture",
+          name: "@fixture/pkg",
+          baseConfig: "tsconfig.json",
+          pathPrefixes: ["packages/fixture/src"],
+        },
+      ]),
+    );
+    const env = {
+      FUSION_PROJECT_DIR: fx.root,
+      FUSION_CHANGED_TEST_TYPES_PATHS: "packages/fixture/src/planted.test.ts",
+      FUSION_CHANGED_TEST_TYPES_PROFILES: profilePath,
+    };
+
+    const jsonRun = run(env, fx.root, ["--json"]);
+    assert.equal(jsonRun.status, 1, jsonRun.stderr);
+    const report = JSON.parse(jsonRun.stdout);
+    assert.deepEqual(report.changedTestFiles, ["packages/fixture/src/planted.test.ts"]);
+    assert.equal(report.blocking.length, 1);
+    assert.equal(report.blocking[0].file, "packages/fixture/src/planted.test.ts");
+    assert.ok(report.changedTestFiles.includes(report.blocking[0].file));
+    assert.equal(report.harness.length, 1);
+    for (const row of [...report.blocking, ...report.harness, ...report.context]) {
+      assert.equal(row.dir, "packages/fixture");
+      assert.equal(row.profile, "fix");
+      assert.equal(row.baseConfig, "packages/fixture/tsconfig.json");
+      assert.equal(row.overlayConfig, ".tsconfig.test-check-changed.json");
+    }
+
+    const textRun = run(env, fx.root);
+    assert.equal(textRun.status, 1, textRun.stderr);
+    const origin = "packages/fixture profile fix extending packages/fixture/tsconfig.json via .tsconfig.test-check-changed.json";
+    assert.ok(textRun.stderr.includes(origin), textRun.stderr);
+    assert.ok(textRun.stderr.includes("packages/fixture/src/planted.test.ts"), textRun.stderr);
+    const blockingSection = textRun.stderr.split("::error title=changed-test-types harness failure")[0];
+    assert.doesNotMatch(blockingSection, /packages\/fixture\/src\/(missing|other)\.ts/);
+    assert.match(textRun.stdout, /outside the change set/);
+    assert.match(textRun.stdout, /did not fail this run/);
   });
 });
 

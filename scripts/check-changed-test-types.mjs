@@ -1030,7 +1030,7 @@ export function compileProfilePackage({ repoRoot, profile, files, tscPath, timeo
 
   if (!tscPath) {
     cleanup();
-    return { profileId: profile.id, skipped: "typescript-not-found", blocking: [], context: [], harness: [{ code: "TSC_NOT_FOUND", message: "no node_modules/typescript/bin/tsc in the checkout" }] };
+    return { profile, profileId: profile.id, skipped: "typescript-not-found", compiledFiles: 0, blocking: [], context: [], harness: [{ code: "TSC_NOT_FOUND", message: "no node_modules/typescript/bin/tsc in the checkout" }] };
   }
 
   try {
@@ -1101,6 +1101,37 @@ export function buildReport(env = process.env) {
   return { repoRoot, resolved, profiles, coverage, routed };
 }
 
+/*
+FNXC:ChangedTestRefusalOrigin 2026-12-22-13:17 (RUFU-1383):
+A refusal must identify the package directory, public profile id, base config, and generated overlay
+so the author can find the exact compile that judged the diagnostic. The JSON rows carry the same fields.
+*/
+function compileOrigin(profile) {
+  const dir = profile?.dir ?? "";
+  const id = profile?.id ?? dir;
+  /* partitionCoverage keys a profile as `<dir>#<id>`; the public profile id is the part after #. */
+  const profileId = id.startsWith(`${dir}#`) ? id.slice(dir.length + 1) : id;
+  return {
+    dir,
+    profile: profileId,
+    baseConfig: profile ? `${dir}/${profile.baseConfig ?? "tsconfig.json"}` : "",
+    overlayConfig: profile ? OVERLAY_CONFIG_FILE : "",
+  };
+}
+
+function withCompileOrigin(run, row) {
+  return { ...row, ...compileOrigin(run.profile) };
+}
+
+function formatCompileOrigin(row) {
+  return [
+    row.dir,
+    row.profile ? `profile ${row.profile}` : "",
+    row.baseConfig ? `extending ${row.baseConfig}` : "",
+    row.overlayConfig ? `via ${row.overlayConfig}` : "",
+  ].filter(Boolean).join(" ");
+}
+
 function main() {
   const env = process.env;
   const asJson = process.argv.includes("--json");
@@ -1116,9 +1147,9 @@ function main() {
     }
   }
 
-  const blocking = compileResults.flatMap((run) => run.blocking.map((d) => ({ ...d, dir: run.profile?.dir })));
-  const harness = compileResults.flatMap((run) => run.harness.map((h) => ({ ...h, dir: run.profile?.dir })));
-  const context = compileResults.flatMap((run) => run.context);
+  const blocking = compileResults.flatMap((run) => run.blocking.map((d) => withCompileOrigin(run, d)));
+  const harness = compileResults.flatMap((run) => run.harness.map((h) => withCompileOrigin(run, h)));
+  const context = compileResults.flatMap((run) => run.context.map((d) => withCompileOrigin(run, d)));
   const compiledFileCount = compileResults.reduce((sum, run) => sum + (run.compiledFiles ?? 0), 0);
   const skippedPackages = coverage.notCovered.filter((gap) =>
     resolved.changedTestPaths.some((relPath) => relPath.startsWith(`${gap.dir}/`)),
@@ -1139,8 +1170,7 @@ function main() {
           changedTestFiles: resolved.changedTestPaths,
           compiledFileCount,
           compiledPackages: compileResults.map((run) => ({
-            dir: run.profile?.dir,
-            profile: run.profile?.id ?? run.profile?.dir,
+            ...compileOrigin(run.profile),
             files: run.compiledFiles ?? 0,
             seconds: run.seconds ?? null,
           })),
@@ -1173,13 +1203,13 @@ function main() {
   if (blocking.length > 0) {
     console.error(`::error title=Fusion changed test-file typecheck failed::${blocking.length} blocking diagnostic(s) in changed test files`);
     for (const diagnostic of blocking.slice(0, ECHO_LIMIT)) {
-      console.error(`  ${diagnostic.dir ?? ""} ${diagnostic.file}(${diagnostic.line},${diagnostic.column}): ${diagnostic.code} ${diagnostic.message}`);
+      console.error(`  ${formatCompileOrigin(diagnostic)} ${diagnostic.file}(${diagnostic.line},${diagnostic.column}): ${diagnostic.code} ${diagnostic.message}`);
     }
   }
   if (harness.length > 0) {
     console.error(`::error title=changed-test-types harness failure::the check itself failed (${harness.length}); see the step output`);
     for (const failure of harness.slice(0, ECHO_LIMIT)) {
-      console.error(`  ${failure.dir ?? ""} ${failure.code}: ${failure.message}`);
+      console.error(`  ${formatCompileOrigin(failure)} ${failure.code}: ${failure.message}`);
     }
   }
   if (resolved.verdict === VERDICT_BASE_UNRESOLVABLE) {
@@ -1193,9 +1223,9 @@ function main() {
     );
   }
   if (context.length > 0) {
-    console.log(`::warning title=changed-test-types context diagnostics::${context.length} diagnostic(s) outside the changed files (reported, not failed on)`);
+    console.log(`::warning title=changed-test-types context diagnostics::${context.length} diagnostic(s) outside the change set; reported for visibility only and did not fail this run`);
     for (const diagnostic of context.slice(0, ECHO_LIMIT)) {
-      console.log(`  ${diagnostic.file}(${diagnostic.line},${diagnostic.column}): ${diagnostic.code} ${diagnostic.message}`);
+      console.log(`  ${formatCompileOrigin(diagnostic)} ${diagnostic.file}(${diagnostic.line},${diagnostic.column}): ${diagnostic.code} ${diagnostic.message}`);
     }
   }
   if (routed.uncovered.length > 0) {
