@@ -118,8 +118,17 @@ export function createPgTeardownDiagnostics(options: PgTeardownDiagnosticsOption
   }
 
   const now = options.now ?? Date.now;
-  const setTimer = options.setTimer ?? setTimeout;
-  const clearTimer = options.clearTimer ?? clearTimeout;
+  /*
+  FNXC:PgTimerTypes 2026-12-22-13:15 (RUFU-1383):
+  TimerHandle must denote the type the timer call produces across the DOM and Node overloads.
+  The changed-test-types checker is the only compiler that opens this file because the package config excludes it.
+  */
+  const setTimer: TimerFactory = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
+  /*
+  FNXC:PgTimerTypes 2026-12-22-13:15 (RUFU-1383):
+  The clear fallback must accept the same TimerHandle produced by TimerFactory; keep the real global at this boundary.
+  */
+  const clearTimer: (timer: TimerHandle) => void = options.clearTimer ?? ((timer) => clearTimeout(timer));
   const append = options.append ?? ((path, line) => appendFileSync(path, line));
   const writeError = options.writeError ?? ((line) => console.error(line));
   const thresholdMs = boundedEnvNumber(env, "FUSION_PG_TEST_TEARDOWN_DIAGNOSTICS_THRESHOLD_MS", 2_000);
