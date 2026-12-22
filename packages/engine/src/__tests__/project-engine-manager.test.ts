@@ -2129,6 +2129,136 @@ describe("ProjectEngineManager capacity probe attribution", () => {
     }
   });
 
+  describe("bounded startup capacity boundaries", () => {
+    let previousTimeoutEnv: string | undefined;
+
+    beforeEach(() => {
+      previousTimeoutEnv = process.env.FUSION_ENGINE_START_TIMEOUT_MS;
+      delete process.env.FUSION_ENGINE_START_TIMEOUT_MS;
+    });
+
+    afterEach(() => {
+      if (previousTimeoutEnv === undefined) delete process.env.FUSION_ENGINE_START_TIMEOUT_MS;
+      else process.env.FUSION_ENGINE_START_TIMEOUT_MS = previousTimeoutEnv;
+      vi.useRealTimers();
+    });
+
+    async function flushAsync(rounds = 8): Promise<void> {
+      for (let index = 0; index < rounds; index += 1) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    }
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((res) => { resolve = res; });
+      return { promise, resolve };
+    }
+
+    it("settles a never-settling store boot inside the probe bound without an outer start failure", async () => {
+      vi.useFakeTimers();
+      createTaskStoreForBackendMock.mockReturnValue(new Promise(() => {}));
+      const manager = new ProjectEngineManager(core, { startupCapacityProbeTimeoutMs: 25 });
+
+      const attempt = manager.ensureEngine("proj_cap");
+      void attempt.catch(() => undefined);
+      await flushAsync();
+      expect(createTaskStoreForBackendMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(25);
+
+      await expect(attempt).resolves.toBeDefined();
+      expect(ProjectEngine).toHaveBeenLastCalledWith(
+        expect.objectContaining({ maxConcurrent: REGISTRY_SETTINGS.maxConcurrent }),
+        expect.anything(),
+        expect.anything(),
+      );
+      expect(manager.getLastStartFailure("proj_cap")).toBeUndefined();
+      expect(manager.getStartBackoff("proj_cap")).toBeUndefined();
+      expect(manager.getStartAttempt("proj_cap")).toBeUndefined();
+      expect(manager.getCapacityProbeFailure("proj_cap")).toMatchObject({
+        boundary: "store-boot",
+        timedOut: true,
+        fellBackTo: "registry-snapshot",
+      });
+      expect(manager.getCapacityProbeFailure("proj_cap")!.message).toContain("25ms");
+    });
+
+    it("does not let a late successful probe clear the fallback episode or supply capacity", async () => {
+      vi.useFakeTimers();
+      const pendingBoot = deferred<{
+        taskStore: { getSettingsFast: () => Promise<Record<string, unknown>> };
+        shutdown: ReturnType<typeof vi.fn>;
+      }>();
+      const shutdown = vi.fn().mockResolvedValue(undefined);
+      createTaskStoreForBackendMock.mockReturnValue(pendingBoot.promise);
+      const manager = new ProjectEngineManager(core, { startupCapacityProbeTimeoutMs: 10 });
+
+      const attempt = manager.ensureEngine("proj_cap");
+      void attempt.catch(() => undefined);
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(attempt).resolves.toBeDefined();
+      expect(manager.getCapacityProbeFailure("proj_cap")!.timedOut).toBe(true);
+
+      pendingBoot.resolve({
+        taskStore: { getSettingsFast: async () => ({ maxConcurrent: 9 }) },
+        shutdown,
+      });
+      await flushAsync();
+
+      expect(shutdown).toHaveBeenCalledTimes(1);
+      expect(manager.getCapacityProbeFailure("proj_cap")!.failures).toBe(1);
+      expect(ProjectEngine).toHaveBeenLastCalledWith(
+        expect.objectContaining({ maxConcurrent: REGISTRY_SETTINGS.maxConcurrent }),
+        expect.anything(),
+        expect.anything(),
+      );
+    });
+
+    it("clamps the probe bound to a smaller engine-start attempt deadline", async () => {
+      vi.useFakeTimers();
+      process.env.FUSION_ENGINE_START_TIMEOUT_MS = "10000";
+      createTaskStoreForBackendMock.mockReturnValue(new Promise(() => {}));
+      const manager = new ProjectEngineManager(core, { startupCapacityProbeTimeoutMs: 20_000 });
+
+      const attempt = manager.ensureEngine("proj_cap");
+      void attempt.catch(() => undefined);
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await expect(attempt).rejects.toBeInstanceOf(EngineStartTimeoutError);
+      expect(manager.getCapacityProbeFailure("proj_cap")).toMatchObject({
+        boundary: "store-boot",
+        timedOut: true,
+      });
+      expect(manager.getCapacityProbeFailure("proj_cap")!.message).toContain("10000ms");
+    });
+
+    it("bounds a shared external-store settings leg and names its boundary", async () => {
+      vi.useFakeTimers();
+      const externalStore = {
+        getRootDir: () => dir,
+        getSettingsFast: vi.fn().mockReturnValue(new Promise(() => {})),
+      };
+      const manager = new ProjectEngineManager(core, {
+        externalTaskStore: externalStore as never,
+        startupCapacityProbeTimeoutMs: 15,
+      });
+
+      const attempt = manager.ensureEngine("proj_cap");
+      void attempt.catch(() => undefined);
+      await flushAsync();
+      await vi.advanceTimersByTimeAsync(15);
+
+      await expect(attempt).resolves.toBeDefined();
+      expect(createTaskStoreForBackendMock).not.toHaveBeenCalled();
+      expect(manager.getCapacityProbeFailure("proj_cap")).toMatchObject({
+        boundary: "shared-store-settings",
+        timedOut: true,
+      });
+    });
+  });
+
 });
 
 /*

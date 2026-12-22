@@ -33,7 +33,7 @@ import {
   setRunningAgentCountSource,
 } from "@fusion/core";
 import type { AuthStorageLike, ModelRegistryLike } from "./routes.js";
-import type { EngineStartStage, EngineStartCause } from "@fusion/engine";
+import type { EngineStartStage, EngineStartCause, EngineCapacityProbeRecord } from "@fusion/engine";
 /*
 FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the shared read + demotion helper so
 the manager-backed and manager-free arms answer a recorded start failure identically.
@@ -992,6 +992,10 @@ export interface EngineStatusCapacityProbe {
   failures: number;
   message: string;
   fellBackTo: "registry-snapshot";
+  /** The settings read leg that refused or exceeded its own bound. */
+  boundary?: EngineCapacityProbeRecord["boundary"];
+  /** True for a hung leg, false for a refusal; absent on healthy reads. */
+  timedOut?: boolean;
 }
 
 export interface EngineStatusPayload {
@@ -1338,6 +1342,8 @@ export async function buildEngineStatusPayload(
         failures: capacityProbeFailure.failures,
         message: capacityProbeFailure.message,
         fellBackTo: capacityProbeFailure.fellBackTo,
+        ...(capacityProbeFailure.boundary ? { boundary: capacityProbeFailure.boundary } : {}),
+        ...(capacityProbeFailure.timedOut !== undefined ? { timedOut: capacityProbeFailure.timedOut } : {}),
       },
     }
     : {};

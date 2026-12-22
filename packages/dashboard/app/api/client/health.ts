@@ -188,6 +188,18 @@ export interface EngineStatusResponse {
     phase?: string;
     phaseAgeMs?: number;
   };
+  /** Consecutive failed starts and the next reconciliation eligibility, when known. */
+  failureCount?: number;
+  nextAttemptAt?: string;
+  /** A degraded live-capacity read, including the leg that did not settle. */
+  capacityProbe?: {
+    at: string;
+    failures: number;
+    message: string;
+    fellBackTo: "registry-snapshot";
+    boundary?: "shared-store-settings" | "store-boot" | "settings-read" | "store-shutdown";
+    timedOut?: boolean;
+  };
   /** A deliberately paused project whose lanes are down can be resumed (distinct from starting). */
   canResume?: boolean;
 }

@@ -13,18 +13,16 @@
  *   - Graceful shutdown of all engines via `stopAll()`
  */
 
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { resolve as pathResolve } from "node:path";
 /* FNXC:EngineStartFailureSurfacing 2026-12-18-02:30 (RUFU-1268): the recording process names itself
    on the durable row so an operator can tell which host attempted the failed start. */
 import { hostname as osHostname } from "node:os";
 import {
-  createTaskStoreForBackend,
   // FNXC:ChatStaleSweepPause 2026-12-10-22:16 (RUFU-510): the pause-time sweep consumes the ONE
   // shared core sweep module and the project-scoped ChatStore built from the engine's PG layer.
   ChatStore,
   sweepStaleInFlightChatGenerations,
-  resolveEffectiveConcurrency,
   // FNXC:DelegationNodeIdentity 2026-12-10-01:16: boot-scope filter for remote nodes (see filterBootableProjects).
   resolveConfiguredNodeName,
   resolveLocalRegistryNodeId,
@@ -64,6 +62,11 @@ import {
   type EngineStartCause,
   type EngineStartTrace,
 } from "./project/engine-start-trace.js";
+import {
+  DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS,
+  probeStartupCapacity,
+  type StartupCapacityBoundary,
+} from "./project/startup-capacity-probe.js";
 import { ProjectEngine } from "./project-engine.js";
 import type { ProjectEngineOptions } from "./project-engine.js";
 import type { ProjectRuntimeConfig } from "./project/project-runtime.js";
@@ -114,6 +117,12 @@ export interface EngineManagerOptions {
    * project root. Callers may still pass per-call overrides via ensureEngine.
    */
   externalTaskStore?: ProjectEngineOptions["externalTaskStore"];
+  /*
+  FNXC:EngineStartBounds 2026-12-22-02:25:
+  Test/host tuning parity with HybridExecutorOptions. The effective probe bound is clamped to the
+  manager's engine-start attempt bound, so an inner diagnostic wait can never outlive its attempt.
+  */
+  startupCapacityProbeTimeoutMs?: number;
   /** Forward first-boot SQLite migration progress to a fixed-port holding server. */
   onMigrationProgress?: (event: MigrationProgressEvent) => void;
 }
@@ -206,6 +215,10 @@ export interface EngineCapacityProbeRecord {
   message: string;
   /** What the manager used instead, so the capacity number on the board has a source. */
   fellBackTo: "registry-snapshot";
+  /** The leg that refused or failed to settle, when the probe attempted a read. */
+  boundary?: StartupCapacityBoundary;
+  /** True only when the named leg exceeded its own bound; false for a refusal. */
+  timedOut?: boolean;
 }
 
 /** Rejection raised when a start attempt exceeds {@link resolveEngineStartTimeoutMs}. */
@@ -1732,71 +1745,65 @@ export class ProjectEngineManager {
     attempt: StartAttemptRecord,
   ) {
     const externalStore = this.options.externalTaskStore;
-    const getExternalSettingsFast = externalStore?.getSettingsFast;
-    if (externalStore && typeof getExternalSettingsFast === "function" && sameProjectRoot(externalStore.getRootDir(), workingDirectory)) {
-      return resolveEffectiveConcurrency(await getExternalSettingsFast.call(externalStore));
-    }
-
-    // A missing root cannot host a project-scoped store (notably a stale registry row).
-    if (!existsSync(workingDirectory)) {
-      return resolveEffectiveConcurrency(project.settings as Record<string, unknown> | undefined);
-    }
-
+    const sharedExternalStore = externalStore && sameProjectRoot(externalStore.getRootDir(), workingDirectory)
+      ? externalStore
+      : undefined;
     /*
-    FNXC:EngineStartDiagnostics 2026-12-18-16:55 (RUFU-1309):
-    The capacity probe's store boot was one unattributable await. The observer now records every
-    phase inside it against THIS attempt, and the settings read is its own phase (`settings-read`)
-    so "the store opened but the settings read hung" is a named phase, not a gap. The probe's
-    fallback semantics, its recorded EngineCapacityProbeRecord, and the store teardown in every
-    branch are unchanged - this only observes the boot it was already performing.
+    FNXC:EngineStartBounds 2026-12-22-02:25:
+    RUFU-1309's observer stays attached to the shared probe: boot phases and the settings-read leg
+    remain attributable to this attempt. The inner bound is independent of the outer 600 s deadline.
     */
     const observer = this.buildBootStageObserver(project.id, attempt);
-    try {
-      const boot = await createTaskStoreForBackend({
-        rootDir: workingDirectory,
-        projectId: project.id,
-        onBootStage: observer,
-      });
-      try {
-        const settingsT0 = Date.now();
-        try {
-          const settings = await boot.taskStore.getSettingsFast();
-          observer({ phase: "settings-read", durationMs: Date.now() - settingsT0, ok: true });
-          /*
-          A readable probe ENDS the episode: leaving the old record behind would keep reporting a
-          degradation the manager has already recovered from, which is the lie this record exists to
-          remove.
-          */
-          this.capacityProbeFailures.delete(project.id);
-          return resolveEffectiveConcurrency(settings);
-        } catch (err) {
-          observer({ phase: "settings-read", durationMs: Date.now() - settingsT0, ok: false });
-          throw err;
-        }
-      } finally {
-        await boot.shutdown();
-      }
-    } catch (error) {
-      /*
-      FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
-      The fallback stays - a project must still boot when its scoped store cannot be opened - but it
-      is no longer silent: the named project, the failure, and the count are recorded and readable,
-      and the journal says which project took the stale number.
-      */
-      const message = error instanceof Error ? error.message : String(error);
-      const prior = this.capacityProbeFailures.get(project.id);
-      const failures = (prior?.failures ?? 0) + 1;
-      this.capacityProbeFailures.set(project.id, {
-        at: Date.now(),
-        failures,
-        message,
-        fellBackTo: "registry-snapshot",
-      });
-      runtimeLog.warn(
-        `Capacity probe for project ${project.id} could not read live settings (attempt ${failures}); using the registry snapshot: ${message}`,
-      );
-      return resolveEffectiveConcurrency(project.settings as Record<string, unknown> | undefined);
+    const timeoutMs = Math.min(
+      this.options.startupCapacityProbeTimeoutMs ?? DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS,
+      this.engineStartTimeoutMs,
+    );
+    const result = await probeStartupCapacity({
+      project,
+      workingDirectory,
+      timeoutMs,
+      externalTaskStore: sharedExternalStore,
+      onBootStage: observer,
+      onSettingsRead: (event) => observer({
+        phase: "settings-read",
+        durationMs: event.durationMs,
+        ok: event.ok,
+      }),
+    });
+
+    if (result.source === "project-settings") {
+      /* Only a value consumed by THIS start clears the episode. A late success after a timeout
+         returns through the fallback arm and deliberately leaves the degradation record intact. */
+      this.capacityProbeFailures.delete(project.id);
+      return result.capacity;
     }
+
+    // A missing working directory returns the snapshot without attempting or recording a probe.
+    if (!result.boundary) return result.capacity;
+
+    /*
+    FNXC:CapacityProbeAttribution 2026-11-28-07:01 (RUFU-1235):
+    The fallback stays - a project must still boot when its scoped store cannot be opened - but the
+    named project, boundary, failure, and count are recorded and readable. A degraded read is not a
+    start failure and never arms start backoff.
+    */
+    const prior = this.capacityProbeFailures.get(project.id);
+    const failures = (prior?.failures ?? 0) + 1;
+    const message = result.message ?? "startup capacity probe did not settle";
+    this.capacityProbeFailures.set(project.id, {
+      at: Date.now(),
+      failures,
+      message,
+      fellBackTo: "registry-snapshot",
+      boundary: result.boundary,
+      ...(result.timedOut !== undefined ? { timedOut: result.timedOut } : {}),
+    });
+    const boundClause = result.timedOut ? `; bound ${timeoutMs}ms` : "";
+    runtimeLog.warn(
+      `Capacity probe for project ${project.id} could not read live settings ` +
+      `(attempt ${failures}; boundary ${result.boundary}${boundClause}); using the registry snapshot: ${message}`,
+    );
+    return result.capacity;
   }
 
   private buildEngineOptions(

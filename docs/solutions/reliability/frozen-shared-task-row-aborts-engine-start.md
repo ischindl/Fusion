@@ -122,6 +122,9 @@ shared read model is never a consumer's scratchpad):
   `review-merge-lane` arm fires on exactly `status ∈ {merging, merging-pr}` in a review/merge column.
   The leftover row therefore answers `connected: true`, and `EngineStatusBanner` returns `null` for a
   connected project, so neither the message nor a Start button renders.
+- RUFU-1367 now bounds the settings-only capacity read and makes its boundary and failed-attempt
+  details readable on the manager banner. The manager-free durable cross-process carrier and its
+  Mailbox notice remain RUFU-1268's scope.
 
 Also corrected here: the stale-active `agent_runs` row is not ownerless.
 `SelfHealingManager.recoverStaleHeartbeatRuns()` closes it and is registered in startup recovery and

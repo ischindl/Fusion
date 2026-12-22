@@ -3514,6 +3514,13 @@ Multi-project orchestration spans core + engine.
 - `ProjectManager` instantiates per-project runtimes and forwards events with project attribution
 - Runtime startup/update resolves `ProjectRuntimeConfig.workingDirectory` through `CentralCore.resolveLocalProjectWorkingDirectory()` / `resolveProjectWorkingDirectory(projectId,nodeId)` using exact `projectNodePathMappings` rows for the active node; missing mappings are hard failures (no fallback to `RegisteredProject.path`).
 - **Boot invariant:** HTTP listen never waits for `HybridExecutor.initialize()`. Project runtime loading is per-project work that scales with the registry, so all three boot surfaces (`fn dashboard`, `fn serve`, `fn daemon`) background it and release the migration holding server on schedule — a held holding server answers every non-health `/api/*` request with `503`, so awaiting the boot would pin board writes to database latency. Consumers ask instead of assuming: `whenReady()` (shared with `initialize()`), a bounded per-project capacity probe, and a self-bounded `shutdown()` that aborts an in-flight boot rather than leaking runtimes. See "Boot lifecycle" in `docs/multi-project.md`.
+<!--
+FNXC:EngineStartBounds 2026-12-22-03:22:
+RUFU-1367 makes the settings-only read independently bounded without changing the outer attempt
+budget. The invariant and the stages that deliberately retain only that outer budget are recorded
+here so a future probe cannot quietly become another 600 s wait.
+-->
+- **Settings-read boundary invariant (RUFU-1367):** a boundary that exists only to read a settings number carries its own bound and a named fallback; the outer attempt bound is never the only bound on such a read. The boundary that gave up is published where an operator reads it. The other stages (`registry-read`, `working-directory`, `singleton-acquire`, `runtime-start`, `started-hook`, and `complete`) intentionally keep only the outer attempt bound.
 
 ### Runtime abstraction
 Defined in `project-runtime.ts`:

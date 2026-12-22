@@ -1636,7 +1636,14 @@
     "stageSingletonAcquire": "waiting for the engine lock held by another process",
     "stageRuntimeStart": "starting the engine runtime",
     "stageStartedHook": "finishing engine startup hooks",
-    "stageComplete": "finishing engine startup"
+    "stageComplete": "finishing engine startup",
+    "startAttempts": "Start attempts failed: {{count}}. Next attempt in {{next}}.",
+    "capacityProbeStalled": "Live capacity read stalled at {{boundary}}: {{message}}; using the registry snapshot.",
+    "capacityProbeRefused": "Live capacity read was refused at {{boundary}}: {{message}}; using the registry snapshot.",
+    "capacityBoundarySharedStore": "shared-store-settings",
+    "capacityBoundaryStoreBoot": "store-boot",
+    "capacityBoundarySettingsRead": "settings-read",
+    "capacityBoundaryStoreShutdown": "store-shutdown"
   },
   "projectSelector": {
     "clearSearch": "Clear search",

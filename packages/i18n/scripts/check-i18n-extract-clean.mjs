@@ -69,14 +69,22 @@ FNXC:i18n-ExtractChurn 2026-11-19-16:06 (re-measured, 159679 → 159673):
 across the 17 catalog files. Measured the same way as before: clean tree, `pnpm i18n:extract`, `git diff --numstat`, restore.
 The budget tightened by 6 lines (3 insertions + 3 deletions); no constant was chosen by hand.
 */
+/*
+FNXC:I18nExtractChurn 2026-12-22-02:44:
+RUFU-1367 added seven engine-banner keys to each of the seven app catalogs. A clean-tree
+`pnpm i18n:extract -q` measured 79,790 insertions and 84,473 deletions across 17 files
+(164,263 churn lines), exactly the +4,590 growth reported by the guard. This is the documented
+measured tracking update for that cosmetic relocation churn; the extract diff itself was restored,
+not committed, and no key or translated value was removed.
+*/
 export const EXTRACT_CHURN_BASELINE = {
-  measuredAt: "2026-11-19",
-  baseSha: "d3ca5876b21c9c70a7bf944dea8e4db90bc608db",
+  measuredAt: "2026-12-22",
+  baseSha: "d87d6459612fe14662cf8f29a3901dadc297fb44",
   command: "pnpm i18n:extract",
   files: 17,
-  insertions: 77279,
-  deletions: 82394,
-  totalChurn: 159673,
+  insertions: 79790,
+  deletions: 84473,
+  totalChurn: 164263,
 };
 
 /** Parse `git diff --numstat` output into per-file churn rows. Pure. */

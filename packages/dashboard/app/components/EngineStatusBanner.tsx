@@ -31,6 +31,20 @@ const START_STAGE_KEYS: Record<string, string> = {
   complete: "engineBanner.stageComplete",
 };
 
+const CAPACITY_BOUNDARY_KEYS: Record<string, string> = {
+  "shared-store-settings": "engineBanner.capacityBoundarySharedStore",
+  "store-boot": "engineBanner.capacityBoundaryStoreBoot",
+  "settings-read": "engineBanner.capacityBoundarySettingsRead",
+  "store-shutdown": "engineBanner.capacityBoundaryStoreShutdown",
+};
+
+/*
+FNXC:EngineStartBounds 2026-12-22-02:40:
+The banner renders only fields already carried by the status payload: failed-attempt count, the
+next reconciliation time, and the capacity read's boundary and outcome. The connected early return
+stays intact, so a live project never gets an empty banner shell on either breakpoint.
+*/
+
 /*
  * FNXC:EngineStatusBanner 2026-06-22-00:00:
  * The project banner stack needs a single visible remediation when the dashboard is loaded but the current project's engine is absent. Hide the entire component once `connected` is true so no empty wrapper, button shell, or stale aria surface remains in the DOM.
@@ -45,6 +59,33 @@ export function EngineStatusBanner({ projectId }: EngineStatusBannerProps) {
   const isExternallyOwned = status.reason === "externally-owned";
   const isPaused = status.reason === "paused";
   const startFailed = status.reason === "start-failed" ? status.lastStartFailure : undefined;
+  const capacityProbe = status.capacityProbe;
+  const capacityBoundary = capacityProbe
+    ? t(
+      CAPACITY_BOUNDARY_KEYS[capacityProbe.boundary ?? "settings-read"] ?? "engineBanner.capacityBoundarySettingsRead",
+      "settings-read",
+    )
+    : undefined;
+  const capacityProbeMessage = capacityProbe
+    ? t(
+      capacityProbe.timedOut ? "engineBanner.capacityProbeStalled" : "engineBanner.capacityProbeRefused",
+      capacityProbe.timedOut
+        ? "Live capacity read stalled at {{boundary}}: {{message}}; using the registry snapshot."
+        : "Live capacity read was refused at {{boundary}}: {{message}}; using the registry snapshot.",
+      { boundary: capacityBoundary ?? "settings-read", message: capacityProbe.message },
+    )
+    : null;
+  const nextAttemptMs = status.nextAttemptAt ? Date.parse(status.nextAttemptAt) - Date.now() : null;
+  const nextAttempt = nextAttemptMs !== null && Number.isFinite(nextAttemptMs)
+    ? formatDurationMs(Math.max(0, nextAttemptMs))
+    : "not scheduled";
+  const startAttempts = startFailed && status.failureCount !== undefined
+    ? t(
+      "engineBanner.startAttempts",
+      "Start attempts failed: {{count}}. Next attempt in {{next}}.",
+      { count: status.failureCount, next: nextAttempt },
+    )
+    : null;
 
   /*
    * FNXC:EngineStatusTruth 2026-11-07-13:55 (RUFU-496):
@@ -140,6 +181,8 @@ export function EngineStatusBanner({ projectId }: EngineStatusBannerProps) {
           })}
         </p>
       )}
+      {startAttempts && <p className="engine-status-banner__error" role="status">{startAttempts}</p>}
+      {capacityProbeMessage && <p className="engine-status-banner__error" role="status">{capacityProbeMessage}</p>}
       {error && <p className="engine-status-banner__error" role="alert">{t("engineBanner.error", "Start failed: {{message}}", { message: error })}</p>}
     </Banner>
   );

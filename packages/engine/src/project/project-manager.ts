@@ -1,11 +1,14 @@
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
-import { createTaskStoreForBackend, resolveEffectiveConcurrency, resolveConfiguredNodeName, resolveLocalRegistryNodeId, type Task, type CentralCore, type RegisteredProject, type BootStage } from "@fusion/core";
+import { resolveConfiguredNodeName, resolveLocalRegistryNodeId, type Task, type CentralCore, type RegisteredProject, type BootStage } from "@fusion/core";
 import {
   classifyEngineStartFailure,
   createEngineStartTrace,
   describeEngineStartFailure,
 } from "./engine-start-trace.js";
+import {
+  DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS,
+  probeStartupCapacity,
+} from "./startup-capacity-probe.js";
 import { InProcessRuntime } from "../runtimes/in-process-runtime.js";
 import { ChildProcessRuntime } from "../runtimes/child-process-runtime.js";
 import { RemoteNodeRuntime } from "../runtimes/remote-node-runtime.js";
@@ -754,7 +757,6 @@ export class ProjectManager extends EventEmitter<ProjectManagerEvents> {
   refused. No durable carrier is invented here; that is RUFU-1268's.
   */
   private async resolveStartupConcurrency(project: RegisteredProject, workingDirectory: string) {
-    if (!existsSync(workingDirectory)) return resolveEffectiveConcurrency(project.settings);
     const startedAt = Date.now();
     const trace = createEngineStartTrace({ token: 1, startedAt });
     const observer = (stage: BootStage) => {
@@ -770,34 +772,43 @@ export class ProjectManager extends EventEmitter<ProjectManagerEvents> {
         );
       }
     };
-    try {
-      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id, onBootStage: observer });
-      try {
-        const capacity = resolveEffectiveConcurrency(await boot.taskStore.getSettingsFast());
-        projectManagerLog.debug(
-          `Startup capacity probe for ${project.id} read live settings successfully`,
-        );
-        return capacity;
-      } finally {
-        await boot.shutdown();
-      }
-    } catch (error) {
-      const classified = classifyEngineStartFailure({
-        error,
-        trace,
-        timedOut: false,
-        stage: "startup-concurrency",
-      });
-      projectManagerLog.warn(
-        `Startup capacity for ${project.id} fell back to the registry concurrency snapshot: ` +
-        describeEngineStartFailure({
-          failure: classified,
-          projectId: project.id,
-          ageMs: Date.now() - startedAt,
-        }),
+    const result = await probeStartupCapacity({
+      project,
+      workingDirectory,
+      onBootStage: observer,
+    });
+    if (result.source === "project-settings") {
+      projectManagerLog.debug(
+        `Startup capacity probe for ${project.id} read live settings successfully`,
       );
-      return resolveEffectiveConcurrency(project.settings);
+      return result.capacity;
     }
+    if (!result.boundary) return result.capacity;
+
+    /*
+    FNXC:EngineStartBounds 2026-12-22-02:26:
+    The third sibling now uses the same bounded probe and names the leg instead of swallowing its
+    failure. Its 45 s default is intentional; HybridExecutor keeps its separate 2 500 ms bound.
+    */
+    const timedOut = result.timedOut === true;
+    const classified = classifyEngineStartFailure({
+      error: timedOut ? undefined : result.error,
+      trace,
+      timedOut,
+      stage: "startup-concurrency",
+    });
+    const boundClause = timedOut
+      ? ` (capacity probe exceeded ${DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS}ms; boundary ${result.boundary})`
+      : ` (boundary ${result.boundary})`;
+    projectManagerLog.warn(
+      `Startup capacity for ${project.id} fell back to the registry concurrency snapshot${boundClause}: ` +
+      describeEngineStartFailure({
+        failure: classified,
+        projectId: project.id,
+        ageMs: Date.now() - startedAt,
+      }),
+    );
+    return result.capacity;
   }
 
   /**

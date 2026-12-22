@@ -575,6 +575,47 @@ describe("buildEngineStatusPayload — a real start attempt", () => {
     expectNoContradictoryTriple(payload as Record<string, unknown>);
   });
 
+  it("publishes the failed boundary and hung state without masking live lanes", async () => {
+    const at = Date.now() - 90_000;
+    registry.entries = [{ projectId: "proj_aaa", store: storeWithRunningAgents(2) }];
+    const payload = await buildEngineStatusPayload(
+      "proj_aaa",
+      {
+        engineManager: managerDouble({
+          capacityProbe: {
+            at,
+            failures: 1,
+            message: "Startup capacity probe exceeded 25ms at store-boot",
+            fellBackTo: "registry-snapshot",
+            boundary: "store-boot",
+            timedOut: true,
+          },
+        }) as never,
+        centralCore: coreDouble() as never,
+      },
+    );
+
+    expect(payload.connected).toBe(true);
+    expect(payload.reason).toBe("live-without-handle");
+    expect(payload.capacityProbe).toMatchObject({
+      boundary: "store-boot",
+      timedOut: true,
+      failures: 1,
+      fellBackTo: "registry-snapshot",
+    });
+  });
+
+  it("adds no probe fields for a healthy read or the manager-free arm", async () => {
+    const healthy = await buildEngineStatusPayload(
+      "proj_aaa",
+      { engineManager: managerDouble({ engine: { getTaskStore: () => storeWithRunningAgents(0) } }) as never, centralCore: coreDouble() as never },
+    );
+    const managerFree = await buildEngineStatusPayload("proj_aaa", undefined);
+
+    expect(healthy.capacityProbe).toBeUndefined();
+    expect(managerFree).not.toHaveProperty("capacityProbe");
+  });
+
   it("reports no capacity degradation while the live read is healthy", async () => {
     const payload = await buildEngineStatusPayload(
       "proj_aaa",

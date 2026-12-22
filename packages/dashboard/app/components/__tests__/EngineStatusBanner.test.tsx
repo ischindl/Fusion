@@ -241,6 +241,96 @@ describe("EngineStatusBanner", () => {
     expect(screen.getByTestId("engine-status-banner")).toHaveTextContent("This project is paused");
   });
 
+  it("renders failed attempts, the next attempt, and a stalled capacity boundary", async () => {
+    mockFetchEngineStatus.mockResolvedValueOnce({
+      connected: false,
+      starting: false,
+      canStart: true,
+      reason: "start-failed",
+      failureCount: 3,
+      nextAttemptAt: new Date(Date.now() + 120_000).toISOString(),
+      lastStartFailure: {
+        at: new Date(Date.now() - 45_000).toISOString(),
+        stage: "startup-concurrency",
+        message: "Engine start did not settle within its deadline",
+        timedOut: true,
+      },
+      capacityProbe: {
+        at: new Date().toISOString(),
+        failures: 1,
+        message: "capacity probe exceeded 25ms",
+        fellBackTo: "registry-snapshot",
+        boundary: "store-boot",
+        timedOut: true,
+      },
+      projectId: "project-a",
+    });
+
+    render(<EngineStatusBanner projectId="project-a" />);
+
+    const banner = await screen.findByTestId("engine-status-banner");
+    expect(banner).toHaveTextContent("Start attempts failed: 3");
+    expect(banner).toHaveTextContent("Next attempt in 2m");
+    expect(banner).toHaveTextContent("stalled at store-boot");
+    expect(banner).toHaveTextContent("capacity probe exceeded 25ms");
+  });
+
+  it("distinguishes a refused capacity read from a hung one", async () => {
+    mockFetchEngineStatus.mockResolvedValueOnce({
+      connected: false,
+      starting: false,
+      canStart: true,
+      reason: "start-failed",
+      lastStartFailure: {
+        at: new Date().toISOString(),
+        stage: "startup-concurrency",
+        message: "settings read refused",
+        timedOut: false,
+      },
+      capacityProbe: {
+        at: new Date().toISOString(),
+        failures: 1,
+        message: "settings read refused",
+        fellBackTo: "registry-snapshot",
+        boundary: "settings-read",
+        timedOut: false,
+      },
+      projectId: "project-a",
+    });
+
+    render(<EngineStatusBanner projectId="project-a" />);
+
+    expect(await screen.findByTestId("engine-status-banner")).toHaveTextContent(
+      "was refused at settings-read",
+    );
+  });
+
+  it("keeps the connected early return when a degraded probe is present", async () => {
+    mockFetchEngineStatus.mockResolvedValueOnce({
+      connected: true,
+      starting: false,
+      canStart: false,
+      engineHandle: true,
+      capacityProbe: {
+        at: new Date().toISOString(),
+        failures: 1,
+        message: "capacity probe exceeded 25ms",
+        fellBackTo: "registry-snapshot",
+        boundary: "store-boot",
+        timedOut: true,
+      },
+      projectId: "project-a",
+    });
+
+    const { queryByTestId, container } = render(<EngineStatusBanner projectId="project-a" />);
+    await act(async () => {
+      await flushPromises();
+    });
+
+    expect(queryByTestId("engine-status-banner")).toBeNull();
+    expect(container.querySelector('[aria-live="polite"]')).toBeNull();
+  });
+
   it("names the recorded reason when the last start failed", async () => {
     mockFetchEngineStatus.mockResolvedValueOnce({
       connected: false,

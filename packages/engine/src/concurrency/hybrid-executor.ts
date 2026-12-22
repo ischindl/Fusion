@@ -1,6 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
-import { createTaskStoreForBackend, resolveEffectiveConcurrency, type Task, type CentralCore, type RegisteredProject, type IsolationMode, type BootStage } from "@fusion/core";
+import { resolveEffectiveConcurrency, type Task, type CentralCore, type RegisteredProject, type IsolationMode, type BootStage } from "@fusion/core";
 import {
   classifyEngineStartFailure,
   createEngineStartTrace,
@@ -16,6 +15,8 @@ import type {
 } from "../project/project-runtime.js";
 
 import { hybridExecutorLog } from "../logger.js";
+import { createStartupCapacityProbe } from "../project/startup-capacity-probe.js";
+import { settleWithin } from "../util/settle-within.js";
 
 /**
  * How long {@link HybridExecutor.shutdown} waits for project runtime loading to land before it
@@ -30,42 +31,6 @@ export const DEFAULT_SHUTDOWN_INIT_WAIT_TIMEOUT_MS = 5_000;
  * settings; it must never decide how long boot takes.
  */
 export const DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS = 2_500;
-
-type Settled<A, B> = { status: "value"; value: A } | { status: "timeout"; reason: B } | { status: "rejected"; error: unknown };
-
-/**
- * Settle `promise` within `timeoutMs`, reporting which of the three outcomes happened instead of
- * collapsing them into a rejection. The caller keeps ownership of `promise`, so a late resolution
- * still runs whatever cleanup the caller attached to it — racing it away must never strand a
- * resource (e.g. a task store that finished booting after the probe gave up).
- *
- * A non-finite or non-positive bound disables the deadline and waits for the promise.
- */
-async function settleWithin<A>(promise: Promise<A>, timeoutMs: number): Promise<Settled<A, "timeout">> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    try {
-      return { status: "value", value: await promise };
-    } catch (error) {
-      return { status: "rejected", error };
-    }
-  }
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise.then(
-        (value) => ({ status: "value", value }) as Settled<A, "timeout">,
-        (error: unknown) => ({ status: "rejected", error }) as Settled<A, "timeout">,
-      ),
-      new Promise<Settled<A, "timeout">>((resolve) => {
-        timer = setTimeout(() => resolve({ status: "timeout", reason: "timeout" }), timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
 
 /**
  * How long a caller may wait for {@link HybridExecutor.whenReady} before it has to answer honestly
@@ -525,8 +490,6 @@ export class HybridExecutor extends EventEmitter<HybridExecutorEvents> {
     project: RegisteredProject,
     workingDirectory: string,
   ): Promise<{ maxConcurrent: number; worktreeLimit: number | null; source: "project-settings" | "registry-snapshot" }> {
-    if (!existsSync(workingDirectory)) return { ...resolveEffectiveConcurrency(project.settings), source: "registry-snapshot" };
-
     const timeoutMs = this.options.startupCapacityProbeTimeoutMs ?? DEFAULT_STARTUP_CAPACITY_PROBE_TIMEOUT_MS;
     /*
     FNXC:EngineStartDiagnostics 2026-12-18-19:00 (RUFU-1309):
@@ -552,30 +515,26 @@ export class HybridExecutor extends EventEmitter<HybridExecutorEvents> {
         );
       }
     };
-    const probe = (async () => {
-      const boot = await createTaskStoreForBackend({ rootDir: workingDirectory, projectId: project.id, onBootStage: observer });
-      try {
-        return resolveEffectiveConcurrency(await boot.taskStore.getSettingsFast());
-      } finally {
-        await boot.shutdown();
+    const execution = createStartupCapacityProbe({ project, workingDirectory, onBootStage: observer });
+    // The shared chain keeps its own late teardown; this handler prevents a late refusal escaping.
+    execution.promise.catch(() => {});
+    const settled = await settleWithin(execution.promise, timeoutMs);
+    if (settled.status === "value") {
+      if (settled.value.kind === "snapshot") {
+        return { ...resolveEffectiveConcurrency(project.settings), source: "registry-snapshot" };
       }
-    })();
-    // The probe keeps running (and closing its own store) after a timeout; swallow a late
-    // rejection so it cannot surface as an unhandled rejection in the host process.
-    probe.catch(() => {});
-
-    const settled = await settleWithin(probe, timeoutMs);
-    if (settled.status === "value") return { ...settled.value, source: "project-settings" };
+      return { ...resolveEffectiveConcurrency(settled.value.settings), source: "project-settings" };
+    }
 
     /*
-    FNXC:EngineStartDiagnostics 2026-12-18-19:00 (RUFU-1309):
-    The fallback warn routes through the shared closed classifier. The timeout clause keeps its
-    exact wording (the bound's name, never a cause of death). The raw error text is deliberately
-    NOT echoed into the line: the classified sentence is the diagnostic, and a raw driver cause
-    can carry connection material that `redactConnectionString` masks only partially (it redacts
-    passwords, not hosts). One attributable sentence, no credential exposure by construction.
+    FNXC:EngineStartBounds 2026-12-22-02:26:
+    The hybrid host keeps its intentional 2 500 ms default and its exact fallback wording. The
+    shared execution adds the leg name without changing RUFU-322's serial-boot budget.
     */
     const timedOut = settled.status === "timeout";
+    const boundary = timedOut
+      ? execution.currentBoundary() ?? "store-boot"
+      : execution.failureBoundary() ?? "store-boot";
     const classified = classifyEngineStartFailure({
       error: timedOut ? undefined : settled.error,
       trace,
@@ -587,7 +546,9 @@ export class HybridExecutor extends EventEmitter<HybridExecutorEvents> {
       projectId: project.id,
       ageMs: Date.now() - startedAt,
     });
-    const boundClause = timedOut ? ` (capacity probe exceeded ${timeoutMs}ms)` : "";
+    const boundClause = timedOut
+      ? ` (capacity probe exceeded ${timeoutMs}ms; boundary ${boundary})`
+      : ` (boundary ${boundary})`;
     hybridExecutorLog.warn(
       `Startup capacity for ${project.id} fell back to the registry concurrency snapshot${boundClause}: ${sentence}`,
     );

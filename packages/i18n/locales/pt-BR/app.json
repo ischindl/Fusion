@@ -2964,7 +2964,14 @@
     "stageSingletonAcquire": "à espera do bloqueio do motor detido por outro processo",
     "stageRuntimeStart": "a iniciar o runtime do motor",
     "stageStartedHook": "a concluir as hooks de iniciação do motor",
-    "stageComplete": "a concluir a iniciação do motor"
+    "stageComplete": "a concluir a iniciação do motor",
+    "startAttempts": "Start attempts failed: {{count}}. Next attempt in {{next}}.",
+    "capacityProbeStalled": "Live capacity read stalled at {{boundary}}: {{message}}; using the registry snapshot.",
+    "capacityProbeRefused": "Live capacity read was refused at {{boundary}}: {{message}}; using the registry snapshot.",
+    "capacityBoundarySharedStore": "shared-store-settings",
+    "capacityBoundaryStoreBoot": "store-boot",
+    "capacityBoundarySettingsRead": "settings-read",
+    "capacityBoundaryStoreShutdown": "store-shutdown"
   },
   "nativeStructure": {
     "previewUnavailable": "",
