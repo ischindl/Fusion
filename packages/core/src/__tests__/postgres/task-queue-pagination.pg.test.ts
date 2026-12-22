@@ -12,6 +12,7 @@ The keyset walk is proven by exhaustion: every page is collected and compared to
 expected order, so a gap or a duplicate fails rather than hiding inside an unread page.
 */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
+import { sql } from "drizzle-orm";
 import {
   pgDescribe,
   createSharedPgTaskStoreTestHarness,
@@ -75,6 +76,30 @@ pgTest("Lane-scoped board pagination (PostgreSQL)", () => {
     // The rest of the page is still plain arrival order behind the boosted head.
     expect(firstPageAfter.tasks.slice(1).map((task) => task.id)).toEqual(tasks.slice(0, 2).map((task) => task.id));
     expect(firstPageAfter.total).toBe(12);
+  });
+
+  it("walks a repaired boost without a gap or a duplicate", async () => {
+    const store = h.store();
+    const tasks = await seed(6, "todo");
+    const late = tasks.at(-1)!;
+    const args = {
+      requestId: "req-page-encoding",
+      workflowId: "builtin:coding",
+      expectedColumn: late.column,
+      expectedColumnEntryAt: resolveTaskColumnEntryAt(late),
+    };
+    const boosted = await store.boostTask(late.id, args);
+    expect(boosted.ok).toBe(true);
+    if (!boosted.ok) return;
+    await h.adminDb().execute(sql`
+      UPDATE project.tasks SET queue_boost = to_jsonb(queue_boost::text) WHERE id = ${late.id}
+    `);
+    const retry = await store.boostTask(late.id, args);
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+
+    const expected = [late.id, ...tasks.filter((task) => task.id !== late.id).map((task) => task.id)];
+    expect(await walk(["todo"], "queue", 2)).toEqual(expected);
   });
 
   it("puts the latest boost ahead of an earlier one, then arrival order behind both", async () => {

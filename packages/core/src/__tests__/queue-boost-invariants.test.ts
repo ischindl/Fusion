@@ -2,11 +2,12 @@
 FNXC:QueueBoostService 2026-12-18-06:45 (RUFU-1089):
 Non-database invariants of the queue-rank lever, asserted on structure and behavior:
 
-1. WRITER INVENTORY RATCHET - the only code that writes `queueBoost` is still `boostTaskImpl`.
-   Structural scan of every production source file (comments stripped, tests excluded): the ONLY
-   callers of the writer are the exact delegating inventory below, and no production file mints a
-   rank literal (`queueBoost: {`) outside the writer module. A new writer or a new non-delegating
-   caller fails this test loudly.
+1. WRITER INVENTORY RATCHET - `boostTaskImpl` remains the only rank-minting writer, with one narrow
+   shape-only repair writer for already-encoded rows. Structural scan of every production source file
+   (comments stripped, tests excluded): the ONLY callers of the rank-minting writer are the exact
+   delegating inventory below, no production file mints a rank literal (`queueBoost: {`) outside the
+   writer module, and the repair module cannot allocate a sequence. A new rank writer or a new
+   non-delegating caller fails this test loudly.
 2. RANK-ORDER SOURCE - the standing read ranks from the DISPATCH order (`order: "queue"`), never
    the board's display/attention order (RUFU-526), so a display-ladder change cannot silently
    renumber a tool answer.
@@ -74,6 +75,17 @@ describe("queue-rank writer inventory ratchet (RUFU-1089)", () => {
     // The writer definition site is single: exactly one `export async function boostTaskImpl(`.
     const writerSource = stripComments(readFileSync(join(REPO_ROOT, "packages/core/src/task-store/task-queue-order-ops.ts"), "utf8"));
     expect(writerSource.match(/export async function boostTaskImpl\(/g)).toHaveLength(1);
+  });
+
+  it("the shape-only repair writer cannot mint or re-rank a boost", () => {
+    const repairSource = stripComments(readFileSync(
+      join(REPO_ROOT, "packages/core/src/task-store/async/async-queue-boost-shape.ts"),
+      "utf8",
+    ));
+    expect(repairSource).not.toContain("nextval('project.task_queue_boost_seq')");
+    expect(repairSource).not.toContain("queueBoost: {");
+    expect(repairSource).toContain("jsonb_typeof(queue_boost) = 'string'");
+    expect(repairSource).toContain("project_id = ${projectId}");
   });
 
   it("no production file outside the writer module mints a rank literal", () => {

@@ -382,9 +382,10 @@ export async function updateTaskUnlockedImpl(store: TaskStore, id: string, updat
         };
       }
       /* FNXC:TaskQueueOrder 2026-09-17-12:07: FN-509 retired the priority field. A generic update
-         can no longer set one, and it deliberately cannot set `queueBoost` either — the durable
-         rank has exactly one writer (`boostTask`), so a stale generic snapshot can neither erase a
-         fresh Boost nor resurrect one a Reset invalidated. */
+         can no longer set one, and it deliberately cannot set `queueBoost` either — `boostTask` is
+         the only rank-minting writer, while the bounded shape-only repair rewrites an already-encoded
+         rank without allocating a sequence. A stale generic snapshot can neither erase a fresh Boost
+         nor resurrect one a Reset invalidated. */
       if (updates.worktree === null) {
         task.worktree = undefined;
       } else if (updates.worktree !== undefined) {

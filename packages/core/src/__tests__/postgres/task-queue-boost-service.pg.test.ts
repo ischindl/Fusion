@@ -186,6 +186,34 @@ pgTest("queue boost agent-surface service (PostgreSQL)", () => {
     expect(fresh.boost.sequence).not.toBe(first.boost.sequence);
   });
 
+  it("repairs a double-encoded same-request boost without minting another sequence", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "Service encoding repair" });
+    const first = await applyQueueBoostAsAgent(store, operatorInput("req-encoding-repair", task.id));
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    await h.adminDb().execute(sql`
+      UPDATE project.tasks SET queue_boost = to_jsonb(queue_boost::text) WHERE id = ${task.id}
+    `);
+    const [poisoned] = await h.adminDb().execute(sql`
+      SELECT jsonb_typeof(queue_boost) AS kind FROM project.tasks WHERE id = ${task.id}
+    `);
+    expect(poisoned.kind).toBe("string");
+
+    const replay = await applyQueueBoostAsAgent(store, operatorInput("req-encoding-repair", task.id));
+    expect(replay.ok).toBe(true);
+    if (!replay.ok) return;
+    expect(replay.outcome).toBe("repaired-encoding");
+    expect(replay.boost.sequence).toBe(first.boost.sequence);
+    const [current] = await h.adminDb().execute(sql`
+      SELECT jsonb_typeof(queue_boost) AS kind FROM project.tasks WHERE id = ${task.id}
+    `);
+    expect(current.kind).toBe("object");
+    const rows = await auditRows(store, task.id);
+    expect(rows.map((row) => row.metadata.outcome).sort()).toEqual(["granted", "repaired-encoding"]);
+  });
+
   it("refuses a bound agent principal on a foreign card with zero rank writes; unbound and operator succeed", async () => {
     const store = h.store();
     const own = await store.createTask({ description: "Bound agent own card" });

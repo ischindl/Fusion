@@ -4044,6 +4044,12 @@ export type {
   QueueBoostPrincipalKind,
   QueueBoostRefusalReason,
 } from "./task-store/queue-boost-service.js";
+/* FNXC:TaskQueueBoostEncoding 2026-12-21-23:35: the engine sweep consumes the same closed repair projection as store-open; it is not a second audit contract. */
+export { queueBoostEncodingRepairAuditMetadata } from "./task-store/async/async-queue-boost-shape.js";
+export type {
+  QueueBoostEncodingRepairOptions,
+  QueueBoostEncodingRepairResult,
+} from "./task-store/async/async-queue-boost-shape.js";
 export { readQueueRank, resolveTaskQueueStanding } from "./tasks/task-queue-standing.js";
 export type {
   QueueStandingBoostState,

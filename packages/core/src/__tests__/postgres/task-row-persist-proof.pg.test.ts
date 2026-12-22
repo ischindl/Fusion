@@ -24,6 +24,7 @@ import { chmodSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { TaskStore } from "../../store.js";
+import { resolveTaskColumnEntryAt } from "../../tasks/task-queue-order.js";
 import { createConnectionSetFromUrl } from "../../postgres/connection.js";
 import { createAsyncDataLayer } from "../../postgres/data-layer.js";
 import * as schema from "../../postgres/schema/index.js";
@@ -151,6 +152,57 @@ pgDescribe("task row persist proof (RUFU-1180): a resolved task write is a prove
       expect(row?.approvedPlanFingerprint ?? null).toBeNull();
       const fileBytes = await readFile(promptPathFor(h, task.id), "utf-8");
       expect(fileBytes).toBe(SPEC_V2);
+    } finally {
+      await h.teardown();
+    }
+  });
+
+  it("ignores a stale queueBoost snapshot without bypassing an unrelated persist fence", async () => {
+    const h = await createTaskStoreForTest({ prefix: "fusion_row_persist_proof_boost" });
+    try {
+      const store = h.store;
+      const task = await store.createTask({ title: "Boost snapshot", description: "desc" });
+      const first = await store.boostTask(task.id, {
+        requestId: "req-persist-first",
+        workflowId: "builtin:coding",
+        expectedColumn: task.column,
+        expectedColumnEntryAt: resolveTaskColumnEntryAt(task),
+      });
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+      const stale = await store.getTask(task.id);
+      const second = await store.boostTask(task.id, {
+        requestId: "req-persist-second",
+        workflowId: "builtin:coding",
+        expectedColumn: task.column,
+        expectedColumnEntryAt: resolveTaskColumnEntryAt(task),
+      });
+      expect(second.ok).toBe(true);
+      if (!second.ok) return;
+
+      await store.atomicWriteTaskJsonWithAudit(
+        join(h.rootDir, ".fusion", "tasks", task.id),
+        { ...stale, title: "Stale snapshot title" },
+      );
+      const row = await (await freshReader(h)).getTask(task.id);
+      expect(row?.title).toBe("Stale snapshot title");
+      expect(row?.queueBoost?.sequence).toBe(second.boost.sequence);
+
+      const current = await store.getTask(task.id);
+      await expect(store.atomicWriteTaskJsonWithAudit(
+        join(h.rootDir, ".fusion", "tasks", task.id),
+        { ...current, title: "Must lose the stale fence" },
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          expectedUpdatedAt: "2000-01-01T00:00:00.000Z",
+          expectedCheckedOutBy: current.checkedOutBy ?? null,
+          expectedCheckoutNodeId: current.checkoutNodeId ?? null,
+          expectedCheckoutLeaseEpoch: current.checkoutLeaseEpoch ?? 0,
+        },
+      )).rejects.toBeInstanceOf(TaskAtomicPersistGuardRefusedError);
     } finally {
       await h.teardown();
     }

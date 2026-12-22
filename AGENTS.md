@@ -525,6 +525,8 @@ canonical emitters remain explicit exclusions until their separately scoped hard
 - FNXC:RunAudit 2026-08-20-07:14: FN-9182 requires core emitters whose behavior branches on audit success to use `emitBoundedRunAuditWithOutcome`; `emitBoundedRunAudit` remains the default best-effort seam, while transactional and deliberately awaited durability writers remain unbounded.
 - FN-9180: The `task-deleted-outbox:*` catch-up, reconciliation-fallback, lease-fenced, and retention-pruned emitters use `packages/core/src/run-audit/emit-bounded-run-audit.ts`, remain awaited at their post-cursor/post-DELETE positions, and require hostile-sink production-path coverage.
 - FN-9181: Detached recall-capture `memory:capture-recorded` and `memory:capture-failed` emissions use the core bounded seam, preserving the injectable test adapter and preventing stalled telemetry from retaining detached capture work; see `docs/run-audit.md`.
+- FNXC:TaskQueueBoostEncoding 2026-12-21-23:54 (RUFU-1250): `queueBoost` belongs in `TASK_JSONB_COLUMNS` so the shared descriptor writes a real jsonb object. `boostTaskImpl` remains the only rank-minting writer; the bounded shape-only repair may rewrite an already-encoded rank without allocating a sequence. Repair is project- and task-fenced, and malformed or stale-scope values are never rewritten.
+
 <!--
 FNXC:RunAuditRunIdOperatorDoor 2026-12-20-05:59 (RUFU-1239):
 The open-window backfill arm of `store.neutralizeOverlongRunAuditRunIds` has exactly two production

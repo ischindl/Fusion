@@ -1,4 +1,5 @@
 import { resumeMissingPostMergeGate } from "./merge/post-merge-gate-reseed.js";
+import { queueBoostEncodingRepairAuditMetadata, type QueueBoostEncodingRepairResult } from "@fusion/core";
 import { EpochedWorkflowIrCache, EpochedWorkflowSelectionCache, STRANDED_CONTINUATION_RECLAIM_METADATA_KEY, AGENT_CONFIG_ACTOR_ENGINE_RECOVERY, agentLogRowCreditsTaskLane, MERGE_WINDOW_PHASE_METADATA_KEY, mergeWindowPhaseWrite, readMergeWindowPhase } from "@fusion/core";
 import { createAgentLogLaneActivityReader } from "./agents/agent-log-lane-activity-reader.js";
 import type { CheckoutEmptinessProver } from "./worktree/checkout-emptiness.js";
@@ -3611,6 +3612,9 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
   private readonly unrunGateParkRecoveryAttempts = new Map<string, number>();
   private readonly unrunGateParkRecoveryBudgetLogged = new Set<string>();
   private readonly unrunGateParkAuditKeys = new Set<string>();
+  /* FNXC:TaskQueueBoostEncoding 2026-12-21-23:35: process-local audit cadence; durable History/Mailbox dedupe remains separate. */
+  private readonly queueBoostEncodingAuditMarks = new Map<string, number>();
+  private readonly queueBoostEncodingHistoryFallbackKeys = new Map<string, number>();
   /*
   FNXC:StallParkReleaseBound 2026-11-23-04:05 (RUFU-877):
   In-process dedupe for the WITHHELD stall-park release row only. The keys are bucketed by the re-notify
@@ -5092,6 +5096,8 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
          memory file has just been injected into every lane's context for the first time; this pass
          measures it and collapses exact duplicates behind a backup, with no runtime toggle to enable. */
       { name: "reconcile-long-term-memory-budget", fn: () => this.reconcileLongTermMemoryBudget().then(() => undefined) },
+      /* FNXC:TaskQueueBoostEncoding 2026-12-21-23:35: shape-only repair is pause-safe and bounded; no lifecycle move. */
+      { name: "reconcile-queue-boost-encoding", fn: () => this.reconcileQueueBoostEncoding().then(() => undefined) },
       /* FNXC:MaintenanceStepWallBound 2026-12-06-17:05 (RUFU-1298's lesson, applied before the first sighting):
          `reconcile-stash-memory-index-coverage` is registered in maintenance batch 1 and DELIBERATELY NOT here.
          Its visible predecessor in this list ran 731 366 ms in production while the same project's scheduler pass
@@ -7023,6 +7029,11 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
              the over-budget audit rate limit is what keeps a 15-minute cadence from repeating itself. */
           name: "reconcile-long-term-memory-budget",
           fn: () => this.reconcileLongTermMemoryBudget(),
+        },
+        {
+          /* FNXC:TaskQueueBoostEncoding 2026-12-21-23:35: periodic shape-only recovery for ranks the SQL mirror cannot read. */
+          name: "reconcile-queue-boost-encoding",
+          fn: () => this.reconcileQueueBoostEncoding().then(() => undefined),
         },
         {
           /* FNXC:StashMemoryIndex 2026-12-06-15:59: the append path indexes one file per append, so a corpus
@@ -13642,6 +13653,82 @@ export class SelfHealingManager extends SelfHealingGitEvidence {
       log.error(`Stale blockedBy sweep failed: ${errorMessage}`);
       return 0;
     }
+  }
+
+  /*
+  FNXC:TaskQueueBoostEncoding 2026-12-21-23:35 (RUFU-1250):
+  The engine owns operator-facing narration, never the repair write. The store has already committed
+  each conditional shape repair and released its task lock before this method continues. Clean and
+  unavailable passes are silent; residual malformed or stale-scope values keep their bytes and get
+  one windowed History line and Mailbox notice. Audit dedupe is claimed only after a recorded row;
+  a failed sink is retried on the next pass instead of being mistaken for delivery.
+  */
+  async reconcileQueueBoostEncoding(): Promise<QueueBoostEncodingRepairResult | undefined> {
+    if (typeof this.store.reconcileQueueBoostEncoding !== "function") return undefined;
+    const result = await this.store.reconcileQueueBoostEncoding();
+    if (result.unavailable || result.scannedCount === 0) return result;
+
+    const projectId = this.readMaintenanceProjectId();
+    const nowMs = Date.now();
+    const bucket = Math.floor(nowMs / WEDGE_RENOTIFY_COOLDOWN_MS);
+    const metadata = {
+      source: "self-healing" as const,
+      ...queueBoostEncodingRepairAuditMetadata(result),
+    };
+
+    for (const [key, seenBucket] of this.queueBoostEncodingAuditMarks) {
+      if (seenBucket !== bucket) this.queueBoostEncodingAuditMarks.delete(key);
+    }
+    const auditKey = `${projectId}:${JSON.stringify(metadata)}`;
+    if (this.queueBoostEncodingAuditMarks.get(auditKey) !== bucket) {
+      const audit = await emitBoundedRunAuditWithOutcome(this.store, {
+        agentId: "self-healing",
+        runId: generateSyntheticRunId("reconcile-queue-boost-encoding", `${projectId}:${bucket}`),
+        domain: "database",
+        mutationType: "task:reconcile-queue-boost-encoding",
+        target: projectId,
+        metadata,
+      }, { log });
+      if (audit.outcome === "recorded") this.queueBoostEncodingAuditMarks.set(auditKey, bucket);
+    }
+
+    const residual = [
+      ...result.unrepairable.map((taskId) => ({ taskId, reason: "unrepairable" as const })),
+      ...result.staleScope.map((taskId) => ({ taskId, reason: "stale-scope" as const })),
+    ];
+    for (const [key, seenBucket] of this.queueBoostEncodingHistoryFallbackKeys) {
+      if (seenBucket !== bucket) this.queueBoostEncodingHistoryFallbackKeys.delete(key);
+    }
+    for (const { taskId, reason } of residual) {
+      const action = `[queue-boost-encoding] ${taskId}: the stored Boost could not be repaired automatically (${reason}); its value was left unchanged.`;
+      const dedupeKey = `queue-boost-encoding:${taskId}:${reason}:${bucket}`;
+      try {
+        if (typeof this.store.logEntryOnce === "function") {
+          await this.store.logEntryOnce(taskId, {
+            action,
+            outcome: reason,
+            dedupeKey,
+            windowMs: WEDGE_RENOTIFY_COOLDOWN_MS,
+          });
+        } else if (this.queueBoostEncodingHistoryFallbackKeys.get(dedupeKey) !== bucket) {
+          await this.store.logEntry(taskId, action);
+          this.queueBoostEncodingHistoryFallbackKeys.set(dedupeKey, bucket);
+        }
+      } catch {
+        // A History failure must not suppress the independent Mailbox notice or change the repair result.
+      }
+
+      await deliverMailboxMessageOnce(this.options.messageStore, {
+        fromId: "system",
+        fromType: "system",
+        toId: DASHBOARD_USER_ID,
+        toType: "user",
+        type: "system",
+        content: action,
+        metadata: { kind: "queue-boost-encoding", taskId, reason },
+      }, `system:queue-boost-encoding:${taskId}:${reason}:${bucket}`);
+    }
+    return result;
   }
 
   /**

@@ -19,7 +19,7 @@ commits to a winner.
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
 import * as schema from "../postgres/schema/index.js";
-import { taskProjectScope, type DbTransaction } from "../postgres/data-layer.js";
+import { projectOwnershipPartition, taskProjectScope, type DbTransaction } from "../postgres/data-layer.js";
 import { acquireTaskAdvisoryXactLock } from "./task-advisory-lock.js";
 import { readTaskRowInTransaction } from "./async/async-persistence.js";
 import {
@@ -408,9 +408,11 @@ export type BoostTaskResult =
 
 /*
 FNXC:TaskQueueOrder 2026-09-17-12:07:
-The ONLY writer of `queueBoost`. Everything else — create, clone, refinement, import, revert,
-restore, every generic `updateTask`/`updateTaskAtomic` patch and every self-healing sweep — is
-forbidden from minting one, because a rank that a sweep can invent is a hidden priority.
+This is the only rank-minting writer of `queueBoost`. Everything else — create, clone, refinement,
+import, revert, restore, every generic `updateTask`/`updateTaskAtomic` patch and every self-healing
+sweep — is forbidden from minting one, because a rank that a sweep can invent is a hidden priority.
+The separate bounded shape-only repair may rewrite an already-encoded rank without allocating a
+sequence; it never chooses a new rank.
 
 THE ONE SANCTIONED CALLER-EXCEPTION (operator decision 2026-12-08, FNXC:AutoBoostFallenTask):
 `shouldAutoBoostFallenTask` + `autoBoostFallenTaskImpl` in task-store/moves.ts call THIS function
@@ -465,7 +467,25 @@ export async function boostTaskImpl(
       // retry whose rank was already granted, while leaving the unreadable row behind as a permanent
       // second opinion about the operator's intent. `decodeStoredQueueBoost` is the only place that
       // recognizes that shape, and the repair rewrites the SAME sequence: never a re-rank.
-      const stored = decodeStoredQueueBoost(row.queueBoost);
+      /* FNXC:TaskQueueBoostEncoding 2026-12-21-20:52: Drizzle's jsonb mapper can hide a string scalar's shape. */
+      const rawRows = await tx.execute(sql`
+        SELECT jsonb_typeof(queue_boost) AS shape, queue_boost #>> '{}' AS raw_body
+          FROM project.tasks
+         WHERE project_id = ${projectOwnershipPartition(layer.projectId)} AND id = ${id}
+      `);
+      const rawProjection = (rawRows?.[0] ?? null) as unknown as { shape: string | null; raw_body: string | null } | null;
+      let stored: ReturnType<typeof decodeStoredQueueBoost>;
+      if (rawProjection?.shape === "string") {
+        stored = decodeStoredQueueBoost(rawProjection.raw_body);
+      } else if (rawProjection?.raw_body != null) {
+        try {
+          stored = decodeStoredQueueBoost(JSON.parse(rawProjection.raw_body));
+        } catch {
+          stored = { encoding: "malformed", boost: null };
+        }
+      } else {
+        stored = decodeStoredQueueBoost(row.queueBoost);
+      }
       const existing = stored.boost;
       if (
         existing &&
@@ -477,10 +497,18 @@ export async function boostTaskImpl(
         if (stored.encoding !== "double-encoded") {
           return { ok: true, task: current, boost: existing, idempotent: true };
         }
+        /* FNXC:TaskQueueBoostEncoding 2026-12-21-20:52: the same-request repair is fenced by the raw body and current stay. */
         const [repairedRow] = await tx
           .update(tasks)
           .set({ queueBoost: existing, updatedAt: new Date().toISOString() })
-          .where(and(eq(tasks.id, id), taskProjectScope(layer)))
+          .where(and(
+            eq(tasks.id, id),
+            taskProjectScope(layer),
+            sql`jsonb_typeof(${tasks.queueBoost}) = 'string'`,
+            sql`${tasks.queueBoost} #>> '{}' = ${rawProjection?.raw_body ?? row.queueBoost}`,
+            eq(tasks.column, current.column),
+            sql`COALESCE(${tasks.columnMovedAt}, ${tasks.createdAt}) = ${columnEntryAt}`,
+          ))
           .returning();
         if (!repairedRow) return { ok: false, reason: "not-found" };
         return {

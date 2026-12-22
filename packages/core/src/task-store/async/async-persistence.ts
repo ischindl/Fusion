@@ -1352,6 +1352,8 @@ export async function upsertTaskRowInTransaction(
     if (key === "id" || key === "projectId") continue;
     updateValues[key] = value;
   }
+  /* FNXC:TaskQueueBoostEncoding 2026-12-21-20:52: a generic upsert preserves the current rank; only boostTaskImpl mints it. */
+  updateValues.queueBoost = sql`${schema.project.tasks.queueBoost}`;
   /*
   FNXC:TaskIdGlobalUniqueness 2026-11-08-09:19 (RUFU-320):
   The upsert half of the same rule: a write that could materialise a row must hold its claim. For an

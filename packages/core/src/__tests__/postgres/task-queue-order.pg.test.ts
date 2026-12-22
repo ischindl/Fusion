@@ -10,6 +10,7 @@ the single Boost writer and the generic writers that must not clobber it. None o
 in-memory double.
 */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
+import { sql } from "drizzle-orm";
 import {
   pgDescribe,
   createSharedPgTaskStoreTestHarness,
@@ -156,6 +157,37 @@ pgTest("TaskStore durable queue rank (PostgreSQL)", () => {
     expect(reread.title).toBe("Renamed after the boost");
     // A generic write must not silently drop the durable rank a separate mutation committed.
     expect(reread.queueBoost?.sequence).toBe(boosted.boost.sequence);
+  });
+
+  it("repairs a directly poisoned row and proves both SQL and TypeScript ordering", async () => {
+    const store = h.store();
+    const task = await store.createTask({ description: "Directly poisoned boost" });
+    const other = await store.createTask({ description: "Unboosted neighbour" });
+    const boosted = await store.boostTask(task.id, boostArgs(task, "req-direct-poison"));
+    expect(boosted.ok).toBe(true);
+    if (!boosted.ok) return;
+    await store.updateTask(task.id, { title: "Ordinary update before poisoning" });
+
+    await h.adminDb().execute(sql`
+      UPDATE project.tasks SET queue_boost = to_jsonb(queue_boost::text) WHERE id = ${task.id}
+    `);
+    const [poisoned] = await h.adminDb().execute(sql`
+      SELECT jsonb_typeof(queue_boost) AS kind FROM project.tasks WHERE id = ${task.id}
+    `);
+    expect(poisoned.kind).toBe("string");
+
+    const retried = await store.boostTask(task.id, boostArgs(task, "req-direct-poison"));
+    expect(retried.ok).toBe(true);
+    if (!retried.ok) return;
+    expect(retried.boost.sequence).toBe(boosted.boost.sequence);
+    const [current] = await h.adminDb().execute(sql`
+      SELECT jsonb_typeof(queue_boost) AS kind FROM project.tasks WHERE id = ${task.id}
+    `);
+    expect(current.kind).toBe("object");
+    expect(resolveEffectiveQueueBoost(await store.getTask(task.id), { workflowId: "builtin:coding" })?.sequence)
+      .toBe(boosted.boost.sequence);
+    const page = await store.listTaskQueuePage({ columns: [task.column], order: "queue", limit: 2 });
+    expect(page.tasks.map((row) => row.id)).toEqual([task.id, other.id]);
   });
 
   it("does not copy a rank onto a duplicated task", async () => {

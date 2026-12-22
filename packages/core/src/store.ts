@@ -256,6 +256,7 @@ import { createFollowUpTaskImpl, type CreateFollowUpTaskOptions } from "./task-s
 import { createWorkflowStepImpl, updateWorkflowStepImpl, updateWorkflowDefinitionImpl, deleteWorkflowDefinitionImpl, setDefaultWorkflowIdImpl, selectTaskWorkflowImpl } from "./task-store/workflow-ops.js";
 import { reconcileTaskContinuationAfterWorkflowSwitchImpl, type SwitchContinuationApplyResult, type WorkflowSwitchContinuationSource } from "./task-store/workflow-switch-continuation-ops.js";
 import { initImpl, setupActivityLogListenersImpl, reconcileOrphanedTaskDirsImpl, watchImpl, migrateAgentLogEntriesImpl, migrateMovedSettingsImpl, recoverStaleTransitionPendingImpl, migrateLegacyWorkflowStepsImpl, emitTaskLifecycleEventSafelyImpl } from "./task-store/lifecycle-ops.js";
+import { reconcileQueueBoostEncodingAsync, type QueueBoostEncodingRepairOptions, type QueueBoostEncodingRepairResult } from "./task-store/async/async-queue-boost-shape.js";
 import { TaskDeletedOutboxConsumer } from "./task-store/task-deleted-outbox-consumer.js";
 import { updateStepImpl, startStepImpl, acquireMergeQueueLeaseImpl, mergeTaskImpl } from "./task-store/merge-queue-ops.js";
 import { appendRemediationStepsImpl, type AppendRemediationStepsOptions, type AppendRemediationStepsResult } from "./task-store/remediation-step-ops.js";
@@ -1717,6 +1718,11 @@ export class TaskStore extends EventEmitter<TaskStoreEvents> {
    */
   async reconcileOrphanedTaskDirs( opts: { ignoreRecencyWindow?: boolean } = {}, ): Promise<{ recovered: string[]; skipped: Array<{ id: string; reason: string }> }> {
     return reconcileOrphanedTaskDirsImpl(this, opts);
+  }
+
+  /** Repair only provably current double-encoded queue ranks; strict readers remain unchanged. */
+  async reconcileQueueBoostEncoding(options: QueueBoostEncodingRepairOptions = {}): Promise<QueueBoostEncodingRepairResult> {
+    return reconcileQueueBoostEncodingAsync(this, options);
   }
 
   /**

@@ -14,6 +14,7 @@ import {ChatStore} from "../chat/chat-store.js";
 import {sweepStaleInFlightChatGenerations} from "../chat/reconcile-stale-in-flight-generations.js";
 import {planLegacyAdoption} from "../db/legacy-adoption.js";
 import { repairDoubleEncodedTaskLogsAsync } from "./async/async-task-log-shape.js";
+import { queueBoostEncodingRepairAuditMetadata } from "./async/async-queue-boost-shape.js";
 import {and, eq, sql} from "drizzle-orm";
 import {
   MIGRATION_BOOKKEEPING_TABLE,
@@ -139,6 +140,31 @@ export async function initImpl(store: TaskStore, options?: { skipArchiveReintegr
     } catch (error) {
       storeLog.warn("Task log jsonb shape repair failed during backend init", {
         phase: "init:task-log-shape-repair",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    /*
+    FNXC:TaskQueueBoostEncoding 2026-12-21-20:52 (RUFU-1250):
+    Store open repairs only provably current double-encoded ranks. The early pass owns its bounded
+    diagnostic row, never a lifecycle event, a mirror write, or a task-lock hold during audit.
+    */
+    try {
+      await timePass("init:queue-boost-shape-repair", async () => {
+        const result = await store.reconcileQueueBoostEncoding();
+        if (result.unavailable || result.scannedCount === 0) return;
+        const projectId = store.getProjectId() ?? "unscoped";
+        await emitBoundedRunAuditWithOutcome(store, {
+          agentId: "task-store",
+          runId: `queue-boost-repair:store-open:${projectId}:${Date.now()}`,
+          domain: "database",
+          mutationType: "task:reconcile-queue-boost-encoding",
+          target: projectId,
+          metadata: { source: "store-open", ...queueBoostEncodingRepairAuditMetadata(result) },
+        });
+      });
+    } catch (error) {
+      storeLog.warn("Queue boost jsonb shape repair failed during backend init", {
+        phase: "init:queue-boost-shape-repair",
         error: error instanceof Error ? error.message : String(error),
       });
     }

@@ -258,6 +258,8 @@ const STORE_METHOD_CLASSIFICATION: Record<string, Omit<SurfaceClassification, "m
   reconcileDistributedTaskIdStateOnOpen: { kind: "writer", reason: "persists or mutates TaskStore state" },
   reconcileLegacyAutoMergeStamps: { kind: "writer", reason: "persists or mutates TaskStore state" },
   reconcileOrphanedTaskDirs: { kind: "writer", reason: "persists or mutates TaskStore state" },
+  /* FNXC:TaskQueueBoostEncoding 2026-12-21-23:35: conditional shape-only UPDATEs, never a lifecycle or rank-minting write. */
+  reconcileQueueBoostEncoding: { kind: "writer", reason: "repairs only provably current double-encoded queue_boost shapes under project/task fences" },
   reconcilePhantomCommittedReservations: { kind: "writer", reason: "persists or mutates TaskStore state" },
   reconcileSoftDeletedColumnDriftBackend: { kind: "writer", reason: "persists or mutates TaskStore state" },
   reconcileSpecDrift: { kind: "writer", reason: "persists or mutates TaskStore state" },

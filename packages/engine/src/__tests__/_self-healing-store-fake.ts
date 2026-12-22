@@ -20,6 +20,7 @@ export interface RecordingStore extends EventEmitter {
   updateTaskAtomic: ReturnType<typeof vi.fn>;
   mergeWorkspaceWorktreeEntry: ReturnType<typeof vi.fn>;
   moveTask: ReturnType<typeof vi.fn>;
+  reconcileQueueBoostEncoding: ReturnType<typeof vi.fn>;
 }
 
 /**
@@ -132,6 +133,15 @@ export function createStore(rows: Task[], settings: Partial<Settings> = {}): Tas
     logEntry: vi.fn().mockResolvedValue(undefined),
     appendAgentLog: vi.fn().mockResolvedValue(undefined),
     recordRunAuditEvent: vi.fn().mockResolvedValue(undefined),
+    reconcileQueueBoostEncoding: vi.fn(async () => ({
+      unavailable: false,
+      scannedCount: 0,
+      repaired: [],
+      staleScope: [],
+      unrepairable: [],
+      racedCount: 0,
+      hasMore: false,
+    })),
     peekMergeQueue: vi.fn().mockReturnValue([]),
     getRootDir: vi.fn().mockReturnValue("/tmp/test"),
     emit: (event: string, payload?: unknown) => {

@@ -18,6 +18,7 @@ card's tier depends on exactly one step's latest row and a change to the built-i
 silently move a fixture.
 */
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from "vitest";
+import { sql } from "drizzle-orm";
 import {
   pgDescribe,
   createSharedPgTaskStoreTestHarness,
@@ -143,6 +144,34 @@ pgTest("Board attention order (PostgreSQL)", () => {
     const page = await store().listTaskQueuePage({ columns, order: "attention", reviewScope, limit });
     return page.tasks;
   }
+
+  it("keeps a repaired boost ahead in attention keyset order", async () => {
+    const store = h.store();
+    const boosted = await seed("attention-boosted");
+    const idle = await seed("attention-idle");
+    const args = {
+      requestId: "req-attention-encoding",
+      workflowId: "builtin:coding",
+      expectedColumn: boosted.column,
+      expectedColumnEntryAt: resolveTaskColumnEntryAt(boosted),
+    };
+    const firstBoost = await store.boostTask(boosted.id, args);
+    expect(firstBoost.ok).toBe(true);
+    if (!firstBoost.ok) return;
+    await h.adminDb().execute(sql`
+      UPDATE project.tasks SET queue_boost = to_jsonb(queue_boost::text) WHERE id = ${boosted.id}
+    `);
+    const retry = await store.boostTask(boosted.id, args);
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+
+    const first = await store.listTaskQueuePage({ columns: ["todo"], order: "attention", limit: 1 });
+    expect(first.tasks[0]?.id).toBe(boosted.id);
+    const second = await store.listTaskQueuePage({
+      columns: ["todo"], order: "attention", limit: 1, cursor: first.nextCursor!,
+    });
+    expect(second.tasks.map((task) => task.id)).toEqual([idle.id]);
+  });
 
   it("lifts one failed card out of two hundred idle cards onto the first page", async () => {
     // The acceptance measurement: the failure was created LAST, so creation-ascending puts it last and a

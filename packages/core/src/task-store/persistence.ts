@@ -270,6 +270,8 @@ FNXC:TaskLifecyclePersistence 2026-07-14-13:27:
 PostgreSQL task JSONB conversion must use one registry for both descriptor writes and SQLite-shaped row hydration. Separate read/write lists drifted when late lifecycle columns were added, allowing JSON strings or parsed objects to cross the wrong serialization boundary.
 */
 export const TASK_JSONB_COLUMNS: ReadonlySet<string> = new Set([
+  /* FNXC:TaskQueueBoostEncoding 2026-12-21-20:45: queueBoost is jsonb; its descriptor emits a JSON string for SQLite, so PostgreSQL must parse it back to an object. */
+  "queueBoost",
   "dependencies", "steps", "stepReports", "customFields", "log", "attachments", "steeringComments",
   /* FNXC:TaskLogProjections 2026-10-10-19:13 (RUFU-615): `log_recent` is jsonb like `log`, so it takes the
      same descriptor-JSON-string → jsonb-value round trip; `timing_total_ms` is a plain double. */

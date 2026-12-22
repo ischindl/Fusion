@@ -9,8 +9,8 @@ exactly once, and emits exactly one bounded run-audit row per agent-surface atte
 
 Placement decision (stated because Step 1 of RUFU-1089 allowed either side): the audit emit lives
 HERE, beside the authorization rule, NOT inside `boostTaskImpl` in task-queue-order-ops.ts. The
-writer stays byte-identical and stays the only place that persists `queueBoost`; the dashboard
-route, the landed CLI transport (`runTaskBoost`, commit 20c0e3ccf1) and the auto-fall courtesy
+rank-minting writer stays in `boostTaskImpl`; the separate bounded shape-only repair never allocates
+a sequence. The dashboard route, the landed CLI transport (`runTaskBoost`, commit 20c0e3ccf1) and the auto-fall courtesy
 (`autoBoostFallenTaskImpl`) keep calling `store.boostTask` directly and are NOT rewired. The audit
 row therefore covers AGENT-SURFACE attempts only - a deliberate scoping, because those are the
 attempts whose "I boosted it and nothing happened" question had no answer anywhere.

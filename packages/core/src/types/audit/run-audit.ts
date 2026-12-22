@@ -381,6 +381,13 @@ export type RunAuditMutationType =
   */
   | "task:queue-boost-attempt"
   /*
+  FNXC:TaskQueueBoostEncoding 2026-12-21-20:52 (RUFU-1250):
+  One bounded diagnostic row per non-clean queue-boost shape repair pass. Metadata contains only the
+  source, counts, truncated flag, fixed outcome and at most twenty ids per residual class; raw boost
+  values never enter the row. Clean and unavailable passes are silent.
+  */
+  | "task:reconcile-queue-boost-encoding"
+  /*
   FNXC:StoreOpenProvenance 2026-10-31-22:15 (RUFU-344):
   `store:open` is written by `initImpl` — the single body behind `TaskStore.init()` — once per store
   open, and its only job is to name the PROCESS that opened the shared project database. FN-7910 is

@@ -83,6 +83,8 @@ export function pgRowToTaskRow<T extends TaskRow>(
   const result: Record<string, unknown> = { ...row };
   if (jsonbReadPassthrough) return result as unknown as T;
   for (const column of pgJsonbTaskColumns) {
+    /* FNXC:TaskQueueBoostEncoding 2026-12-21-20:52: queueBoost keeps its strict jsonb shape in both hydration modes. */
+    if (column === "queueBoost") continue;
     if (result[column] !== undefined && result[column] !== null && typeof result[column] !== "string") {
       result[column] = JSON.stringify(result[column]);
     }

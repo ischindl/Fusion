@@ -2112,6 +2112,8 @@ export type DatabaseMutationType =
    * hold-lane card was stamped, otherwise the status it already reported, or null.
    */
   | "task:reconcile-orphaned-pending-step-results"
+  /* FNXC:TaskQueueBoostEncoding 2026-12-21-23:35: bounded shape-only queue-rank repair; outside the curated catalogue. */
+  | "task:reconcile-queue-boost-encoding"
   /**
    * FNXC:OrphanedPendingAdmission 2026-12-04-15:33 (RUFU-402):
    * The sweep DECLINED an FN-8492 rewrite — this row records a declined rewrite, never a repair and

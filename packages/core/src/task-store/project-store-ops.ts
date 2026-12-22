@@ -296,7 +296,7 @@ export async function atomicWriteTaskJsonWithAuditImpl(store: TaskStore, dir: st
           const allValues = buildTaskInsertValues(task as unknown as Record<string, unknown>, context);
           const setValues: Record<string, unknown> = { updatedAt: task.updatedAt };
           for (const column of changedColumns) {
-            if (column === "id") continue;
+            if (column === "id" || column === "queueBoost") continue;
             setValues[column as string] = allValues[column as string];
           }
           /*
